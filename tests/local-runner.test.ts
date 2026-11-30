@@ -9,7 +9,7 @@ import { createAdapter, LocalRunnerAdapter, type RunnerExec } from '../src/adapt
 import { HufuEngine } from '../src/engine.ts';
 import { redactInlineDiff } from '../src/env.ts';
 import { HufuStore } from '../src/store.ts';
-import { loadConfig, type DispatchObservation, type HufuConfig } from '../src/types.ts';
+import { loadConfig, type DispatchObservation, type DispatchRequest, type HufuConfig } from '../src/types.ts';
 import { runSshOp, defaultSshExec } from '../src/ssh-runner.ts';
 
 function git(cwd: string, args: string[]): string {
@@ -1644,6 +1644,208 @@ if (mode === 'meta') {
     const rawLongSsh = await waitRemote('dlongssh');
     assert.equal(rawLongSsh.kind, 'done');
     assert.ok(Date.now() - t0SshLong < 5000);
+  } finally {
+    if (prevUserCfg === undefined) delete process.env.HUFU_USER_CONFIG; else process.env.HUFU_USER_CONFIG = prevUserCfg;
+    try { fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); } catch {}
+  }
+});
+
+test('local-runner observation filters base64, records steps, reuses token usage, and settles on end markers', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'hufu-lr-obs-'));
+  const prevUserCfg = process.env.HUFU_USER_CONFIG;
+  try {
+    const { repo, wt, baseSha } = setupRepo(root);
+    const blob = Buffer.from('hufu-base64-blob-marker'.repeat(6)).toString('base64');
+    const stepsBin = path.join(root, 'steps.mjs');
+    const longBin = path.join(root, 'long.mjs');
+    const filesBin = path.join(root, 'files.mjs');
+    const hardBin = path.join(root, 'hard.mjs');
+    const tailBin = path.join(root, 'tail.mjs');
+    const verdictBin = path.join(root, 'verdict.mjs');
+    const usageBin = path.join(root, 'usage.mjs');
+    const touchFile = path.join(wt, 'hufu-touch.txt');
+    fs.writeFileSync(stepsBin, `
+import fs from 'node:fs';
+fs.readFileSync(0);
+for (let i = 1; i <= 10; i++) console.log('step ' + i + ': edit module ' + i);
+const buf = Buffer.from('步骤：核对调用方\\n', 'utf8');
+process.stdout.write(buf.subarray(0, 5));
+setTimeout(() => {
+  process.stdout.write(buf.subarray(5));
+  console.log(${JSON.stringify(blob)});
+  setTimeout(() => {
+    console.log('step: resume after quiet');
+    process.exit(0);
+  }, 1500);
+}, 50);
+`);
+    fs.writeFileSync(longBin, `
+import fs from 'node:fs';
+fs.readFileSync(0);
+let n = 0;
+const iv = setInterval(() => {
+  n += 1;
+  console.log('still editing batch ' + n);
+  if (n >= 12) {
+    clearInterval(iv);
+    console.log('finished long edit');
+    process.exit(0);
+  }
+}, 250);
+`);
+    fs.writeFileSync(filesBin, `
+import fs from 'node:fs';
+fs.readFileSync(0);
+const file = process.argv[2];
+let n = 0;
+const iv = setInterval(() => {
+  n += 1;
+  fs.writeFileSync(file, String(n));
+  try { fs.utimesSync(file, new Date(), new Date()); } catch {}
+  if (n >= 12) { clearInterval(iv); process.exit(0); }
+}, 200);
+`);
+    fs.writeFileSync(hardBin, `
+import fs from 'node:fs';
+fs.readFileSync(0);
+setInterval(() => console.log('still editing under hard cap'), 80);
+`);
+    fs.writeFileSync(tailBin, `
+import fs from 'node:fs';
+fs.readFileSync(0);
+console.log(JSON.stringify({ type: 'turn.completed', usage: { input_tokens: 9, output_tokens: 3, cached_input_tokens: 1 } }));
+setInterval(() => {}, 1000);
+`);
+    fs.writeFileSync(verdictBin, `
+import fs from 'node:fs';
+fs.readFileSync(0);
+console.log('review notes stay readable');
+console.log('VERDICT: PASS');
+setInterval(() => {}, 1000);
+`);
+    fs.writeFileSync(usageBin, `
+import fs from 'node:fs';
+fs.readFileSync(0);
+console.log(JSON.stringify({ type: 'result', result: 'checked the diff\\nVERDICT: FAIL', usage: { input_tokens: 20, output_tokens: 5, cache_read_input_tokens: 4 } }));
+console.log(JSON.stringify({ type: 'assistant', message: { content: [{ type: 'text', text: 'ignore me' }], usage: { input_tokens: 2, output_tokens: 2, cache_read_input_tokens: 1 } } }));
+`);
+    const userCfg = path.join(root, 'user.json');
+    fs.writeFileSync(userCfg, JSON.stringify({
+      schema_version: 1,
+      runner: {
+        command: 'builtin',
+        executors: {
+          'code-steps': { command: stepsBin, args: [], family: 'claude', prompt_mode: 'stdin' },
+          'code-long': { command: longBin, args: [], family: 'claude', prompt_mode: 'stdin', timeout_ms: 1000 },
+          'code-files': { command: filesBin, args: [touchFile], family: 'claude', prompt_mode: 'stdin', timeout_ms: 1000 },
+          'code-hard': { command: hardBin, args: [], family: 'claude', prompt_mode: 'stdin' },
+          'code-tail': { command: tailBin, args: [], family: 'openai', prompt_mode: 'stdin' },
+          'rev-verdict': { command: verdictBin, review_args: [], family: 'openai', prompt_mode: 'stdin' },
+          'rev-usage': { command: usageBin, review_args: [], family: 'claude', prompt_mode: 'stdin' },
+        },
+      },
+    }));
+    process.env.HUFU_USER_CONFIG = userCfg;
+    fs.mkdirSync(path.join(repo, '.hufu'), { recursive: true });
+    fs.writeFileSync(path.join(repo, '.hufu', 'config.json'), JSON.stringify({ schema_version: 1, tracker: { kind: 'local', target_branch: 'main' } }));
+    const adapter = createAdapter(loadConfig(repo), { repoDir: repo });
+    const promptPath = path.join(root, 'prompt.md');
+    fs.writeFileSync(promptPath, 'observe the runner');
+    const start = (dispatchId: string, executor: string, role: 'impl' | 'review', extra: Record<string, unknown> = {}) => adapter.start({
+      schema_version: 1, ticket_id: 'T-OBS', dispatch_id: dispatchId, revision: 1, host: 'local', worktree: wt, branch: 'feat/local',
+      prompt_path: promptPath, receipt_path: path.join(root, dispatchId, 'receipt.json'), executor, role, ...extra,
+    } as DispatchRequest);
+    const waitDead = async (id: string, receiptPath: string) => {
+      let obs: DispatchObservation = { schema_version: 1, dispatch_id: id, remote: 'alive' };
+      await waitUntil(async () => {
+        obs = await adapter.status(id, 'local', receiptPath);
+        return obs.remote === 'dead' || obs.remote === 'unknown';
+      }, 15000);
+      return obs;
+    };
+
+    const rSteps = path.join(root, 'd-steps', 'receipt.json');
+    await start('d-steps', 'code-steps', 'impl', { silence_ms: 400 });
+    let steps: string[] = [];
+    let sawActivity = '';
+    let sawLogWhileLive = false;
+    await waitUntil(() => {
+      const dir = path.dirname(rSteps);
+      const logPath = path.join(dir, 'output.log');
+      if (fs.existsSync(logPath) && fs.readFileSync(logPath, 'utf8').includes('step 1: edit module 1')) sawLogWhileLive = true;
+      if (!fs.existsSync(path.join(dir, 'live.json'))) return false;
+      const live = JSON.parse(fs.readFileSync(path.join(dir, 'live.json'), 'utf8')) as { activity?: unknown; recent_steps?: unknown; stalled?: unknown; last_output_at?: unknown };
+      if (typeof live.activity === 'string') sawActivity = live.activity;
+      if (!Array.isArray(live.recent_steps) || live.stalled !== true || typeof live.last_output_at !== 'string' || !Number.isFinite(Date.parse(live.last_output_at))) return false;
+      steps = live.recent_steps.filter((item): item is string => typeof item === 'string');
+      return steps.includes('步骤：核对调用方');
+    }, 8000);
+    const obsSteps = await waitDead('d-steps', rSteps);
+    assert.equal(obsSteps.kind, 'done', JSON.stringify(obsSteps));
+    assert.equal(obsSteps.error_code, undefined);
+    assert.equal(sawLogWhileLive, true);
+    assert.equal(steps.length, 8);
+    assert.equal(steps.includes('步骤：核对调用方'), true);
+    assert.equal(steps.some((step) => step.startsWith('step 1:')), false);
+    assert.equal(steps.some((step) => step.includes(blob.slice(0, 48))), false);
+    assert.equal(steps.some((step) => /^[A-Za-z0-9+/]{64,}={0,2}$/.test(step)), false);
+    assert.equal(sawActivity.includes(blob.slice(0, 48)), false);
+    assert.equal(sawActivity.includes('\uFFFD'), false);
+    const stepsLog = fs.readFileSync(path.join(path.dirname(rSteps), 'output.log'), 'utf8');
+    assert.equal(stepsLog.includes('step 1: edit module 1'), true);
+    assert.equal(stepsLog.includes(blob), true);
+    assert.equal(fs.existsSync(path.join(path.dirname(rSteps), 'live.json')), false);
+
+    const rLong = path.join(root, 'd-long', 'receipt.json');
+    const longStarted = Date.now();
+    await start('d-long', 'code-long', 'impl', { silence_ms: 300 });
+    const obsLong = await waitDead('d-long', rLong);
+    assert.equal(obsLong.kind, 'done', JSON.stringify(obsLong));
+    assert.equal(obsLong.error_code, undefined);
+    assert.match(obsLong.summary ?? '', /finished long edit/);
+    assert.ok(Date.now() - longStarted >= 2500, `active worker ended too soon: ${Date.now() - longStarted}ms`);
+
+    const rFiles = path.join(root, 'd-files', 'receipt.json');
+    await start('d-files', 'code-files', 'impl', { silence_ms: 300 });
+    const obsFiles = await waitDead('d-files', rFiles);
+    assert.equal(obsFiles.kind, 'done', JSON.stringify(obsFiles));
+    assert.equal(obsFiles.error_code, undefined);
+    assert.equal(fs.readFileSync(touchFile, 'utf8'), '12');
+
+    const rHard = path.join(root, 'd-hard', 'receipt.json');
+    await start('d-hard', 'code-hard', 'impl', { hard_timeout_ms: 900 });
+    const obsHard = await waitDead('d-hard', rHard);
+    assert.equal(obsHard.remote, 'dead');
+    assert.equal(obsHard.error_code, 'INFRA_TIMEOUT');
+    assert.match(obsHard.summary ?? '', /worker timeout after 900ms/);
+
+    const rTail = path.join(root, 'd-tail', 'receipt.json');
+    await start('d-tail', 'code-tail', 'impl', { tail_grace_ms: 700 });
+    const obsTail = await waitDead('d-tail', rTail);
+    assert.equal(obsTail.kind, 'done', JSON.stringify(obsTail));
+    assert.equal(obsTail.error_code, undefined);
+    assert.equal(obsTail.usage?.input_tokens, 9);
+    assert.equal(obsTail.usage?.output_tokens, 3);
+    assert.equal(obsTail.usage?.cache_read_tokens, 1);
+    assert.ok((obsTail.worker_duration_ms ?? 0) >= 500);
+
+    const rVerdict = path.join(root, 'd-verdict', 'receipt.json');
+    await start('d-verdict', 'rev-verdict', 'review', { tail_grace_ms: 700, head_sha: baseSha });
+    const obsVerdict = await waitDead('d-verdict', rVerdict);
+    assert.equal(obsVerdict.kind, 'done', JSON.stringify(obsVerdict));
+    assert.equal(obsVerdict.review?.verdict, 'pass');
+    assert.equal(obsVerdict.review?.verdict_invalid, false);
+    assert.equal(obsVerdict.error_code, undefined);
+
+    const rUsage = path.join(root, 'd-usage', 'receipt.json');
+    await start('d-usage', 'rev-usage', 'review', { head_sha: baseSha });
+    const obsUsage = await waitDead('d-usage', rUsage);
+    assert.equal(obsUsage.kind, 'done', JSON.stringify(obsUsage));
+    assert.equal(obsUsage.review?.verdict, 'fail');
+    assert.equal(obsUsage.review?.verdict_invalid, false);
+    assert.equal(obsUsage.usage?.input_tokens, 20);
+    assert.equal(obsUsage.usage?.output_tokens, 5);
+    assert.equal(obsUsage.usage?.cache_read_tokens, 4);
   } finally {
     if (prevUserCfg === undefined) delete process.env.HUFU_USER_CONFIG; else process.env.HUFU_USER_CONFIG = prevUserCfg;
     try { fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); } catch {}

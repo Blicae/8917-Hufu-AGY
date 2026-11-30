@@ -3,9 +3,11 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { performance } from 'node:perf_hooks';
+import { StringDecoder } from 'node:string_decoder';
 import { fileURLToPath } from 'node:url';
 import { buildWorkerEnv, redactInlineDiff, redactSecrets } from './env.ts';
-import { envJson, readJson, writeJsonAtomic } from './runner-io.ts';
+import { envJson, parseVerdict, readJson, writeJsonAtomic } from './runner-io.ts';
+import { extractCliUsage } from './token-ledger.ts';
 import { isSha40, normalizeFamilyName, type DispatchObservation, type DispatchRequest, type ExecutorSpec } from './types.ts';
 
 type StateFile = { req: DispatchRequest; spec: ExecutorSpec; started_at: string };
@@ -248,20 +250,6 @@ function quotaFromStderrTail(stderr: string): boolean {
   return kept.some((ln) => CLI_HEAD_RE.test(ln) && QUOTA_RE.test(ln));
 }
 
-/** 仅按最后一条非空行判定。合法 VERDICT 头 verdict_invalid=false；缺头则 ask 且 verdict_invalid=true。 */
-function parseVerdict(text: string): { verdict: 'pass' | 'fail' | 'ask'; verdict_invalid: boolean } {
-  const lines = text.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
-  const last = lines[lines.length - 1];
-  if (!last) return { verdict: 'ask', verdict_invalid: true };
-  const m = last.match(/^VERDICT:\s*(PASS|FAIL|ASK)\s*$/i);
-  if (m?.[1]) return { verdict: m[1].toLowerCase() as 'pass' | 'fail' | 'ask', verdict_invalid: false };
-  try {
-    const obj = JSON.parse(last) as { verdict?: unknown };
-    if (obj && (obj.verdict === 'pass' || obj.verdict === 'fail' || obj.verdict === 'ask')) return { verdict: obj.verdict, verdict_invalid: false };
-  } catch {}
-  return { verdict: 'ask', verdict_invalid: true };
-}
-
 function cmdSpawn(spec: ExecutorSpec, req: DispatchRequest, promptText: string): { bin: string; args: string[]; stdinText: string | null; modelVersion: string; thinkingTier: string } {
   const raw = req.role === 'review' && Array.isArray(spec.review_args) ? spec.review_args : (spec.args ?? []);
   const specModel = textField(spec.model);
@@ -292,34 +280,85 @@ function tailSummary(text: string): string {
 }
 
 const ANSI_RE = /\x1b\[[0-9;]*[A-Za-z]/g;
-function pickLiveActivity(text: string): string {
-  const clean = text.replace(ANSI_RE, '');
-  const lines = clean.split(/\r?\n/).map((l) => l.replace(/\s+/g, ' ').trim()).filter(Boolean);
-  for (let i = lines.length - 1; i >= 0; i--) {
-    const ln = lines[i]!;
-    if (ln.startsWith('{') && ln.endsWith('}')) continue;
-    return ln.slice(0, 120);
-  }
-  return '';
+const SILENCE_DEFAULT_MS = 15 * 60 * 1000;
+const TAIL_GRACE_DEFAULT_MS = 30_000;
+const SAFETY_CAP_MS = 6 * 60 * 60 * 1000;
+const STEP_KEEP = 8;
+const STEP_MAX = 160;
+const ACTIVITY_MAX = 120;
+
+type LimitFields = { hard_timeout_ms?: number; silence_ms?: number; tail_grace_ms?: number };
+
+/** 显式毫秒配置。缺省、非数字或越界返回 null，调用方再决定默认值。 */
+function configuredMs(value: unknown, min: number, max: number): number | null {
+  const n = typeof value === 'number' ? value : typeof value === 'string' && value.trim() ? Number(value) : Number.NaN;
+  if (!Number.isFinite(n)) return null;
+  const ms = Math.floor(n);
+  if (ms < min || ms > max) return null;
+  return ms;
 }
 
-function extractUsage(text: string): DispatchObservation['usage'] | undefined {
-  const tail = text.slice(-4096);
-  const lines = tail.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
-  const nonNeg = (v: unknown): number | null => typeof v === 'number' && Number.isFinite(v) && v >= 0 ? Math.floor(v) : null;
-  for (let i = lines.length - 1; i >= 0; i--) {
-    const ln = lines[i]!;
-    if (!ln.startsWith('{') || !ln.endsWith('}')) continue;
-    try {
-      const doc = JSON.parse(ln) as Record<string, unknown>;
-      const src = doc.usage && typeof doc.usage === 'object' ? (doc.usage as Record<string, unknown>) : doc;
-      const inT = nonNeg(src.input_tokens) ?? nonNeg(src.prompt_tokens);
-      const outT = nonNeg(src.output_tokens) ?? nonNeg(src.completion_tokens);
-      const cacheT = nonNeg(src.cache_read_input_tokens) ?? nonNeg(src.cache_read_tokens) ?? nonNeg(src.cached_tokens);
-      if (inT !== null || outT !== null || cacheT !== null) return { input_tokens: inT, output_tokens: outT, cache_read_tokens: cacheT };
-    } catch {}
+function firstMs(min: number, max: number, ...values: unknown[]): number | null {
+  for (const value of values) {
+    const ms = configuredMs(value, min, max);
+    if (ms !== null) return ms;
   }
-  return undefined;
+  return null;
+}
+
+/** 长串 base64 或超长无空格 token 不进入 activity / recent_steps。 */
+function isGarbageLine(line: string): boolean {
+  const s = line.trim();
+  if (!s) return true;
+  if (!/\s/.test(s) && s.length >= 180) return true;
+  if (!/\s/.test(s) && s.length >= 64 && /^[A-Za-z0-9+/_=-]+$/.test(s)) return true;
+  if (/[A-Za-z0-9+/]{100,}={0,2}/.test(s)) return true;
+  return false;
+}
+
+function humanStep(line: string): string {
+  const raw = line.replace(ANSI_RE, '').replace(/\s+/g, ' ').trim();
+  if (!raw || isGarbageLine(raw)) return '';
+  if ((raw.startsWith('{') && raw.endsWith('}')) || (raw.startsWith('[') && raw.endsWith(']'))) return '';
+  const clean = redactSecrets(raw).text.replace(/\s+/g, ' ').trim();
+  if (!clean || isGarbageLine(clean)) return '';
+  return clean.length > STEP_MAX ? clean.slice(0, STEP_MAX) : clean;
+}
+
+function seesEndMarker(line: string, role: DispatchRequest['role']): boolean {
+  const s = line.trim();
+  if (!s) return false;
+  if (role === 'review' && /^VERDICT:\s*(?:PASS|FAIL|ASK)\b/i.test(s)) return true;
+  if (!s.startsWith('{') || !s.endsWith('}')) return false;
+  try {
+    const obj = JSON.parse(s) as { type?: unknown };
+    return obj?.type === 'result' || obj?.type === 'turn.completed';
+  } catch {
+    return false;
+  }
+}
+
+/** 工作树浅层最新 mtime。跳过 .git / node_modules，用于识别仍在改文件的活跃子进程。 */
+function treeStamp(dir: string): number {
+  let max = 0;
+  let seen = 0;
+  const walk = (current: string, depth: number) => {
+    if (seen > 2000 || depth < 0) return;
+    let entries: fs.Dirent[];
+    try { entries = fs.readdirSync(current, { withFileTypes: true }); } catch { return; }
+    for (const ent of entries) {
+      if (seen++ > 2000) return;
+      if (ent.name === '.git' || ent.name === 'node_modules') continue;
+      const full = path.join(current, ent.name);
+      try {
+        const st = fs.statSync(full);
+        if (st.mtimeMs > max) max = st.mtimeMs;
+      } catch { continue; }
+      if (ent.isDirectory()) walk(full, depth - 1);
+    }
+  };
+  walk(dir, 1);
+  return max;
 }
 
 function handleStart(reqFile: string): number {
@@ -465,96 +504,206 @@ async function handleWorker(statePath: string): Promise<number> {
   }
   const { bin, args, stdinText, modelVersion, thinkingTier } = cmdSpawn(spec, spawnReq, promptText);
   const timeoutMs = req.timeout_ms ?? spec.timeout_ms ?? (Math.max(1000, Number(process.env.HUFU_WORKER_TIMEOUT_MS) || 1_200_000));
+  const limits = req as DispatchRequest & LimitFields;
+  const specLimits = spec as ExecutorSpec & LimitFields;
+  const hardTimeoutMs = firstMs(200, SAFETY_CAP_MS, limits.hard_timeout_ms, specLimits.hard_timeout_ms, process.env.HUFU_HARD_TIMEOUT_MS);
+  const silenceMs = firstMs(200, SAFETY_CAP_MS, limits.silence_ms, specLimits.silence_ms, process.env.HUFU_SILENCE_MS) ?? SILENCE_DEFAULT_MS;
+  const tailGraceMs = firstMs(200, 120_000, limits.tail_grace_ms, specLimits.tail_grace_ms, process.env.HUFU_TAIL_GRACE_MS) ?? TAIL_GRACE_DEFAULT_MS;
+  const safetyCapMs = configuredMs(process.env.HUFU_SAFETY_CAP_MS, 60_000, 24 * 60 * 60 * 1000) ?? SAFETY_CAP_MS;
   const graceMs = Math.min(120_000, Math.max(200, Math.floor(timeoutMs / 2)));
-  const hardMaxMs = Math.min(timeoutMs * 2, timeoutMs + 900_000);
-  const checkMs = Math.min(5000, Math.max(100, Math.floor(timeoutMs / 4)));
+  const checkMs = Math.min(1000, Math.max(50, Math.floor(Math.min(timeoutMs, silenceMs, tailGraceMs) / 4)));
   let spawnedPid: number | undefined;
   let childStartedMs: number | null = null;
   let childFinishedMs: number | null = null;
-  let lastLiveAt = 0, lastAct = '', lastOutputAt = 0, graceNotified = false;
+  let firedLimit = timeoutMs;
+  let watcher: fs.FSWatcher | null = null;
   const startedAt = performance.now();
-  const pushLive = (raw: string) => {
-    const monoNow = performance.now();
-    lastOutputAt = monoNow;
-    const act = pickLiveActivity(raw);
-    if (!act || act === lastAct || (lastLiveAt !== 0 && monoNow - lastLiveAt < 2000)) return;
-    lastLiveAt = monoNow; lastAct = act;
-    try { writeJsonAtomic(livePath, { activity: act, updated_at: new Date().toISOString() }); } catch {}
-  };
+  const logPath = path.join(runDir, 'output.log');
   const asyncTaskkill = (pid: number, force: boolean) => {
     try { const k = spawn('taskkill', [...(force ? ['/F'] : []), '/T', '/PID', String(pid)], { shell: false, windowsHide: true, stdio: 'ignore' }); k.on('error', () => {}); } catch {}
   };
-  const res = await new Promise<{ code: number | null; stdout: string; stderr: string; errCode?: string; timedOut?: boolean; cancelled?: boolean; reaped?: boolean; stdinErr?: string }>((resolve) => {
-    let stdout = '', stderr = '', done = false, stdinErr = '', killReason: 'timeout' | 'cancel' | null = null;
+  const res = await new Promise<{ code: number | null; stdout: string; stderr: string; errCode?: string; timedOut?: boolean; cancelled?: boolean; settled?: boolean; reaped?: boolean; stdinErr?: string }>((resolve) => {
+    let stdout = '', stderr = '', done = false, stdinErr = '', killReason: 'timeout' | 'cancel' | 'settle' | null = null;
+    let lastAct = '', lastOutputAt = 0, lastFsAt = 0, sawOutput = false, stalled = false, markerArmed = false, logBytes = 0, liveQueued = false;
+    let prevStamp = 0;
+    const recentSteps: string[] = [];
+    let lastOutputIso = new Date().toISOString();
+    let timer: ReturnType<typeof setInterval> | undefined;
+    let hardTimer: ReturnType<typeof setTimeout> | undefined;
+    let giveUpTimer: ReturnType<typeof setTimeout> | undefined;
+    let settleTimer: ReturnType<typeof setTimeout> | undefined;
     const env = buildWorkerEnv(process.env, spec.env_passthrough, spec.env);
-    childStartedMs = Date.now();
-    const child = spawn(bin, args, { cwd: req.worktree, shell: false, windowsHide: true, env, stdio: ['pipe', 'pipe', 'pipe'], ...(process.platform !== 'win32' ? { detached: true } : {}) });
-    spawnedPid = child.pid;
-    if (child.pid) try { fs.writeFileSync(childPidFile, String(child.pid), 'utf8'); } catch {}
-    let timer: ReturnType<typeof setInterval>, hardTimer: ReturnType<typeof setTimeout> | undefined, giveUpTimer: ReturnType<typeof setTimeout> | undefined;
-    const clearAllTimers = () => { clearInterval(timer); if (hardTimer) clearTimeout(hardTimer); if (giveUpTimer) clearTimeout(giveUpTimer); };
+    const closeWatcher = () => { try { watcher?.close(); } catch { /* already closed */ } watcher = null; };
+    const clearAllTimers = () => {
+      if (timer) clearInterval(timer);
+      if (hardTimer) clearTimeout(hardTimer);
+      if (giveUpTimer) clearTimeout(giveUpTimer);
+      if (settleTimer) clearTimeout(settleTimer);
+      closeWatcher();
+    };
+    const flushLive = () => {
+      const body: Record<string, unknown> = {
+        recent_steps: recentSteps.slice(-STEP_KEEP),
+        last_output_at: lastOutputIso,
+        stalled,
+        updated_at: new Date().toISOString(),
+      };
+      if (lastAct) body.activity = lastAct.slice(0, ACTIVITY_MAX);
+      try { writeJsonAtomic(livePath, body); } catch { /* live feed is best-effort */ }
+    };
+    const scheduleLive = () => {
+      if (liveQueued) return;
+      liveQueued = true;
+      queueMicrotask(() => { liveQueued = false; if (!done) flushLive(); });
+    };
+    const markOutput = () => {
+      lastOutputAt = performance.now();
+      lastOutputIso = new Date().toISOString();
+      sawOutput = true;
+      if (!stalled) return;
+      stalled = false;
+      flushLive();
+    };
+    const appendLog = (text: string) => {
+      if (!text || logBytes >= MAX_LOG) return;
+      const room = MAX_LOG - logBytes;
+      const piece = text.length > room ? text.slice(0, room) : text;
+      try { fs.appendFileSync(logPath, piece, 'utf8'); logBytes += piece.length; } catch { /* tail file is best-effort until the final write */ }
+    };
     const settle = (extra: { code: number | null; errCode?: string; reaped: boolean }) => {
       if (done) return;
       done = true;
       childFinishedMs = Date.now();
+      flushLive();
       clearAllTimers();
       resolve({
-        code: killReason ? null : extra.code,
+        code: killReason === 'cancel' || killReason === 'timeout' ? null : extra.code,
         stdout,
         stderr,
         ...(extra.errCode ? { errCode: extra.errCode } : {}),
         ...(killReason === 'timeout' ? { timedOut: true } : {}),
         ...(killReason === 'cancel' ? { cancelled: true } : {}),
+        ...(killReason === 'settle' ? { settled: true } : {}),
         reaped: extra.reaped,
         stdinErr,
       });
     };
-    const finishKill = (why: 'timeout' | 'cancel') => {
+    const finishKill = (why: 'timeout' | 'cancel' | 'settle') => {
       if (done || killReason) return;
       killReason = why;
-      clearInterval(timer);
+      if (timer) clearInterval(timer);
+      if (settleTimer) { clearTimeout(settleTimer); settleTimer = undefined; }
       const pid = child.pid;
       if (!pid) { settle({ code: null, reaped: true }); return; }
       if (process.platform === 'win32') asyncTaskkill(pid, false); else killPosix(pid, 'SIGTERM');
       hardTimer = setTimeout(() => {
         if (done) return;
         if (process.platform === 'win32') asyncTaskkill(pid, true); else killPosix(pid, 'SIGKILL');
-        try { child.kill('SIGKILL'); } catch {}
+        try { child.kill('SIGKILL'); } catch { /* pid vanished */ }
       }, 800);
       giveUpTimer = setTimeout(() => { settle({ code: null, reaped: false }); }, 2800);
     };
+    const armSettle = () => {
+      if (markerArmed || done || killReason) return;
+      markerArmed = true;
+      settleTimer = setTimeout(() => finishKill('settle'), tailGraceMs);
+    };
+    const onLine = (line: string) => {
+      if (seesEndMarker(line, req.role)) armSettle();
+      const step = humanStep(line);
+      if (!step || recentSteps[recentSteps.length - 1] === step) return;
+      recentSteps.push(step);
+      if (recentSteps.length > STEP_KEEP) recentSteps.splice(0, recentSteps.length - STEP_KEEP);
+      lastAct = step;
+      scheduleLive();
+    };
+    const bindStream = (stream: NodeJS.ReadableStream | null, sink: (text: string) => void) => {
+      const dec = new StringDecoder('utf8');
+      let pending = '';
+      let ended = false;
+      const take = (text: string, final: boolean) => {
+        if (text) sink(text);
+        pending += text;
+        for (;;) {
+          const nl = pending.indexOf('\n');
+          if (nl < 0) break;
+          let line = pending.slice(0, nl);
+          pending = pending.slice(nl + 1);
+          if (line.endsWith('\r')) line = line.slice(0, -1);
+          onLine(line);
+        }
+        if (pending.length > MAX_MEM) { onLine(pending); pending = ''; }
+        if (final && pending) {
+          const line = pending.endsWith('\r') ? pending.slice(0, -1) : pending;
+          pending = '';
+          if (line) onLine(line);
+        }
+      };
+      stream?.on('data', (chunk: Buffer | string) => {
+        if (ended) return;
+        const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+        if (buf.length) markOutput();
+        take(dec.write(buf), false);
+      });
+      stream?.on('end', () => {
+        if (ended) return;
+        ended = true;
+        take(dec.end(), true);
+      });
+    };
+    const noteFs = () => {
+      const stamp = treeStamp(req.worktree);
+      if (stamp > prevStamp) lastFsAt = performance.now();
+      prevStamp = stamp;
+    };
+    childStartedMs = Date.now();
+    prevStamp = treeStamp(req.worktree);
+    const child = spawn(bin, args, { cwd: req.worktree, shell: false, windowsHide: true, env, stdio: ['pipe', 'pipe', 'pipe'], ...(process.platform !== 'win32' ? { detached: true } : {}) });
+    spawnedPid = child.pid;
+    if (child.pid) try { fs.writeFileSync(childPidFile, String(child.pid), 'utf8'); } catch { /* status falls back to the worker pid */ }
+    try {
+      watcher = fs.watch(req.worktree, { recursive: true }, (_event, filename) => {
+        const name = filename == null ? '' : String(filename);
+        if (!name || name === '.git' || name.startsWith('.git/') || name.startsWith('.git\\')) return;
+        lastFsAt = performance.now();
+      });
+      watcher.on('error', () => {});
+    } catch { watcher = null; }
+    bindStream(child.stdout, (text) => { stdout = capTail(stdout, text); appendLog(text); });
+    bindStream(child.stderr, (text) => { stderr = capTail(stderr, text); appendLog(text); });
+    child.stdin?.on('error', (e) => { stdinErr = (e as NodeJS.ErrnoException).message || 'stdin error'; });
+    child.on('error', (e) => { stderr = capTail(stderr, e.message); settle({ code: null, errCode: (e as NodeJS.ErrnoException).code, reaped: true }); });
+    child.on('close', (code) => { settle({ code, reaped: true }); });
     if (fs.existsSync(path.join(runDir, 'cancel.flag'))) { finishKill('cancel'); return; }
     timer = setInterval(() => {
       if (done || killReason) return;
       if (fs.existsSync(path.join(runDir, 'cancel.flag'))) { finishKill('cancel'); return; }
-      const monoNow = performance.now(), elapsed = monoNow - startedAt;
-      if (elapsed < timeoutMs) return;
-      const activeRecently = lastOutputAt > startedAt && (monoNow - lastOutputAt) < graceMs;
-      if (activeRecently && elapsed < hardMaxMs) {
-        if (!graceNotified) {
-          graceNotified = true;
-          const act = `${(lastAct || '运行中').slice(0, 96)} (执行活跃，自动续命中)`;
-          try { writeJsonAtomic(livePath, { activity: act, updated_at: new Date().toISOString() }); } catch {}
-        }
-        return;
-      }
+      noteFs();
+      const monoNow = performance.now();
+      const elapsed = monoNow - startedAt;
+      const silentFor = monoNow - (sawOutput ? lastOutputAt : startedAt);
+      const nowStalled = silentFor >= silenceMs;
+      if (nowStalled !== stalled) { stalled = nowStalled; flushLive(); }
+      if (hardTimeoutMs !== null && elapsed >= hardTimeoutMs) { firedLimit = hardTimeoutMs; finishKill('timeout'); return; }
+      if (elapsed >= safetyCapMs) { firedLimit = safetyCapMs; finishKill('timeout'); return; }
+      if (markerArmed || elapsed < timeoutMs) return;
+      const active = (lastOutputAt > 0 && monoNow - lastOutputAt < graceMs) || (lastFsAt > 0 && monoNow - lastFsAt < graceMs);
+      if (active) return;
+      firedLimit = timeoutMs;
       finishKill('timeout');
     }, checkMs);
-    child.stdout?.on('data', (c) => { const s = String(c); stdout = capTail(stdout, s); pushLive(s); });
-    child.stderr?.on('data', (c) => { const s = String(c); stderr = capTail(stderr, s); pushLive(s); });
-    child.stdin?.on('error', (e) => { stdinErr = (e as NodeJS.ErrnoException).message || 'stdin error'; });
-    child.on('error', (e) => { stderr = capTail(stderr, e.message); settle({ code: null, errCode: (e as NodeJS.ErrnoException).code, reaped: true }); });
-    child.on('close', (code) => { settle({ code, reaped: true }); });
     if (stdinText !== null) child.stdin?.write(stdinText);
     child.stdin?.end();
   });
   try { fs.unlinkSync(livePath); } catch {}
 
   const combined = capTail([res.stdout, res.stderr].filter(Boolean).join('\n'), '', MAX_LOG);
-  try { fs.writeFileSync(path.join(runDir, 'output.log'), combined, 'utf8'); } catch {}
+  try { fs.writeFileSync(logPath, combined, 'utf8'); } catch {}
   const afterHead = gitHead(req.worktree);
-  const summary = tailSummary(combined) || (res.code === 0 ? 'completed' : `exit ${res.code ?? 'error'}`);
-  const usage = extractUsage(combined);
+  const exitCode = res.settled ? 0 : res.code;
+  const summary = tailSummary(combined) || (exitCode === 0 ? 'completed' : `exit ${exitCode ?? 'error'}`);
+  const extracted = extractCliUsage(combined, { cli: req.executor, family: familyOfSpec(req.executor, spec) });
+  const usage = extracted.usage ?? undefined;
   let obs: DispatchObservation;
   if (res.cancelled) {
     const stillAlive = !res.reaped && isAlive(spawnedPid, true);
@@ -563,16 +712,16 @@ async function handleWorker(statePath: string): Promise<number> {
   } else if (res.timedOut) {
     const stillAlive = !res.reaped && isAlive(spawnedPid, true);
     if (!stillAlive) try { fs.unlinkSync(childPidFile); } catch {}
-    obs = { schema_version: 1, dispatch_id: req.dispatch_id, remote: stillAlive ? 'unknown' : 'dead', kind: 'error', error_code: 'INFRA_TIMEOUT', summary: `worker timeout after ${timeoutMs}ms` };
+    obs = { schema_version: 1, dispatch_id: req.dispatch_id, remote: stillAlive ? 'unknown' : 'dead', kind: 'error', error_code: 'INFRA_TIMEOUT', summary: `worker timeout after ${firedLimit}ms` };
   } else {
     try { fs.unlinkSync(childPidFile); } catch {}
     if (res.stdinErr && stdinText) {
       obs = { schema_version: 1, dispatch_id: req.dispatch_id, remote: 'dead', kind: 'error', error_code: 'SPAWN_FAIL', summary: `failed to deliver prompt via stdin: ${res.stdinErr}` };
-    } else if (res.code !== 0) {
+    } else if (exitCode !== 0) {
       const spawnErr = res.errCode === 'ENOENT' || res.errCode === 'EINVAL' || res.errCode === 'EACCES';
       const error_code = spawnErr ? 'SPAWN_FAIL' : quotaFromStderrTail(res.stderr) ? 'QUOTA_FREEZE' : undefined;
       const msg = spawnErr ? `CLI spawn failed (${res.errCode}): ${spec.command}` : summary;
-      obs = { schema_version: 1, dispatch_id: req.dispatch_id, remote: 'dead', kind: 'error', exit_code: res.code, ...(error_code ? { error_code } : {}), ...(error_code === 'QUOTA_FREEZE' ? { retry_after_sec: 120 } : {}), ...(usage ? { usage } : {}), summary: msg };
+      obs = { schema_version: 1, dispatch_id: req.dispatch_id, remote: 'dead', kind: 'error', exit_code: exitCode, ...(error_code ? { error_code } : {}), ...(error_code === 'QUOTA_FREEZE' ? { retry_after_sec: 120 } : {}), ...(usage ? { usage } : {}), summary: msg };
     } else if (req.role === 'review') {
       const sumPath = path.join(runDir, 'review-summary.md');
       fs.writeFileSync(sumPath, res.stdout || combined || 'empty review output', 'utf8');
@@ -580,7 +729,8 @@ async function handleWorker(statePath: string): Promise<number> {
       if (req.head_sha && realHead && req.head_sha !== realHead) {
         obs = { schema_version: 1, dispatch_id: req.dispatch_id, remote: 'dead', kind: 'error', exit_code: 0, summary: 'worktree HEAD changed during review' };
       } else {
-        const parsed = parseVerdict(res.stdout);
+        const verdictText = extracted.assistant_text?.trim() ? extracted.assistant_text : (res.stdout || '');
+        const parsed = parseVerdict(verdictText);
         const verdict = parsed.verdict;
         const passOk = verdict !== 'pass' || Boolean(realHead && realHead === (req.head_sha || realHead));
         if (!(realHead && passOk)) {
