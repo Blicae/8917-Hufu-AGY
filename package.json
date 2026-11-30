@@ -12,6 +12,7 @@
     "typecheck": "tsc --noEmit",
     "test": "node --test tests/*.test.ts",
     "build": "node scripts/build.ts",
+    "doctor": "node scripts/doctor.ts",
     "install:plugin": "npm run build && node scripts/install-plugin.ts",
     "loc": "node scripts/loc.ts"
   },

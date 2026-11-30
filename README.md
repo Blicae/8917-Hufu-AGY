@@ -117,8 +117,19 @@ git pull && npm ci && npm run install:plugin
 
 ---
 
+## 环境自检
+
+```bash
+npm run doctor
+npm run doctor -- --json
+npm run doctor -- --cwd <repo> --offline
+```
+
+`npm run doctor` 检查 Node.js 24 与 `node:sqlite`、`git`、配置分层、本机编码/审查执行器、SSH 主机字面量与必填字段，以及插件目录和构建产物是否一致。插件目录尚未安装时该检查为警告。`--json` 向 stdout 打印结构化结果。`--offline` 下诊断不做网络访问。模块地图见 [docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md)。
+
 ## 常用文档与协议
 
+- [架构说明（0.2.11）](./docs/ARCHITECTURE.md)
 - [Runner 与额度遥测接入协议](./docs/RUNNER-PROTOCOL.md)（自定义 CLI 模板 / 远端 Runner / `telemetry.command`）
 - [Antigravity 参谋协作规则](./rules/AGENTS.md)
 - [示例仓库配置](./examples/config.example.json)、[示例用户环境配置](./examples/user-config.example.json)、[本机示例](./examples/user-config-local.example.json) & [远端 SSH 示例](./examples/user-config-remote-ssh.example.json)

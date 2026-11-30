@@ -1,0 +1,375 @@
+import assert from 'node:assert/strict';
+import { execFileSync, spawnSync } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { describe, test } from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { PLUGIN_FILES } from '../scripts/install-plugin.ts';
+import {
+  checkPluginParity,
+  commandForExecutor,
+  createDoctorExec,
+  formatDoctorReport,
+  inspectSshTarget,
+  main,
+  parseDoctorArgs,
+  pathLookupCommand,
+  runDoctor,
+  type DoctorExec,
+  type DoctorReport,
+  type DoctorSpawn,
+} from '../scripts/doctor.ts';
+
+const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const script = path.join(repoRoot, 'scripts', 'doctor.ts');
+const CONFIG_KEYS = ['HUFU_CONFIG', 'HUFU_PROFILE', 'HUFU_RUNNER_CMD', 'HUFU_TARGET_HOST', 'HUFU_TARGET_BRANCH', 'HUFU_TRACKER_PROJECT', 'HUFU_PLUGIN_DIR', 'HUFU_USER_CONFIG'] as const;
+
+function writeJson(file: string, value: unknown): void {
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, JSON.stringify(value, null, 2));
+}
+
+function makeRepo(prefix: string): string {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  execFileSync('git', ['init', '-q'], { cwd: dir, shell: false, windowsHide: true, stdio: 'ignore' });
+  return dir;
+}
+
+function isolatedEnv(extra: Record<string, string | undefined> = {}): Record<string, string | undefined> {
+  const env: Record<string, string | undefined> = {};
+  for (const key of CONFIG_KEYS) env[key] = undefined;
+  return { ...env, ...extra };
+}
+
+function childEnv(extra: Record<string, string | undefined> = {}): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...process.env };
+  for (const key of CONFIG_KEYS) delete env[key];
+  for (const [key, value] of Object.entries(extra)) {
+    if (value === undefined) delete env[key];
+    else env[key] = value;
+  }
+  return env;
+}
+
+function runCli(args: string[], env: NodeJS.ProcessEnv): { status: number; stdout: string; stderr: string } {
+  const res = spawnSync(process.execPath, [script, ...args], {
+    cwd: repoRoot,
+    encoding: 'utf8',
+    env,
+    shell: false,
+    windowsHide: true,
+  });
+  return { status: res.status ?? 1, stdout: res.stdout ?? '', stderr: res.stderr ?? '' };
+}
+
+function recordingExec(found: ReadonlySet<string> = new Set()): { exec: DoctorExec; calls: Array<{ cmd: string; args: readonly string[] }> } {
+  const calls: Array<{ cmd: string; args: readonly string[] }> = [];
+  const exec: DoctorExec = (cmd, args) => {
+    calls.push({ cmd, args });
+    if (cmd === 'git') return { ok: true, stdout: 'git version 2.test\n', stderr: '' };
+    if (cmd === 'which' || cmd === 'where.exe') {
+      const name = args[0] ?? '';
+      return found.has(name)
+        ? { ok: true, stdout: `/usr/bin/${name}\n`, stderr: '' }
+        : { ok: false, stdout: '', stderr: 'not found' };
+    }
+    return { ok: false, stdout: '', stderr: `unexpected ${cmd}` };
+  };
+  return { exec, calls };
+}
+
+function assertNoSsh(calls: Array<{ cmd: string; args: readonly string[] }>): void {
+  for (const call of calls) {
+    const base = path.basename(call.cmd).toLowerCase();
+    assert.notEqual(base, 'ssh');
+    assert.notEqual(base, 'ssh.exe');
+    assert.ok(base === 'git' || base === 'which' || base === 'where.exe', `unexpected command ${call.cmd}`);
+  }
+}
+
+function check(report: DoctorReport, id: DoctorReport['checks'][number]['id']): DoctorReport['checks'][number] {
+  const hit = report.checks.find((item) => item.id === id);
+  assert.ok(hit, `missing check ${id}`);
+  return hit;
+}
+
+describe('doctor', { concurrency: false }, () => {
+  test('parseDoctorArgs accepts json, cwd, and offline', () => {
+    const args = parseDoctorArgs(['--json', '--offline', '--cwd', 'rel-dir'], repoRoot);
+    assert.equal(args.json, true);
+    assert.equal(args.offline, true);
+    assert.equal(args.cwd, path.resolve(repoRoot, 'rel-dir'));
+    const eq = parseDoctorArgs(['--cwd=other'], repoRoot);
+    assert.equal(eq.cwd, path.resolve(repoRoot, 'other'));
+    assert.throws(() => parseDoctorArgs(['--cwd']), /Missing path argument after --cwd/);
+    assert.throws(() => parseDoctorArgs(['--weird']), /Unknown argument/);
+  });
+
+  test('inspectSshTarget rejects a leading dash, whitespace, and control characters', () => {
+    assert.equal(inspectSshTarget('compute.example').ok, true);
+    assert.equal(inspectSshTarget('-jump').ok, false);
+    assert.equal(inspectSshTarget('bad host').ok, false);
+    assert.equal(inspectSshTarget('bad\nhost').ok, false);
+    assert.equal(inspectSshTarget('bad\0host').ok, false);
+  });
+
+  test('spawn helper forces shell false and windowsHide', () => {
+    let seen: { shell?: boolean; windowsHide?: boolean } | undefined;
+    const spawn: DoctorSpawn = (_cmd, _args, opts) => {
+      seen = opts;
+      return { status: 0, stdout: 'git version test\n', stderr: '' };
+    };
+    const exec = createDoctorExec(spawn);
+    const res = exec('git', ['--version']);
+    assert.equal(res.ok, true);
+    assert.equal(seen?.shell, false);
+    assert.equal(seen?.windowsHide, true);
+    assert.equal(pathLookupCommand('win32'), 'where.exe');
+    assert.equal(pathLookupCommand('linux'), 'which');
+    assert.equal(commandForExecutor('Codex'), 'codex');
+    assert.equal(commandForExecutor('custom', { custom: { command: 'C:\\tools\\custom.exe' } }), 'C:\\tools\\custom.exe');
+  });
+
+  test('missing repo config loads, plugin absence warns, and no ssh binary is spawned', () => {
+    const cwd = makeRepo('hufu-doctor-empty-');
+    const pluginDir = path.join(cwd, 'plugin-missing');
+    const userFile = path.join(cwd, 'user.json');
+    writeJson(userFile, { schema_version: 1 });
+    const { exec, calls } = recordingExec();
+    try {
+      const report = runDoctor({
+        cwd,
+        offline: true,
+        pluginDir,
+        exec,
+        env: isolatedEnv({ HUFU_USER_CONFIG: userFile }),
+      });
+      assert.equal(report.ok, true);
+      assert.equal(report.offline, true);
+      assert.equal(check(report, 'config').status, 'ok');
+      assert.match(check(report, 'config').summary, /repo \.hufu\/config\.json absent/);
+      assert.equal(check(report, 'plugin').status, 'warn');
+      assert.match(check(report, 'plugin').summary, /not installed/);
+      assert.equal(check(report, 'ssh').status, 'ok');
+      assert.equal(check(report, 'node').status, 'ok');
+      assert.equal(check(report, 'git').summary, 'git version 2.test');
+      assertNoSsh(calls);
+      const text = formatDoctorReport(report);
+      assert.match(text, /\[ok\] node/);
+      assert.match(text, /\[warn\] plugin/);
+      assert.match(text, /offline: yes/);
+    } finally {
+      fs.rmSync(cwd, { recursive: true, force: true });
+    }
+  });
+
+  test('untrusted repo ssh_hosts are stripped and an unsafe user target fails closed', () => {
+    const cwd = makeRepo('hufu-doctor-ssh-');
+    const userFile = path.join(cwd, 'user.json');
+    writeJson(path.join(cwd, '.hufu', 'config.json'), {
+      schema_version: 1,
+      runner: { ssh_hosts: { box: { ssh_host: '-evil', repo_dir: '/repo' } } },
+    });
+    const { exec, calls } = recordingExec();
+    try {
+      const stripped = runDoctor({
+        cwd,
+        offline: true,
+        pluginDir: path.join(cwd, 'no-plugin'),
+        exec,
+        env: isolatedEnv({ HUFU_USER_CONFIG: userFile }),
+      });
+      assert.equal(check(stripped, 'ssh').status, 'ok');
+      assert.match(check(stripped, 'config').detail ?? '', /runner\.ssh_hosts/);
+      assert.equal(check(stripped, 'config').status, 'warn');
+      assertNoSsh(calls);
+
+      writeJson(userFile, {
+        schema_version: 1,
+        runner: {
+          target_host: 'box',
+          ssh_hosts: {
+            box: { ssh_host: '-jump', repo_dir: '/srv/repo' },
+            spaced: { ssh_host: 'bad host', repo_dir: '/srv/repo' },
+            bare: { repo_dir: '' },
+          },
+        },
+      });
+      const unsafe = runDoctor({
+        cwd,
+        pluginDir: path.join(cwd, 'no-plugin'),
+        exec,
+        env: isolatedEnv({ HUFU_USER_CONFIG: userFile }),
+      });
+      assert.equal(unsafe.ok, false);
+      assert.equal(unsafe.offline, false);
+      assert.equal(check(unsafe, 'ssh').status, 'fail');
+      assert.match(check(unsafe, 'ssh').detail ?? '', /leading dash/);
+      assert.match(check(unsafe, 'ssh').detail ?? '', /whitespace or control character/);
+      assert.match(check(unsafe, 'ssh').detail ?? '', /missing repo_dir/);
+      assert.equal(check(unsafe, 'executors').status, 'ok');
+      assert.match(check(unsafe, 'executors').summary, /local executor PATH not required/);
+      assertNoSsh(calls);
+    } finally {
+      fs.rmSync(cwd, { recursive: true, force: true });
+    }
+  });
+
+  test('missing repo_dir warns, and local executor lookup uses which or where without launching the CLI', () => {
+    const cwd = makeRepo('hufu-doctor-exec-');
+    const userFile = path.join(cwd, 'user.json');
+    const bin = path.join(cwd, 'bin', 'present-tool');
+    fs.mkdirSync(path.dirname(bin), { recursive: true });
+    fs.writeFileSync(bin, '');
+    writeJson(userFile, {
+      schema_version: 1,
+      runner: {
+        target_host: 'box',
+        local_fallback: true,
+        coding_executors: ['present-bin', 'missing-bin'],
+        review_executors: ['present-bin'],
+        executors: {
+          'present-bin': { command: bin },
+          'missing-bin': { command: 'hufu-doctor-missing-bin' },
+        },
+        ssh_hosts: { box: { ssh_host: 'compute.example', repo_dir: '' } },
+      },
+    });
+    const { exec, calls } = recordingExec();
+    try {
+      const report = runDoctor({
+        cwd,
+        offline: true,
+        pluginDir: path.join(cwd, 'no-plugin'),
+        exec,
+        env: isolatedEnv({ HUFU_USER_CONFIG: userFile }),
+      }, 'linux');
+      assert.equal(report.ok, true);
+      assert.equal(check(report, 'ssh').status, 'warn');
+      assert.match(check(report, 'ssh').detail ?? '', /missing repo_dir/);
+      assert.equal(check(report, 'executors').status, 'warn');
+      assert.match(check(report, 'executors').detail ?? '', /present-bin:/);
+      assert.match(check(report, 'executors').detail ?? '', /not on PATH \(which\)/);
+      assert.ok(calls.some((call) => call.cmd === 'which' && call.args[0] === 'hufu-doctor-missing-bin'));
+      assert.equal(calls.some((call) => call.args.includes(bin) || call.cmd === bin), false);
+      assertNoSsh(calls);
+    } finally {
+      fs.rmSync(cwd, { recursive: true, force: true });
+    }
+  });
+
+  test('invalid repo json warns instead of throwing', () => {
+    const cwd = makeRepo('hufu-doctor-badjson-');
+    fs.mkdirSync(path.join(cwd, '.hufu'), { recursive: true });
+    fs.writeFileSync(path.join(cwd, '.hufu', 'config.json'), '{ not json');
+    const userFile = path.join(cwd, 'user.json');
+    writeJson(userFile, {});
+    const { exec, calls } = recordingExec();
+    try {
+      const report = runDoctor({
+        cwd,
+        offline: true,
+        pluginDir: path.join(cwd, 'no-plugin'),
+        exec,
+        env: isolatedEnv({ HUFU_USER_CONFIG: userFile }),
+      });
+      assert.equal(report.ok, true);
+      assert.equal(check(report, 'config').status, 'warn');
+      assert.match(check(report, 'config').detail ?? '', /parse_error/);
+      assertNoSsh(calls);
+    } finally {
+      fs.rmSync(cwd, { recursive: true, force: true });
+    }
+  });
+
+  test('plugin parity matches install-plugin files and warns on drift or a missing dir', () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'hufu-doctor-plugin-'));
+    try {
+      const missing = checkPluginParity(repoRoot, path.join(tmp, 'absent'));
+      assert.equal(missing.status, 'warn');
+      assert.match(missing.summary, /not installed/);
+      const self = checkPluginParity(repoRoot, repoRoot);
+      assert.equal(self.status, 'warn');
+      assert.match(self.summary, /source repository/);
+
+      const dest = path.join(tmp, 'plugin');
+      for (const rel of PLUGIN_FILES) {
+        const src = path.join(repoRoot, rel);
+        assert.equal(fs.existsSync(src), true, `missing source ${rel}`);
+        const dst = path.join(dest, rel);
+        fs.mkdirSync(path.dirname(dst), { recursive: true });
+        fs.copyFileSync(src, dst);
+      }
+      const ok = checkPluginParity(repoRoot, dest);
+      assert.equal(ok.status, 'ok');
+      assert.match(ok.summary, new RegExp(`${PLUGIN_FILES.length}/${PLUGIN_FILES.length}`));
+      fs.writeFileSync(path.join(dest, 'plugin.json'), '{}\n');
+      const drift = checkPluginParity(repoRoot, dest);
+      assert.equal(drift.status, 'warn');
+      assert.match(drift.summary, /differ/);
+      assert.match(drift.detail ?? '', /plugin\.json/);
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  test('CLI json and human modes stay local when the cwd has no repo config', () => {
+    const cwd = makeRepo('hufu-doctor-cli-');
+    const userFile = path.join(cwd, 'user.json');
+    const pluginDir = path.join(cwd, 'plugin-missing');
+    writeJson(userFile, { schema_version: 1 });
+    const env = childEnv({ HUFU_USER_CONFIG: userFile, HUFU_PLUGIN_DIR: pluginDir });
+    try {
+      const json = runCli(['--json', '--offline', '--cwd', cwd], env);
+      assert.equal(json.status, 0, json.stderr);
+      const report = JSON.parse(json.stdout) as DoctorReport;
+      assert.equal(report.ok, true);
+      assert.equal(report.offline, true);
+      assert.equal(report.cwd, path.resolve(cwd));
+      assert.deepEqual(report.checks.map((item) => item.id), ['node', 'git', 'config', 'executors', 'ssh', 'plugin']);
+      assert.equal(check(report, 'node').status, 'ok');
+      assert.equal(check(report, 'git').status, 'ok');
+      assert.equal(check(report, 'config').status, 'ok');
+      assert.match(check(report, 'config').summary, /absent/);
+      assert.equal(check(report, 'plugin').status, 'warn');
+      assert.doesNotMatch(json.stdout, /hufu doctor/);
+
+      const human = runCli(['--cwd', cwd, '--offline'], env);
+      assert.equal(human.status, 0, human.stderr);
+      assert.match(human.stdout, /hufu doctor/);
+      assert.match(human.stdout, /\[warn\] plugin/);
+      assert.match(human.stdout, /0 fail,/);
+      const code = main(['--not-a-flag'], () => {}, () => {});
+      assert.equal(code, 2);
+    } finally {
+      fs.rmSync(cwd, { recursive: true, force: true });
+    }
+  });
+
+  test('CLI --json reports an unsafe ssh target as failure without a usage error', () => {
+    const cwd = makeRepo('hufu-doctor-cli-ssh-');
+    const userFile = path.join(cwd, 'user.json');
+    writeJson(userFile, {
+      schema_version: 1,
+      runner: {
+        target_host: 'box',
+        ssh_hosts: { box: { ssh_host: '-jump', repo_dir: '/srv/repo' } },
+      },
+    });
+    const env = childEnv({ HUFU_USER_CONFIG: userFile, HUFU_PLUGIN_DIR: path.join(cwd, 'plugin-missing') });
+    try {
+      const res = runCli(['--json', '--offline', '--cwd', cwd], env);
+      assert.equal(res.status, 1);
+      const report = JSON.parse(res.stdout) as DoctorReport;
+      assert.equal(report.ok, false);
+      assert.equal(check(report, 'ssh').status, 'fail');
+      assert.match(check(report, 'ssh').detail ?? '', /leading dash/);
+      const usage = runCli(['--cwd'], env);
+      assert.equal(usage.status, 2);
+      assert.match(usage.stderr, /Missing path argument after --cwd/);
+    } finally {
+      fs.rmSync(cwd, { recursive: true, force: true });
+    }
+  });
+});
