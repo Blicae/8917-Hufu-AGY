@@ -147,13 +147,29 @@ export interface RunnerAdapter {
   fetchMrDetail?(project: string, iid: number): Promise<MrDetail | null>;
 }
 export type TicketState = 'queued' | 'launching' | 'running' | 'reviewing' | 'ready_to_merge' | 'merging' | 'merged' | 'waiting_human' | 'stopped' | 'cancel_uncertain' | 'failed';
+/** 建票入参。规格字段均可省略，旧调用方不用带。 */
+export interface TicketInput {
+  id?: string; title?: string; prompt?: string; worktree?: string; branch?: string; target_branch?: string;
+  base_sha?: string; host?: string; author_family?: string | null; wave?: number;
+  depends_on?: string[]; skills?: string[]; tags?: string[]; tips?: string | null;
+  allowed_files?: string[]; verify_commands?: string[][]; review_group?: string | null;
+}
 export interface TicketRecord {
   id: string; title: string; state: TicketState; revision: number; host: string; worktree: string;
   branch: string; target_branch: string; base_sha: Sha40; head_sha: Sha40 | null; reviewed_sha: Sha40 | null;
   author_family: string | null; mr_iid: number | null; mr_url: string | null;
   start_fails: number; review_fails: number; hops: number; pending_input_json: string; updated_at: string;
   wave?: number; depends_on_json?: string; skills_json?: string; tags_json?: string; tips?: string | null;
+  /** 仓库相对路径或目录前缀。空则不限制改动范围。 */
+  allowed_files?: string[];
+  /** 显式 argv 数组。禁止 shell 字符串。空则审查前不跑校验命令。 */
+  verify_commands?: string[][];
+  /** 同一领域的分组标签，供接管卡与审查提示引用。 */
+  review_group?: string | null;
 }
+export type ReviewSeverity = 'P0' | 'BLOCK' | 'P1' | 'P2' | 'SUGGEST' | 'none';
+export interface ReviewSeverityInfo { max_severity: ReviewSeverity; has_blocker: boolean; }
+export interface TicketSpec { allowed_files: string[]; verify_commands: string[][]; review_group: string | null; }
 export interface DispatchRecord {
   dispatch_id: string; ticket_id: string; revision: number; role: 'impl' | 'review'; executor: string;
   family: string; host: string; state: string; remote_handle: string | null; exit_code: number | null;
@@ -851,6 +867,84 @@ export function loadConfigWithSig(cwd = process.cwd()): { cfg: HufuConfig; file:
       },
       config_meta: { sources, active_profile: profName || null, ignored_untrusted: ignored, warnings },
     },
+  };
+}
+/** 仓库相对路径。拒绝绝对路径、`..` 与空段，反斜杠收成 `/`，去掉末尾斜杠。 */
+export function normalizeRepoPath(raw: unknown): string | null {
+  if (typeof raw !== 'string' || raw.includes('\0') || /[\r\n]/.test(raw)) return null;
+  const s = raw.replace(/\\/g, '/').trim();
+  if (!s || s.startsWith('/') || s.startsWith('~') || /^[A-Za-z]:/.test(s)) return null;
+  const parts: string[] = [];
+  for (const seg of s.split('/')) {
+    if (!seg || seg === '.') continue;
+    if (seg === '..') return null;
+    parts.push(seg);
+  }
+  const out = parts.join('/');
+  return out && out.length <= 512 ? out : null;
+}
+/** 精确路径，或作为目录前缀（`src` 与 `src/` 都覆盖 `src/...`，不覆盖 `src2`）。 */
+export function fileMatchesAllowed(file: string, allowed: readonly string[]): boolean {
+  const f = normalizeRepoPath(file);
+  if (!f) return false;
+  return allowed.some((raw) => {
+    const a = normalizeRepoPath(raw);
+    return Boolean(a) && (f === a || f.startsWith(`${a}/`));
+  });
+}
+function specList(v: unknown): unknown[] {
+  if (Array.isArray(v)) return v;
+  if (typeof v !== 'string') return [];
+  const t = v.trim();
+  if (!t) return [];
+  try { const parsed = JSON.parse(t) as unknown; if (Array.isArray(parsed)) return parsed; } catch { /* 单路径 */ }
+  return t.split(/[,\n]/);
+}
+export function normalizeAllowedFiles(v: unknown): string[] {
+  const out: string[] = [], seen = new Set<string>();
+  for (const item of specList(v)) {
+    const n = normalizeRepoPath(item);
+    if (!n || seen.has(n)) continue;
+    seen.add(n); out.push(n);
+    if (out.length >= 200) break;
+  }
+  return out;
+}
+/** 只保留 argv 数组。单个 shell 字符串（非数组）直接丢弃，调用方不得拼进 shell。 */
+export function normalizeVerifyCommands(v: unknown): string[][] {
+  let src: unknown = v;
+  if (typeof v === 'string') {
+    const t = v.trim();
+    if (!t) return [];
+    try { src = JSON.parse(t) as unknown; } catch { return []; }
+  }
+  if (!Array.isArray(src)) return [];
+  const out: string[][] = [];
+  for (const item of src) {
+    if (!Array.isArray(item) || item.length < 1 || item.length > 32) continue;
+    const argv: string[] = [];
+    let bad = false;
+    for (const a of item) {
+      if (typeof a !== 'string' || a.length === 0 || a.length > 4000 || /[\0\r\n]/.test(a) || !a.trim()) { bad = true; break; }
+      argv.push(a);
+    }
+    if (bad || !argv.length) continue;
+    out.push(argv);
+    if (out.length >= 8) break;
+  }
+  return out;
+}
+export function normalizeReviewGroup(v: unknown): string | null {
+  if (typeof v !== 'string') return null;
+  const t = v.trim();
+  if (!t || t.length > 80 || /[\0\r\n]/.test(t)) return null;
+  return t;
+}
+export function normalizeTicketSpec(input: { allowed_files?: unknown; verify_commands?: unknown; review_group?: unknown } | null | undefined): TicketSpec {
+  return {
+    allowed_files: normalizeAllowedFiles(input?.allowed_files),
+    verify_commands: normalizeVerifyCommands(input?.verify_commands),
+    review_group: normalizeReviewGroup(input?.review_group),
   };
 }
 export function loadConfig(cwd = process.cwd()): HufuConfig { return loadConfigWithSig(cwd).cfg; }

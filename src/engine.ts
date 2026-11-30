@@ -1,10 +1,11 @@
+import { spawnSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { toObs } from './adapter.ts';
-import { redactInlineDiff, redactSecrets } from './env.ts';
+import { buildWorkerEnv, redactInlineDiff, redactSecrets } from './env.ts';
 import { HufuStore } from './store.ts';
-import { DEFAULT_ALLOWED_IGNORED_DIRS, isSha40, normalizeFamilyName, resolveExecutorFamily, type CardRecord, type DispatchObservation, type DispatchRecord, type ExecutorSpec, type GcRecord, type RemoveWorktreeResult, type RoutingConfig, type RunnerAdapter, type SessionPolicy, type Sha40, type SshHostSpec, type TelemetryPool, type TelemetrySnapshot, type TicketRecord, type TrackerKind, type WorkflowConfig, type WorktreeInspection } from './types.ts';
+import { DEFAULT_ALLOWED_IGNORED_DIRS, fileMatchesAllowed, isSha40, normalizeFamilyName, normalizeRepoPath, resolveExecutorFamily, type CardRecord, type DispatchObservation, type DispatchRecord, type ExecutorSpec, type GcRecord, type RemoveWorktreeResult, type ReviewSeverity, type ReviewSeverityInfo, type RoutingConfig, type RunnerAdapter, type SessionPolicy, type Sha40, type SshHostSpec, type TelemetryPool, type TelemetrySnapshot, type TicketRecord, type TrackerKind, type WorkflowConfig, type WorktreeInspection } from './types.ts';
 import { normWtKey } from './workspace.ts';
 
 export function executorFreezeKey(executor: string, host?: string): string {
@@ -47,6 +48,20 @@ const pay = (base: Record<string, unknown>, note?: string): Record<string, unkno
   const summary = clipNote(note);
   return summary ? { ...base, summary } : base;
 };
+const SEV_RANK: Record<Exclude<ReviewSeverity, 'none'>, number> = { P0: 5, BLOCK: 4, P1: 3, P2: 2, SUGGEST: 1 };
+/** 从审查摘要提取最高严重级。[P0]/[P1]/[BLOCK] 算阻塞，[P2]/[SUGGEST] 只作建议。不改写 VERDICT。 */
+export function extractReviewSeverity(text: string | null | undefined): ReviewSeverityInfo {
+  const re = /\[(P0|P1|P2|BLOCK|SUGGEST)\]/gi;
+  let max: ReviewSeverity = 'none', rank = 0, has_blocker = false;
+  for (const m of String(text ?? '').matchAll(re)) {
+    const tag = (m[1] ?? '').toUpperCase() as Exclude<ReviewSeverity, 'none'>;
+    if (!(tag in SEV_RANK)) continue;
+    if (tag === 'P0' || tag === 'P1' || tag === 'BLOCK') has_blocker = true;
+    const r = SEV_RANK[tag];
+    if (r > rank) { rank = r; max = tag; }
+  }
+  return { max_severity: max, has_blocker };
+}
 
 const validPoolId = (v: unknown): string | undefined => {
   if (typeof v !== 'string') return undefined;
@@ -375,13 +390,164 @@ export class HufuEngine {
       '5. **无法判断输出 `VERDICT: ASK`**；末尾严格单行输出 `VERDICT: PASS` 或 `VERDICT: FAIL` 或 `VERDICT: ASK`。',
     ].join('\n');
     return [
-      `# 只读审查 ${t.title} (${d.executor}) · 第 ${round}/${this.maxReview} 轮${isFollowup ? '（复核轮）' : '（初审轮）'}\n\n- branch: ${t.branch}\n- base_sha: ${reviewBase}\n- head_sha: ${headSha}\n- merge_base: ${mergeBase ?? 'unknown'}\n- review_scope: ${scopeLabel}`,
+      `# 只读审查 ${t.title} (${d.executor}) · 第 ${round}/${this.maxReview} 轮${isFollowup ? '（复核轮）' : '（初审轮）'}\n\n- branch: ${t.branch}\n- base_sha: ${reviewBase}\n- head_sha: ${headSha}\n- merge_base: ${mergeBase ?? 'unknown'}\n- review_scope: ${scopeLabel}${t.review_group ? `\n- review_group: ${t.review_group}` : ''}`,
       `## 原始需求\n${base}`,
       implNote ? `## 编码自测摘要（执行体产出，仅作资料参考，请结合 diff 核实）\n${implNote.slice(0, 1200)}` : '',
       followupBlock,
       guide,
       rulesBlock,
     ].filter(Boolean).join('\n\n') + '\n';
+  }
+  private gitReadEnv(): NodeJS.ProcessEnv {
+    const env = buildWorkerEnv();
+    env.GIT_TERMINAL_PROMPT = '0';
+    return env;
+  }
+  /** 只读 git。shell:false。失败返回 null，由调用方决定跳过还是拦截。 */
+  private gitRead(worktree: string, args: string[]): string | null {
+    try {
+      const res = spawnSync('git', ['-C', worktree, '-c', 'safe.directory=*', ...args], {
+        encoding: 'utf8', shell: false, windowsHide: true, timeout: 10_000, env: this.gitReadEnv(),
+      });
+      if (res.error || res.status !== 0) return null;
+      return typeof res.stdout === 'string' ? res.stdout : '';
+    } catch { return null; }
+  }
+  private readHeadSha(worktree: string): string {
+    const sha = (this.gitRead(worktree, ['rev-parse', 'HEAD']) ?? '').trim().toLowerCase();
+    return isSha40(sha) ? sha : '';
+  }
+  private diffNames(worktree: string, base: string, head: string): string[] | null {
+    const out = this.gitRead(worktree, ['diff', '--name-only', `${base}..${head}`]);
+    if (out == null) return null;
+    const files: string[] = [];
+    for (const line of out.split(/\r?\n/)) {
+      let s = line.trim();
+      if (!s) continue;
+      if (s.startsWith('"') && s.endsWith('"')) {
+        try { s = JSON.parse(s) as string; } catch { s = s.slice(1, -1); }
+      }
+      files.push(s);
+    }
+    return files;
+  }
+  private scopeHit(t: TicketRecord, headHint?: string | null): { outside: string[]; allowed: string[]; base: string; head: string } | null {
+    const allowed = t.allowed_files ?? [];
+    if (!allowed.length || t.host !== 'local' || !t.worktree || !fs.existsSync(t.worktree)) return null;
+    if (!fs.existsSync(path.join(t.worktree, '.git'))) return null;
+    const base = typeof t.base_sha === 'string' ? t.base_sha.trim().toLowerCase() : '';
+    if (!isSha40(base)) return null;
+    const hinted = typeof headHint === 'string' ? headHint.trim().toLowerCase() : '';
+    const head = isSha40(hinted) ? hinted : (isSha40(t.head_sha) ? t.head_sha : this.readHeadSha(t.worktree));
+    if (!head || head === base) return null;
+    const files = this.diffNames(t.worktree, base, head);
+    if (!files) return null;
+    const outside: string[] = [];
+    for (const f of files) {
+      if (fileMatchesAllowed(f, allowed)) continue;
+      outside.push(normalizeRepoPath(f) ?? f);
+    }
+    outside.sort();
+    return outside.length ? { outside, allowed, base, head } : null;
+  }
+  private pendingLines(raw: string | null | undefined): string[] {
+    try {
+      const v = JSON.parse(raw || '[]') as unknown;
+      return Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string') : [];
+    } catch { return []; }
+  }
+  private noteScopeViolation(id: string, rev: number, hit: { outside: string[]; allowed: string[]; base: string; head: string }): void {
+    const shown = hit.outside.slice(0, 20);
+    const more = hit.outside.length > shown.length ? ` 等 ${hit.outside.length} 个文件` : '';
+    const line = redactAuditText(`scope_violation: 改动超出 allowed_files。越界: ${shown.join(', ')}${more}。允许: ${hit.allowed.join(', ')}。请把改动收回允许路径并重新提交后再进入审查。`);
+    this.store.tx(() => {
+      const cur = this.store.getTicket(id);
+      if (!cur || cur.revision !== rev) return;
+      if (cur.state !== 'queued' && cur.state !== 'launching' && cur.state !== 'running') return;
+      const arr = this.pendingLines(cur.pending_input_json).filter((x) => !x.startsWith('scope_violation:'));
+      arr.push(line);
+      cur.pending_input_json = JSON.stringify(arr);
+      cur.state = 'queued';
+      this.store.saveTicket(cur);
+      this.audit(id, 'scope_violation', String(hit.outside.length), null, { outside: hit.outside.slice(0, 100), allowed_files: hit.allowed, base_sha: hit.base, head_sha: hit.head });
+    });
+  }
+  /** impl_done 之后：本地真实 git 工作树才核对 allowed_files。越界则留在 queued，不增加 review_fails。 */
+  private guardScopeAfterImpl(id: string, headHint?: string | null): void {
+    const t = this.store.getTicket(id);
+    if (!t) return;
+    const hit = this.scopeHit(t, headHint);
+    if (hit) this.noteScopeViolation(id, t.revision, hit);
+  }
+  private blockOnScope(t: TicketRecord, rev: number, headHint?: string | null): boolean {
+    const hit = this.scopeHit(t, headHint);
+    if (!hit) return false;
+    this.noteScopeViolation(t.id, rev, hit);
+    return true;
+  }
+  private runVerify(t: TicketRecord): { ok: true } | { ok: false; argv: string[]; output: string } {
+    const cmds = t.verify_commands ?? [];
+    if (!cmds.length || t.host !== 'local' || !t.worktree || !fs.existsSync(t.worktree)) return { ok: true };
+    const env = this.gitReadEnv();
+    for (const argv of cmds) {
+      const bin = argv[0];
+      if (!bin) return { ok: false, argv, output: 'empty argv' };
+      let res: ReturnType<typeof spawnSync>;
+      try {
+        res = spawnSync(bin, argv.slice(1), { cwd: t.worktree, encoding: 'utf8', shell: false, windowsHide: true, timeout: 60_000, env });
+      } catch (e) { return { ok: false, argv, output: (e as Error).message }; }
+      if (res.error || res.status !== 0) {
+        const out = (v: unknown) => typeof v === 'string' ? v : '';
+        return { ok: false, argv, output: [`exit ${res.status ?? 'null'}`, out(res.stdout), out(res.stderr), res.error?.message ?? ''].filter(Boolean).join('\n') };
+      }
+    }
+    return { ok: true };
+  }
+  private noteVerifyFailed(id: string, rev: number, argv: string[], output: string): void {
+    const clipped = [...redactAuditText(output.slice(0, 32_000)).replace(/\s+/g, ' ').trim()].slice(0, 800).join('');
+    const line = redactAuditText(`verify_failed: ${JSON.stringify(argv)} :: ${clipped}`);
+    this.store.tx(() => {
+      const cur = this.store.getTicket(id);
+      if (!cur || cur.revision !== rev || cur.state !== 'queued') return;
+      const arr = this.pendingLines(cur.pending_input_json).filter((x) => !x.startsWith('verify_failed:'));
+      arr.push(line);
+      cur.pending_input_json = JSON.stringify(arr);
+      cur.state = 'queued';
+      this.store.saveTicket(cur);
+      const safeCmd = argv.map((a) => redactAuditText(a));
+      this.audit(id, 'verify_failed', safeCmd[0] ?? 'verify', null, pay({ command: safeCmd }, clipped));
+    });
+  }
+  private blockOnVerify(t: TicketRecord, rev: number): boolean {
+    const hit = this.runVerify(t);
+    if (hit.ok) return false;
+    this.noteVerifyFailed(t.id, rev, hit.argv, hit.output);
+    return true;
+  }
+  private lastReviewExcerpt(ticketId: string): string {
+    const row = this.store.db.prepare(`SELECT payload_json, summary FROM audit_log WHERE ticket_id=? AND event_type='review_verdict' ORDER BY seq DESC LIMIT 1`).get(ticketId) as { payload_json: string; summary: string } | undefined;
+    if (!row) return '';
+    let text = '';
+    try {
+      const p = JSON.parse(row.payload_json) as { full_summary?: unknown; summary?: unknown };
+      text = typeof p.full_summary === 'string' && p.full_summary.trim() ? p.full_summary : (typeof p.summary === 'string' ? p.summary : '');
+    } catch { text = ''; }
+    if (!text) text = row.summary;
+    const t = redactAuditText(text).replace(/\s+/g, ' ').trim();
+    return t ? [...t].slice(0, 400).join('') : '';
+  }
+  private takeoverCardBody(t: TicketRecord, lead: string, actions: string): string {
+    const head = isSha40(t.head_sha) ? t.head_sha : 'unknown';
+    const excerpt = this.lastReviewExcerpt(t.id);
+    return [
+      redactAuditText(lead).trim(),
+      `head_sha: ${head}`,
+      `branch: ${t.branch}`,
+      `worktree: ${t.worktree}`,
+      t.review_group ? `review_group: ${t.review_group}` : '',
+      excerpt ? `最近审查摘要：${excerpt}` : '最近审查摘要：（无）',
+      `可用动作：${actions}`,
+    ].filter(Boolean).join('\n');
   }
   /** 进审前验净树、工作树锁与 HEAD !== base_sha，然后派发异家族审查。 */
   async beginReviews(id: string, maxParallel?: number, maxHostInFlight?: number | null): Promise<{ ok: boolean; reason?: string; executors?: string[] }> {
@@ -393,6 +559,8 @@ export class HufuEngine {
       this.store.tx(() => { const cur = this.store.getTicket(id)!; if (cur.revision === rev && cur.state === 'queued') { cur.state = 'waiting_human'; this.store.saveTicket(cur); this.audit(id, 'gate_reject', 'clean_commit'); } });
       return { ok: false, reason: 'clean_commit' };
     }
+    if (this.blockOnScope(t, rev, insp.head_sha)) return { ok: false, reason: 'scope_violation' };
+    if (this.blockOnVerify(t, rev)) return { ok: false, reason: 'verify_failed' };
     const prevFail = this.lastFailedReview(id);
     if (prevFail?.head && insp.head_sha === prevFail.head) {
       this.store.tx(() => {
@@ -776,7 +944,8 @@ export class HufuEngine {
       }
       if (dirty) { cur.state = 'queued'; this.store.saveTicket(cur); this.audit(id, 'review_void', executor, row.dispatch_id, { head }); return true; }
       const fullRevNote = verdict === 'fail' && note ? redactAuditText(note).replace(/\s+/g, ' ').trim().slice(0, 1000) : '';
-      this.audit(id, 'review_verdict', `${executor}:${verdict}`, row.dispatch_id, pay({ head, family: this.fam(executor, cur.host), verdict_invalid: verdictInvalid === true, ...(fullRevNote ? { full_summary: fullRevNote } : {}) }, note));
+      const sev = extractReviewSeverity(note);
+      this.audit(id, 'review_verdict', `${executor}:${verdict}`, row.dispatch_id, pay({ head, family: this.fam(executor, cur.host), verdict_invalid: verdictInvalid === true, max_severity: sev.max_severity, has_blocker: sev.has_blocker, ...(fullRevNote ? { full_summary: fullRevNote } : {}) }, note));
       if (verdict === 'fail') {
         const arr = JSON.parse(cur.pending_input_json || '[]') as string[];
         arr.push(`review_fail:${executor}:${(note ?? head.slice(0, 8)).slice(0, 200)}`);
@@ -787,7 +956,8 @@ export class HufuEngine {
           const hist = this.store.why(id).filter((e) => e.event_type === 'review_verdict' && e.summary.includes(':fail')).slice(-3).map((e) => {
             try { const s = (JSON.parse(e.payload_json) as { summary?: string }).summary; return `- ${e.summary}${s ? `：${s}` : ''}`; } catch { return `- ${e.summary}`; }
           });
-          const capBody = `${hist.join('\n') || `${executor} 连续 ${cur.review_fails} 轮复核未通过。`}\n\n已达 ${this.maxReview} 轮复核上限，不再自动复审：approve_override 拍板放行；retry_review 仅追加 1 轮返修复核；stop 终止。`;
+          const capLead = `${hist.join('\n') || `${executor} 连续 ${cur.review_fails} 轮复核未通过。`}\n\n已达 ${this.maxReview} 轮复核上限，不再自动复审。`;
+          const capBody = this.takeoverCardBody(cur, capLead, 'approve_override 拍板放行；retry_review 仅追加 1 轮返修复核；stop 终止。');
           this.store.putCard({ id: `card:${id}:review_cap:${rev}`, ticket_id: id, expected_revision: rev, kind: 'ask', title: '连续复核未通过，请裁决', body: capBody, options_json: JSON.stringify(['approve_override', 'retry_review', 'stop']), decision: null, decided_at: null });
         } else {
           cur.state = 'queued';
@@ -929,6 +1099,7 @@ export class HufuEngine {
     }
     if (d0.role === 'review') { await this.finishStuckReview(d0.dispatch_id, obs.error_code ?? 'review_error', obs); return; }
     let quotaExecutor: string | undefined;
+    const scopeAfter: { id?: string; head: string | null } = { head: null };
     this.store.tx(() => {
       const d = this.store.dispatch(obs.dispatch_id), t = d ? this.store.getTicket(d.ticket_id) : undefined;
       if (!d || d.finished_at || !t) return;
@@ -958,12 +1129,17 @@ export class HufuEngine {
         if (!fr?.since || (typeof fr.since === 'string' && Date.parse(fr.since) < Date.parse(d.created_at))) {
           this.store.db.prepare(`DELETE FROM meta WHERE key=?`).run(fk);
         }
-        if (!stale) { t.hops += 1; t.pending_input_json = '[]'; t.state = 'queued'; } else if (t.state === 'launching' || t.state === 'running') t.state = 'queued';
+        if (!stale) {
+          t.hops += 1; t.pending_input_json = '[]'; t.state = 'queued';
+          scopeAfter.id = t.id;
+          scopeAfter.head = isSha40(obs.head_sha) ? obs.head_sha : (isSha40(t.head_sha) ? t.head_sha : null);
+        } else if (t.state === 'launching' || t.state === 'running') t.state = 'queued';
         const fullSum = typeof obs.summary === 'string' ? redactAuditText(obs.summary).replace(/\s+/g, ' ').trim().slice(0, 1500) : '';
         this.store.saveTicket(t); this.audit(t.id, 'impl_done', String(t.hops), d.dispatch_id, pay({ ...(obs.head_sha ? { head_sha: obs.head_sha } : {}), ...(fullSum ? { full_summary: fullSum } : {}) }, obs.summary));
       }
     });
     if (quotaExecutor) this.onQuota429?.(quotaExecutor, d0.host);
+    if (scopeAfter.id) this.guardScopeAfterImpl(scopeAfter.id, scopeAfter.head);
   }
   private freezeUntil(retryAfterSec?: number): string {
     const rawSec = Number(retryAfterSec);
@@ -986,8 +1162,9 @@ export class HufuEngine {
   private putReviewStuckCard(t: TicketRecord, err: string, dispatchId: string, rev = t.revision): void {
     const cardId = this.reviewStuckCardId(t.id, rev);
     if (this.store.db.prepare(`SELECT 1 FROM cards WHERE id=?`).get(cardId)) return;
+    const body = this.takeoverCardBody(t, `审查异常：${err}`, 'retry_review 重试审查；stop 终止。');
     this.store.putCard({
-      id: cardId, ticket_id: t.id, expected_revision: rev, kind: 'ask', title: '审查异常，请裁决', body: err,
+      id: cardId, ticket_id: t.id, expected_revision: rev, kind: 'ask', title: '审查异常，请裁决', body,
       options_json: JSON.stringify(['retry_review', 'stop']), decision: null, decided_at: null,
     });
     this.audit(t.id, 'review_error', err, dispatchId);

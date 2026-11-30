@@ -288,7 +288,8 @@ test('adapter finishStuckReview closes sibling reviews onto one decision card', 
   assert.equal(race.store.getTicket('gap')!.pending_input_json.includes('review_fail:'), false);
   const gapCard = race.store.listOpenCards().find((c) => c.id === 'card:gap:review_stuck:5');
   assert.ok(gapCard);
-  assert.equal(gapCard.body, 'review_timeout');
+  assert.match(gapCard.body, /review_timeout/);
+  assert.match(gapCard.body, /head_sha:/);
   assert.deepEqual(JSON.parse(gapCard.options_json ?? '[]'), ['retry_review', 'stop']);
   race.store.db.close();
 });
