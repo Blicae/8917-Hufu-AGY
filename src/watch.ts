@@ -230,6 +230,8 @@ async function watchLoop(opts: WatchRunOpts): Promise<number> {
               finish(() => emitWake(events, cur, opts.jsonOnly));
               return;
             }
+            // Quiet polls move the baseline so a later return to an earlier state stays visible.
+            base = cur;
           }
         }
         if (Date.now() >= deadline) finish(() => emitTimeout(opts.jsonOnly));

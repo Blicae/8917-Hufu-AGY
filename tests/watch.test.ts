@@ -287,3 +287,71 @@ test('runWatch child exits on state_change and prints the wake summary', { timeo
     rm(dir);
   }
 });
+
+/** Hold a non-alert state long enough for at least one poll to adopt it as the baseline. */
+async function holdQuiet(child: ChildProcess, done: Promise<Run>, dbPath: string, id: string, state: string): Promise<void> {
+  const db = new DatabaseSync(dbPath);
+  db.prepare('INSERT INTO tickets(id, state) VALUES (?, ?) ON CONFLICT(id) DO UPDATE SET state=excluded.state').run(id, state);
+  db.close();
+  await delay(3500);
+  if (child.exitCode !== null) {
+    const result = await done;
+    assert.fail(`${state} should stay quiet:\n${result.stderr}\n${result.stdout}`);
+  }
+}
+
+test('quiet polls advance the baseline across failed → queued → running → failed', { timeout: 40_000 }, async () => {
+  const { dir, dbPath } = gitDb();
+  const db = new DatabaseSync(dbPath);
+  db.prepare('INSERT INTO tickets(id, state) VALUES (?, ?)').run('T-loop', 'failed');
+  db.close();
+  const readyFile = path.join(dir, 'ready');
+  const { child, done } = startWatch(hooksEntry, ['watch', '--cwd', dir, '--interval', '1000', '--timeout', '30'], childEnv(readyFile));
+  try {
+    await waitForReady(readyFile, child);
+    await holdQuiet(child, done, dbPath, 'T-loop', 'queued');
+    await holdQuiet(child, done, dbPath, 'T-loop', 'running');
+    const writer = new DatabaseSync(dbPath);
+    writer.prepare('UPDATE tickets SET state=? WHERE id=?').run('failed', 'T-loop');
+    writer.close();
+    const result = await waitDone(child, done, 8000);
+    assert.equal(result.code, 0, `${result.stderr}\n${result.stdout}`);
+    assert.doesNotMatch(result.stdout, /TIMEOUT/);
+    assert.match(result.stdout, /\[hufu-watch\] WAKEUP .*state_change:T-loop/);
+    const body = jsonLine(result.stdout);
+    const change = body.events?.find((event) => event.type === 'state_change');
+    assert.equal(change?.id, 'T-loop');
+    assert.equal(change?.from, 'running');
+    assert.equal(change?.to, 'failed');
+    assert.ok(body.events?.some((event) => event.type === 'all_idle'));
+  } finally {
+    if (child.exitCode === null) child.kill();
+    rm(dir);
+  }
+});
+
+test('quiet polls advance the baseline so idle → flying → stopped reports all_idle', { timeout: 40_000 }, async () => {
+  const { dir, dbPath } = gitDb();
+  const db = new DatabaseSync(dbPath);
+  db.prepare('INSERT INTO tickets(id, state) VALUES (?, ?)').run('T-idle', 'stopped');
+  db.close();
+  const readyFile = path.join(dir, 'ready');
+  const { child, done } = startWatch(hooksEntry, ['watch', '--cwd', dir, '--interval', '1000', '--timeout', '30'], childEnv(readyFile));
+  try {
+    await waitForReady(readyFile, child);
+    await holdQuiet(child, done, dbPath, 'T-idle', 'running');
+    const writer = new DatabaseSync(dbPath);
+    writer.prepare('UPDATE tickets SET state=? WHERE id=?').run('stopped', 'T-idle');
+    writer.close();
+    const result = await waitDone(child, done, 8000);
+    assert.equal(result.code, 0, `${result.stderr}\n${result.stdout}`);
+    assert.doesNotMatch(result.stdout, /TIMEOUT/);
+    assert.match(result.stdout, /\[hufu-watch\] WAKEUP all_idle:/);
+    const body = jsonLine(result.stdout);
+    assert.deepEqual(body.events?.map((event) => event.type), ['all_idle']);
+    assert.equal(body.flying, 0);
+  } finally {
+    if (child.exitCode === null) child.kill();
+    rm(dir);
+  }
+});
