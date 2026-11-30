@@ -1,7 +1,13 @@
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
+import { createRequire } from 'node:module';
 import path from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
+import type { DatabaseSync as SqliteDatabaseSync } from 'node:sqlite';
+
+let sqliteMod: typeof import('node:sqlite') | undefined;
+function loadSqlite(): typeof import('node:sqlite') {
+  return sqliteMod ?? (sqliteMod = createRequire(import.meta.url)('node:sqlite') as typeof import('node:sqlite'));
+}
 
 const FLYING = new Set(['queued', 'launching', 'running', 'reviewing', 'ready_to_merge', 'merging']);
 const ALERT_STATES = new Set(['waiting_human', 'ready_to_merge', 'failed', 'merged']);
@@ -94,7 +100,7 @@ function resolveWatchDb(cwd: string): string | null {
   }
 }
 
-function readOpen(db: DatabaseSync): WatchSnapshot {
+function readOpen(db: SqliteDatabaseSync): WatchSnapshot {
   const tickets = new Map<string, string>();
   let flying = 0;
   for (const row of db.prepare('SELECT id, state FROM tickets').all()) {
@@ -118,8 +124,9 @@ function readOpen(db: DatabaseSync): WatchSnapshot {
 /** Read-only snapshot. A missing file is an empty board. A WAL lock returns null instead of throwing. */
 export function readWatchSnapshot(dbPath: string): WatchSnapshot | null {
   if (!dbPath || !fs.existsSync(dbPath)) return emptySnapshot();
+  const { DatabaseSync } = loadSqlite();
   for (let attempt = 0; attempt < OPEN_ATTEMPTS; attempt++) {
-    let db: DatabaseSync | undefined;
+    let db: SqliteDatabaseSync | undefined;
     try {
       db = new DatabaseSync(dbPath, { readOnly: true, timeout: OPEN_TIMEOUT_MS });
       return readOpen(db);
