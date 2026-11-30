@@ -1672,11 +1672,17 @@ const buf = Buffer.from('步骤：核对调用方\\n', 'utf8');
 process.stdout.write(buf.subarray(0, 5));
 setTimeout(() => {
   process.stdout.write(buf.subarray(5));
+  console.log('模拟配置诊断');
+  console.log('API_KEY=');
+  console.log('supersecretvalue');
+  console.log('  "api_key": "quotedsecret99",');
+  console.log('Authorization: Bearer');
+  console.log('ShOrT1234');
   console.log(${JSON.stringify(blob)});
   setTimeout(() => {
     console.log('step: resume after quiet');
     process.exit(0);
-  }, 1500);
+  }, 2500);
 }, 50);
 `);
     fs.writeFileSync(longBin, `
@@ -1768,17 +1774,24 @@ console.log(JSON.stringify({ type: 'assistant', message: { content: [{ type: 'te
     await start('d-steps', 'code-steps', 'impl', { silence_ms: 400 });
     let steps: string[] = [];
     let sawActivity = '';
+    let sawStatus = '';
+    let liveTrace = '';
     let sawLogWhileLive = false;
-    await waitUntil(() => {
+    await waitUntil(async () => {
       const dir = path.dirname(rSteps);
       const logPath = path.join(dir, 'output.log');
       if (fs.existsSync(logPath) && fs.readFileSync(logPath, 'utf8').includes('step 1: edit module 1')) sawLogWhileLive = true;
       if (!fs.existsSync(path.join(dir, 'live.json'))) return false;
       const live = JSON.parse(fs.readFileSync(path.join(dir, 'live.json'), 'utf8')) as { activity?: unknown; recent_steps?: unknown; stalled?: unknown; last_output_at?: unknown };
+      const nowSteps = Array.isArray(live.recent_steps) ? live.recent_steps.filter((item): item is string => typeof item === 'string') : [];
       if (typeof live.activity === 'string') sawActivity = live.activity;
+      liveTrace += `\n${typeof live.activity === 'string' ? live.activity : ''}\n${nowSteps.join('\n')}`;
       if (!Array.isArray(live.recent_steps) || live.stalled !== true || typeof live.last_output_at !== 'string' || !Number.isFinite(Date.parse(live.last_output_at))) return false;
-      steps = live.recent_steps.filter((item): item is string => typeof item === 'string');
-      return steps.includes('步骤：核对调用方');
+      if (!nowSteps.includes('步骤：核对调用方')) return false;
+      steps = nowSteps;
+      const st = await adapter.status('d-steps', 'local', rSteps);
+      sawStatus = st.activity ?? '';
+      return true;
     }, 8000);
     const obsSteps = await waitDead('d-steps', rSteps);
     assert.equal(obsSteps.kind, 'done', JSON.stringify(obsSteps));
@@ -1791,9 +1804,25 @@ console.log(JSON.stringify({ type: 'assistant', message: { content: [{ type: 'te
     assert.equal(steps.some((step) => /^[A-Za-z0-9+/]{64,}={0,2}$/.test(step)), false);
     assert.equal(sawActivity.includes(blob.slice(0, 48)), false);
     assert.equal(sawActivity.includes('\uFFFD'), false);
+    for (const secret of ['supersecretvalue', 'quotedsecret99', 'ShOrT1234']) {
+      assert.equal(liveTrace.includes(secret), false, secret);
+      assert.equal(sawActivity.includes(secret), false, secret);
+      assert.equal(sawStatus.includes(secret), false, secret);
+      assert.equal(steps.some((step) => step.includes(secret)), false, secret);
+    }
+    assert.equal(steps.some((step) => step.includes('API_KEY=[REDACTED_SECRET]')), true);
+    assert.equal(steps.some((step) => step.includes('"api_key": "[REDACTED_SECRET]"')), true);
+    assert.equal(steps.some((step) => step.includes('Bearer [REDACTED_SECRET]')), true);
+    assert.match(sawActivity, /\[REDACTED_SECRET\]/);
+    assert.match(sawStatus, /\[REDACTED_SECRET\]/);
     const stepsLog = fs.readFileSync(path.join(path.dirname(rSteps), 'output.log'), 'utf8');
     assert.equal(stepsLog.includes('step 1: edit module 1'), true);
     assert.equal(stepsLog.includes(blob), true);
+    assert.equal(stepsLog.includes('API_KEY='), true);
+    assert.equal(stepsLog.includes('supersecretvalue'), true);
+    assert.equal(String(obsSteps.summary).includes('supersecretvalue'), false);
+    assert.equal(String(obsSteps.summary).includes('quotedsecret99'), false);
+    assert.equal(String(obsSteps.summary).includes('ShOrT1234'), false);
     assert.equal(fs.existsSync(path.join(path.dirname(rSteps), 'live.json')), false);
 
     const rLong = path.join(root, 'd-long', 'receipt.json');

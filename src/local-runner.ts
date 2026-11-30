@@ -316,13 +316,35 @@ function isGarbageLine(line: string): boolean {
   return false;
 }
 
-function humanStep(line: string): string {
-  const raw = line.replace(ANSI_RE, '').replace(/\s+/g, ' ').trim();
-  if (!raw || isGarbageLine(raw)) return '';
-  if ((raw.startsWith('{') && raw.endsWith('}')) || (raw.startsWith('[') && raw.endsWith(']'))) return '';
-  const clean = redactSecrets(raw).text.replace(/\s+/g, ' ').trim();
-  if (!clean || isGarbageLine(clean)) return '';
-  return clean.length > STEP_MAX ? clean.slice(0, STEP_MAX) : clean;
+const LIVE_CONTEXT_LINES = 8;
+const DANGLING_KV_RE = /(?:^|[^A-Za-z0-9_])["']?[A-Za-z0-9_]*(?:token|secret|password|api_key|private_key|credential)["']?[ \t]*[:=][ \t]*$/i;
+const DANGLING_BEARER_RE = /(?:^|[^A-Za-z0-9_])bearer[ \t]*$/i;
+
+/** 单行再脱敏。键值要整段处理后再截断，避免 120 字边界把 API_KEY 切开后漏进实时状态。 */
+function redactLiveLine(text: string): string {
+  return redactInlineDiff(redactSecrets(text).text).replace(/\s+/g, ' ').trim();
+}
+
+/**
+ * 下一行才出现的 API_KEY / Bearer 值，必须和上一行键一起交给 redactInlineDiff。
+ * 返回的 step 已脱敏；keep 是原始行，仅留在内存窗口里供下一行配对。
+ */
+function liveStep(line: string, prior: readonly string[]): { step: string; keep: string } {
+  const physical = line.replace(ANSI_RE, '').replace(/[ \t]+$/g, '');
+  const raw = physical.replace(/\s+/g, ' ').trim();
+  if (!raw || isGarbageLine(raw)) return { step: '', keep: '' };
+  if ((raw.startsWith('{') && raw.endsWith('}')) || (raw.startsWith('[') && raw.endsWith(']'))) return { step: '', keep: '' };
+  const window = [...prior, physical].slice(-LIVE_CONTEXT_LINES);
+  const redactedLines = redactInlineDiff(redactSecrets(window.join('\n')).text).split(/\r?\n/).map((s) => s.replace(/\s+/g, ' ').trim()).filter(Boolean);
+  let last = redactedLines[redactedLines.length - 1] ?? '';
+  if (!last) return { step: '', keep: physical };
+  const again = redactLiveLine(last);
+  if (again) last = again;
+  if (isGarbageLine(last)) return { step: '', keep: physical };
+  const prev = prior[prior.length - 1] ?? '';
+  const dangling = DANGLING_KV_RE.test(prev) || DANGLING_BEARER_RE.test(prev);
+  if (dangling && !/\s/.test(raw) && raw.length >= 8 && last.includes(raw)) return { step: '', keep: physical };
+  return { step: last.length > STEP_MAX ? last.slice(0, STEP_MAX) : last, keep: physical };
 }
 
 function seesEndMarker(line: string, role: DispatchRequest['role']): boolean {
@@ -408,7 +430,8 @@ function handleStatus(reqFile: string): number {
   const childPid = runDir ? readPidFile(path.join(runDir, 'child.pid')) : null;
   if (state && state.req?.dispatch_id === id && (isAlive(workerPid) || isAlive(childPid))) {
     const live = runDir ? readJson<{ activity?: unknown }>(path.join(runDir, 'live.json')) : null;
-    const activity = typeof live?.activity === 'string' && live.activity.trim() ? live.activity.trim().slice(0, 120) : undefined;
+    const activityRaw = typeof live?.activity === 'string' ? redactLiveLine(live.activity).slice(0, ACTIVITY_MAX) : '';
+    const activity = activityRaw || undefined;
     process.stdout.write(JSON.stringify({ schema_version: 1, dispatch_id: id, remote: 'alive', kind: 'started', ...(activity ? { activity } : {}) } satisfies DispatchObservation));
     return 0;
   }
@@ -527,6 +550,7 @@ async function handleWorker(statePath: string): Promise<number> {
     let lastAct = '', lastOutputAt = 0, lastFsAt = 0, sawOutput = false, stalled = false, markerArmed = false, logBytes = 0, liveQueued = false;
     let prevStamp = 0;
     const recentSteps: string[] = [];
+    const rawWindow: string[] = [];
     let lastOutputIso = new Date().toISOString();
     let timer: ReturnType<typeof setInterval> | undefined;
     let hardTimer: ReturnType<typeof setTimeout> | undefined;
@@ -542,13 +566,18 @@ async function handleWorker(statePath: string): Promise<number> {
       closeWatcher();
     };
     const flushLive = () => {
+      const steps = recentSteps.slice(-STEP_KEEP).map((step) => {
+        const clean = redactLiveLine(step);
+        return clean.length > STEP_MAX ? clean.slice(0, STEP_MAX) : clean;
+      }).filter(Boolean);
+      const activity = lastAct ? redactLiveLine(lastAct).slice(0, ACTIVITY_MAX) : '';
       const body: Record<string, unknown> = {
-        recent_steps: recentSteps.slice(-STEP_KEEP),
+        recent_steps: steps,
         last_output_at: lastOutputIso,
         stalled,
         updated_at: new Date().toISOString(),
       };
-      if (lastAct) body.activity = lastAct.slice(0, ACTIVITY_MAX);
+      if (activity) body.activity = activity;
       try { writeJsonAtomic(livePath, body); } catch { /* live feed is best-effort */ }
     };
     const scheduleLive = () => {
@@ -610,7 +639,11 @@ async function handleWorker(statePath: string): Promise<number> {
     };
     const onLine = (line: string) => {
       if (seesEndMarker(line, req.role)) armSettle();
-      const step = humanStep(line);
+      const { step, keep } = liveStep(line, rawWindow);
+      if (keep) {
+        rawWindow.push(keep);
+        if (rawWindow.length > LIVE_CONTEXT_LINES) rawWindow.splice(0, rawWindow.length - LIVE_CONTEXT_LINES);
+      }
       if (!step || recentSteps[recentSteps.length - 1] === step) return;
       recentSteps.push(step);
       if (recentSteps.length > STEP_KEEP) recentSteps.splice(0, recentSteps.length - STEP_KEEP);
