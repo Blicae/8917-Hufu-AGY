@@ -1,10 +1,11 @@
+import { spawnSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { redactSecrets } from './env.ts';
 import { loadConfig, type HandoffCompass, type HandoffConfig, type HandoffDiagnostic, type HandoffSlotSummary, type HufuConfig } from './types.ts';
-import { isInsideReal, isSelfPluginDir, resolveWorkspace } from './workspace.ts';
+import { isInsideReal, isSelfPluginDir, normFsPath, resolveWorkspace } from './workspace.ts';
 
 const MAX = 2048, HANDOFF_MAX = 4096, WARN = 2 * 1024 * 1024, MAX_SCAN_TAIL = 262144, MAX_SCAN_DELTA = 4 * 1024 * 1024;
 const NOTE = '\n…[已截断：STATE.md 超过 2KB]', H_NOTE = '\n…[已截断：HANDOFF.md 超过上限]';
@@ -23,9 +24,10 @@ type Cursor = {
   pending_reanchor?: boolean; compactions?: number; reanchors?: number; last_reanchor_at?: string | null;
   last_compaction_tx_bytes?: number;
   user_turns?: number; last_user_hash?: string; context_tokens?: number | null;
+  compact_samples?: number[];
   last_checkpoint_turn?: number; handoff_mtime_ms?: number; last_handoff_turn?: number; last_handoff_tx_bytes?: number;
   last_prompt_turn?: number; last_prompt_tx_bytes?: number; consecutive_unwritten?: number;
-  pending_warn?: boolean; warned_tx?: boolean; warned_comp?: number;
+  pending_warn?: boolean; warned_tx?: boolean; warned_comp?: number; warned_ratio?: boolean;
 };
 
 type HookBody = {
@@ -45,11 +47,16 @@ export type SessionHealth = {
   active_conv?: string | null; compactions: number; reanchors: number;
   transcript_bytes: number; tx_bytes_since_compaction?: number; last_reanchor_at: string | null;
   user_turns?: number; context_tokens?: number | null;
+  observed_compact_tokens?: number | null;
+  compact_threshold_source?: 'observed' | 'config' | 'default';
+  context_level?: 'ok' | 'warn' | 'critical';
+  context_ceiling?: number;
   handoff_mtime_ms?: number; last_handoff_turn?: number; last_handoff_tx_bytes?: number;
   pending_handoff?: boolean;
   recent_convs?: Array<{ conv: string; updated_at: string; compactions: number; turns: number }>;
 };
 
+const DEFAULT_COMPACT_CEILING = 512000;
 const DEF_HO: HandoffConfig = {
   enabled: true, auto_init: false, allow_worktree: false, max_bytes: HANDOFF_MAX,
   delta_bytes: 409600, min_turns: 4, context_token_threshold: 360000, stale_hours: 72,
@@ -67,6 +74,129 @@ function safeHooksCfg(cwd: string): HufuConfig['hooks'] & { handoff: HandoffConf
   } catch {
     return { state_md_max_bytes: MAX, transcript_warn_bytes: WARN, compaction_warn_count: 4, handoff: { ...DEF_HO } };
   }
+}
+
+function finiteToken(v: unknown): number | null {
+  return typeof v === 'number' && Number.isFinite(v) && v > 0 && v < 1e9 ? Math.floor(v) : null;
+}
+
+function medianTokens(samples: number[]): number | null {
+  const xs = samples.map((n) => finiteToken(n)).filter((n): n is number => n !== null).slice(-8).sort((a, b) => a - b);
+  if (!xs.length) return null;
+  const mid = Math.floor(xs.length / 2);
+  return xs.length % 2 ? xs[mid]! : Math.round((xs[mid - 1]! + xs[mid]!) / 2);
+}
+
+function asRec(v: unknown): Record<string, unknown> | null {
+  return v !== null && typeof v === 'object' && !Array.isArray(v) ? v as Record<string, unknown> : null;
+}
+
+function readJsonObj(file: string): Record<string, unknown> | null {
+  if (!file) return null;
+  try {
+    const st = fs.lstatSync(file);
+    if (!st.isFile()) return null;
+    return asRec(JSON.parse(fs.readFileSync(file, 'utf8')));
+  } catch { return null; }
+}
+
+function thresholdOf(doc: Record<string, unknown> | null): number | undefined {
+  const ho = asRec(asRec(doc?.hooks)?.handoff);
+  if (!ho || !Object.prototype.hasOwnProperty.call(ho, 'context_token_threshold')) return undefined;
+  const n = Number(ho.context_token_threshold);
+  if (!Number.isFinite(n) || n <= 0) return undefined;
+  return Math.max(32000, Math.floor(n));
+}
+
+function matchPathPrefix(rootNorm: string, pat: string): boolean {
+  const p = normFsPath(pat);
+  return rootNorm === p || rootNorm.startsWith(`${p}${path.sep}`);
+}
+
+function originUrlOf(gitCommonDir: string | null): string {
+  if (!gitCommonDir) return '';
+  try {
+    const cfgPath = path.join(gitCommonDir, 'config');
+    if (!fs.existsSync(cfgPath)) return '';
+    const block = fs.readFileSync(cfgPath, 'utf8').match(/\[remote "origin"\][\s\S]*?(?=\r?\n\[|$)/);
+    return block?.[0].match(/^\s*url\s*=\s*(.+)$/m)?.[1]?.trim() ?? '';
+  } catch { return ''; }
+}
+
+/** 与 loadConfig 一致：非 Git 视为未跟踪；Git 下仅未跟踪的 config.local.json 生效。无 .git 时不启动 git。 */
+function localConfigUsable(root: string, isGit: boolean): boolean {
+  if (!isGit || !fs.existsSync(path.join(root, '.git'))) return true;
+  try {
+    const res = spawnSync('git', ['-C', root, 'ls-files', '-z', '--', '.hufu/config.local.json'], { encoding: 'utf8', shell: false, windowsHide: true });
+    if (res.error || res.status !== 0) return false;
+    return res.stdout.trim().length === 0;
+  } catch { return false; }
+}
+
+function boundProfileName(user: Record<string, unknown> | null, rootNorm: string, remoteUrl: string): string {
+  const bindings = user?.workspace_bindings;
+  if (!Array.isArray(bindings)) return '';
+  for (const item of bindings) {
+    const row = asRec(item);
+    const profile = typeof row?.profile === 'string' ? row.profile.trim() : '';
+    if (!profile) continue;
+    if (typeof row?.match_path === 'string' && row.match_path.trim() && matchPathPrefix(rootNorm, row.match_path)) return profile;
+    if (typeof row?.match_remote === 'string' && row.match_remote.trim() && remoteUrl) {
+      try { if (new RegExp(row.match_remote, 'i').test(remoteUrl)) return profile; } catch { /* 坏正则跳过，与 loadConfig 相同 */ }
+    }
+  }
+  return '';
+}
+
+function explicitCompactThreshold(cwd: string): number | null {
+  try {
+    const ws = resolveWorkspace(cwd);
+    const root = ws.worktreeRoot;
+    const userFile = process.env.HUFU_USER_CONFIG || path.join(os.homedir(), '.hufu', 'config.json');
+    const repoFile = path.join(root, '.hufu', 'config.json');
+    const localFile = path.join(root, '.hufu', 'config.local.json');
+    const opFile = process.env.HUFU_CONFIG || '';
+    const sameAsUser = (file: string) => path.resolve(file) === path.resolve(userFile);
+    const user = readJsonObj(userFile);
+    const local = !sameAsUser(localFile) && fs.existsSync(localFile) && localConfigUsable(root, ws.isGit) ? readJsonObj(localFile) : null;
+    const profName = process.env.HUFU_PROFILE?.trim()
+      || (typeof local?.profile === 'string' ? local.profile.trim() : '')
+      || boundProfileName(user, normFsPath(root), originUrlOf(ws.gitCommonDir))
+      || (typeof user?.active_profile === 'string' ? user.active_profile.trim() : '')
+      || '';
+    const prof = profName ? asRec(asRec(user?.profiles)?.[profName]) : null;
+    let found: number | undefined;
+    const take = (doc: Record<string, unknown> | null) => {
+      const n = thresholdOf(doc);
+      if (n !== undefined) found = n;
+    };
+    take(user);
+    take(prof);
+    if (!sameAsUser(repoFile)) take(readJsonObj(repoFile));
+    take(local);
+    if (opFile && !sameAsUser(opFile)) take(readJsonObj(opFile));
+    return found ?? null;
+  } catch { return null; }
+}
+
+type Water = {
+  observed: number | null;
+  source: 'observed' | 'config' | 'default';
+  ceiling: number;
+  ratio: number;
+  level: 'ok' | 'warn' | 'critical';
+};
+
+function waterOf(cwd: string, cur: Cursor, cfg: ReturnType<typeof safeHooksCfg>): Water {
+  const observed = medianTokens(Array.isArray(cur.compact_samples) ? cur.compact_samples : []);
+  const explicit = observed ? null : explicitCompactThreshold(cwd);
+  const source: Water['source'] = observed ? 'observed' : explicit ? 'config' : 'default';
+  const ceiling = observed ?? explicit ?? DEFAULT_COMPACT_CEILING;
+  const tokens = finiteToken(cur.context_tokens) ?? 0;
+  const ratio = ceiling > 0 ? tokens / ceiling : 0;
+  const limit = cfg.compaction_warn_count || 6;
+  const level: Water['level'] = ratio >= 0.90 || (cur.compactions ?? 0) >= limit ? 'critical' : ratio >= 0.70 ? 'warn' : 'ok';
+  return { observed, source, ceiling, ratio, level };
 }
 
 export function clipUtf8(buf: Buffer, max = MAX, over = buf.length > max, note = NOTE): string {
@@ -191,12 +321,19 @@ export function hookCursorPath(cwd: string, conversationId?: string): string {
 }
 
 export function readSessionHealth(cwd: string): SessionHealth {
-  const empty: SessionHealth = { compactions: 0, reanchors: 0, transcript_bytes: 0, tx_bytes_since_compaction: 0, last_reanchor_at: null };
+  const empty: SessionHealth = {
+    compactions: 0, reanchors: 0, transcript_bytes: 0, tx_bytes_since_compaction: 0, last_reanchor_at: null,
+    observed_compact_tokens: null, compact_threshold_source: 'default', context_level: 'ok', context_ceiling: DEFAULT_COMPACT_CEILING,
+  };
   try {
     const raw = JSON.parse(fs.readFileSync(sessionHealthPath(cwd), 'utf8')) as Partial<SessionHealth>;
     if (!raw || typeof raw !== 'object') return empty;
     const n0 = (v: unknown) => (typeof v === 'number' && v >= 0 ? Math.floor(v) : 0);
     const txBytes = n0(raw.transcript_bytes);
+    const source = raw.compact_threshold_source === 'observed' || raw.compact_threshold_source === 'config' || raw.compact_threshold_source === 'default' ? raw.compact_threshold_source : 'default';
+    const level = raw.context_level === 'ok' || raw.context_level === 'warn' || raw.context_level === 'critical' ? raw.context_level : 'ok';
+    const observed = finiteToken(raw.observed_compact_tokens);
+    const ceiling = finiteToken(raw.context_ceiling) ?? observed ?? DEFAULT_COMPACT_CEILING;
     return {
       active_conv: typeof raw.active_conv === 'string' ? raw.active_conv : null,
       compactions: n0(raw.compactions),
@@ -206,6 +343,10 @@ export function readSessionHealth(cwd: string): SessionHealth {
       last_reanchor_at: typeof raw.last_reanchor_at === 'string' ? raw.last_reanchor_at : null,
       ...(typeof raw.user_turns === 'number' ? { user_turns: n0(raw.user_turns) } : {}),
       ...(typeof raw.context_tokens === 'number' ? { context_tokens: n0(raw.context_tokens) } : {}),
+      observed_compact_tokens: observed,
+      compact_threshold_source: source,
+      context_level: level,
+      context_ceiling: ceiling,
       ...(typeof raw.handoff_mtime_ms === 'number' ? { handoff_mtime_ms: raw.handoff_mtime_ms } : {}),
       ...(typeof raw.last_handoff_turn === 'number' ? { last_handoff_turn: n0(raw.last_handoff_turn) } : {}),
       ...(typeof raw.last_handoff_tx_bytes === 'number' ? { last_handoff_tx_bytes: n0(raw.last_handoff_tx_bytes) } : {}),
@@ -227,6 +368,7 @@ function projectHealth(cwd: string, convId: string | undefined, c: Cursor): void
   const recent_convs = [entry, ...prevConvs.filter((x) => x && x.conv !== convKey)].slice(0, 5);
   const txBytes = c.tx_bytes ?? 0;
   const txSinceComp = Math.max(0, txBytes - (c.last_compaction_tx_bytes ?? 0));
+  const water = waterOf(cwd, c, safeHooksCfg(cwd));
   writeAtomicJson(hp, {
     active_conv: convId ?? null,
     compactions: c.compactions ?? 0,
@@ -236,6 +378,10 @@ function projectHealth(cwd: string, convId: string | undefined, c: Cursor): void
     last_reanchor_at: c.last_reanchor_at ?? null,
     user_turns: c.user_turns ?? 0,
     context_tokens: c.context_tokens ?? null,
+    observed_compact_tokens: water.observed,
+    compact_threshold_source: water.source,
+    context_level: water.level,
+    context_ceiling: water.ceiling,
     handoff_mtime_ms: c.handoff_mtime_ms ?? 0,
     last_handoff_turn: c.last_handoff_turn ?? 0,
     last_handoff_tx_bytes: c.last_handoff_tx_bytes ?? 0,
@@ -315,7 +461,8 @@ function feedCompactJson(st: LongJsonState, buf: Buffer): void {
 }
 
 function scanTranscript(transcriptPath?: string, prev?: Cursor | null): {
-  bytes: number; scanOffset: number; scanLag: boolean; longState?: LongJsonState; shrunk: boolean; checkpoints: number; userTurns: number; contextTokens: number | null;
+  bytes: number; scanOffset: number; scanLag: boolean; longState?: LongJsonState; shrunk: boolean;
+  checkpoints: number; userTurns: number; contextTokens: number | null; preCompactSamples: number[]; resetContext: boolean;
 } | null {
   if (!transcriptPath) return null;
   let fd: number | undefined;
@@ -324,26 +471,43 @@ function scanTranscript(transcriptPath?: string, prev?: Cursor | null): {
     if (!st.isFile()) return null;
     const bytes = st.size, prevBytes = prev?.tx_bytes ?? 0;
     const shrunk = prevBytes > 8192 && bytes < prevBytes * 0.75;
-    if (bytes === 0) return { bytes: 0, scanOffset: 0, scanLag: false, shrunk, checkpoints: 0, userTurns: 0, contextTokens: null };
+    const idle = { preCompactSamples: [] as number[], resetContext: false };
+    if (bytes === 0) return { bytes: 0, scanOffset: 0, scanLag: false, shrunk, checkpoints: 0, userTurns: 0, contextTokens: null, ...idle };
     const start = shrunk
       ? Math.max(0, bytes - MAX_SCAN_TAIL)
       : (prev && typeof prev.scan_offset === 'number' && prev.scan_offset <= bytes)
         ? prev.scan_offset
         : Math.max(0, bytes - MAX_SCAN_TAIL);
-    if (start >= bytes) return { bytes, scanOffset: bytes, scanLag: false, ...(!shrunk && prev?.long_state ? { longState: prev.long_state } : {}), shrunk: false, checkpoints: 0, userTurns: 0, contextTokens: null };
+    if (start >= bytes) return { bytes, scanOffset: bytes, scanLag: false, ...(!shrunk && prev?.long_state ? { longState: prev.long_state } : {}), shrunk: false, checkpoints: 0, userTurns: 0, contextTokens: null, ...idle };
     const limit = Math.min(bytes, start + MAX_SCAN_DELTA);
     fd = fs.openSync(transcriptPath, 'r');
     const chunk = Buffer.allocUnsafe(65536);
     let pos = start, carry: Buffer = Buffer.alloc(0), lastNewlinePos = start;
     let longSt: LongJsonState | null = !shrunk && prev?.long_state ? { ...prev.long_state } : null;
     let checkpoints = 0, userTurns = 0, contextTokens: number | null = null;
+    let lastTokens = finiteToken(prev?.context_tokens);
+    let sawCheckpoint = false, afterTokens: number | null = null;
+    const samples: number[] = [];
+    const realCompact = (rec: { type?: unknown; subtype?: unknown; source?: unknown }): boolean =>
+      (rec.type === 'CHECKPOINT' && (rec.source === 'SYSTEM' || rec.source === undefined)) || rec.type === 'compact_boundary' || rec.subtype === 'compact_boundary';
     const recordParsed = (rec: { type?: unknown; subtype?: unknown; source?: unknown; input_tokens?: unknown; cache_read_tokens?: unknown }) => {
-      if ((rec.type === 'CHECKPOINT' && (rec.source === 'SYSTEM' || rec.source === undefined)) || rec.type === 'compact_boundary' || rec.subtype === 'compact_boundary') checkpoints += 1;
-      else if (rec.type === 'USER_INPUT' && (rec.source === 'USER_EXPLICIT' || rec.source === undefined)) userTurns += 1;
+      if (realCompact(rec)) {
+        const before = finiteToken(lastTokens);
+        if (before) samples.push(before);
+        lastTokens = null;
+        afterTokens = null;
+        sawCheckpoint = true;
+        checkpoints += 1;
+      } else if (rec.type === 'USER_INPUT' && (rec.source === 'USER_EXPLICIT' || rec.source === undefined)) userTurns += 1;
       else if (rec.type === 'PLANNER_RESPONSE') {
         const inp = typeof rec.input_tokens === 'number' ? rec.input_tokens : 0;
         const cache = typeof rec.cache_read_tokens === 'number' ? rec.cache_read_tokens : 0;
-        if (inp + cache > 0) contextTokens = inp + cache;
+        const sum = finiteToken(inp + cache);
+        if (sum) {
+          lastTokens = sum;
+          contextTokens = sum;
+          if (sawCheckpoint) afterTokens = sum;
+        }
       }
     };
     const parseLine = (rawLine: string) => {
@@ -393,7 +557,10 @@ function scanTranscript(transcriptPath?: string, prev?: Cursor | null): {
     const scanOffset = keepLong ? pos : (lastNewlinePos > start ? lastNewlinePos : (limit < bytes ? limit : (shrunk ? bytes : start)));
     return {
       bytes, scanOffset, scanLag: pos < bytes, ...(keepLong && longSt ? { longState: longSt } : {}),
-      shrunk, checkpoints: isInitial ? 0 : checkpoints, userTurns, contextTokens,
+      shrunk, checkpoints: isInitial ? 0 : checkpoints, userTurns,
+      contextTokens: sawCheckpoint ? afterTokens : contextTokens,
+      preCompactSamples: isInitial ? [] : samples.slice(-8),
+      resetContext: !isInitial && sawCheckpoint,
     };
   } catch { return null; }
   finally { if (fd !== undefined) try { fs.closeSync(fd); } catch {} }
@@ -610,19 +777,24 @@ function syncHandoffMtime(cwd: string, cur: Cursor, curConv?: string): void {
   }
 }
 
-function warnPrompt(cur: Cursor, cfg: ReturnType<typeof safeHooksCfg>, curConv?: string): string | undefined {
+function warnPrompt(cur: Cursor, cfg: ReturnType<typeof safeHooksCfg>, curConv: string | undefined, cwd: string): string | undefined {
+  const water = waterOf(cwd, cur, cfg);
   const overTx = (cur.tx_bytes ?? 0) > cfg.transcript_warn_bytes;
-  const overComp = (cur.compactions ?? 0) >= cfg.compaction_warn_count;
+  const overComp = (cur.compactions ?? 0) >= (cfg.compaction_warn_count || 6);
+  const overRatio = water.ratio >= 0.90;
   const needTx = overTx && !cur.warned_tx;
   const needComp = overComp && (cur.warned_comp ?? 0) < (cur.compactions ?? 0);
-  if (!cur.pending_warn && !needTx && !needComp) return undefined;
+  const needRatio = overRatio && !cur.warned_ratio;
+  if (!cur.pending_warn && !needTx && !needComp && !needRatio) return undefined;
   cur.pending_warn = false;
   if (overTx) cur.warned_tx = true;
   if (overComp) cur.warned_comp = cur.compactions ?? 0;
+  if (overRatio) cur.warned_ratio = true;
   const tag = shortConv(curConv);
   const parts: string[] = [];
   if (overTx) parts.push(`对话记录已超过 ${(cfg.transcript_warn_bytes / 1048576).toFixed(0)}MB`);
   if (overComp) parts.push(`主会话已累计压缩 ${cur.compactions ?? 0} 次`);
+  if (overRatio) parts.push(`上下文已到压缩线 ${Math.round(water.ratio * 100)}%`);
   return `${parts.join('，')}，建议适时新开一个窗口继续，以免主对话被执行尾气拖慢。\n\n一键接棒口令：\`接棒 ${tag}\` / \`resume handoff ${tag}\``;
 }
 
@@ -657,8 +829,8 @@ function maybeHandoffPrompt(
   const turnsGap = (cur.user_turns ?? 0) - anchorTurn;
   const bytesGap = tx.bytes - anchorBytes;
   const coolScale = failCount === 1 ? 2 : 1;
-  // 上下文到阈值后，2*coolScale 轮即可提醒，不再被 min_turns 挡住。
-  const highToken = (cur.context_tokens ?? 0) >= ho.context_token_threshold && turnsGap >= 2 * coolScale;
+  // warn 档（70%–90%）在 2*coolScale 轮后软提醒滚动 HANDOFF，不催换新窗。
+  const highToken = waterOf(anchorRoot, cur, cfg).level === 'warn' && turnsGap >= 2 * coolScale;
   const bytePath = turnsGap >= ho.min_turns * coolScale && bytesGap >= ho.delta_bytes * coolScale;
   if (!highToken && !bytePath) return '';
   cur.last_prompt_turn = cur.user_turns ?? 0;
@@ -681,12 +853,18 @@ export function runHook(event: string, cwd: string, transcriptPath?: string, con
     cur.scan_offset = tx.scanOffset;
     if (tx.longState) cur.long_state = tx.longState; else delete cur.long_state;
     cur.user_turns = (cur.user_turns ?? 0) + tx.userTurns;
-    if (tx.contextTokens !== null) cur.context_tokens = tx.contextTokens;
+    if (tx.preCompactSamples.length) {
+      cur.compact_samples = [...(Array.isArray(cur.compact_samples) ? cur.compact_samples : []), ...tx.preCompactSamples]
+        .map((n) => finiteToken(n)).filter((n): n is number => n !== null).slice(-8);
+    }
+    if (tx.resetContext || tx.shrunk) cur.context_tokens = tx.contextTokens;
+    else if (tx.contextTokens !== null) cur.context_tokens = tx.contextTokens;
     if (compacted) {
       cur.compactions = (cur.compactions ?? 0) + Math.max(1, tx.checkpoints);
       cur.pending_reanchor = true;
       cur.last_checkpoint_turn = cur.user_turns ?? 0;
       cur.last_compaction_tx_bytes = tx.shrunk ? 0 : tx.bytes;
+      cur.warned_ratio = false;
       if (cur.compactions >= cfg.compaction_warn_count) cur.pending_warn = true;
     }
     if (tx.bytes > cfg.transcript_warn_bytes && !cur.warned_tx) cur.pending_warn = true;
@@ -717,7 +895,7 @@ export function runHook(event: string, cwd: string, transcriptPath?: string, con
 
     if (event === 'PreInvocation') {
       const mustReanchor = Boolean(cur.pending_reanchor);
-      const userMd = warnPrompt(cur, cfg, conversationId);
+      const userMd = warnPrompt(cur, cfg, conversationId, anchorRoot);
       const resumeRes = wantsResume && cfg.handoff.enabled ? readFencedHandoff(anchorRoot, cfg.handoff.max_bytes, conversationId, true, resumeOwner) : { block: '', over: false };
       const stateChanged = Boolean(stateText) && (!prev || prev.hash !== hash || (version > 0 && prev.version !== version));
       const checkpointTip = mustReanchor ? '' : maybeHandoffPrompt(anchorRoot, ws, cfg, cur, conversationId, tx, Boolean(resumeRes.block));

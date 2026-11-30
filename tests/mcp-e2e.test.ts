@@ -7,6 +7,7 @@ import { pathToFileURL } from 'node:url';
 import test from 'node:test';
 import { HufuStore, resolveDbPath } from '../src/store.ts';
 import { loadConfig } from '../src/types.ts';
+import { pathHash } from '../src/workspace.ts';
 
 function pkgVersion(): string {
   return (JSON.parse(fs.readFileSync(path.join(process.cwd(), 'package.json'), 'utf8')) as { version: string }).version;
@@ -171,7 +172,7 @@ if (args[0] === 'mr' && args[1] === 'view') {
     const modelVisible = tools.filter((t) => !t._meta?.ui?.visibility?.includes('app')).map((t) => t.name);
     const appOnly = tools.filter((t) => t._meta?.ui?.visibility?.includes('app')).map((t) => t.name);
     assert.deepEqual(modelVisible.sort(), ['hufu_answer_card', 'hufu_append_input', 'hufu_bind_mr', 'hufu_board_summary', 'hufu_close_ticket', 'hufu_gc_prune', 'hufu_reconcile', 'hufu_set_campaign', 'hufu_stop_ticket', 'hufu_submit_ticket', 'hufu_submit_wave', 'hufu_why']);
-    assert.deepEqual(appOnly.sort(), ['hufu_ui_poll', 'hufu_ui_ticket_detail']);
+    assert.deepEqual(appOnly.sort(), ['hufu_ui_doc_preview', 'hufu_ui_poll', 'hufu_ui_ticket_detail']);
     const boardTool = tools.find((t) => t.name === 'hufu_board_summary')!;
     assert.equal(boardTool._meta?.ui?.resourceUri, 'ui://hufu/panel');
     const entrypoints = boardTool._meta?.['com.google.antigravity/ui']?.entrypoints as Array<{ type: string; title: string }>;
@@ -211,7 +212,7 @@ if (args[0] === 'mr' && args[1] === 'view') {
     const badJson = await client.rawWrite('{broken json');
     assert.equal(badJson.error.code, -32700);
 
-    for (const uiTool of ['hufu_ui_poll', 'hufu_ui_ticket_detail']) {
+    for (const uiTool of ['hufu_ui_poll', 'hufu_ui_ticket_detail', 'hufu_ui_doc_preview']) {
       const noTok = await client.request('tools/call', { name: uiTool, arguments: { ticket_id: 'T-MERGE' } });
       assert.equal(noTok.result.isError, true, `${uiTool} must reject missing token`);
       const modelCaller = await client.request('tools/call', { name: uiTool, arguments: { ticket_id: 'T-MERGE', _ui_token: uiToken }, _meta: { caller: 'model' } });
@@ -2575,7 +2576,7 @@ test('0.2.8 slim submit, atomic wave DAG rejection, failed in-place retry, fast 
     assert.match(html, /host-pill/);
     assert.match(html, /data-theme-pref/);
     assert.match(html, /--color-background-primary/);
-    assert.match(html, /过北京时间 0 点/);
+    assert.match(html, /本地自然日 0 点/);
     assert.match(html, /显示历史已合入 \/ 已取消/);
     assert.match(html, /任务瀑布流/);
     assert.match(html, /tk-id/);
@@ -2985,6 +2986,276 @@ test('0.2.10 multi-workspace isolation, workspace switcher poll, and roots/list_
       await new Promise((r) => setTimeout(r, 80));
     }
     assert.equal(switched, true);
+  } finally {
+    await client.close();
+    await new Promise((r) => setTimeout(r, 150));
+    try { fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); } catch {}
+  }
+});
+
+test('doc preview whitelist, bulletin counts past 200, and adaptive guard fields', async () => {
+  const panelSrc = fs.readFileSync(path.join(process.cwd(), 'src', 'ui', 'panel.ts'), 'utf8');
+  assert.equal(panelSrc.includes('BJT_OFFSET'), false);
+  assert.equal(panelSrc.includes('360k'), false);
+  assert.equal(panelSrc.includes('360000'), false);
+  assert.equal(/<textarea/i.test(panelSrc), false);
+  assert.equal(/<input\b/i.test(panelSrc), false);
+  assert.equal(/<select\b/i.test(panelSrc), false);
+  assert.equal(panelSrc.includes('sendMessage'), false);
+  assert.match(panelSrc, /hufu_ui_doc_preview/);
+  assert.match(panelSrc, /今日推进/);
+  assert.match(panelSrc, /data-act="lang"/);
+  assert.match(panelSrc, /data-act="doc"/);
+  assert.match(panelSrc, /data-act="shost"/);
+  assert.match(panelSrc, /class="doc-pre">\$\{esc\(docPreview\.text\)\}/);
+  assert.match(panelSrc, /x\.delta !== 0/);
+  assert.match(panelSrc, /prevExecScoreMap/);
+  assert.match(panelSrc, /!map\.has\(id\)/);
+  assert.match(panelSrc, /hoFile\.startsWith\('\.hufu\/handoffs\/'\)/);
+  assert.match(panelSrc, /prevWs !== snap\.workspace_id\) \{[\s\S]*?docPreview = null/);
+
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'hufu-t3-doc-'));
+  const repo = path.join(root, 'repo');
+  const hufuDir = path.join(repo, '.hufu');
+  fs.mkdirSync(path.join(hufuDir, 'handoffs'), { recursive: true });
+  git(repo, ['init', '-b', 'main']);
+  git(repo, ['config', 'user.email', 't3doc@example.com']);
+  git(repo, ['config', 'user.name', 't3doc']);
+  fs.writeFileSync(path.join(repo, 'README.md'), 't3\n');
+  git(repo, ['add', 'README.md']);
+  git(repo, ['commit', '-m', 'init']);
+  fs.writeFileSync(path.join(hufuDir, 'config.json'), JSON.stringify({
+    schema_version: 1,
+    tracker: { kind: 'local', target_branch: 'main' },
+    runner: { target_host: 'local', coding_executors: ['codex'], review_executors: ['claude'] },
+  }));
+  const secret = 'sk-abcdefghijklmnopqrstuvwxyz012345';
+  const gh = 'ghp_abcdefghijklmnopqrst';
+  fs.writeFileSync(path.join(hufuDir, 'STATE.md'), `hello ${secret}\nSTATE_BODY_OK\n${'A'.repeat(20000)}\nTAIL_MARKER_BEYOND_16K\n`);
+  fs.writeFileSync(path.join(hufuDir, 'HANDOFF.md'), 'ROOT_HANDOFF_OK\n');
+  fs.writeFileSync(path.join(hufuDir, 'handoffs', 'abc123def.md'), `SLOT_OK ${gh}\n`);
+  const userCfgPath = path.join(root, 'user-config.json');
+  fs.writeFileSync(userCfgPath, JSON.stringify({ schema_version: 1, runner: { command: 'builtin' }, workflow: { auto_merge: false }, gc: { auto_delete: false } }));
+  const dbPath = path.join(root, 'hufu.sqlite');
+  const seed = new HufuStore(dbPath);
+  seed.tx(() => { for (let i = 0; i < 205; i++) seed.audit('T-BUL', 'append', `n${i}`); });
+  seed.db.exec('PRAGMA wal_checkpoint(FULL)');
+  seed.db.close();
+
+  const client = new McpClient(path.join(process.cwd(), 'dist', 'mcp-server.mjs'), {
+    ...process.env,
+    HUFU_CWD: repo,
+    HUFU_DB_PATH: dbPath,
+    HUFU_USER_CONFIG: userCfgPath,
+    HUFU_APP_HTML: path.join(process.cwd(), 'dist', 'app.html'),
+    HUFU_SKIP_BOOT_RECONCILE: '1',
+  });
+  const textOf = (res: { result?: { content?: Array<{ text?: string }> } }): string => res.result?.content?.[0]?.text ?? '';
+  try {
+    await client.request('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 't3doc', version: '1.0' } });
+    const html = (await client.request('resources/read', { uri: 'ui://hufu/panel' })).result.contents[0].text as string;
+    assert.match(html, /今日推进/);
+    assert.match(html, /hufu_ui_doc_preview/);
+    assert.match(html, /data-act="lang"/);
+    assert.match(html, /本地自然日 0 点/);
+    assert.equal(html.includes('360k'), false);
+    assert.equal(html.includes('BJT_OFFSET'), false);
+    assert.equal(/<textarea/i.test(html), false);
+    assert.equal(/<input\b/i.test(html), false);
+    assert.equal(/\bdrawer-bg\b/i.test(html), false);
+    const uiToken = html.match(/__HUFU_UI_TOKEN__="([0-9a-f]+)"/)![1]!;
+    const badTok = await client.request('tools/call', { name: 'hufu_ui_doc_preview', arguments: { doc: 'state', _ui_token: 'not-a-token' } });
+    assert.equal(badTok.result.isError, true);
+
+    const poll = (await client.request('tools/call', { name: 'hufu_ui_poll', arguments: { _ui_token: uiToken } })).result.structuredContent;
+    assert.ok(poll.bulletin.length <= 200);
+    assert.ok(poll.bulletin_total >= 205);
+    assert.ok(poll.bulletin_today >= 205);
+    assert.ok(poll.bulletin_total > poll.bulletin.length);
+    assert.equal(poll.guard.compact_threshold_source, 'default');
+    assert.equal(poll.guard.context_level, 'ok');
+    assert.equal(poll.guard.observed_compact_tokens, null);
+    assert.equal(poll.guard.context_ceiling, 512000);
+    assert.ok(Array.isArray(poll.scorecard_by_host.all));
+    assert.ok(Array.isArray(poll.scorecard_by_host.local));
+    const summary = (await client.request('tools/call', { name: 'hufu_board_summary', arguments: {} })).result.structuredContent;
+    assert.equal(summary.bulletin_total, undefined);
+    assert.equal(summary.bulletin_today, undefined);
+    assert.equal(summary.scorecard_by_host, undefined);
+
+    const state = await client.request('tools/call', { name: 'hufu_ui_doc_preview', arguments: { _ui_token: uiToken, doc: 'state' } });
+    assert.equal(state.result.isError ?? false, false);
+    const stateBody = state.result.structuredContent as { text: string; truncated: boolean; bytes: number };
+    assert.match(stateBody.text, /\[REDACTED_SECRET\]/);
+    assert.match(stateBody.text, /STATE_BODY_OK/);
+    assert.equal(stateBody.text.includes(secret), false);
+    assert.equal(stateBody.text.includes('TAIL_MARKER_BEYOND_16K'), false);
+    assert.equal(stateBody.truncated, true);
+    assert.ok(stateBody.bytes > 16384);
+    assert.ok(stateBody.text.length <= 16384);
+
+    const rootHo = await client.request('tools/call', { name: 'hufu_ui_doc_preview', arguments: { _ui_token: uiToken, doc: 'handoff' } });
+    assert.match((rootHo.result.structuredContent as { text: string }).text, /ROOT_HANDOFF_OK/);
+    const slot = await client.request('tools/call', { name: 'hufu_ui_doc_preview', arguments: { _ui_token: uiToken, doc: 'handoff', owner: 'abc123def' } });
+    const slotText = (slot.result.structuredContent as { text: string }).text;
+    assert.match(slotText, /SLOT_OK/);
+    assert.match(slotText, /\[REDACTED_SECRET\]/);
+    assert.equal(slotText.includes(gh), false);
+
+    const badDoc = await client.request('tools/call', { name: 'hufu_ui_doc_preview', arguments: { _ui_token: uiToken, doc: 'notes' } });
+    assert.equal(badDoc.result.isError, true);
+    assert.match(textOf(badDoc), /invalid_doc/);
+    const badOwnerOnState = await client.request('tools/call', { name: 'hufu_ui_doc_preview', arguments: { _ui_token: uiToken, doc: 'state', owner: 'abc123def' } });
+    assert.equal(badOwnerOnState.result.isError, true);
+    assert.match(textOf(badOwnerOnState), /invalid_owner/);
+    const traversal = await client.request('tools/call', { name: 'hufu_ui_doc_preview', arguments: { _ui_token: uiToken, doc: 'handoff', owner: '../etc/passwd' } });
+    assert.equal(traversal.result.isError, true);
+    assert.match(textOf(traversal), /invalid_owner/);
+    const missing = await client.request('tools/call', { name: 'hufu_ui_doc_preview', arguments: { _ui_token: uiToken, doc: 'handoff', owner: 'deadbeef' } });
+    assert.equal(missing.result.isError, true);
+    assert.match(textOf(missing), /missing_doc/);
+
+    fs.rmSync(path.join(hufuDir, 'handoffs'), { recursive: true, force: true });
+    const extHo = path.join(root, 'ext-ho');
+    fs.mkdirSync(extHo);
+    fs.writeFileSync(path.join(extHo, 'abc123def.md'), 'LEAK_OUTSIDE\n');
+    fs.symlinkSync(extHo, path.join(hufuDir, 'handoffs'), 'junction');
+    const leakedSlot = await client.request('tools/call', { name: 'hufu_ui_doc_preview', arguments: { _ui_token: uiToken, doc: 'handoff', owner: 'abc123def' } });
+    assert.equal(leakedSlot.result.isError, true);
+    assert.match(textOf(leakedSlot), /unsafe_path/);
+    assert.equal(textOf(leakedSlot).includes('LEAK_OUTSIDE'), false);
+    assert.equal(fs.readFileSync(path.join(extHo, 'abc123def.md'), 'utf8'), 'LEAK_OUTSIDE\n');
+
+    try { fs.unlinkSync(path.join(hufuDir, 'handoffs')); } catch {}
+    const ext = path.join(root, 'ext-hufu');
+    fs.mkdirSync(ext);
+    fs.writeFileSync(path.join(ext, 'STATE.md'), 'JUNCTION_SECRET_MARKER\n');
+    fs.rmSync(hufuDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    fs.symlinkSync(ext, hufuDir, 'junction');
+    const leakedRoot = await client.request('tools/call', { name: 'hufu_ui_doc_preview', arguments: { _ui_token: uiToken, doc: 'state' } });
+    assert.equal(leakedRoot.result.isError, true);
+    assert.match(textOf(leakedRoot), /unsafe_path/);
+    assert.equal(textOf(leakedRoot).includes('JUNCTION_SECRET_MARKER'), false);
+    assert.equal(fs.readFileSync(path.join(ext, 'STATE.md'), 'utf8'), 'JUNCTION_SECRET_MARKER\n');
+  } finally {
+    await client.close();
+    await new Promise((r) => setTimeout(r, 150));
+    try { fs.unlinkSync(path.join(repo, '.hufu')); } catch {}
+    try { fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); } catch {}
+  }
+});
+
+test('doc preview stays inside an already open workspace and ignores cwd', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'hufu-t3-wsdoc-'));
+  const pluginDir = path.join(root, 'plugin');
+  const repoB = path.join(root, 'repo-b');
+  const poison = path.join(root, 'poison');
+  fs.mkdirSync(pluginDir);
+  fs.writeFileSync(path.join(pluginDir, 'plugin.json'), '{"name":"hufu-agy"}');
+  fs.mkdirSync(repoB, { recursive: true });
+  fs.mkdirSync(path.join(poison, '.hufu'), { recursive: true });
+  fs.writeFileSync(path.join(poison, '.hufu', 'STATE.md'), 'POISON_MARKER\n');
+  git(repoB, ['init', '-b', 'main']);
+  git(repoB, ['config', 'user.email', 'wsdoc@example.com']);
+  git(repoB, ['config', 'user.name', 'wsdoc']);
+  fs.writeFileSync(path.join(repoB, 'README.md'), 'b\n');
+  git(repoB, ['add', 'README.md']);
+  git(repoB, ['commit', '-m', 'init']);
+  fs.mkdirSync(path.join(repoB, '.hufu'), { recursive: true });
+  fs.writeFileSync(path.join(repoB, '.hufu', 'config.json'), JSON.stringify({ schema_version: 1, tracker: { kind: 'local', target_branch: 'main' } }));
+  const userCfgPath = path.join(root, 'user-config.json');
+  fs.writeFileSync(userCfgPath, JSON.stringify({ schema_version: 1, trusted_workspaces: [repoB], runner: { command: 'builtin' } }));
+  const env: NodeJS.ProcessEnv = { ...process.env, HUFU_USER_CONFIG: userCfgPath, HUFU_APP_HTML: path.join(process.cwd(), 'dist', 'app.html') };
+  delete env.HUFU_CWD;
+  delete env.HUFU_DB_PATH;
+  delete env.HUFU_SKIP_BOOT_RECONCILE;
+  const client = new McpClient(path.join(process.cwd(), 'dist', 'mcp-server.mjs'), env, { cwd: pluginDir });
+  const textOf = (res: { result?: { content?: Array<{ text?: string }>; isError?: boolean } }): string => res.result?.content?.[0]?.text ?? '';
+  try {
+    await client.request('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'wsdoc', version: '1.0' } });
+    const html = (await client.request('resources/read', { uri: 'ui://hufu/panel' })).result.contents[0].text as string;
+    const uiToken = html.match(/__HUFU_UI_TOKEN__="([0-9a-f]+)"/)![1]!;
+    const unknown = await client.request('tools/call', { name: 'hufu_ui_doc_preview', arguments: { _ui_token: uiToken, doc: 'state', workspace: pathHash(repoB) } });
+    assert.equal(unknown.result.isError, true);
+    assert.match(textOf(unknown), /unknown_workspace/);
+    assert.equal(fs.existsSync(path.join(repoB, '.hufu', 'STATE.md')), false);
+    const viaCwd = await client.request('tools/call', { name: 'hufu_ui_doc_preview', arguments: { _ui_token: uiToken, doc: 'state', cwd: poison, workspace: 'not-a-workspace' } });
+    assert.equal(viaCwd.result.isError, true);
+    assert.equal(textOf(viaCwd).includes('POISON_MARKER'), false);
+    assert.equal(fs.existsSync(path.join(repoB, '.hufu', 'STATE.md')), false);
+    assert.equal(fs.readFileSync(path.join(poison, '.hufu', 'STATE.md'), 'utf8'), 'POISON_MARKER\n');
+  } finally {
+    await client.close();
+    await new Promise((r) => setTimeout(r, 150));
+    try { fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); } catch {}
+  }
+});
+
+test('receipt ingest waits until the worker is gone and keeps a dead done receipt', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'hufu-t3-receipt-'));
+  const repo = path.join(root, 'repo');
+  fs.mkdirSync(repo, { recursive: true });
+  git(repo, ['init', '-b', 'main']);
+  git(repo, ['config', 'user.email', 'rcpt@example.com']);
+  git(repo, ['config', 'user.name', 'rcpt']);
+  fs.writeFileSync(path.join(repo, 'README.md'), 'rcpt\n');
+  git(repo, ['add', 'README.md']);
+  git(repo, ['commit', '-m', 'init']);
+  const baseSha = git(repo, ['rev-parse', 'HEAD']);
+  fs.mkdirSync(path.join(repo, '.hufu'), { recursive: true });
+  fs.writeFileSync(path.join(repo, '.hufu', 'config.json'), JSON.stringify({
+    schema_version: 1,
+    tracker: { kind: 'local', target_branch: 'main' },
+    runner: { command: 'builtin', target_host: 'local', coding_executors: ['codex'], review_executors: ['claude'] },
+    workflow: { auto_merge: false },
+  }));
+  const dbPath = path.join(root, 'hufu.sqlite');
+  const userCfgPath = path.join(root, 'user-config.json');
+  fs.writeFileSync(userCfgPath, JSON.stringify({ schema_version: 1, runner: { command: 'builtin' }, workflow: { auto_merge: false } }));
+  const unk = path.join(root, 'unk-receipt.json');
+  const bare = path.join(root, 'nokind-receipt.json');
+  const liveDir = path.join(root, 'live-run');
+  const doneFile = path.join(root, 'done-receipt.json');
+  fs.mkdirSync(liveDir);
+  fs.writeFileSync(unk, JSON.stringify({ schema_version: 1, dispatch_id: 'D-UNK-1', remote: 'unknown', kind: 'error', summary: 'lost start' }));
+  fs.writeFileSync(bare, JSON.stringify({ schema_version: 1, dispatch_id: 'D-NOKIND-1', remote: 'dead' }));
+  fs.writeFileSync(path.join(liveDir, 'receipt.json'), JSON.stringify({ schema_version: 1, dispatch_id: 'D-LIVE-1', remote: 'dead', kind: 'done', exit_code: 0, summary: 'still running' }));
+  fs.writeFileSync(path.join(liveDir, 'worker.pid'), String(process.pid));
+  fs.writeFileSync(doneFile, JSON.stringify({ schema_version: 1, dispatch_id: 'D-DONE-1', remote: 'dead', kind: 'done', exit_code: 0, summary: 'coded' }));
+  const seed = new HufuStore(dbPath);
+  const now = seed.now();
+  const ticket = (id: string, branch: string) => seed.putTicket({ id, title: id, state: 'launching', revision: 1, host: 'local', worktree: repo, branch, target_branch: 'main', base_sha: baseSha, head_sha: null, reviewed_sha: null, author_family: 'grok', mr_iid: null, mr_url: null, start_fails: 0, review_fails: 0, hops: 0, pending_input_json: '[]', updated_at: now });
+  ticket('T-UNK', 'feat/unk');
+  ticket('T-NOKIND', 'feat/nokind');
+  ticket('T-LIVE', 'feat/live');
+  ticket('T-DONE', 'feat/done');
+  seed.insertDispatch({ dispatch_id: 'D-UNK-1', ticket_id: 'T-UNK', revision: 1, role: 'impl', executor: 'grok-rev', family: 'grok', host: 'local', state: 'inflight', remote_handle: null, exit_code: null, error_code: null, retry_after_at: null, receipt_path: unk, created_at: now, finished_at: null });
+  seed.insertDispatch({ dispatch_id: 'D-NOKIND-1', ticket_id: 'T-NOKIND', revision: 1, role: 'impl', executor: 'grok-rev', family: 'grok', host: 'local', state: 'inflight', remote_handle: null, exit_code: null, error_code: null, retry_after_at: null, receipt_path: bare, created_at: now, finished_at: null });
+  seed.insertDispatch({ dispatch_id: 'D-LIVE-1', ticket_id: 'T-LIVE', revision: 1, role: 'impl', executor: 'grok-rev', family: 'grok', host: 'local', state: 'inflight', remote_handle: null, exit_code: null, error_code: null, retry_after_at: null, receipt_path: path.join(liveDir, 'receipt.json'), created_at: now, finished_at: null });
+  seed.insertDispatch({ dispatch_id: 'D-DONE-1', ticket_id: 'T-DONE', revision: 1, role: 'impl', executor: 'grok-rev', family: 'grok', host: 'local', state: 'inflight', remote_handle: null, exit_code: null, error_code: null, retry_after_at: null, receipt_path: doneFile, created_at: now, finished_at: null });
+  seed.db.close();
+  const client = new McpClient(path.join(process.cwd(), 'dist', 'mcp-server.mjs'), {
+    ...process.env,
+    HUFU_CWD: repo,
+    HUFU_DB_PATH: dbPath,
+    HUFU_USER_CONFIG: userCfgPath,
+    HUFU_APP_HTML: path.join(process.cwd(), 'dist', 'app.html'),
+    HUFU_SKIP_BOOT_RECONCILE: '1',
+  });
+  const eventsOf = async (id: string) => ((await client.request('tools/call', { name: 'hufu_why', arguments: { ticket_id: id } })).result.structuredContent.events ?? []) as Array<{ event_type: string }>;
+  try {
+    await client.request('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'rcpt', version: '1.0' } });
+    const html = (await client.request('resources/read', { uri: 'ui://hufu/panel' })).result.contents[0].text as string;
+    const uiToken = html.match(/__HUFU_UI_TOKEN__="([0-9a-f]+)"/)![1]!;
+    await client.request('tools/call', { name: 'hufu_ui_poll', arguments: { _ui_token: uiToken, force: true } });
+    const unkEv = await eventsOf('T-UNK');
+    const bareEv = await eventsOf('T-NOKIND');
+    const liveEv = await eventsOf('T-LIVE');
+    const doneEv = await eventsOf('T-DONE');
+    assert.equal(unkEv.some((e) => e.event_type === 'impl_done'), false);
+    assert.equal(bareEv.some((e) => e.event_type === 'impl_done'), false);
+    assert.equal(liveEv.some((e) => e.event_type === 'impl_done'), false);
+    assert.equal(doneEv.some((e) => e.event_type === 'impl_done'), true);
   } finally {
     await client.close();
     await new Promise((r) => setTimeout(r, 150));
