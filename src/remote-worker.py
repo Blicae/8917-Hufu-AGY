@@ -243,8 +243,9 @@ def handle_diff(payload: dict) -> dict:
 def _node_bin() -> str:
     env_bin = os.environ.get("HUFU_NODE")
     if isinstance(env_bin, str) and env_bin:
-        return env_bin
-    return shutil.which("node.exe") or shutil.which("node") or ""
+        if (os.path.isabs(env_bin) and os.path.isfile(env_bin)) or shutil.which(env_bin):
+            return env_bin
+    return shutil.which("node") or shutil.which("node.exe") or ""
 
 def _finalize_raw(rdir: Path) -> str:
     script = rdir / "finalize.mjs"
@@ -264,11 +265,7 @@ def _finalize_raw(rdir: Path) -> str:
 
 def _write_raw(rdir: Path, obj: dict) -> None:
     atomic_write(rdir / "result.json", obj)
-    err = _finalize_raw(rdir)
-    rec = read_json(rdir / "receipt.json")
-    if isinstance(rec, dict) and rec.get("remote") in ("dead", "unknown"):
-        return
-    atomic_write(rdir / "receipt.json", {"schema_version": 1, "dispatch_id": obj.get("dispatch_id"), "remote": "dead", "kind": "error", "summary": (err or "remote finalize failed")[:300]})
+    _finalize_raw(rdir)
 
 def run_worker(state_file: Path) -> int:
     st = read_json(state_file)
@@ -521,7 +518,7 @@ def handle_start(payload: dict) -> dict:
     launch.pop("env", None)
     mode = launch.get("prompt_mode") if launch.get("prompt_mode") in ("file", "stdin") else ("file" if spec.get("prompt_mode") == "file" else "stdin")
     bound = bind_prompt_argv(argv, str(launch.get("prompt_file") or ""), str(prompt_path))
-    if mode == "file" and str(prompt_path) not in bound:
+    if mode == "file" and not any(str(prompt_path) in item for item in bound):
         bound.append(str(prompt_path))
     launch["argv"] = bound
     launch["prompt_mode"] = mode

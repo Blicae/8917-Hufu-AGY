@@ -489,3 +489,114 @@ ${fs.readFileSync(srcPy, 'utf8')}`;
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test('W2B R2 regressions: omit host node_bin with raw fallback, single file arg, streaming UTF-8, and multiline secret order', async () => {
+  const py = findPython();
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'hufu-rw-r2-'));
+  const wt = path.join(tmp, 'wt');
+  const promptFile = path.join(tmp, 'prompt.md');
+  const receiptFile = path.join(tmp, 'receipt.json');
+  const runs = path.join(tmp, 'runs');
+  fs.mkdirSync(wt, { recursive: true });
+  fs.writeFileSync(promptFile, 'run check');
+  try {
+    // 1. Cross-OS start payload omits local node_bin & missing remote node falls back to hufu_raw_result
+    let sentPayload: Record<string, unknown> | null = null;
+    const sshEnv = {
+      executors: { custom: { command: 'fake-cli', args: ['--prompt-file={prompt_file}'], prompt_mode: 'file' as const } },
+      sshHosts: { 'linux-box': { ssh_host: 'compute.example.internal', runs_dir: runs } },
+    };
+    await runSshOp('start', {
+      dispatch_id: 'd-node-check', host: 'linux-box', worktree: wt, branch: 'feat/x',
+      prompt_path: promptFile, receipt_path: receiptFile, executor: 'custom', role: 'impl',
+    }, sshEnv, async (_bin, _args, opts) => {
+      sentPayload = JSON.parse(opts.stdinText ?? '{}') as Record<string, unknown>;
+      return { code: 0, stdout: JSON.stringify({ schema_version: 1, dispatch_id: 'd-node-check', remote: 'alive', kind: 'started' }), stderr: '' };
+    });
+    assert.ok(sentPayload);
+    assert.equal(Object.hasOwn(sentPayload, 'node_bin'), false);
+
+    const probePy = `
+import json, os, shutil, sys
+from pathlib import Path
+ns = {'__name__': 'rw_mod'}
+exec(Path(${JSON.stringify(srcPy)}).read_text(encoding='utf-8'), ns)
+os.environ['HUFU_NODE'] = r'C:\\nonexistent\\win\\node.exe'
+orig_which = shutil.which
+shutil.which = lambda _name: None
+host_cfg = {'runs_dir': ${JSON.stringify(runs)}}
+rdir = ns['run_dir_for'](host_cfg, 'd-fb')
+ns['atomic_write'](rdir / 'state.json', {'req': {'dispatch_id': 'd-fb'}})
+ns['atomic_write'](rdir / 'receipt.json', {'schema_version': 1, 'dispatch_id': 'd-fb', 'remote': 'alive', 'kind': 'started'})
+ns['_write_raw'](rdir, {'hufu_raw_result': True, 'dispatch_id': 'd-fb', 'role': 'impl', 'stdout': 'all good', 'stderr': '', 'combined': 'all good', 'exit_code': 0})
+shutil.which = orig_which
+got = ns['handle_status']({'req': {'dispatch_id': 'd-fb'}, 'host_cfg': host_cfg})
+print(json.dumps(got))
+`;
+    const fbOut = execFileSync(py, ['-c', probePy], { encoding: 'utf8', shell: false, windowsHide: true });
+    const rawGot = JSON.parse(fbOut.trim()) as Record<string, unknown>;
+    assert.equal(rawGot.hufu_raw_result, true);
+    const finalized = finalizeRawResult(rawGot);
+    assert.equal(finalized.kind, 'done');
+    assert.equal(finalized.exit_code, 0);
+
+    // 2. prompt_mode='file' does not duplicate prompt.txt when embedded via @ or --prompt-file=
+    for (const specCase of [
+      { id: 'd-pi-impl', role: 'impl', executor: 'pi', spec: { command: 'pi', args: ['-p', '@{prompt_file}'], prompt_mode: 'file' }, expectNeedle: '@' },
+      { id: 'd-pi-rev', role: 'review', executor: 'pi', spec: { command: 'pi', review_args: ['-p', '--tools', 'read', '@{prompt_file}'], prompt_mode: 'file' }, expectNeedle: '@' },
+      { id: 'd-eq-file', role: 'impl', executor: 'custom', spec: { command: 'custom', args: ['--prompt-file={prompt_file}'], prompt_mode: 'file' }, expectNeedle: '--prompt-file=' },
+    ] as const) {
+      const launch = buildLaunch({ role: specCase.role }, specCase.spec as any, undefined, 'pi');
+      const startPy = `
+import json, subprocess
+from pathlib import Path
+class _P:
+    pid = 999999
+subprocess.Popen = lambda *a, **kw: _P()
+_P_IN = ${JSON.stringify({
+  op: 'start',
+  script: 'print("noop")',
+  req: { dispatch_id: specCase.id, role: specCase.role, executor: specCase.executor, worktree: wt },
+  host_cfg: { runs_dir: runs },
+  executors: { [specCase.executor]: specCase.spec },
+  families: { [specCase.executor]: 'pi' },
+  launch,
+  prompt_text: 'hello',
+})}
+ns = {'__name__': 'rw_start'}
+src = Path(${JSON.stringify(srcPy)}).read_text(encoding='utf-8')
+exec(src.split('def main(', 1)[0], ns)
+ns['handle_start'](_P_IN)
+rdir = ns['run_dir_for'](_P_IN['host_cfg'], ${JSON.stringify(specCase.id)})
+print(json.dumps(ns['read_json'](rdir / 'state.json')['launch']['argv']))
+`;
+      const argvOut = execFileSync(py, ['-c', startPy], { encoding: 'utf8', shell: false, windowsHide: true });
+      const boundArgv = JSON.parse(argvOut.trim()) as string[];
+      const promptRefs = boundArgv.filter((item) => item.includes('prompt.txt'));
+      assert.equal(promptRefs.length, 1, `${specCase.id}: ${JSON.stringify(boundArgv)}`);
+      assert.ok(promptRefs[0]!.startsWith(specCase.expectNeedle), `${specCase.id}: ${promptRefs[0]}`);
+    }
+
+    // 3. defaultSshExec decodes split multi-byte UTF-8 across >64KB chunks without U+FFFD
+    const splitRes = await defaultSshExec(process.execPath, [
+      '-e',
+      'process.stdout.write(Buffer.concat([Buffer.alloc(65534, 0x61), Buffer.from([0xe4, 0xb8])])); setTimeout(() => process.stdout.write(Buffer.from([0xad, 0x0a])), 30);',
+    ], { timeoutMs: 5000 });
+    assert.equal(splitRes.code, 0);
+    assert.equal(splitRes.stdout.includes('\uFFFD'), false);
+    assert.equal(splitRes.stdout.endsWith('中\n'), true);
+
+    // 4. finalizeRawResult redacts multiline secrets cleanly without leaking continuation lines
+    const multiSummary = finalizeRawResult({
+      dispatch_id: 'd-multi-sec',
+      stdout: 'Authorization: Bearer tokLine1_abcdef123456\n  tokLine2_continuationSecret99\nAPI_KEY="first_secret_123456\nsecond_line_secret88"\n',
+      stderr: '',
+      exit_code: 0,
+    });
+    for (const leak of ['tokLine1_abcdef123456', 'tokLine2_continuationSecret99', 'first_secret_123456', 'second_line_secret88']) {
+      assert.equal((multiSummary.summary ?? '').includes(leak), false, `leaked ${leak} in ${multiSummary.summary}`);
+    }
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});

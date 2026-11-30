@@ -1,6 +1,7 @@
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
+import { StringDecoder } from 'node:string_decoder';
 import { fileURLToPath } from 'node:url';
 import { redactInlineDiff, redactSecrets } from './env.ts';
 import { envJson, parseVerdict, readJson, writeJsonAtomic } from './runner-io.ts';
@@ -261,7 +262,7 @@ function tailSummary(text: string): string {
     const nl = slice.indexOf('\n');
     slice = nl >= 0 && nl < 4096 ? slice.slice(nl + 1) : text.slice(-4096);
   }
-  const clean = redactInlineDiff(redactSecrets(slice).text).trim();
+  const clean = redactSecrets(redactInlineDiff(slice)).text.trim();
   return clean.length > 1200 ? clean.slice(-1200) : clean;
 }
 
@@ -354,13 +355,18 @@ export function defaultSshExec(
 ): Promise<{ code: number | null; stdout: string; stderr: string; timedOut?: boolean; errCode?: string }> {
   return new Promise((resolve) => {
     let stdout = '', stderr = '', done = false;
+    const outDec = new StringDecoder('utf8');
+    const errDec = new StringDecoder('utf8');
     const finish = (r: { code: number | null; stdout: string; stderr: string; timedOut?: boolean; errCode?: string }) => {
-      if (!done) { done = true; resolve(r); }
+      if (!done) {
+        done = true;
+        resolve({ ...r, stdout: r.stdout + outDec.end(), stderr: r.stderr + errDec.end() });
+      }
     };
     const child = spawn(bin, args, { shell: false, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
     const timer = opts.timeoutMs ? setTimeout(() => { try { child.kill(); } catch {} finish({ code: null, stdout, stderr, timedOut: true }); }, opts.timeoutMs) : undefined;
-    child.stdout?.on('data', (c) => { stdout += c; });
-    child.stderr?.on('data', (c) => { stderr += c; });
+    child.stdout?.on('data', (c) => { stdout += typeof c === 'string' ? c : outDec.write(c); });
+    child.stderr?.on('data', (c) => { stderr += typeof c === 'string' ? c : errDec.write(c); });
     child.on('error', (err) => {
       if (timer) clearTimeout(timer);
       finish({ code: null, stdout, stderr: stderr + (err as Error).message, errCode: (err as NodeJS.ErrnoException).code });
@@ -512,7 +518,6 @@ export async function runSshOp(
       executors: startExecutors ?? {},
       families: startFamilies ?? {},
       prompt_text: promptText,
-      node_bin: process.execPath,
       finalize_js: finalizeJs,
       ...(launch ? { launch } : {}),
       ...(inlineReady ? { inline_ready: true } : {}),
