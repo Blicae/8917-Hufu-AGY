@@ -1,6 +1,8 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { toObs } from './adapter.ts';
+import { redactSecrets } from './env.ts';
 import { HufuStore } from './store.ts';
 import { DEFAULT_ALLOWED_IGNORED_DIRS, isSha40, normalizeFamilyName, resolveExecutorFamily, type DispatchObservation, type DispatchRecord, type ExecutorSpec, type GcRecord, type RemoveWorktreeResult, type RoutingConfig, type RunnerAdapter, type SessionPolicy, type Sha40, type SshHostSpec, type TelemetryPool, type TelemetrySnapshot, type TicketRecord, type TrackerKind, type WorkflowConfig, type WorktreeInspection } from './types.ts';
 import { normWtKey } from './workspace.ts';
@@ -212,7 +214,7 @@ export class HufuEngine {
   }
   private writeRunFile(file: string, text: string): string { fs.mkdirSync(path.dirname(file), { recursive: true }); fs.writeFileSync(file, text, 'utf8'); return file; }
   fail(t: TicketRecord, reason: string): { ok: false; reason: string } {
-    t.state = 'failed'; this.store.tx(() => { this.store.saveTicket(t); this.store.audit(t.id, 'fuse', reason); }); return { ok: false, reason };
+    t.state = 'failed'; this.store.tx(() => { this.store.saveTicket(t); this.audit(t.id, 'fuse', reason); }); return { ok: false, reason };
   }
   private isFrozen(ex: string, host?: string): string | null {
     const rec = this.store.getMetaJson<{ until?: unknown }>(executorFreezeKey(ex, host));
@@ -247,7 +249,7 @@ export class HufuEngine {
         this.store.tx(() => {
           const cur = this.store.getTicket(id);
           if (cur && cur.state === 'queued' && !this.quotaFreezeStillActive(id)) {
-            this.store.audit(id, 'quota_freeze', ranked.telCapped.length ? 'all_executors_capped' : 'all_executors_frozen', null, { until, executors: cands, skips: ranked.skips, role: 'impl' });
+            this.audit(id, 'quota_freeze', ranked.telCapped.length ? 'all_executors_capped' : 'all_executors_frozen', null, { until, executors: cands, skips: ranked.skips, role: 'impl' });
           }
         });
         return { ok: false, reason: 'all_executors_frozen' };
@@ -260,7 +262,7 @@ export class HufuEngine {
     if (!this.store.claimWorktreeDispatch(id, d, fam || chosen, maxHostInFlight)) {
       return { ok: false, reason: maxHostInFlight != null && !this.store.worktreeBusy(t.worktree, t.host) ? 'max_concurrency_reached' : 'worktree_busy' };
     }
-    this.store.tx(() => this.store.audit(id, 'route', routeReason, d.dispatch_id, { role: 'impl', executor: chosen, family: fam }));
+    this.store.tx(() => this.audit(id, 'route', routeReason, d.dispatch_id, { role: 'impl', executor: chosen, family: fam }));
     this.starting.add(d.dispatch_id);
     try {
       let obs: DispatchObservation;
@@ -369,7 +371,7 @@ export class HufuEngine {
     if (this.store.worktreeBusy(t.worktree, t.host)) return { ok: false, reason: 'worktree_busy' };
     const rev = t.revision, insp = await this.adapter.inspectWorktree(t.host, t.worktree);
     if (!insp.clean || !insp.head_sha || insp.head_sha === t.base_sha) {
-      this.store.tx(() => { const cur = this.store.getTicket(id)!; if (cur.revision === rev && cur.state === 'queued') { cur.state = 'waiting_human'; this.store.saveTicket(cur); this.store.audit(id, 'gate_reject', 'clean_commit'); } });
+      this.store.tx(() => { const cur = this.store.getTicket(id)!; if (cur.revision === rev && cur.state === 'queued') { cur.state = 'waiting_human'; this.store.saveTicket(cur); this.audit(id, 'gate_reject', 'clean_commit'); } });
       return { ok: false, reason: 'clean_commit' };
     }
     const prevFail = this.lastFailedReview(id);
@@ -390,7 +392,7 @@ export class HufuEngine {
           decision: null,
           decided_at: null,
         });
-        this.store.audit(id, 'gate_reject', 'same_head_after_fail', null, { head: insp.head_sha });
+        this.audit(id, 'gate_reject', 'same_head_after_fail', null, { head: insp.head_sha });
       });
       return { ok: false, reason: 'same_head_after_fail' };
     }
@@ -405,9 +407,9 @@ export class HufuEngine {
       const ready = this.store.tx(() => {
         const cur = this.store.getTicket(id);
         if (!cur || cur.revision !== rev || cur.state !== 'queued' || this.store.worktreeBusy(cur.worktree, cur.host)) return false;
-        this.store.audit(id, 'review_bound', 'enter', null, { head_sha: insp.head_sha, round_handle: `${insp.head_sha}#none`, merge_base: bound?.merge_base ?? null, target_tip: anchorTip, executors: [], review_mode: 'none', project: this.project, tracker_kind: resolvedKind, mr_iid: t.mr_iid, mr_host: mrHost, target_branch: boundTarget });
+        this.audit(id, 'review_bound', 'enter', null, { head_sha: insp.head_sha, round_handle: `${insp.head_sha}#none`, merge_base: bound?.merge_base ?? null, target_tip: anchorTip, executors: [], review_mode: 'none', project: this.project, tracker_kind: resolvedKind, mr_iid: t.mr_iid, mr_host: mrHost, target_branch: boundTarget });
         cur.state = 'ready_to_merge'; cur.head_sha = insp.head_sha; cur.reviewed_sha = insp.head_sha; this.store.saveTicket(cur);
-        this.store.audit(id, 'ready', insp.head_sha!);
+        this.audit(id, 'ready', insp.head_sha!);
         return true;
       });
       return ready ? { ok: true, executors: [] } : { ok: false, reason: 'stale_or_busy' };
@@ -422,7 +424,7 @@ export class HufuEngine {
         this.store.tx(() => {
           const cur = this.store.getTicket(id);
           if (cur && cur.revision === rev && cur.state === 'queued' && !this.quotaFreezeStillActive(id)) {
-            this.store.audit(id, 'quota_freeze', 'all_reviewers_frozen', null, { until, executors: structural, role: 'review' });
+            this.audit(id, 'quota_freeze', 'all_reviewers_frozen', null, { until, executors: structural, role: 'review' });
           }
         });
         return { ok: false, reason: 'all_reviewers_frozen' };
@@ -435,7 +437,7 @@ export class HufuEngine {
         if (!cur || cur.revision !== rev || cur.state !== 'queued') return false;
         cur.state = 'waiting_human'; this.store.saveTicket(cur);
         this.store.putCard({ id: `card:${id}:no_reviewer:${rev}`, ticket_id: id, expected_revision: rev, kind: 'error', title: '无异族审查器', body: `审查模式 ${this.workflow.review_mode} 缺少足够非作者家族审查器。`, options_json: null, decision: null, decided_at: null });
-        this.store.audit(id, 'self_review', 'no_cross_family_reviewer');
+        this.audit(id, 'self_review', 'no_cross_family_reviewer');
         return true;
       });
       return marked ? { ok: false, reason: 'self_review' } : { ok: false, reason: 'stale_or_busy' };
@@ -469,14 +471,14 @@ export class HufuEngine {
         if (validExecs.length) {
           if (!this.quotaFreezeStillActive(id)) {
             const until = validExecs.map((ex) => this.isFrozen(ex, cur.host)).filter((u): u is string => Boolean(u)).sort()[0] ?? new Date(Date.now() + 60_000).toISOString();
-            this.store.audit(id, 'quota_freeze', 'all_reviewers_frozen', null, { until, executors: validExecs, role: 'review' });
+            this.audit(id, 'quota_freeze', 'all_reviewers_frozen', null, { until, executors: validExecs, role: 'review' });
           }
           txOutcome = 'all_reviewers_frozen';
           return false;
         }
         cur.state = 'waiting_human'; this.store.saveTicket(cur);
         this.store.putCard({ id: `card:${id}:no_reviewer:${rev}`, ticket_id: id, expected_revision: rev, kind: 'error', title: '无异族审查器', body: `审查模式 ${this.workflow.review_mode} 缺少足够非作者家族审查器。`, options_json: null, decision: null, decided_at: null });
-        this.store.audit(id, 'self_review', 'no_cross_family_reviewer');
+        this.audit(id, 'self_review', 'no_cross_family_reviewer');
         txOutcome = 'self_review';
         return false;
       }
@@ -488,7 +490,7 @@ export class HufuEngine {
         actualBatch = actualBatch.slice(0, room);
       }
       cur.state = 'reviewing'; cur.head_sha = insp.head_sha; cur.reviewed_sha = null; this.store.saveTicket(cur);
-      this.store.audit(id, 'review_bound', 'enter', null, { head_sha: insp.head_sha, round_handle: roundHandle, merge_base: bound?.merge_base ?? null, target_tip: anchorTip, executors: validExecs, review_mode: this.workflow.review_mode, project: this.project, tracker_kind: resolvedKind, mr_iid: t.mr_iid, mr_host: mrHost, target_branch: boundTarget, review_round: reviewRound, diff_base: diffBase, prev_fail_head: prevFail?.head ?? null, is_incremental: isIncremental });
+      this.audit(id, 'review_bound', 'enter', null, { head_sha: insp.head_sha, round_handle: roundHandle, merge_base: bound?.merge_base ?? null, target_tip: anchorTip, executors: validExecs, review_mode: this.workflow.review_mode, project: this.project, tracker_kind: resolvedKind, mr_iid: t.mr_iid, mr_host: mrHost, target_branch: boundTarget, review_round: reviewRound, diff_base: diffBase, prev_fail_head: prevFail?.head ?? null, is_incremental: isIncremental });
       for (const ex of actualBatch) { const d = this.blank(cur, 'review', ex, this.fam(ex, cur.host), roundHandle); this.store.insertDispatch(d); dispatches.push(d); }
       return true;
     });
@@ -518,7 +520,7 @@ export class HufuEngine {
           if (cur && cur.revision === rev && cur.state === 'reviewing' && !this.store.worktreeBusy(cur.worktree, cur.host, id)) {
             cur.state = 'waiting_human'; this.store.saveTicket(cur);
             this.store.putCard({ id: `card:${id}:no_reviewer:${rev}`, ticket_id: id, expected_revision: rev, kind: 'error', title: '无异族审查器', body: `审查模式 ${this.workflow.review_mode} 缺少足够非作者且彼此异族的审查器。`, options_json: null, decision: null, decided_at: null });
-            this.store.audit(id, 'self_review', 'no_cross_family_reviewer');
+            this.audit(id, 'self_review', 'no_cross_family_reviewer');
           }
         });
         return { ok: false, reason: 'self_review', startedCount: 0 };
@@ -547,7 +549,7 @@ export class HufuEngine {
           const cur = this.store.getTicket(id);
           if (cur && cur.revision === rev && cur.state === 'reviewing' && !this.store.worktreeBusy(cur.worktree, cur.host, id)) {
             cur.state = 'queued'; this.store.saveTicket(cur);
-            this.store.audit(id, 'quota_freeze', 'all_reviewers_frozen', null, { until, executors: remaining, role: 'review' });
+            this.audit(id, 'quota_freeze', 'all_reviewers_frozen', null, { until, executors: remaining, role: 'review' });
           }
         });
         return { ok: false, reason: 'all_reviewers_frozen', startedCount: 0 };
@@ -557,7 +559,7 @@ export class HufuEngine {
         if (cur && cur.revision === rev && cur.state === 'reviewing' && !this.store.worktreeBusy(cur.worktree, cur.host, id)) {
           cur.state = 'waiting_human'; this.store.saveTicket(cur);
           this.store.putCard({ id: `card:${id}:no_reviewer:${rev}`, ticket_id: id, expected_revision: rev, kind: 'error', title: '无异族审查器', body: `审查模式 ${this.workflow.review_mode} 缺少足够非作者且彼此异族的审查器。`, options_json: null, decision: null, decided_at: null });
-          this.store.audit(id, 'self_review', 'no_cross_family_reviewer');
+          this.audit(id, 'self_review', 'no_cross_family_reviewer');
         }
       });
       return { ok: false, reason: 'self_review', startedCount: 0 };
@@ -568,7 +570,7 @@ export class HufuEngine {
         const cur = this.store.getTicket(id);
         if (cur && cur.revision === rev && cur.state === 'reviewing') {
           cur.state = 'queued'; this.store.saveTicket(cur);
-          this.store.audit(id, 'review_void', 'between_dual_dirty');
+          this.audit(id, 'review_void', 'between_dual_dirty');
         }
       });
       return { ok: false, reason: 'dirty', startedCount: 0 };
@@ -607,13 +609,13 @@ export class HufuEngine {
         if (txEligible.length) {
           const until = txEligible.map((ex) => this.isFrozen(ex, cur.host)).filter((u): u is string => Boolean(u)).sort()[0] ?? new Date(Date.now() + 60_000).toISOString();
           cur.state = 'queued'; this.store.saveTicket(cur);
-          this.store.audit(id, 'quota_freeze', 'all_reviewers_frozen', null, { until, executors: txRem, role: 'review' });
+          this.audit(id, 'quota_freeze', 'all_reviewers_frozen', null, { until, executors: txRem, role: 'review' });
           txReason = 'all_reviewers_frozen';
           return false;
         }
         cur.state = 'waiting_human'; this.store.saveTicket(cur);
         this.store.putCard({ id: `card:${id}:no_reviewer:${rev}`, ticket_id: id, expected_revision: rev, kind: 'error', title: '无异族审查器', body: `审查模式 ${this.workflow.review_mode} 缺少足够非作者且彼此异族的审查器。`, options_json: null, decision: null, decided_at: null });
-        this.store.audit(id, 'self_review', 'no_cross_family_reviewer');
+        this.audit(id, 'self_review', 'no_cross_family_reviewer');
         txReason = 'self_review';
         return false;
       }
@@ -637,7 +639,7 @@ export class HufuEngine {
             if (cur && cur.revision === rev && cur.state === 'reviewing' && !this.store.worktreeBusy(cur.worktree, cur.host, id)) {
               cur.state = 'waiting_human'; this.store.saveTicket(cur);
               this.store.putCard({ id: `card:${id}:no_reviewer:${rev}`, ticket_id: id, expected_revision: rev, kind: 'error', title: '无异族审查器', body: `审查模式 ${this.workflow.review_mode} 缺少足够非作者且彼此异族的审查器。`, options_json: null, decision: null, decided_at: null });
-              this.store.audit(id, 'self_review', 'no_cross_family_reviewer');
+              this.audit(id, 'self_review', 'no_cross_family_reviewer');
             }
           });
           return { ok: false, reason: 'self_review', startedCount: 0 };
@@ -657,8 +659,8 @@ export class HufuEngine {
   private async startReviewDispatches(id: string, rev: number, t: TicketRecord, dispatches: DispatchRecord[], reviewBase: string, headSha: string, mergeBase: string | null, roundMeta?: { reviewRound?: number; isIncremental?: boolean; prevFail?: { head: Sha40 | null; summary: string; executor: string } | null }): Promise<{ ok: boolean; reason?: string }> {
     for (const d of dispatches) { this.starting.add(d.dispatch_id); this.unstarted.add(d.dispatch_id); }
     try {
-      const latestImpl = this.store.db.prepare(`SELECT dispatch_id FROM dispatches WHERE ticket_id=? AND revision=? AND role='impl' AND state='done' ORDER BY rowid DESC LIMIT 1`).get(id, rev) as { dispatch_id: string } | undefined;
-      if (latestImpl && headSha) this.store.patchDispatchMeta(latestImpl.dispatch_id, { head_sha: headSha });
+      const latestImpl = this.store.db.prepare(`SELECT dispatch_id, head_sha FROM dispatches WHERE ticket_id=? AND revision=? AND role='impl' AND state='done' ORDER BY rowid DESC LIMIT 1`).get(id, rev) as { dispatch_id: string; head_sha: string | null } | undefined;
+      if (latestImpl && headSha && !isSha40(latestImpl.head_sha)) this.store.patchDispatchMeta(latestImpl.dispatch_id, { head_sha: headSha });
       let base = t.title;
       try { base = fs.existsSync(this.ticketPromptPath(id)) ? fs.readFileSync(this.ticketPromptPath(id), 'utf8') : t.title; }
       catch (e) {
@@ -695,20 +697,31 @@ export class HufuEngine {
     return { ok: true };
   }
   private async cancelDispatch(s: { dispatch_id: string; host: string; receipt_path: string }): Promise<boolean> {
+    const prior = this.readReceiptObs(s.dispatch_id, s.receipt_path);
+    const ledgerOf = (obs?: DispatchObservation) => {
+      const d0 = this.store.dispatch(s.dispatch_id);
+      return d0 ? this.obsLedger(d0, obs) : undefined;
+    };
     if (this.unstarted.delete(s.dispatch_id)) {
-      this.store.tx(() => this.store.finishDispatch(s.dispatch_id, 'cancelled', null, 0));
+      const ledger = ledgerOf(prior);
+      this.store.tx(() => this.store.finishDispatch(s.dispatch_id, 'cancelled', null, 0, null, ledger));
       return true;
     }
     const c = await this.adapter.cancel(s.dispatch_id, s.host, s.receipt_path).catch(() => ({ remote: 'unknown' as const }));
-    if (c.remote === 'dead') { this.store.tx(() => this.store.finishDispatch(s.dispatch_id, 'cancelled', null, 0)); return true; }
-    this.lockUncertainById(s.dispatch_id, null);
+    const after = this.readReceiptObs(s.dispatch_id, s.receipt_path) ?? prior;
+    if (c.remote === 'dead') {
+      const ledger = ledgerOf(after);
+      this.store.tx(() => this.store.finishDispatch(s.dispatch_id, 'cancelled', null, 0, null, ledger));
+      return true;
+    }
+    this.lockUncertainById(s.dispatch_id, null, 'CANCEL_UNKNOWN', after);
     return false;
   }
   private roundQuotaFrozen(id: string, rev: number, roundHandle: string): boolean {
     return Boolean(roundHandle && this.store.db.prepare(`SELECT 1 FROM dispatches WHERE ticket_id=? AND revision=? AND role='review' AND remote_handle=? AND state='quota' LIMIT 1`).get(id, rev, roundHandle));
   }
   /** 审查若弄脏工作树则作废；退出审查态时收拢同轮在飞兄弟 review。 */
-  async submitReview(id: string, executor: string, verdict: 'pass' | 'fail' | 'ask', head: string, dispatchId?: string, note?: string, ledger?: { duration_ms?: number | null; input_tokens?: number | null; output_tokens?: number | null; cache_read_tokens?: number | null }): Promise<{ ok: boolean; voided?: boolean }> {
+  async submitReview(id: string, executor: string, verdict: 'pass' | 'fail' | 'ask', head: string, dispatchId?: string, note?: string, ledger?: { duration_ms?: number | null; input_tokens?: number | null; output_tokens?: number | null; cache_read_tokens?: number | null }, verdictInvalid = false): Promise<{ ok: boolean; voided?: boolean }> {
     const t = this.store.getTicket(id);
     if (!t || t.state !== 'reviewing' || t.head_sha !== head || !this.fam(executor, t.host) || this.fam(executor, t.host) === this.normAuthorFam(t.author_family, t.host)) return { ok: false };
     const rev = t.revision, roundHandle = String(this.store.lastPayload(id, 'review_bound')?.round_handle ?? head);
@@ -726,9 +739,9 @@ export class HufuEngine {
       if (dirty || verdict === 'fail' || verdict === 'ask') {
         siblings = this.store.db.prepare(`SELECT dispatch_id, host, receipt_path FROM dispatches WHERE ticket_id=? AND revision=? AND role='review' AND remote_handle=? AND dispatch_id!=? AND finished_at IS NULL`).all(id, rev, roundHandle, row.dispatch_id) as unknown as typeof siblings;
       }
-      if (dirty) { cur.state = 'queued'; this.store.saveTicket(cur); this.store.audit(id, 'review_void', executor, row.dispatch_id, { head }); return true; }
+      if (dirty) { cur.state = 'queued'; this.store.saveTicket(cur); this.audit(id, 'review_void', executor, row.dispatch_id, { head }); return true; }
       const fullRevNote = verdict === 'fail' && note ? note.replace(/\s+/g, ' ').trim().slice(0, 1000) : '';
-      this.store.audit(id, 'review_verdict', `${executor}:${verdict}`, row.dispatch_id, pay({ head, family: this.fam(executor, cur.host), ...(fullRevNote ? { full_summary: fullRevNote } : {}) }, note));
+      this.audit(id, 'review_verdict', `${executor}:${verdict}`, row.dispatch_id, pay({ head, family: this.fam(executor, cur.host), verdict_invalid: verdictInvalid === true, ...(fullRevNote ? { full_summary: fullRevNote } : {}) }, note));
       if (verdict === 'fail') {
         const arr = JSON.parse(cur.pending_input_json || '[]') as string[];
         arr.push(`review_fail:${executor}:${(note ?? head.slice(0, 8)).slice(0, 200)}`);
@@ -778,14 +791,35 @@ export class HufuEngine {
     this.store.tx(() => {
       const cur = this.store.getTicket(id);
       if (!cur || cur.revision !== rev || cur.state !== 'reviewing' || cur.head_sha !== head) return;
-      if (!insp.clean || insp.head_sha !== head) { cur.state = 'queued'; this.store.saveTicket(cur); this.store.audit(id, 'review_void', 'post_pass_dirty'); return; }
-      cur.state = 'ready_to_merge'; cur.reviewed_sha = head; cur.head_sha = head; this.store.saveTicket(cur); this.store.audit(id, 'ready', head);
+      if (!insp.clean || insp.head_sha !== head) { cur.state = 'queued'; this.store.saveTicket(cur); this.audit(id, 'review_void', 'post_pass_dirty'); return; }
+      cur.state = 'ready_to_merge'; cur.reviewed_sha = head; cur.head_sha = head; this.store.saveTicket(cur); this.audit(id, 'ready', head);
     });
+  }
+  private audit(ticketId: string, event: string, summary: string, dispatchId: string | null = null, payload: unknown = {}): void {
+    const safeSummary = redactSecrets(String(summary ?? '')).text;
+    let body: unknown = payload;
+    if (payload && typeof payload === 'object' && !Array.isArray(payload)) {
+      const src = payload as Record<string, unknown>;
+      const next: Record<string, unknown> = { ...src };
+      if (typeof next.summary === 'string') next.summary = redactSecrets(next.summary).text;
+      if (typeof next.full_summary === 'string') next.full_summary = redactSecrets(next.full_summary).text;
+      if (event === 'review_verdict') next.verdict_invalid = next.verdict_invalid === true;
+      body = next;
+    } else if (event === 'review_verdict') body = { verdict_invalid: false };
+    this.store.audit(ticketId, event, safeSummary, dispatchId, body);
   }
   private obsLedger(d: DispatchRecord, obs?: DispatchObservation) {
     const startMs = Date.parse(d.created_at);
-    const duration_ms = Number.isFinite(startMs) ? Math.max(0, Date.now() - startMs) : null;
-    return { duration_ms, input_tokens: obs?.usage?.input_tokens ?? null, output_tokens: obs?.usage?.output_tokens ?? null, cache_read_tokens: obs?.usage?.cache_read_tokens ?? null };
+    const wall = Number.isFinite(startMs) ? Math.max(0, Date.now() - startMs) : null;
+    const num = (v: unknown): number | null => (typeof v === 'number' && Number.isFinite(v) && v >= 0 ? Math.floor(v) : null);
+    const duration_ms = num(obs?.worker_duration_ms) ?? num(obs?.duration_ms) ?? wall;
+    return { duration_ms, input_tokens: num(obs?.usage?.input_tokens), output_tokens: num(obs?.usage?.output_tokens), cache_read_tokens: num(obs?.usage?.cache_read_tokens) };
+  }
+  private readReceiptObs(dispatchId: string, receiptPath: string): DispatchObservation | undefined {
+    try {
+      if (!receiptPath || !fs.existsSync(receiptPath)) return undefined;
+      return toObs(dispatchId, JSON.parse(fs.readFileSync(receiptPath, 'utf8')) as unknown, 'dead');
+    } catch { return undefined; }
   }
   async ingest(obs: DispatchObservation): Promise<void> {
     const d0 = this.store.dispatch(obs.dispatch_id);
@@ -806,23 +840,23 @@ export class HufuEngine {
           if (!seen) {
             t.state = 'waiting_human'; this.store.saveTicket(t);
             this.store.putCard({ id: cardId, ticket_id: t.id, expected_revision: t.revision, kind: 'ask', title: obs.ask.title, body: obs.ask.text, options_json: obs.ask.options ? JSON.stringify(obs.ask.options) : null, decision: null, decided_at: null });
-            this.store.audit(t.id, 'ask', 'ask', d.dispatch_id, pay({ dispatch_id: d.dispatch_id }, obs.summary));
+            this.audit(t.id, 'ask', 'ask', d.dispatch_id, pay({ dispatch_id: d.dispatch_id }, obs.summary));
           }
           return;
         }
         if (t.state === 'launching') { t.state = 'running'; this.store.saveTicket(t); }
-        this.store.audit(t.id, 'alive', d.dispatch_id, d.dispatch_id);
+        this.audit(t.id, 'alive', d.dispatch_id, d.dispatch_id);
       });
       return;
     }
-    if (obs.remote === 'unknown') { this.lockUncertainById(obs.dispatch_id, obs.exit_code ?? null, obs.error_code ?? 'CANCEL_UNKNOWN'); return; }
+    if (obs.remote === 'unknown') { this.lockUncertainById(obs.dispatch_id, obs.exit_code ?? null, obs.error_code ?? 'CANCEL_UNKNOWN', obs); return; }
     if (d0.role === 'review' && obs.review && !obs.error_code && obs.kind !== 'error' && (obs.exit_code == null || obs.exit_code === 0)) {
       const rawObsFam = typeof obs.review.family === 'string' ? obs.review.family.trim() : '';
       const obsFam = rawObsFam ? (normalizeFamilyName(rawObsFam) || rawObsFam.toLowerCase()) : '';
       const expFam = this.fam(d0.executor, d0.host);
-      if (!obsFam || !expFam || obsFam !== expFam) { this.finishStuckReview(d0.dispatch_id, 'family_mismatch'); return; }
-      const ok = await this.submitReview(d0.ticket_id, d0.executor, obs.review.verdict, obs.review.head_sha, d0.dispatch_id, obs.summary, ledger);
-      if (!ok.ok && !ok.voided) this.finishStuckReview(d0.dispatch_id, 'review_mismatch');
+      if (!obsFam || !expFam || obsFam !== expFam) { this.finishStuckReview(d0.dispatch_id, 'family_mismatch', obs); return; }
+      const ok = await this.submitReview(d0.ticket_id, d0.executor, obs.review.verdict, obs.review.head_sha, d0.dispatch_id, obs.summary, ledger, obs.review.verdict_invalid === true);
+      if (!ok.ok && !ok.voided) this.finishStuckReview(d0.dispatch_id, 'review_mismatch', obs);
       return;
     }
     if (d0.role === 'review' && obs.error_code === 'QUOTA_FREEZE') {
@@ -849,12 +883,12 @@ export class HufuEngine {
         const hasOpen = this.store.db.prepare(`SELECT 1 FROM dispatches WHERE ticket_id=? AND revision=? AND role='review' AND remote_handle=? AND finished_at IS NULL LIMIT 1`).get(d0.ticket_id, d0.revision, curRh);
         if (cur && cur.revision === d0.revision && cur.state === 'reviewing' && (!frozenRh || curRh === frozenRh) && !hasOpen) {
           cur.state = 'queued'; this.store.saveTicket(cur);
-          this.store.audit(cur.id, 'quota_freeze', d0.executor, d0.dispatch_id, pay({ executor: d0.executor, until: effUntil, role: 'review' }, obs.summary));
+          this.audit(cur.id, 'quota_freeze', d0.executor, d0.dispatch_id, pay({ executor: d0.executor, until: effUntil, role: 'review' }, obs.summary));
         }
       });
       return;
     }
-    if (d0.role === 'review') { this.finishStuckReview(d0.dispatch_id, obs.error_code ?? 'review_error'); return; }
+    if (d0.role === 'review') { this.finishStuckReview(d0.dispatch_id, obs.error_code ?? 'review_error', obs); return; }
     let quotaExecutor: string | undefined;
     this.store.tx(() => {
       const d = this.store.dispatch(obs.dispatch_id), t = d ? this.store.getTicket(d.ticket_id) : undefined;
@@ -866,16 +900,16 @@ export class HufuEngine {
         if (this.store.finishDispatch(d.dispatch_id, 'quota', 'QUOTA_FREEZE', obs.exit_code ?? null, until, ledger)) {
           const effUntil = this.recordFreeze(d.executor, until, obs.summary, d.host);
           if (!stale || t.state === 'launching' || t.state === 'running') { t.state = 'queued'; this.store.saveTicket(t); }
-          this.store.audit(t.id, 'quota_freeze', d.executor, d.dispatch_id, pay({ executor: d.executor, until: effUntil }, obs.summary));
+          this.audit(t.id, 'quota_freeze', d.executor, d.dispatch_id, pay({ executor: d.executor, until: effUntil }, obs.summary));
           quotaExecutor = d.executor;
         }
         return;
       }
-      if (obs.kind === 'ask' && obs.ask) { if (this.store.finishDispatch(d.dispatch_id, 'ask', null, obs.exit_code ?? 0, null, ledger) && !stale) { t.state = 'waiting_human'; this.store.saveTicket(t); this.store.putCard({ id: `card:${d.dispatch_id}`, ticket_id: t.id, expected_revision: t.revision, kind: 'ask', title: obs.ask.title, body: obs.ask.text, options_json: obs.ask.options ? JSON.stringify(obs.ask.options) : null, decision: null, decided_at: null }); this.store.audit(t.id, 'ask', 'ask', d.dispatch_id, pay({}, obs.summary)); } return; }
+      if (obs.kind === 'ask' && obs.ask) { if (this.store.finishDispatch(d.dispatch_id, 'ask', null, obs.exit_code ?? 0, null, ledger) && !stale) { t.state = 'waiting_human'; this.store.saveTicket(t); this.store.putCard({ id: `card:${d.dispatch_id}`, ticket_id: t.id, expected_revision: t.revision, kind: 'ask', title: obs.ask.title, body: obs.ask.text, options_json: obs.ask.options ? JSON.stringify(obs.ask.options) : null, decision: null, decided_at: null }); this.audit(t.id, 'ask', 'ask', d.dispatch_id, pay({}, obs.summary)); } return; }
       if (obs.error_code || obs.kind === 'error' || (obs.exit_code != null && obs.exit_code !== 0)) {
         if (this.store.finishDispatch(d.dispatch_id, 'error', obs.error_code ?? 'SPAWN_FAIL', obs.exit_code ?? 1, null, ledger)) {
           if (!stale) { t.start_fails += 1; t.state = t.start_fails >= this.maxStart ? 'failed' : 'queued'; } else if (t.state === 'launching' || t.state === 'running') t.state = 'queued';
-          this.store.saveTicket(t); this.store.audit(t.id, 'start_fail', String(t.start_fails), d.dispatch_id, pay({}, obs.summary));
+          this.store.saveTicket(t); this.audit(t.id, 'start_fail', String(t.start_fails), d.dispatch_id, pay({}, obs.summary));
         }
         return;
       }
@@ -887,7 +921,7 @@ export class HufuEngine {
         }
         if (!stale) { t.hops += 1; t.pending_input_json = '[]'; t.state = 'queued'; } else if (t.state === 'launching' || t.state === 'running') t.state = 'queued';
         const fullSum = typeof obs.summary === 'string' ? obs.summary.replace(/\s+/g, ' ').trim().slice(0, 1500) : '';
-        this.store.saveTicket(t); this.store.audit(t.id, 'impl_done', String(t.hops), d.dispatch_id, pay({ ...(obs.head_sha ? { head_sha: obs.head_sha } : {}), ...(fullSum ? { full_summary: fullSum } : {}) }, obs.summary));
+        this.store.saveTicket(t); this.audit(t.id, 'impl_done', String(t.hops), d.dispatch_id, pay({ ...(obs.head_sha ? { head_sha: obs.head_sha } : {}), ...(fullSum ? { full_summary: fullSum } : {}) }, obs.summary));
       }
     });
     if (quotaExecutor) this.onQuota429?.(quotaExecutor, d0.host);
@@ -907,13 +941,15 @@ export class HufuEngine {
     this.store.setMetaJson(fk, { until: effUntil, since: this.store.now(), reason });
     return effUntil;
   }
-  finishStuckReview(dispatchId: string, err: string): void {
+  finishStuckReview(dispatchId: string, err: string, obs?: DispatchObservation): void {
+    const d0 = this.store.dispatch(dispatchId);
+    const ledger = d0 ? this.obsLedger(d0, obs) : undefined;
     this.store.tx(() => {
       const d = this.store.dispatch(dispatchId), t = d ? this.store.getTicket(d.ticket_id) : undefined;
       if (!d || d.finished_at) return;
-      if (d.role === 'review' && this.roundQuotaFrozen(d.ticket_id, d.revision, d.remote_handle ?? '')) { this.store.finishDispatch(dispatchId, 'cancelled', 'QUOTA_FREEZE_SIBLING', 0); return; }
-      if (!this.store.finishDispatch(dispatchId, 'error', err, 1) || !t) return;
-      if (t.state === 'reviewing' && t.revision === d.revision) { t.state = 'waiting_human'; this.store.saveTicket(t); this.store.audit(t.id, 'review_error', err, dispatchId); }
+      if (d.role === 'review' && this.roundQuotaFrozen(d.ticket_id, d.revision, d.remote_handle ?? '')) { this.store.finishDispatch(dispatchId, 'cancelled', 'QUOTA_FREEZE_SIBLING', 0, null, ledger); return; }
+      if (!this.store.finishDispatch(dispatchId, 'error', err, 1, null, ledger) || !t) return;
+      if (t.state === 'reviewing' && t.revision === d.revision) { t.state = 'waiting_human'; this.store.saveTicket(t); this.audit(t.id, 'review_error', err, dispatchId); }
     });
   }
   private gcOwner(): string { return `${process.pid}:${BOOT_ID}:${new Date().toISOString()}`; }
@@ -958,7 +994,7 @@ export class HufuEngine {
       }
       this.store.tx(() => {
         const cur = this.store.getTicket(r.id); if (!cur || cur.state !== 'merging') return;
-        cur.state = isMerged ? 'merged' : 'ready_to_merge'; this.store.saveTicket(cur); this.store.audit(r.id, 'reconcile_merge', cur.state);
+        cur.state = isMerged ? 'merged' : 'ready_to_merge'; this.store.saveTicket(cur); this.audit(r.id, 'reconcile_merge', cur.state);
         if (isMerged) this.store.putGc({ ticket_id: r.id, host: cur.host, worktree: cur.worktree, branch: cur.branch, state: 'ready', reason: null, attempts: 0, updated_at: this.store.now() });
       });
     }
@@ -969,12 +1005,12 @@ export class HufuEngine {
           const cur = this.store.dispatch(d.dispatch_id), t = cur ? this.store.getTicket(cur.ticket_id) : undefined;
           if (!cur || cur.finished_at || !t || t.state === 'stopped' || t.state === 'cancel_uncertain' || t.state === 'reviewing') return;
           if (t.state === 'launching') { t.state = 'running'; this.store.saveTicket(t); }
-          this.store.audit(t.id, 'reconcile_alive', cur.dispatch_id, cur.dispatch_id);
+          this.audit(t.id, 'reconcile_alive', cur.dispatch_id, cur.dispatch_id);
         });
         if (this.store.inflight().length > before) throw new Error('reconcile alive must not add a dispatch');
         continue;
       }
-      if (obs.remote === 'unknown') this.lockUncertainById(d.dispatch_id, obs.exit_code ?? null);
+      if (obs.remote === 'unknown') this.lockUncertainById(d.dispatch_id, obs.exit_code ?? null, obs.error_code ?? 'CANCEL_UNKNOWN', obs);
       else await this.ingest(obs);
     }
     for (const t of this.store.listTickets().filter((x) => x.state === 'reviewing')) {
@@ -990,7 +1026,7 @@ export class HufuEngine {
           const hasOpen = cur ? this.store.db.prepare(`SELECT 1 FROM dispatches WHERE ticket_id=? AND revision=? AND role='review' AND remote_handle=? AND finished_at IS NULL LIMIT 1`).get(cur.id, cur.revision, curRh) : true;
           if (cur && cur.state === 'reviewing' && cur.revision === t.revision && curRh === roundHandle && !hasOpen) {
             cur.state = 'queued'; this.store.saveTicket(cur);
-            this.store.audit(cur.id, 'quota_freeze', q.executor, null, { executor: q.executor, ...(q.retry_after_at ? { until: q.retry_after_at } : {}), role: 'review', recovered: true });
+            this.audit(cur.id, 'quota_freeze', q.executor, null, { executor: q.executor, ...(q.retry_after_at ? { until: q.retry_after_at } : {}), role: 'review', recovered: true });
           }
         });
         continue;
@@ -999,13 +1035,15 @@ export class HufuEngine {
       await this.maybeReady(t.id, t.head_sha, t.revision, roundHandle);
     }
   }
-  lockUncertainById(dispatchId: string, exitCode: number | null, errorCode = 'CANCEL_UNKNOWN'): void {
+  lockUncertainById(dispatchId: string, exitCode: number | null, errorCode = 'CANCEL_UNKNOWN', obs?: DispatchObservation): void {
+    const d0 = this.store.dispatch(dispatchId);
+    const ledger = d0 ? this.obsLedger(d0, obs) : undefined;
     this.store.tx(() => {
       const d = this.store.dispatch(dispatchId), t = d ? this.store.getTicket(d.ticket_id) : undefined;
-      if (!d || !t || !this.store.finishDispatch(d.dispatch_id, 'unknown', errorCode, exitCode)) return;
+      if (!d || !t || !this.store.finishDispatch(d.dispatch_id, 'unknown', errorCode, exitCode, null, ledger)) return;
       t.state = 'cancel_uncertain'; this.store.saveTicket(t);
       this.store.db.prepare(`INSERT OR IGNORE INTO cards(id,ticket_id,expected_revision,kind,title,body,options_json,decision,decided_at) VALUES(?,?,?,?,?,?,?,?,?)`).run(`card:${d.dispatch_id}:cu`, t.id, t.revision, 'cancel_uncertain', 'cancel uncertain', d.dispatch_id, JSON.stringify(['confirmed_dead']), null, null);
-      this.store.audit(t.id, 'cancel_uncertain', d.dispatch_id, d.dispatch_id);
+      this.audit(t.id, 'cancel_uncertain', d.dispatch_id, d.dispatch_id);
     });
   }
   retryInPlace(id: string, note?: string): { ok: boolean; ticket?: TicketRecord; err?: string } {
@@ -1035,7 +1073,7 @@ export class HufuEngine {
       }
       this.store.saveTicket(cur);
       this.store.db.prepare(`UPDATE cards SET decision='retried', decided_at=? WHERE ticket_id=? AND decision IS NULL AND kind!='cancel_uncertain'`).run(this.store.now(), id);
-      this.store.audit(id, 'retry_in_place', trimmed || 'manual_retry', null, { revision: cur.revision });
+      this.audit(id, 'retry_in_place', trimmed || 'manual_retry', null, { revision: cur.revision });
       return { ok: true, ticket: this.store.getTicket(id) ?? cur };
     });
   }
@@ -1049,7 +1087,7 @@ export class HufuEngine {
       const safeText = /^\s*review_fail:/i.test(text) ? `external:${text.trimStart()}` : text;
       pending.push(safeText); t.pending_input_json = JSON.stringify(pending); t.revision += 1;
       if (t.state === 'ready_to_merge' || t.state === 'reviewing' || t.state === 'waiting_human') { t.reviewed_sha = null; t.state = 'queued'; }
-      this.store.saveTicket(t); this.store.audit(id, 'append', String(t.revision), null, { text: safeText });
+      this.store.saveTicket(t); this.audit(id, 'append', String(t.revision), null, { text: safeText });
       return t;
     });
   }
@@ -1065,7 +1103,7 @@ export class HufuEngine {
       if (!uncertain && cur.state !== 'cancel_uncertain' && cur.state !== 'merging') {
         cur.state = 'stopped'; this.store.saveTicket(cur);
         this.store.db.prepare(`UPDATE cards SET decision='cancelled', decided_at=? WHERE ticket_id=? AND decision IS NULL AND kind!='cancel_uncertain'`).run(this.store.now(), id);
-        this.store.audit(id, 'stop', 'no_more_dispatch');
+        this.audit(id, 'stop', 'no_more_dispatch');
       }
       return cur;
     });
@@ -1151,7 +1189,7 @@ export class HufuEngine {
       return releaseLockPatch('done', 'self_healed_missing_worktree', () => {
         this.store.db.prepare('DELETE FROM meta WHERE key=?').run(`gc_drop:${id}`);
         this.store.db.prepare(`UPDATE cards SET decision='self_healed', decided_at=? WHERE ticket_id=? AND kind='gc_blocked' AND decision IS NULL`).run(this.store.now(), id);
-        this.store.audit(id, 'gc_self_healed', t.worktree);
+        this.audit(id, 'gc_self_healed', t.worktree);
       });
     };
     try {
@@ -1251,7 +1289,7 @@ export class HufuEngine {
     this.store.tx(() => {
       const cur = this.store.getTicket(id)!; cur.state = 'merged'; this.store.saveTicket(cur);
       this.store.putGc({ ticket_id: id, host: cur.host, worktree: cur.worktree, branch: cur.branch, state: 'ready', reason: null, attempts: 0, updated_at: this.store.now() });
-      this.store.audit(id, 'merged', expectedSha);
+      this.audit(id, 'merged', expectedSha);
     });
     return { ok: true };
   }
@@ -1314,6 +1352,17 @@ export class HufuEngine {
   }
   blank(t: TicketRecord, role: 'impl' | 'review', executor: string, family: string, handle: string | null = null): DispatchRecord {
     const dispatch_id = `${this.dispatchTicketKey(t.id)}:${role}:${executor}:${t.revision}:${Date.now()}-${++this.seq}`, safe = dispatch_id.replace(/[^a-zA-Z0-9._-]/g, '_');
-    return { dispatch_id, ticket_id: t.id, revision: t.revision, role, executor, family, host: t.host, state: 'inflight', remote_handle: handle, exit_code: null, error_code: null, retry_after_at: null, receipt_path: path.join(this.store.dbDir, 'runs', safe, 'receipt.json'), created_at: this.store.now(), finished_at: null };
+    const run_id = crypto.randomUUID();
+    let parent_dispatch_id: string | null = null;
+    let target_dispatch_id: string | null = null;
+    if (role === 'review') {
+      const impl = this.store.db.prepare(`SELECT dispatch_id FROM dispatches WHERE ticket_id=? AND role='impl' AND state='done' ORDER BY rowid DESC LIMIT 1`).get(t.id) as { dispatch_id: string } | undefined;
+      parent_dispatch_id = impl?.dispatch_id ?? null;
+      target_dispatch_id = parent_dispatch_id;
+    } else if (t.review_fails > 0 || (t.pending_input_json || '').includes('review_fail:')) {
+      const rev = this.store.db.prepare(`SELECT dispatch_id FROM audit_log WHERE ticket_id=? AND event_type='review_verdict' AND summary LIKE '%:fail' AND dispatch_id IS NOT NULL ORDER BY seq DESC LIMIT 1`).get(t.id) as { dispatch_id: string } | undefined;
+      parent_dispatch_id = rev?.dispatch_id ?? null;
+    }
+    return { dispatch_id, ticket_id: t.id, revision: t.revision, role, executor, family, host: t.host, state: 'inflight', remote_handle: handle, exit_code: null, error_code: null, retry_after_at: null, receipt_path: path.join(this.store.dbDir, 'runs', safe, 'receipt.json'), created_at: this.store.now(), finished_at: null, run_id, parent_dispatch_id, target_dispatch_id };
   }
 }

@@ -22,9 +22,11 @@ export interface DispatchObservation {
   kind?: 'started' | 'ask' | 'done' | 'error'; exit_code?: number | null;
   error_code?: 'QUOTA_FREEZE' | 'SPAWN_FAIL' | 'UNSUPPORTED' | 'CANCEL_UNKNOWN' | 'INFRA_TIMEOUT' | 'INFRA_SLOTS_FULL' | 'INFRA_MAX_TURNS'; retry_after_sec?: number;
   ask?: { title: string; text: string; options?: string[]; about: string };
-  review?: { family: string; head_sha: Sha40; verdict: 'pass' | 'fail' | 'ask'; summary_path: string }; summary?: string;
+  review?: { family: string; head_sha: Sha40; verdict: 'pass' | 'fail' | 'ask'; summary_path: string; verdict_invalid?: boolean }; summary?: string;
   model_version?: string; thinking?: string; head_sha?: Sha40;
   activity?: string;
+  worker_duration_ms?: number;
+  duration_ms?: number;
   usage?: { input_tokens?: number | null; output_tokens?: number | null; cache_read_tokens?: number | null };
 }
 export type TrackerKind = 'auto' | 'gitlab' | 'github' | 'local';
@@ -58,6 +60,9 @@ export interface SessionGuardSnapshot {
   tx_bytes_since_compaction?: number;
   state_md_bytes: number; prior_debt: number; prior_debt_ids: string[]; prior_debt_items?: PriorDebtItem[]; last_reanchor_at: string | null;
   context_tokens?: number | null; compaction_warn_count?: number; handoff?: HandoffCompass | null;
+  observed_compact_tokens?: number | null;
+  compact_threshold_source?: 'observed' | 'config' | 'default';
+  context_level?: 'ok' | 'warn' | 'critical';
 }
 export interface ExecutorLiveStatus {
   busy: boolean; ticket_id: string; role: string; host: string; elapsed_s: number; activity: string | null;
@@ -79,11 +84,19 @@ export interface TelemetrySnapshot { source: string; stale: boolean; checked_at:
 export interface ModelScoreItem {
   id: string; role: string; score: number; delta: number; rel: number; low_rev: number; quality: number; eff: number;
   runs: number; rework: number; avg_dur_s: number;
+  host?: string;
   executor?: string; legacy?: boolean; intercepts?: number; passes?: number;
   model_version?: string | null; thinking?: string | null; first_pass_rate?: number; final_pass_rate?: number;
-  infra_fails?: number; infra_rate?: number; infra_breakdown?: { timeout: number; slots: number; turns: number; quota: number };
+  infra_fails?: number; infra_rate?: number; infra_breakdown?: { timeout: number; slots: number; turns: number; quota: number; spawn?: number };
 }
 export interface ModelScoreDay { key: string; label: string; live: boolean; avg: number; runs: number; first_pass: number; models: ModelScoreItem[]; }
+/** 看板快照可携带的战报计数与按主机拆分的评分。计分仍由 scorecardHistory 按日产出。 */
+export interface ModelScoreSnapshot {
+  bulletin_total?: number;
+  bulletin_today?: number;
+  scorecard?: ModelScoreDay[];
+  scorecard_by_host?: Record<string, ModelScoreDay[]>;
+}
 export interface TelemetryConfig { command: string; args: string[]; ttl_ms: number; mode?: 'off' | 'display' | 'gate'; }
 export interface CapabilityItem { id: string; label: string; detected: boolean; enabled: boolean; source: string; }
 export interface BulletinEntry {
@@ -147,6 +160,7 @@ export interface DispatchRecord {
   error_code: string | null; retry_after_at: string | null; receipt_path: string; created_at: string; finished_at: string | null;
   model_version?: string | null; thinking?: string | null; head_sha?: Sha40 | null;
   input_tokens?: number | null; output_tokens?: number | null; cache_read_tokens?: number | null; duration_ms?: number | null; live_activity?: string | null;
+  run_id?: string | null; parent_dispatch_id?: string | null; target_dispatch_id?: string | null;
 }
 export type CardKind = 'ask' | 'error' | 'cancel_uncertain' | 'gc_blocked';
 export interface CardRecord {

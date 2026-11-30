@@ -9,7 +9,7 @@ import test from 'node:test';
 import { configSignature, DEFAULT_ALLOWED_IGNORED_DIRS, loadConfig, loadConfigWithSig, type CardRecord, type DispatchObservation, type DispatchRecord, type RunnerAdapter, type TicketRecord, type WorkflowConfig, type WorktreeInspection } from '../src/types.ts';
 import { HufuEngine, executorFreezeKey, familyOf, reviewExecutors } from '../src/engine.ts';
 import { HufuStore, resolveDbPath } from '../src/store.ts';
-import { buildWorkerEnv } from '../src/adapter.ts';
+import { buildWorkerEnv, toObs } from '../src/adapter.ts';
 import { isSelfPluginDir } from '../src/workspace.ts';
 
 process.env.HUFU_USER_CONFIG = path.join(os.tmpdir(), 'hufu-test-nonexistent-user-config.json');
@@ -631,7 +631,7 @@ VALUES ('old','legacy','queued',1,'local','/wt/old','feat','main','${'1'.repeat(
   const names = new Set((store.db.prepare(`PRAGMA table_info(tickets)`).all() as Array<{ name: string }>).map((c) => c.name));
   for (const col of ['wave', 'depends_on_json', 'skills_json', 'tags_json', 'tips']) assert.equal(names.has(col), true);
   const dNames = new Set((store.db.prepare(`PRAGMA table_info(dispatches)`).all() as Array<{ name: string }>).map((c) => c.name));
-  for (const col of ['model_version', 'thinking', 'head_sha', 'input_tokens', 'output_tokens', 'cache_read_tokens', 'duration_ms', 'live_activity']) assert.equal(dNames.has(col), true);
+  for (const col of ['model_version', 'thinking', 'head_sha', 'input_tokens', 'output_tokens', 'cache_read_tokens', 'duration_ms', 'live_activity', 'run_id', 'parent_dispatch_id', 'target_dispatch_id']) assert.equal(dNames.has(col), true);
   const old = store.getTicket('old')!;
   assert.equal(old.title, 'legacy');
   assert.equal(old.wave, 1);
@@ -706,7 +706,7 @@ VALUES ('old','legacy','queued',1,'local','/wt/old','feat','main','${'1'.repeat(
   sDual.db.close();
 });
 
-test('scorecardHistory aggregates two real days inside a 7-day UTC window', () => {
+test('scorecardHistory aggregates two real days inside a 7-day local window at tzOffsetMin 0', () => {
   const { store } = boot();
   const put = (d: DispatchRecord) => store.insertDispatch(d);
   const blank = (p: Partial<DispatchRecord>): DispatchRecord => ({
@@ -722,7 +722,7 @@ test('scorecardHistory aggregates two real days inside a 7-day UTC window', () =
   put(blank({ dispatch_id: 'd-both-rev', ticket_id: 'T-err', executor: 'both', role: 'review', state: 'error', created_at: '2026-11-28T02:00:00.000Z', finished_at: '2026-11-28T02:30:00.000Z' }));
   store.audit('T-bad', 'review_verdict', 'reviewer-a:fail', 'd-fail', { head: HEAD });
 
-  const days = store.scorecardHistory(7, new Date('2026-11-28T12:00:00.000Z'));
+  const days = store.scorecardHistory(7, new Date('2026-11-28T12:00:00.000Z'), { tzOffsetMin: 0 });
   assert.deepEqual(days.map((d) => d.key), ['2026-11-22', '2026-11-23', '2026-11-24', '2026-11-25', '2026-11-26', '2026-11-27', '2026-11-28']);
   for (const d of days) {
     if (d.key === '2026-11-26' || d.key === '2026-11-28') continue;
@@ -732,23 +732,23 @@ test('scorecardHistory aggregates two real days inside a 7-day UTC window', () =
     assert.equal(d.models.length, 0);
     assert.equal(d.live, false);
   }
-  const inf0 = { timeout: 0, slots: 0, turns: 0, quota: 0 };
+  const inf0 = { timeout: 0, slots: 0, turns: 0, quota: 0, spawn: 0 };
   const day26 = days[4]!;
   assert.equal(day26.live, false);
   assert.equal(day26.runs, 2);
   assert.equal(day26.avg, 95.5);
   assert.equal(day26.first_pass, 100);
   assert.deepEqual(day26.models.map((m) => m.id), ['enc', 'rev']);
-  assert.deepEqual(day26.models[0], { id: 'enc', executor: 'enc', legacy: true, intercepts: 0, passes: 0, role: '编码', score: 100, delta: 0, rel: 35, low_rev: 25, quality: 25, eff: 15, runs: 1, rework: 0, avg_dur_s: 60, model_version: null, thinking: null, first_pass_rate: 100, final_pass_rate: 100, infra_fails: 0, infra_rate: 0, infra_breakdown: inf0 });
-  assert.deepEqual(day26.models[1], { id: 'rev', executor: 'rev', legacy: true, intercepts: 0, passes: 1, role: '独立复核', score: 91, delta: 0, rel: 35, low_rev: 25, quality: 25, eff: 6, runs: 1, rework: 0, avg_dur_s: 900, model_version: null, thinking: null, first_pass_rate: 100, final_pass_rate: 100, infra_fails: 0, infra_rate: 0, infra_breakdown: inf0 });
+  assert.deepEqual(day26.models[0], { id: 'enc', executor: 'enc', legacy: true, intercepts: 0, passes: 0, role: '编码', score: 100, delta: 0, rel: 35, low_rev: 25, quality: 25, eff: 15, runs: 1, rework: 0, avg_dur_s: 60, model_version: null, thinking: null, first_pass_rate: 100, final_pass_rate: 100, infra_fails: 0, infra_rate: 0, host: 'local', infra_breakdown: inf0 });
+  assert.deepEqual(day26.models[1], { id: 'rev', executor: 'rev', legacy: true, intercepts: 0, passes: 1, role: '独立复核', score: 91, delta: 0, rel: 35, low_rev: 25, quality: 25, eff: 6, runs: 1, rework: 0, avg_dur_s: 900, model_version: null, thinking: null, first_pass_rate: 100, final_pass_rate: 100, infra_fails: 0, infra_rate: 0, host: 'local', infra_breakdown: inf0 });
 
   const today = days[6]!;
   assert.equal(today.live, true);
   assert.equal(today.runs, 3);
   assert.equal(today.avg, 57.3);
   assert.equal(today.first_pass, 33.3);
-  assert.deepEqual(today.models[0], { id: 'rev', executor: 'rev', legacy: true, intercepts: 1, passes: 0, role: '独立复核', score: 100, delta: 9, rel: 35, low_rev: 25, quality: 25, eff: 15, runs: 1, rework: 0, avg_dur_s: 180, model_version: null, thinking: null, first_pass_rate: 100, final_pass_rate: 100, infra_fails: 0, infra_rate: 0, infra_breakdown: inf0 });
-  assert.deepEqual(today.models[1], { id: 'both', executor: 'both', legacy: true, intercepts: 0, passes: 0, role: '编码 · 复核', score: 36, delta: 0, rel: 17.5, low_rev: 0, quality: 12.5, eff: 6, runs: 2, rework: 2, avg_dur_s: 960, model_version: null, thinking: null, first_pass_rate: 0, final_pass_rate: 50, infra_fails: 0, infra_rate: 0, infra_breakdown: inf0 });
+  assert.deepEqual(today.models[0], { id: 'rev', executor: 'rev', legacy: true, intercepts: 1, passes: 0, role: '独立复核', score: 100, delta: 9, rel: 35, low_rev: 25, quality: 25, eff: 15, runs: 1, rework: 0, avg_dur_s: 180, model_version: null, thinking: null, first_pass_rate: 100, final_pass_rate: 100, infra_fails: 0, infra_rate: 0, host: 'local', infra_breakdown: inf0 });
+  assert.deepEqual(today.models[1], { id: 'both', executor: 'both', legacy: true, intercepts: 0, passes: 0, role: '编码 · 复核', score: 36, delta: 0, rel: 17.5, low_rev: 0, quality: 12.5, eff: 6, runs: 2, rework: 2, avg_dur_s: 960, model_version: null, thinking: null, first_pass_rate: 0, final_pass_rate: 50, infra_fails: 0, infra_rate: 0, host: 'local', infra_breakdown: inf0 });
 
   // Bug 1 + Bug 2 + 0.1.5 regression: R1 fail does not penalize R2 pass or double-penalize impl quality; review fail scores 100% quality; failed ticket still loses quality
   const sha1 = '1'.repeat(40), sha2 = '2'.repeat(40);
@@ -779,21 +779,25 @@ test('scorecardHistory aggregates two real days inside a 7-day UTC window', () =
   put(blank({ dispatch_id: 'o2', ticket_id: 'T-r2only', revision: 1, executor: 'old-enc', model_version: 'm-old', thinking: 'high', head_sha: sha2, role: 'impl', state: 'done', created_at: '2026-11-28T06:03:00.000Z', finished_at: '2026-11-28T06:04:00.000Z' }));
   put(blank({ dispatch_id: 'ov2', ticket_id: 'T-r2only', revision: 1, executor: 'reviewer-a', role: 'review', state: 'fail', created_at: '2026-11-28T06:04:10.000Z', finished_at: '2026-11-28T06:05:00.000Z' }));
   store.audit('T-r2only', 'review_verdict', 'reviewer-a:fail', 'ov2', { head: sha2 });
-  const d2 = store.scorecardHistory(7, new Date('2026-11-28T12:00:00.000Z'))[6]!;
+  const d2 = store.scorecardHistory(7, new Date('2026-11-28T12:00:00.000Z'), { tzOffsetMin: 0 })[6]!;
   const grok = d2.models.find((m) => m.executor === 'reviewer-b')!;
   const cgrok = d2.models.find((m) => m.executor === 'coder-c')!;
   assert.ok(grok && cgrok);
   assert.notEqual(grok.id, cgrok.id);
-  assert.equal(cgrok.final_pass_rate, 33.3);
-  assert.equal(grok.runs, 2); // g-r1 + g-r2 only (3 infra failures separated)
-  assert.equal(grok.rework, 1); // g-r1 failed, g-r2 clean pass!
-  assert.equal(grok.rel, 35); // infra failures did not lower reliability
-  assert.equal(grok.quality, 25); // no double penalty on single rework
-  assert.equal(grok.first_pass_rate, 50);
-  assert.equal(grok.final_pass_rate, 100);
+  assert.equal(cgrok.final_pass_rate, 0); // cg-r3 headed and never reviewed, no free quality point
+  assert.equal(grok.runs, 3); // g-r1 + g-r2 + INFRA_MAX_TURNS stay in the denominator
+  assert.equal(grok.rework, 2); // g-r1 failed, g-tn errored; g-r2 is unreviewed but not rework
+  assert.equal(grok.rel, 23.3);
+  assert.equal(grok.low_rev, 8.3);
+  assert.equal(grok.quality, 8.3); // only the reviewed single-fail g-r1 keeps quality
+  assert.equal(grok.score, 54.9);
+  assert.equal(grok.first_pass_rate, 33.3);
+  assert.equal(grok.final_pass_rate, 33.3);
   assert.equal(grok.legacy, false);
-  assert.equal(grok.infra_fails, 3);
-  assert.deepEqual(grok.infra_breakdown, { timeout: 1, slots: 1, turns: 1, quota: 0 });
+  assert.equal(grok.host, 'local');
+  assert.equal(grok.infra_fails, 2);
+  assert.equal(grok.infra_rate, 40);
+  assert.deepEqual(grok.infra_breakdown, { timeout: 1, slots: 1, turns: 0, quota: 0, spawn: 0 });
   const csol = d2.models.find((m) => m.id === 'reviewer-a')!;
   assert.equal(csol.quality, 25);
   assert.equal(csol.intercepts, 6);
@@ -1466,7 +1470,7 @@ test('equal-length non-ascii ticket ids stay distinct and legacy prompt files st
 
   store.insertDispatch(da);
   assert.equal(store.hasInflight(a), true);
-  assert.match(store.scorecardSig(), /^\d{4}-\d{2}-\d{2}:\d+:\d+$/);
+  assert.match(store.scorecardSig(), /^\d{4}-\d{2}-\d{2}:\d+:\d+:[0-9a-f]{8}$/);
   store.db.close();
 });
 
@@ -1937,4 +1941,300 @@ test('0.2.10 isSelfPluginDir treats git source repo as workspace and non-git ins
   } finally {
     try { fs.rmSync(dir, { recursive: true, force: true }); } catch {}
   }
+});
+
+test('dispatch causal columns migrate without bumping schema_version', () => {
+  const dir = tmp();
+  const dbPath = path.join(dir, 'hufu.sqlite');
+  const raw = new DatabaseSync(dbPath);
+  raw.exec(`CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+INSERT INTO meta(key,value) VALUES ('schema_version','5');
+CREATE TABLE dispatches (dispatch_id TEXT PRIMARY KEY, ticket_id TEXT NOT NULL, revision INTEGER NOT NULL, role TEXT NOT NULL, executor TEXT NOT NULL, family TEXT NOT NULL, host TEXT NOT NULL, state TEXT NOT NULL, remote_handle TEXT, exit_code INTEGER, error_code TEXT, retry_after_at TEXT, receipt_path TEXT NOT NULL, created_at TEXT NOT NULL, finished_at TEXT, model_version TEXT, thinking TEXT, head_sha TEXT, input_tokens INTEGER, output_tokens INTEGER, cache_read_tokens INTEGER, duration_ms INTEGER, live_activity TEXT);`);
+  raw.close();
+  const store = new HufuStore(dbPath);
+  const ver = store.db.prepare(`SELECT value FROM meta WHERE key='schema_version'`).get() as { value: string };
+  assert.equal(ver.value, '5');
+  const names = new Set((store.db.prepare(`PRAGMA table_info(dispatches)`).all() as Array<{ name: string }>).map((c) => c.name));
+  for (const col of ['run_id', 'parent_dispatch_id', 'target_dispatch_id']) assert.equal(names.has(col), true, col);
+  store.db.close();
+});
+
+test('scorecard rejects fake highs, prefers duration_ms, and slices by local day', () => {
+  const { store } = boot();
+  const now = new Date('2026-11-28T16:30:00.000Z');
+  const sha4 = '4'.repeat(40), sha5 = '5'.repeat(40), sha6 = '6'.repeat(40), sha7 = '7'.repeat(40), sha8 = '8'.repeat(40);
+  const put = (d: DispatchRecord) => store.insertDispatch(d);
+  const blank = (p: Partial<DispatchRecord>): DispatchRecord => ({
+    dispatch_id: 'd', ticket_id: 'T', revision: 1, role: 'impl', executor: 'enc', family: 'x', host: 'local',
+    state: 'done', remote_handle: null, exit_code: 0, error_code: null, retry_after_at: null, receipt_path: '/r',
+    created_at: '2026-11-28T03:00:00.000Z', finished_at: '2026-11-28T03:01:00.000Z', ...p,
+  });
+  const dayModels = (key: string, opts?: { host?: string; tzOffsetMin?: number }) => {
+    const days = store.scorecardHistory(7, now, { tzOffsetMin: opts?.tzOffsetMin ?? 0, ...(opts?.host ? { host: opts.host } : {}) });
+    return days.find((d) => d.key === key)?.models ?? [];
+  };
+  const one = (exec: string) => {
+    const hit = dayModels('2026-11-28').find((m) => m.executor === exec);
+    assert.ok(hit, exec);
+    return hit;
+  };
+
+  put(blank({ dispatch_id: 'dur-w', executor: 'dur-w', duration_ms: 5000 }));
+  put(blank({ dispatch_id: 'dur-f', executor: 'dur-f', duration_ms: null }));
+  assert.equal(one('dur-w').avg_dur_s, 5);
+  assert.equal(one('dur-f').avg_dur_s, 60);
+
+  put(blank({ dispatch_id: 'bad-rev', ticket_id: 'T-inv', executor: 'bad-rev', role: 'review', state: 'pass' }));
+  store.audit('T-inv', 'review_verdict', 'bad-rev:pass', 'bad-rev', { head: sha8, verdict_invalid: true });
+  assert.equal(one('bad-rev').passes, 1);
+  assert.equal(one('bad-rev').quality, 0);
+  assert.equal(one('bad-rev').score, 75);
+
+  store.putTicket(ticket({ id: 'T-clean', state: 'queued', worktree: '/wt/clean', base_sha: BASE }));
+  store.audit('T-clean', 'gate_reject', 'clean_commit');
+  put(blank({ dispatch_id: 'clean-e', ticket_id: 'T-clean', executor: 'clean-e', head_sha: null }));
+  assert.equal(one('clean-e').quality, 0);
+  assert.equal(one('clean-e').score, 75);
+
+  put(blank({ dispatch_id: 'bare-e', ticket_id: 'T-bare', executor: 'bare-e', head_sha: sha8 }));
+  assert.equal(one('bare-e').quality, 0);
+  assert.notEqual(one('bare-e').score, 100);
+
+  put(blank({ dispatch_id: 'ask-e', ticket_id: 'T-ask', executor: 'ask-e', state: 'ask' }));
+  assert.equal(one('ask-e').quality, 0);
+  assert.equal(one('ask-e').score, 75);
+
+  store.putTicket(ticket({ id: 'T-base', state: 'queued', worktree: '/wt/base', base_sha: BASE }));
+  put(blank({ dispatch_id: 'base-e', ticket_id: 'T-base', executor: 'base-e', head_sha: BASE }));
+  put(blank({ dispatch_id: 'base-r', ticket_id: 'T-base', executor: 'base-r', role: 'review', state: 'pass', created_at: '2026-11-28T03:02:00.000Z', finished_at: '2026-11-28T03:03:00.000Z' }));
+  store.audit('T-base', 'review_verdict', 'base-r:pass', 'base-r', { head: BASE });
+  assert.equal(one('base-e').quality, 0);
+
+  store.putTicket(ticket({ id: 'T-dual', state: 'queued', worktree: '/wt/dual', base_sha: BASE }));
+  put(blank({ dispatch_id: 'dual-e', ticket_id: 'T-dual', executor: 'dual-e', head_sha: sha4 }));
+  put(blank({ dispatch_id: 'dual-a', ticket_id: 'T-dual', executor: 'seat-a', role: 'review', state: 'fail', created_at: '2026-11-28T03:02:00.000Z', finished_at: '2026-11-28T03:03:00.000Z' }));
+  put(blank({ dispatch_id: 'dual-b', ticket_id: 'T-dual', executor: 'seat-b', role: 'review', state: 'pass', created_at: '2026-11-28T03:04:00.000Z', finished_at: '2026-11-28T03:05:00.000Z' }));
+  store.audit('T-dual', 'review_verdict', 'seat-a:fail', 'dual-a', { head: sha4 });
+  store.audit('T-dual', 'review_verdict', 'seat-a:fail', 'dual-a', { head: sha4 });
+  assert.equal(one('dual-e').quality, 0);
+  assert.equal(one('dual-e').final_pass_rate, 0);
+
+  store.putTicket(ticket({ id: 'T-both', state: 'queued', worktree: '/wt/both', base_sha: BASE }));
+  put(blank({ dispatch_id: 'both-e', ticket_id: 'T-both', executor: 'both-e', head_sha: sha5 }));
+  put(blank({ dispatch_id: 'both-a1', ticket_id: 'T-both', executor: 'seat-c', role: 'review', state: 'fail', created_at: '2026-11-28T03:02:00.000Z', finished_at: '2026-11-28T03:03:00.000Z' }));
+  put(blank({ dispatch_id: 'both-b1', ticket_id: 'T-both', executor: 'seat-d', role: 'review', state: 'fail', created_at: '2026-11-28T03:04:00.000Z', finished_at: '2026-11-28T03:05:00.000Z' }));
+  put(blank({ dispatch_id: 'both-a2', ticket_id: 'T-both', executor: 'seat-c', role: 'review', state: 'pass', created_at: '2026-11-28T03:06:00.000Z', finished_at: '2026-11-28T03:07:00.000Z' }));
+  put(blank({ dispatch_id: 'both-b2', ticket_id: 'T-both', executor: 'seat-d', role: 'review', state: 'pass', created_at: '2026-11-28T03:08:00.000Z', finished_at: '2026-11-28T03:09:00.000Z' }));
+  store.audit('T-both', 'review_verdict', 'seat-c:fail', 'both-a1', { head: sha5 });
+  store.audit('T-both', 'review_verdict', 'seat-d:fail', 'both-b1', { head: sha5 });
+  store.audit('T-both', 'review_verdict', 'seat-c:pass', 'both-a2', { head: sha5 });
+  store.audit('T-both', 'review_verdict', 'seat-d:pass', 'both-b2', { head: sha5 });
+  assert.equal(one('both-e').quality, 25);
+  assert.equal(one('both-e').final_pass_rate, 100);
+
+  store.putTicket(ticket({ id: 'T-live', state: 'queued', worktree: '/wt/live', base_sha: BASE }));
+  put(blank({ dispatch_id: 'live-e', ticket_id: 'T-live', executor: 'live-e', head_sha: sha7 }));
+  put(blank({ dispatch_id: 'live-a', ticket_id: 'T-live', executor: 'seat-e', role: 'review', state: 'pass', created_at: '2026-11-28T03:02:00.000Z', finished_at: '2026-11-28T03:03:00.000Z' }));
+  put(blank({ dispatch_id: 'live-b', ticket_id: 'T-live', executor: 'seat-f', role: 'review', state: 'inflight', finished_at: null, created_at: '2026-11-28T03:04:00.000Z' }));
+  store.audit('T-live', 'review_verdict', 'seat-e:fail', 'live-a', { head: sha7 });
+  store.audit('T-live', 'review_verdict', 'seat-e:fail', 'live-x', { head: sha7 });
+  assert.equal(one('live-e').quality, 0);
+
+  store.putTicket(ticket({ id: 'T-ov', state: 'ready_to_merge', revision: 2, worktree: '/wt/ov', base_sha: BASE, head_sha: sha6 }));
+  put(blank({ dispatch_id: 'ov-e', ticket_id: 'T-ov', executor: 'ov-e', revision: 1, head_sha: sha6 }));
+  put(blank({ dispatch_id: 'ov-z', ticket_id: 'T-ov', executor: 'ov-z', revision: 1, head_sha: BASE, created_at: '2026-11-28T03:10:00.000Z', finished_at: '2026-11-28T03:11:00.000Z' }));
+  put(blank({ dispatch_id: 'ov-r', ticket_id: 'T-ov', executor: 'ov-r', revision: 1, role: 'review', state: 'fail', created_at: '2026-11-28T03:02:00.000Z', finished_at: '2026-11-28T03:03:00.000Z' }));
+  store.audit('T-ov', 'review_verdict', 'ov-r:fail', 'ov-r', { head: sha6 });
+  store.audit('T-ov', 'review_verdict', 'ov-r:fail', 'ov-r', { head: sha6 });
+  store.audit('T-ov', 'owner_override', sha6, null, { revision: 2, review_fails: 2 });
+  assert.equal(one('ov-e').quality, 25);
+  assert.equal(one('ov-z').quality, 0);
+  assert.equal(one('ov-r').quality, 0);
+  assert.equal(one('ov-r').intercepts, 1);
+
+  put(blank({ dispatch_id: 'txt-e', ticket_id: 'T-inf', executor: 'inf-e', state: 'error', error_code: 'UNSUPPORTED', created_at: '2026-11-28T03:00:00.000Z', finished_at: '2026-11-28T03:01:00.000Z' }));
+  store.audit('T-inf', 'start_fail', 'worker timeout out of memory maximum number of turns', 'txt-e', { summary: 'timeout out of memory maximum number of turns' });
+  put(blank({ dispatch_id: 'sp-e', ticket_id: 'T-inf', executor: 'inf-e', state: 'error', error_code: 'SPAWN_FAIL', created_at: '2026-11-28T03:02:00.000Z', finished_at: '2026-11-28T03:02:05.000Z' }));
+  put(blank({ dispatch_id: 'tn-e', ticket_id: 'T-inf', executor: 'inf-e', state: 'error', error_code: 'INFRA_MAX_TURNS', created_at: '2026-11-28T03:03:00.000Z', finished_at: '2026-11-28T03:04:00.000Z' }));
+  const inf = one('inf-e');
+  assert.equal(inf.runs, 2);
+  assert.equal(inf.rel, 0);
+  assert.equal(inf.infra_fails, 1);
+  assert.equal(inf.infra_rate, 33.3);
+  assert.deepEqual(inf.infra_breakdown, { timeout: 0, slots: 0, turns: 0, quota: 0, spawn: 1 });
+
+  put(blank({ dispatch_id: 'tz-e', executor: 'tz-e', created_at: '2026-11-28T16:00:00.000Z', finished_at: '2026-11-28T16:30:00.000Z' }));
+  put(blank({ dispatch_id: 'tz-y', executor: 'tz-y', created_at: '2026-11-28T14:00:00.000Z', finished_at: '2026-11-28T15:00:00.000Z' }));
+  const utcKeys = store.scorecardHistory(2, now, { tzOffsetMin: 0 }).map((d) => d.key);
+  assert.deepEqual(utcKeys, ['2026-11-27', '2026-11-28']);
+  assert.equal(dayModels('2026-11-28', { tzOffsetMin: 0 }).some((m) => m.executor === 'tz-e'), true);
+  const shifted = store.scorecardHistory(2, now, { tzOffsetMin: 480 });
+  assert.deepEqual(shifted.map((d) => d.key), ['2026-11-28', '2026-11-29']);
+  assert.equal(shifted[1]!.models.some((m) => m.executor === 'tz-e'), true);
+  assert.equal(shifted[0]!.models.some((m) => m.executor === 'tz-y'), true);
+  assert.equal(shifted[1]!.models.some((m) => m.executor === 'tz-y'), false);
+
+  put(blank({ dispatch_id: 'host-e', executor: 'host-e', host: 'remote' }));
+  assert.equal(dayModels('2026-11-28', { host: 'local' }).some((m) => m.executor === 'host-e'), false);
+  const remote = dayModels('2026-11-28', { host: 'remote' });
+  assert.equal(remote.length, 1);
+  assert.equal(remote[0]!.host, 'remote');
+  assert.equal(dayModels('2026-11-28', { host: 'all' }).some((m) => m.executor === 'host-e'), true);
+  assert.equal(one('dur-w').host, 'local');
+  store.db.close();
+
+  const { store: bull } = boot();
+  const off = 480;
+  const todayKey = new Date(Date.now() + off * 60_000).toISOString().slice(0, 10);
+  const parts = todayKey.split('-').map(Number);
+  const startMs = Date.UTC(parts[0]!, parts[1]! - 1, parts[2]!) - off * 60_000;
+  const ins = bull.db.prepare(`INSERT INTO audit_log(ticket_id,dispatch_id,event_type,summary,payload_json,created_at) VALUES('t',NULL,?, '', '{}', ?)`);
+  ins.run('kept', new Date(startMs + 1000).toISOString());
+  ins.run('kept', new Date(startMs - 1000).toISOString());
+  ins.run('noise_ping', new Date(startMs + 2000).toISOString());
+  assert.deepEqual(bull.bulletinCounts(['noise_ping'], off), { total: 2, today: 1 });
+  assert.deepEqual(bull.bulletinCounts([], off), { total: 3, today: 2 });
+  bull.putTicket(ticket({ id: 'sig', worktree: '/wt/sig', state: 'queued', head_sha: null }));
+  const sig1 = bull.scorecardSig({ tzOffsetMin: 0 });
+  bull.db.prepare(`UPDATE tickets SET state='running', head_sha=? WHERE id='sig'`).run(HEAD);
+  const sig2 = bull.scorecardSig({ tzOffsetMin: 0 });
+  assert.match(sig1, /^\d{4}-\d{2}-\d{2}:\d+:\d+:[0-9a-f]{8}$/);
+  assert.equal(sig1.slice(0, 10), new Date().toISOString().slice(0, 10));
+  assert.notEqual(sig1, sig2);
+  assert.equal(sig1.split(':')[1], sig2.split(':')[1]);
+  assert.equal(sig1.split(':')[2], sig2.split(':')[2]);
+  assert.notEqual(sig1.split(':')[3], sig2.split(':')[3]);
+  bull.db.close();
+});
+
+test('causal chain, ledger passthrough, head lock, and audit redaction', async () => {
+  const { store, engine } = boot();
+  store.putTicket(ticket({ id: 't-chain', worktree: '/wt/chain', author_family: 'coder-a' }));
+  const cur0 = store.getTicket('t-chain')!;
+  const a = engine.blank(cur0, 'impl', 'coder-a', 'minimax');
+  const b = engine.blank(cur0, 'impl', 'coder-a', 'minimax');
+  assert.notEqual(a.run_id, b.run_id);
+  assert.match(a.run_id ?? '', /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i);
+  assert.equal(a.parent_dispatch_id, null);
+  assert.equal(a.target_dispatch_id, null);
+  a.state = 'done';
+  a.finished_at = store.now();
+  store.insertDispatch(a);
+  assert.equal(store.dispatch(a.dispatch_id)!.run_id, a.run_id);
+  const rev = engine.blank(store.getTicket('t-chain')!, 'review', 'reviewer-a', 'openai');
+  assert.equal(rev.target_dispatch_id, a.dispatch_id);
+  assert.equal(rev.parent_dispatch_id, a.dispatch_id);
+  store.insertDispatch(rev);
+  store.audit('t-chain', 'review_verdict', 'reviewer-a:fail', rev.dispatch_id, { head: HEAD });
+  const reworkTicket = { ...store.getTicket('t-chain')!, review_fails: 1, pending_input_json: JSON.stringify(['review_fail:reviewer-a:x']) };
+  const rework = engine.blank(reworkTicket, 'impl', 'coder-a', 'minimax');
+  assert.equal(rework.parent_dispatch_id, rev.dispatch_id);
+  assert.equal(rework.target_dispatch_id, null);
+
+  store.putTicket(ticket({ id: 't-led', worktree: '/wt/led', state: 'queued' }));
+  const kicked = await engine.kick('t-led', 'coder-a');
+  assert.equal(kicked.ok, true);
+  await engine.ingest({
+    schema_version: 1, dispatch_id: kicked.dispatch_id!, remote: 'dead', kind: 'done', exit_code: 0,
+    worker_duration_ms: 2500, duration_ms: 9999,
+    usage: { input_tokens: 3, output_tokens: 4, cache_read_tokens: 5 },
+  });
+  const led = store.dispatch(kicked.dispatch_id!)!;
+  assert.equal(led.duration_ms, 2500);
+  assert.equal(led.input_tokens, 3);
+  assert.equal(led.output_tokens, 4);
+  assert.equal(led.cache_read_tokens, 5);
+
+  store.putTicket(ticket({ id: 't-led2', worktree: '/wt/led2', state: 'queued' }));
+  const kicked2 = await engine.kick('t-led2', 'coder-a');
+  await engine.ingest({ schema_version: 1, dispatch_id: kicked2.dispatch_id!, remote: 'dead', kind: 'done', exit_code: 0, duration_ms: 1800 });
+  assert.equal(store.dispatch(kicked2.dispatch_id!)!.duration_ms, 1800);
+
+  store.putTicket(ticket({ id: 't-stuck', worktree: '/wt/stuck', state: 'reviewing', head_sha: HEAD, author_family: 'coder-a' }));
+  const stuck = engine.blank(store.getTicket('t-stuck')!, 'review', 'reviewer-a', 'openai', `${HEAD}#s`);
+  store.insertDispatch(stuck);
+  engine.finishStuckReview(stuck.dispatch_id, 'review_error', {
+    schema_version: 1, dispatch_id: stuck.dispatch_id, remote: 'dead', worker_duration_ms: 3200,
+    usage: { input_tokens: 8, output_tokens: 9, cache_read_tokens: 10 },
+  });
+  const stuckRow = store.dispatch(stuck.dispatch_id)!;
+  assert.equal(stuckRow.duration_ms, 3200);
+  assert.equal(stuckRow.input_tokens, 8);
+  assert.equal(stuckRow.output_tokens, 9);
+  assert.equal(stuckRow.cache_read_tokens, 10);
+
+  store.putTicket(ticket({ id: 't-unc', worktree: '/wt/unc', state: 'running' }));
+  const unc = engine.blank(store.getTicket('t-unc')!, 'impl', 'coder-a', 'minimax');
+  store.insertDispatch(unc);
+  engine.lockUncertainById(unc.dispatch_id, 1, 'CANCEL_UNKNOWN', {
+    schema_version: 1, dispatch_id: unc.dispatch_id, remote: 'unknown', worker_duration_ms: 4100,
+    usage: { input_tokens: 12, output_tokens: 13, cache_read_tokens: 14 },
+  });
+  const uncRow = store.dispatch(unc.dispatch_id)!;
+  assert.equal(uncRow.state, 'unknown');
+  assert.equal(uncRow.duration_ms, 4100);
+  assert.equal(uncRow.input_tokens, 12);
+
+  store.putTicket(ticket({ id: 't-can', worktree: '/wt/can', state: 'running' }));
+  const can = engine.blank(store.getTicket('t-can')!, 'impl', 'coder-a', 'minimax');
+  store.insertDispatch(can);
+  fs.mkdirSync(path.dirname(can.receipt_path), { recursive: true });
+  fs.writeFileSync(can.receipt_path, JSON.stringify({
+    schema_version: 1, dispatch_id: can.dispatch_id, remote: 'dead', worker_duration_ms: 4200,
+    usage: { input_tokens: 11, output_tokens: 22, cache_read_tokens: 33 },
+  }));
+  await engine.stopTicket('t-can');
+  const canRow = store.dispatch(can.dispatch_id)!;
+  assert.equal(canRow.state, 'cancelled');
+  assert.equal(canRow.duration_ms, 4200);
+  assert.equal(canRow.input_tokens, 11);
+  assert.equal(canRow.output_tokens, 22);
+  assert.equal(canRow.cache_read_tokens, 33);
+  store.db.close();
+
+  const { store: sH, engine: eH } = boot();
+  sH.putTicket(ticket({ id: 't-head', worktree: '/wt/head', author_family: 'coder-a', state: 'queued' }));
+  const implH = eH.blank(sH.getTicket('t-head')!, 'impl', 'coder-a', 'minimax');
+  implH.state = 'done';
+  implH.finished_at = sH.now();
+  implH.head_sha = OTHER;
+  sH.insertDispatch(implH);
+  assert.equal((await eH.beginReviews('t-head')).ok, true);
+  assert.equal(sH.dispatch(implH.dispatch_id)!.head_sha, OTHER);
+
+  const secret = 'ghp_' + 'abcdefghijklmnop';
+  const sk = 'sk-' + 'abcdefghijklmnopqrst';
+  sH.putTicket(ticket({ id: 't-red', worktree: '/wt/red', state: 'reviewing', head_sha: HEAD, author_family: 'coder-a' }));
+  sH.audit('t-red', 'review_bound', 'enter', null, { round_handle: `${HEAD}#red`, executors: ['reviewer-a'] });
+  const red = eH.blank(sH.getTicket('t-red')!, 'review', 'reviewer-a', 'openai', `${HEAD}#red`);
+  sH.insertDispatch(red);
+  await eH.ingest({
+    schema_version: 1, dispatch_id: red.dispatch_id, remote: 'dead', kind: 'done', exit_code: 0,
+    summary: `note ${secret} and ${sk}`,
+    review: { family: 'openai', head_sha: HEAD, verdict: 'fail', summary_path: '', verdict_invalid: true },
+  });
+  const verdict = sH.why('t-red').find((e) => e.event_type === 'review_verdict')!;
+  const payload = JSON.parse(verdict.payload_json) as { summary?: string; verdict_invalid?: boolean };
+  assert.equal(payload.verdict_invalid, true);
+  assert.equal(String(payload.summary).includes(secret), false);
+  assert.equal(String(payload.summary).includes(sk), false);
+  assert.match(String(payload.summary), /\[REDACTED_SECRET\]/);
+  sH.putTicket(ticket({ id: 't-sec', worktree: '/wt/sec', branch: 'sec', state: 'failed' }));
+  assert.equal(eH.retryInPlace('t-sec', `please retry ${secret}`).ok, true);
+  const retry = sH.why('t-sec').find((e) => e.event_type === 'retry_in_place')!;
+  assert.equal(retry.summary.includes('ghp_'), false);
+  assert.match(retry.summary, /\[REDACTED_SECRET\]/);
+
+  const id = 'obs-1';
+  const good = toObs(id, { dispatch_id: id, remote: 'dead', worker_duration_ms: 10, duration_ms: 20, review: { family: 'openai', head_sha: HEAD, verdict: 'pass', summary_path: '', verdict_invalid: true } }, 'unknown');
+  assert.equal(good?.worker_duration_ms, 10);
+  assert.equal(good?.duration_ms, 20);
+  assert.equal(good?.review?.verdict_invalid, true);
+  assert.equal(toObs(id, { dispatch_id: id, remote: 'dead', worker_duration_ms: -1 }, 'unknown')?.worker_duration_ms, undefined);
+  assert.equal(toObs(id, { dispatch_id: id, remote: 'dead', worker_duration_ms: Number.NaN }, 'unknown')?.worker_duration_ms, undefined);
+  assert.equal(toObs(id, { dispatch_id: id, remote: 'dead', worker_duration_ms: Number.POSITIVE_INFINITY }, 'unknown')?.worker_duration_ms, undefined);
+  assert.equal(toObs(id, { dispatch_id: id, remote: 'dead', worker_duration_ms: 0 }, 'unknown')?.worker_duration_ms, 0);
+  const badFlag = toObs(id, { dispatch_id: id, remote: 'dead', review: { family: 'openai', head_sha: HEAD, verdict: 'pass', summary_path: '', verdict_invalid: 'yes' } }, 'unknown');
+  assert.equal(badFlag?.review?.verdict_invalid, undefined);
+  sH.db.close();
 });

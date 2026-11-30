@@ -102,15 +102,23 @@ function parseWtEntry(porcelain: string, target: string): { registered: boolean;
   }
   return { registered: false, isMain: false, branch: null };
 }
-function toObs(id: string, raw: unknown, fallback: DispatchObservation['remote']): DispatchObservation | undefined {
+export function toObs(id: string, raw: unknown, fallback: DispatchObservation['remote']): DispatchObservation | undefined {
   if (!raw || typeof raw !== 'object') return undefined;
   const row = raw as Record<string, any>;
   if (typeof row.dispatch_id !== 'string' || row.dispatch_id !== id) return undefined;
   const obs: DispatchObservation = { schema_version: 1, dispatch_id: id, remote: row.remote === 'alive' || row.remote === 'dead' || row.remote === 'unknown' ? row.remote : fallback };
   if (KINDS.has(row.kind)) obs.kind = row.kind; if (typeof row.exit_code === 'number' || row.exit_code === null) obs.exit_code = row.exit_code;
   if (CODES.has(row.error_code)) obs.error_code = row.error_code; if (typeof row.retry_after_sec === 'number') obs.retry_after_sec = row.retry_after_sec;
-  if (row.ask && typeof row.ask === 'object') obs.ask = row.ask; if (row.review && typeof row.review === 'object' && isSha40(row.review.head_sha)) obs.review = row.review;
+  if (row.ask && typeof row.ask === 'object') obs.ask = row.ask;
+  if (row.review && typeof row.review === 'object' && isSha40(row.review.head_sha)) {
+    const review = { ...(row.review as NonNullable<DispatchObservation['review']>) };
+    if (typeof row.review.verdict_invalid === 'boolean') review.verdict_invalid = row.review.verdict_invalid;
+    else delete review.verdict_invalid;
+    obs.review = review;
+  }
   if (typeof row.summary === 'string') obs.summary = row.summary.slice(0, 1500);
+  if (typeof row.worker_duration_ms === 'number' && Number.isFinite(row.worker_duration_ms) && row.worker_duration_ms >= 0) obs.worker_duration_ms = row.worker_duration_ms;
+  if (typeof row.duration_ms === 'number' && Number.isFinite(row.duration_ms) && row.duration_ms >= 0) obs.duration_ms = row.duration_ms;
   if (typeof row.model_version === 'string' && row.model_version) obs.model_version = row.model_version.slice(0, 80);
   if (typeof row.thinking === 'string' && row.thinking) obs.thinking = row.thinking.slice(0, 24);
   if (isSha40(row.head_sha)) obs.head_sha = row.head_sha;
