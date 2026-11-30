@@ -2119,9 +2119,10 @@ test('causal chain, ledger passthrough, head lock, and audit redaction', async (
   assert.equal(a.target_dispatch_id, null);
   a.state = 'done';
   a.finished_at = store.now();
+  a.head_sha = HEAD;
   store.insertDispatch(a);
   assert.equal(store.dispatch(a.dispatch_id)!.run_id, a.run_id);
-  const rev = engine.blank(store.getTicket('t-chain')!, 'review', 'reviewer-a', 'openai');
+  const rev = engine.blank({ ...store.getTicket('t-chain')!, head_sha: HEAD }, 'review', 'reviewer-a', 'openai');
   assert.equal(rev.target_dispatch_id, a.dispatch_id);
   assert.equal(rev.parent_dispatch_id, a.dispatch_id);
   store.insertDispatch(rev);
@@ -2201,6 +2202,9 @@ test('causal chain, ledger passthrough, head lock, and audit redaction', async (
   sH.insertDispatch(implH);
   assert.equal((await eH.beginReviews('t-head')).ok, true);
   assert.equal(sH.dispatch(implH.dispatch_id)!.head_sha, OTHER);
+  const headReviews = sH.db.prepare(`SELECT target_dispatch_id FROM dispatches WHERE ticket_id='t-head' AND role='review'`).all() as Array<{ target_dispatch_id: string | null }>;
+  assert.ok(headReviews.length >= 1);
+  assert.equal(headReviews.every((d) => d.target_dispatch_id == null), true);
 
   const secret = 'ghp_' + 'abcdefghijklmnop';
   const sk = 'sk-' + 'abcdefghijklmnopqrst';
@@ -2237,4 +2241,188 @@ test('causal chain, ledger passthrough, head lock, and audit redaction', async (
   const badFlag = toObs(id, { dispatch_id: id, remote: 'dead', review: { family: 'openai', head_sha: HEAD, verdict: 'pass', summary_path: '', verdict_invalid: 'yes' } }, 'unknown');
   assert.equal(badFlag?.review?.verdict_invalid, undefined);
   sH.db.close();
+});
+
+test('review fixes: worker failures stay scored, heads do not wash, audit redacts before clip, cancel harvests usage', async () => {
+  const shaA = 'a'.repeat(40), shaB = 'd'.repeat(40);
+  const { store } = boot();
+  const now = new Date('2026-11-28T16:30:00.000Z');
+  const put = (d: DispatchRecord) => store.insertDispatch(d);
+  const blank = (p: Partial<DispatchRecord>): DispatchRecord => ({
+    dispatch_id: 'd', ticket_id: 'T', revision: 1, role: 'impl', executor: 'enc', family: 'x', host: 'local',
+    state: 'done', remote_handle: null, exit_code: 0, error_code: null, retry_after_at: null, receipt_path: '/r',
+    created_at: '2026-11-28T03:00:00.000Z', finished_at: '2026-11-28T03:01:00.000Z', ...p,
+  });
+  const dayOf = (exec: string) => {
+    const hit = store.scorecardHistory(7, now, { tzOffsetMin: 0 }).find((d) => d.key === '2026-11-28')?.models.find((m) => m.executor === exec);
+    assert.ok(hit, exec);
+    return hit;
+  };
+
+  put(blank({ dispatch_id: 'h1', ticket_id: 'T-sep', executor: 'enc-h1', head_sha: shaA }));
+  put(blank({ dispatch_id: 'h2', ticket_id: 'T-sep', executor: 'enc-h2', head_sha: shaB, created_at: '2026-11-28T03:10:00.000Z', finished_at: '2026-11-28T03:11:00.000Z' }));
+  put(blank({ dispatch_id: 'h1a', ticket_id: 'T-sep', executor: 'seat-h1a', role: 'review', state: 'fail', head_sha: shaA, created_at: '2026-11-28T03:02:00.000Z', finished_at: '2026-11-28T03:03:00.000Z' }));
+  put(blank({ dispatch_id: 'h1b', ticket_id: 'T-sep', executor: 'seat-h1b', role: 'review', state: 'fail', head_sha: shaA, created_at: '2026-11-28T03:04:00.000Z', finished_at: '2026-11-28T03:05:00.000Z' }));
+  put(blank({ dispatch_id: 'h2a', ticket_id: 'T-sep', executor: 'seat-h2a', role: 'review', state: 'pass', head_sha: shaB, created_at: '2026-11-28T03:12:00.000Z', finished_at: '2026-11-28T03:13:00.000Z' }));
+  put(blank({ dispatch_id: 'h2b', ticket_id: 'T-sep', executor: 'seat-h2b', role: 'review', state: 'pass', head_sha: shaB, created_at: '2026-11-28T03:14:00.000Z', finished_at: '2026-11-28T03:15:00.000Z' }));
+  store.audit('T-sep', 'review_verdict', 'seat-h1a:fail', 'h1a', { head: shaA });
+  store.audit('T-sep', 'review_verdict', 'seat-h1b:fail', 'h1b', { head: shaA });
+  store.audit('T-sep', 'review_verdict', 'seat-h2a:pass', 'h2a', { head: shaB });
+  store.audit('T-sep', 'review_verdict', 'seat-h2b:pass', 'h2b', { head: shaB });
+  assert.equal(dayOf('enc-h1').quality, 0);
+  assert.equal(dayOf('enc-h2').quality, 25);
+  assert.equal(dayOf('seat-h1a').quality, 25);
+
+  store.putTicket(ticket({ id: 'T-part', state: 'reviewing', head_sha: shaA, worktree: '/wt/part', base_sha: BASE }));
+  store.audit('T-part', 'review_bound', 'enter', null, { head_sha: shaA, executors: ['seat-p1', 'seat-p2'], round_handle: `${shaA}#1` });
+  put(blank({ dispatch_id: 'part-e', ticket_id: 'T-part', executor: 'enc-part', head_sha: shaA }));
+  put(blank({ dispatch_id: 'part-a', ticket_id: 'T-part', executor: 'seat-p1', role: 'review', state: 'pass', created_at: '2026-11-28T03:02:00.000Z', finished_at: '2026-11-28T03:03:00.000Z' }));
+  store.audit('T-part', 'review_verdict', 'seat-p1:pass', 'part-a', { head: shaA });
+  const partial = dayOf('enc-part');
+  assert.equal(partial.quality, 0);
+  assert.notEqual(partial.score, 100);
+
+  store.putTicket(ticket({ id: 'T-own', state: 'ready_to_merge', revision: 2, head_sha: shaB, worktree: '/wt/own', base_sha: BASE }));
+  put(blank({ dispatch_id: 'own-h1', ticket_id: 'T-own', executor: 'enc-own1', revision: 1, head_sha: shaA }));
+  put(blank({ dispatch_id: 'own-h2', ticket_id: 'T-own', executor: 'enc-own2', revision: 1, head_sha: shaB, created_at: '2026-11-28T03:10:00.000Z', finished_at: '2026-11-28T03:11:00.000Z' }));
+  put(blank({ dispatch_id: 'own-r1', ticket_id: 'T-own', executor: 'rev-own1', revision: 1, role: 'review', state: 'fail', created_at: '2026-11-28T03:02:00.000Z', finished_at: '2026-11-28T03:03:00.000Z' }));
+  put(blank({ dispatch_id: 'own-r1b', ticket_id: 'T-own', executor: 'rev-own1b', revision: 1, role: 'review', state: 'fail', created_at: '2026-11-28T03:04:00.000Z', finished_at: '2026-11-28T03:05:00.000Z' }));
+  put(blank({ dispatch_id: 'own-r2', ticket_id: 'T-own', executor: 'rev-own2', revision: 1, role: 'review', state: 'fail', created_at: '2026-11-28T03:12:00.000Z', finished_at: '2026-11-28T03:13:00.000Z' }));
+  store.audit('T-own', 'review_verdict', 'rev-own1:fail', 'own-r1', { head: shaA });
+  store.audit('T-own', 'review_verdict', 'rev-own1b:fail', 'own-r1b', { head: shaA });
+  store.audit('T-own', 'review_verdict', 'rev-own2:fail', 'own-r2', { head: shaB });
+  store.audit('T-own', 'owner_override', shaB, null, { revision: 2, review_fails: 2 });
+  assert.equal(dayOf('enc-own1').quality, 0);
+  assert.equal(dayOf('enc-own2').quality, 25);
+  assert.equal(dayOf('rev-own1').quality, 25);
+  assert.equal(dayOf('rev-own2').quality, 0);
+
+  put(blank({ dispatch_id: 'ord-e', ticket_id: 'T-ord', executor: 'enc-ord', state: 'error', error_code: null, exit_code: 1 }));
+  put(blank({ dispatch_id: 'spn-e', ticket_id: 'T-ord', executor: 'enc-ord', state: 'error', error_code: 'SPAWN_FAIL', created_at: '2026-11-28T03:02:00.000Z', finished_at: '2026-11-28T03:02:05.000Z' }));
+  put(blank({ dispatch_id: 'trn-e', ticket_id: 'T-ord', executor: 'enc-ord', state: 'error', error_code: 'INFRA_MAX_TURNS', created_at: '2026-11-28T03:03:00.000Z', finished_at: '2026-11-28T03:04:00.000Z' }));
+  const ord = dayOf('enc-ord');
+  assert.equal(ord.runs, 2);
+  assert.equal(ord.infra_fails, 1);
+  assert.deepEqual(ord.infra_breakdown, { timeout: 0, slots: 0, turns: 0, quota: 0, spawn: 1 });
+  store.db.close();
+
+  const ad = adapter();
+  const live = boot(tmp(), ad);
+  live.store.putTicket(ticket({ id: 't-ord', worktree: '/wt/ord', state: 'queued' }));
+  const kicked = await live.engine.kick('t-ord', 'coder-a');
+  assert.equal(kicked.ok, true);
+  await live.engine.ingest({
+    schema_version: 1, dispatch_id: kicked.dispatch_id!, remote: 'dead', kind: 'error', exit_code: 1,
+    summary: 'maximum number of turns reached',
+  });
+  const failed = live.store.dispatch(kicked.dispatch_id!)!;
+  assert.equal(failed.state, 'error');
+  assert.equal(failed.error_code, null);
+  const scored = live.store.scorecardHistory(7, new Date(), { tzOffsetMin: 0 }).flatMap((d) => d.models).find((m) => m.executor === 'coder-a');
+  assert.ok(scored);
+  assert.equal(scored.runs, 1);
+  assert.equal(scored.infra_fails, 0);
+  live.store.db.close();
+
+  const { store: chain, engine } = boot();
+  chain.putTicket(ticket({ id: 't-mis', worktree: '/wt/mis', author_family: 'coder-a', head_sha: shaA }));
+  const oldImpl = engine.blank(chain.getTicket('t-mis')!, 'impl', 'coder-a', 'minimax');
+  oldImpl.state = 'done';
+  oldImpl.finished_at = chain.now();
+  oldImpl.head_sha = shaA;
+  chain.insertDispatch(oldImpl);
+  const drifted = engine.blank({ ...chain.getTicket('t-mis')!, head_sha: shaB }, 'review', 'reviewer-a', 'openai');
+  assert.equal(drifted.target_dispatch_id, null);
+  assert.equal(drifted.parent_dispatch_id, null);
+  chain.audit('t-mis', 'review_verdict', 'reviewer-a:fail', 'rev-old', { head: shaA });
+  chain.audit('t-mis', 'ready', shaB);
+  const afterReady = engine.blank({ ...chain.getTicket('t-mis')!, review_fails: 2, pending_input_json: JSON.stringify(['review_fail:reviewer-a:old']), head_sha: shaB }, 'impl', 'coder-a', 'minimax');
+  assert.equal(afterReady.parent_dispatch_id, null);
+  const stillOpen = engine.blank({ ...chain.getTicket('t-mis')!, review_fails: 1, pending_input_json: JSON.stringify(['review_fail:reviewer-a:x']) }, 'impl', 'coder-b', 'zhipu');
+  chain.db.prepare(`DELETE FROM audit_log WHERE ticket_id='t-mis' AND event_type='ready'`).run();
+  const rework = engine.blank({ ...chain.getTicket('t-mis')!, review_fails: 1, pending_input_json: JSON.stringify(['review_fail:reviewer-a:x']) }, 'impl', 'coder-b', 'zhipu');
+  assert.equal(rework.parent_dispatch_id, 'rev-old');
+  assert.equal(stillOpen.parent_dispatch_id, null);
+  chain.db.close();
+
+  const { store: red, engine: redEng } = boot();
+  const token = 'ghp_' + 'abcdefghijklmnop';
+  const prefix = `${'n'.repeat(149)} `;
+  red.putTicket(ticket({ id: 't-clip', worktree: '/wt/clip', state: 'queued' }));
+  const clipKick = await redEng.kick('t-clip', 'coder-a');
+  await redEng.ingest({
+    schema_version: 1, dispatch_id: clipKick.dispatch_id!, remote: 'dead', kind: 'done', exit_code: 0,
+    summary: `${prefix}${token} API_KEY=supersecretvalue tail`,
+  });
+  const implDone = red.why('t-clip').find((e) => e.event_type === 'impl_done')!;
+  const implPay = JSON.parse(implDone.payload_json) as { summary?: string; full_summary?: string };
+  assert.equal(String(implPay.summary).includes('ghp_'), false);
+  assert.equal(String(implPay.full_summary).includes('ghp_'), false);
+  assert.equal(String(implPay.full_summary).includes('supersecretvalue'), false);
+  assert.match(String(implPay.full_summary), /API_KEY=\[REDACTED_SECRET\]/);
+  assert.match(String(implPay.summary), /\[REDACTED/);
+  red.putTicket(ticket({ id: 't-app', worktree: '/wt/app', state: 'queued' }));
+  await redEng.appendInput('t-app', `please use ${token} and API_KEY=supersecretvalue`);
+  const appended = red.why('t-app').find((e) => e.event_type === 'append')!;
+  const appPay = JSON.parse(appended.payload_json) as { text?: string };
+  assert.equal(String(appPay.text).includes('ghp_'), false);
+  assert.equal(String(appPay.text).includes('supersecretvalue'), false);
+  assert.match(String(appPay.text), /\[REDACTED_SECRET\]/);
+  assert.match(red.getTicket('t-app')!.pending_input_json, /ghp_/);
+  red.db.close();
+
+  const harvestAd = adapter({
+    async status(id): Promise<DispatchObservation> {
+      return {
+        schema_version: 1, dispatch_id: id, remote: 'dead', kind: 'done', exit_code: 0,
+        worker_duration_ms: 2700,
+        usage: { input_tokens: 21, output_tokens: 22, cache_read_tokens: 23 },
+      };
+    },
+  });
+  const harvested = boot(tmp(), harvestAd);
+  harvested.store.putTicket(ticket({ id: 't-har', worktree: '/wt/har', state: 'running' }));
+  const can = harvested.engine.blank(harvested.store.getTicket('t-har')!, 'impl', 'coder-a', 'minimax');
+  harvested.store.insertDispatch(can);
+  fs.mkdirSync(path.dirname(can.receipt_path), { recursive: true });
+  fs.writeFileSync(can.receipt_path, JSON.stringify({ schema_version: 1, dispatch_id: can.dispatch_id, remote: 'alive', kind: 'started' }));
+  await harvested.engine.stopTicket('t-har');
+  const canRow = harvested.store.dispatch(can.dispatch_id)!;
+  assert.equal(canRow.state, 'cancelled');
+  assert.equal(canRow.duration_ms, 2700);
+  assert.equal(canRow.input_tokens, 21);
+  assert.equal(canRow.output_tokens, 22);
+  assert.equal(canRow.cache_read_tokens, 23);
+  harvested.store.db.close();
+
+  const askDir = tmp();
+  const askStore = new HufuStore(path.join(askDir, 'hufu.sqlite'));
+  const askEng = new HufuEngine(askStore, adapter(), { project: 'p', families: FIXTURE_FAMILIES });
+  askStore.putTicket(ticket({ id: 't-askb', worktree: '/wt/askb', state: 'reviewing', head_sha: HEAD, author_family: 'coder-a' }));
+  askStore.audit('t-askb', 'review_bound', 'enter', null, { round_handle: `${HEAD}#ask`, executors: ['reviewer-a'] });
+  const blankAsk = askEng.blank(askStore.getTicket('t-askb')!, 'review', 'reviewer-a', 'openai', `${HEAD}#ask`);
+  askStore.insertDispatch(blankAsk);
+  const sumPath = path.join(askDir, 'empty-review.md');
+  fs.writeFileSync(sumPath, 'empty review output', 'utf8');
+  await askEng.ingest({
+    schema_version: 1, dispatch_id: blankAsk.dispatch_id, remote: 'dead', kind: 'done', exit_code: 0,
+    summary: 'completed',
+    review: { family: 'openai', head_sha: HEAD, verdict: 'ask', summary_path: sumPath },
+  });
+  const badAsk = askStore.scorecardHistory(7, new Date(), { tzOffsetMin: 0 }).flatMap((d) => d.models).find((m) => m.executor === 'reviewer-a');
+  assert.ok(badAsk);
+  assert.equal(badAsk.quality, 0);
+  askStore.putTicket(ticket({ id: 't-aska', worktree: '/wt/aska', state: 'reviewing', head_sha: HEAD, author_family: 'coder-a' }));
+  askStore.audit('t-aska', 'review_bound', 'enter', null, { round_handle: `${HEAD}#aska`, executors: ['reviewer-b'] });
+  const realAsk = askEng.blank(askStore.getTicket('t-aska')!, 'review', 'reviewer-b', 'grok', `${HEAD}#aska`);
+  askStore.insertDispatch(realAsk);
+  await askEng.ingest({
+    schema_version: 1, dispatch_id: realAsk.dispatch_id, remote: 'dead', kind: 'done', exit_code: 0,
+    summary: 'need a product call\nVERDICT: ASK',
+    review: { family: 'grok', head_sha: HEAD, verdict: 'ask', summary_path: '' },
+  });
+  const goodAsk = askStore.scorecardHistory(7, new Date(), { tzOffsetMin: 0 }).flatMap((d) => d.models).find((m) => m.executor === 'reviewer-b');
+  assert.ok(goodAsk);
+  assert.equal(goodAsk.quality, 25);
+  askStore.db.close();
 });

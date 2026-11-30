@@ -391,8 +391,9 @@ CREATE TABLE IF NOT EXISTS audit_log (seq INTEGER PRIMARY KEY AUTOINCREMENT, tic
     };
     const ticketState = new Map<string, { state: string; rev: number; base: string }>();
     for (const tk of this.db.prepare(`SELECT id, state, revision, base_sha FROM tickets`).all() as Array<{ id: string; state: string; revision: number; base_sha: string }>) ticketState.set(tk.id, { state: tk.state, rev: tk.revision, base: tk.base_sha });
-    type Pay = { head?: unknown; head_sha?: unknown; target_head_sha?: unknown; verdict_invalid?: unknown; revision?: unknown; pre_revision?: unknown };
-    for (const a of this.db.prepare(`SELECT a.ticket_id, a.dispatch_id, a.event_type, a.summary, a.payload_json, a.created_at, rd.revision AS rev FROM audit_log a LEFT JOIN dispatches rd ON rd.dispatch_id=a.dispatch_id WHERE a.event_type IN ('review_verdict','gate_reject','owner_override','review_error')`).all() as Array<{ ticket_id: string; dispatch_id: string | null; event_type: string; summary: string; payload_json: string; created_at: string; rev: number | null }>) {
+    type Pay = { head?: unknown; head_sha?: unknown; target_head_sha?: unknown; verdict_invalid?: unknown; revision?: unknown; pre_revision?: unknown; executors?: unknown };
+    const boundExecs = new Map<string, string[]>();
+    for (const a of this.db.prepare(`SELECT a.ticket_id, a.dispatch_id, a.event_type, a.summary, a.payload_json, a.created_at, rd.revision AS rev FROM audit_log a LEFT JOIN dispatches rd ON rd.dispatch_id=a.dispatch_id WHERE a.event_type IN ('review_verdict','gate_reject','owner_override','review_error','review_bound')`).all() as Array<{ ticket_id: string; dispatch_id: string | null; event_type: string; summary: string; payload_json: string; created_at: string; rev: number | null }>) {
       let p: Pay = {};
       try { p = JSON.parse(a.payload_json) as Pay; } catch { /* 坏载荷不参与计分 */ }
       const rev = a.rev;
@@ -413,9 +414,13 @@ CREATE TABLE IF NOT EXISTS audit_log (seq INTEGER PRIMARY KEY AUTOINCREMENT, tic
       } else if (a.event_type === 'owner_override') {
         const head = isHead(a.summary) ? a.summary : isHead(p.head) ? p.head : isHead(p.head_sha) ? p.head_sha : isHead(p.target_head_sha) ? p.target_head_sha : null;
         const preRevs: number[] = [];
-        if (typeof p.pre_revision === 'number' && Number.isFinite(p.pre_revision)) preRevs.push(p.pre_revision);
-        if (typeof p.revision === 'number' && Number.isFinite(p.revision)) preRevs.push(p.revision - 1);
+        if (!head && typeof p.pre_revision === 'number' && Number.isFinite(p.pre_revision)) preRevs.push(p.pre_revision);
+        if (!head && typeof p.revision === 'number' && Number.isFinite(p.revision)) preRevs.push(p.revision - 1);
         overrides.push({ ticket: a.ticket_id, head, preRevs });
+      } else if (a.event_type === 'review_bound') {
+        const head = isHead(p.head_sha) ? p.head_sha : isHead(p.head) ? p.head : null;
+        const execs = Array.isArray(p.executors) ? p.executors.filter((x): x is string => typeof x === 'string' && x.length > 0) : [];
+        if (head && execs.length) boundExecs.set(`${a.ticket_id}:${head}`, execs);
       }
     }
     const infraOf = (r: { error_code: string | null; state: string }): 'timeout' | 'slots' | 'turns' | 'quota' | 'spawn' | null => {
@@ -427,18 +432,31 @@ CREATE TABLE IF NOT EXISTS audit_log (seq INTEGER PRIMARY KEY AUTOINCREMENT, tic
     };
     type Seat = { inflight: boolean; latestRid: number; latestState: string | null };
     const seats = new Map<string, Map<string, Seat>>();
+    const headSeats = new Map<string, Map<string, Seat>>();
+    const touchSeat = (bucket: Map<string, Seat>, executor: string, rid: number, state: string, finishedAt: string | null): void => {
+      const seat = bucket.get(executor) ?? { inflight: false, latestRid: -1, latestState: null };
+      if (!finishedAt) seat.inflight = true;
+      else if (rid >= seat.latestRid) { seat.latestRid = rid; seat.latestState = state; }
+      bucket.set(executor, seat);
+    };
     for (const r of this.db.prepare(`SELECT rowid AS rid, dispatch_id, ticket_id, revision, executor, state, error_code, finished_at, head_sha FROM dispatches WHERE role='review'`).all() as Array<{ rid: number; dispatch_id: string; ticket_id: string; revision: number; executor: string; state: string; error_code: string | null; finished_at: string | null; head_sha: string | null }>) {
       if (r.state === 'cancelled' || infraOf(r)) continue;
       const k = `${r.ticket_id}:${r.revision}`;
       const bucket = seats.get(k) ?? new Map<string, Seat>();
-      const seat = bucket.get(r.executor) ?? { inflight: false, latestRid: -1, latestState: null };
-      if (!r.finished_at) seat.inflight = true;
-      else if (r.rid >= seat.latestRid) { seat.latestRid = r.rid; seat.latestState = r.state; }
+      touchSeat(bucket, r.executor, r.rid, r.state, r.finished_at);
       if (r.finished_at && (r.state === 'pass' || r.state === 'fail' || r.state === 'ask')) {
         completedRev.add(k);
         if (isHead(r.head_sha)) addHead(k, r.head_sha);
       }
-      bucket.set(r.executor, seat); seats.set(k, bucket);
+      seats.set(k, bucket);
+      const vHead = verdictHead.get(r.dispatch_id) ?? (isHead(r.head_sha) ? r.head_sha : null);
+      if (vHead) {
+        const hk = `${k}:${vHead}`;
+        const hb = headSeats.get(hk) ?? new Map<string, Seat>();
+        touchSeat(hb, r.executor, r.rid, r.state, r.finished_at);
+        if (isHead(vHead)) addHead(k, vHead);
+        headSeats.set(hk, hb);
+      }
     }
     const recoveredRev = new Set<string>();
     for (const [k, bucket] of seats) {
@@ -466,18 +484,23 @@ CREATE TABLE IF NOT EXISTS audit_log (seq INTEGER PRIMARY KEY AUTOINCREMENT, tic
       if (r.role !== 'impl') return false;
       for (const o of overrides) {
         if (o.ticket !== r.ticket_id) continue;
-        if (o.head && r.head_sha && o.head === r.head_sha) return true;
+        if (o.head) {
+          if (r.head_sha && o.head === r.head_sha) return true;
+          continue;
+        }
         if (o.preRevs.includes(r.revision)) return true;
       }
       return false;
     };
     const overturned = (r: Row): boolean => {
       if (r.role !== 'review' || r.state !== 'fail') return false;
-      const vHead = verdictHead.get(r.dispatch_id) ?? null;
+      const vHead = verdictHead.get(r.dispatch_id) ?? (isHead(r.head_sha) ? r.head_sha : null);
       for (const o of overrides) {
         if (o.ticket !== r.ticket_id) continue;
-        if (o.head && vHead && o.head === vHead) return true;
-        if (o.head && r.head_sha && o.head === r.head_sha) return true;
+        if (o.head) {
+          if (vHead && o.head === vHead) return true;
+          continue;
+        }
         if (o.preRevs.includes(r.revision)) return true;
       }
       return false;
@@ -521,11 +544,23 @@ CREATE TABLE IF NOT EXISTS audit_log (seq INTEGER PRIMARY KEY AUTOINCREMENT, tic
       const ticketAccepted = !!tk && r.revision === tk.rev && accepted.has(tk.state);
       const unreviewed = r.role === 'impl' && !rehabbed && !ticketAccepted && !seen;
       const askMid = r.role === 'impl' && r.state === 'ask';
-      const penalized = failed && (st === 'failed' || st === 'stopped' || (!recoveredRev.has(k) && revFails >= 2));
-      const multiUnrecovered = (seats.get(k)?.size ?? 0) > 1 && !recoveredRev.has(k);
+      const hk = isHead(r.head_sha) ? `${k}:${r.head_sha}` : '';
+      const headBucket = hk ? headSeats.get(hk) : undefined;
+      const headRecovered = headBucket ? [...headBucket.values()].every((s) => !s.inflight && s.latestState === 'pass') : recoveredRev.has(k);
+      const multiUnrecovered = headBucket && headBucket.size > 1
+        ? !headRecovered
+        : (seats.get(k)?.size ?? 0) > 1 && !recoveredRev.has(k);
+      const penalized = failed && (st === 'failed' || st === 'stopped' || (!headRecovered && revFails >= 2));
+      const expected = isHead(r.head_sha) ? boundExecs.get(`${r.ticket_id}:${r.head_sha}`) : undefined;
+      let roundIncomplete = false;
+      if (r.role === 'impl' && st === 'reviewing' && expected && expected.length > 1) {
+        const passed = new Set<string>();
+        if (headBucket) for (const [ex, seat] of headBucket) if (!seat.inflight && seat.latestState === 'pass') passed.add(ex);
+        roundIncomplete = expected.some((ex) => !passed.has(ex));
+      }
       const good = r.role === 'review'
         ? (r.state === 'pass' || r.state === 'fail' || r.state === 'ask') && !verdictInvalidIds.has(r.dispatch_id) && !overturned(r)
-        : !badErr && !zero && !unreviewed && !askMid && ((!multiUnrecovered && !penalized) || rehabbed);
+        : !badErr && !zero && !unreviewed && !askMid && !roundIncomplete && ((!multiUnrecovered && !penalized) || rehabbed);
       if (good) a.quality += 1;
       const dur = r.duration_ms == null ? (Date.parse(r.finished_at) - Date.parse(r.created_at)) / 1000 : Number(r.duration_ms) / 1000;
       if (Number.isFinite(dur) && dur >= 0) a.dur.push(dur);
