@@ -9,7 +9,7 @@ import test from 'node:test';
 import { configSignature, DEFAULT_ALLOWED_IGNORED_DIRS, loadConfig, loadConfigWithSig, type CardRecord, type DispatchObservation, type DispatchRecord, type RunnerAdapter, type TicketRecord, type WorkflowConfig, type WorktreeInspection } from '../src/types.ts';
 import { HufuEngine, executorFreezeKey, familyOf, reviewExecutors } from '../src/engine.ts';
 import { HufuStore, resolveDbPath } from '../src/store.ts';
-import { buildWorkerEnv, toObs } from '../src/adapter.ts';
+import { buildWorkerEnv, codexReviewArgs, commandMarksFor, dispatchCommandMark, judgeMarkedLiveness, toObs, withDefaultCodexReview, CODEX_REVIEW_ARGS_POSIX, CODEX_REVIEW_ARGS_WINDOWS } from '../src/adapter.ts';
 import { isSelfPluginDir } from '../src/workspace.ts';
 
 process.env.HUFU_USER_CONFIG = path.join(os.tmpdir(), 'hufu-test-nonexistent-user-config.json');
@@ -80,7 +80,7 @@ test('schema_version mismatch refuses startup', () => {
   assert.throws(() => new HufuStore(path.join(dir, 'hufu.sqlite')), /schema_version mismatch/);
 });
 
-test('reconcileOnBoot keeps a live dispatch and locks unknown worktrees', async () => {
+test('reconcileOnBoot keeps a live dispatch and does not close unknown status', async () => {
   const dir = tmp();
   const live = adapter();
   const first = boot(dir, live);
@@ -114,7 +114,10 @@ test('reconcileOnBoot keeps a live dispatch and locks unknown worktrees', async 
     receipt_path: '/r', created_at: '2026-01-01T00:00:00.000Z', finished_at: null,
   }), true);
   await s2.engine.reconcileOnBoot();
-  assert.equal(s2.store.getTicket('t1')!.state, 'cancel_uncertain');
+  assert.equal(s2.store.inflight().length, 1);
+  assert.equal(s2.store.dispatch('d-unk')!.finished_at, null);
+  assert.equal(s2.store.getTicket('t1')!.state, 'launching');
+  assert.ok(s2.store.why('t1').some((e) => e.event_type === 'liveness_unknown'));
   s2.store.putTicket(ticket({ id: 't3', worktree: '/wt/a', branch: 'other' }));
   const blocked = await s2.engine.kick('t3');
   assert.equal(blocked.reason, 'worktree_busy');
@@ -427,7 +430,7 @@ test('engine.starting protects inflight impl and review dispatches during slow s
   assert.equal(g2.engine.starting.size, 0);
   g2.store.db.close();
 
-  // 审查提示词是目录时，已认领的 inflight 以 SPAWN_FAIL 收口，starting 也必须被清干净
+  // 审查提示词是目录时，本轮以 SPAWN_FAIL 收口，同级未启动审查被取消并写入裁决卡，starting 清干净
   const g3 = boot(tmp(), adapter());
   g3.store.putTicket(ticket({ id: 't-prompt-err', worktree: '/wt/perr', author_family: 'coder-b' }));
   fs.mkdirSync(g3.engine.ticketPromptPath('t-prompt-err'), { recursive: true });
@@ -438,7 +441,10 @@ test('engine.starting protects inflight impl and review dispatches during slow s
   assert.equal(g3.store.inflight().some((d) => d.ticket_id === 't-prompt-err'), false);
   const promptRows = g3.store.db.prepare(`SELECT state, error_code FROM dispatches WHERE ticket_id=?`).all('t-prompt-err') as Array<{ state: string; error_code: string | null }>;
   assert.ok(promptRows.length >= 1);
-  assert.ok(promptRows.every((d) => d.state === 'error' && d.error_code === 'SPAWN_FAIL'));
+  assert.ok(promptRows.some((d) => d.state === 'error' && d.error_code === 'SPAWN_FAIL'));
+  assert.ok(promptRows.every((d) => d.state === 'error' || d.state === 'cancelled'));
+  assert.equal(g3.store.getTicket('t-prompt-err')!.state, 'waiting_human');
+  assert.ok(g3.store.listOpenCards().some((c) => c.id === 'card:t-prompt-err:review_stuck:1'));
   g3.store.db.close();
 
   // 双审中途第一个审查直接返回 fail 导致票退出 reviewing，提前 break 后第二审不启动且 starting 为空
@@ -1074,7 +1080,7 @@ test('QUOTA_FREEZE cools down executor, bypasses frozen pool, and isolates conte
         await eRace.ingest({ schema_version: 1, dispatch_id: id, remote: 'alive', kind: 'ask', ask: { title: 'late', text: 'late?', about: 'a' } });
         const lateFail = await eRace.submitReview('tqrace', 'grok', 'fail', HEAD, id, 'late fail');
         assert.deepEqual(lateFail, { ok: false, voided: true });
-        eRace.finishStuckReview(id, 'late_stuck');
+        await eRace.finishStuckReview(id, 'late_stuck');
       }
       return { remote: 'dead' };
     },
@@ -2154,7 +2160,7 @@ test('causal chain, ledger passthrough, head lock, and audit redaction', async (
   store.putTicket(ticket({ id: 't-stuck', worktree: '/wt/stuck', state: 'reviewing', head_sha: HEAD, author_family: 'coder-a' }));
   const stuck = engine.blank(store.getTicket('t-stuck')!, 'review', 'reviewer-a', 'openai', `${HEAD}#s`);
   store.insertDispatch(stuck);
-  engine.finishStuckReview(stuck.dispatch_id, 'review_error', {
+  await engine.finishStuckReview(stuck.dispatch_id, 'review_error', {
     schema_version: 1, dispatch_id: stuck.dispatch_id, remote: 'dead', worker_duration_ms: 3200,
     usage: { input_tokens: 8, output_tokens: 9, cache_read_tokens: 10 },
   });
@@ -2503,4 +2509,212 @@ test('dual review incomplete rounds, owner_override without impl head_sha, and p
   assert.ok(sshAskScore);
   assert.equal(sshAskScore.quality, 25);
   askS.db.close();
+});
+
+test('status unknown stays inflight and an ingested unknown still locks cancel_uncertain', async () => {
+  const { store, engine } = boot(tmp(), adapter({
+    async status(id): Promise<DispatchObservation> {
+      return { schema_version: 1, dispatch_id: id, remote: 'unknown', kind: 'error', summary: 'status timeout' };
+    },
+  }));
+  store.putTicket(ticket({ id: 'uk', worktree: '/wt/uk', state: 'launching' }));
+  const d = engine.blank(store.getTicket('uk')!, 'impl', 'coder-a', 'minimax');
+  store.insertDispatch(d);
+  await engine.reconcileOnBoot();
+  await engine.reconcileOnBoot();
+  assert.equal(store.dispatch(d.dispatch_id)!.finished_at, null);
+  assert.equal(store.getTicket('uk')!.state, 'launching');
+  assert.equal(store.hasInflight('uk'), true);
+  assert.ok(store.why('uk').some((e) => e.event_type === 'liveness_unknown'));
+  store.putTicket(ticket({ id: 'uk2', worktree: '/wt/uk', branch: 'uk2', state: 'queued' }));
+  assert.equal((await engine.kick('uk2')).reason, 'worktree_busy');
+  await engine.ingest({ schema_version: 1, dispatch_id: d.dispatch_id, remote: 'unknown', kind: 'error', error_code: 'SPAWN_FAIL', summary: 'lost start' });
+  assert.equal(store.getTicket('uk')!.state, 'cancel_uncertain');
+  assert.equal(store.dispatch(d.dispatch_id)!.state, 'unknown');
+  assert.notEqual(store.dispatch(d.dispatch_id)!.finished_at, null);
+  assert.equal(store.hasInflight('uk'), false);
+
+  const marks = commandMarksFor('d/1:x', path.join(os.tmpdir(), 'hufu-marks', 'receipt.json'));
+  const stateMark = marks[1]!.replace(/\\/g, '/');
+  assert.equal(dispatchCommandMark('d/1:x'), 'hufu-dispatch:d_1_x');
+  assert.equal(marks[0], 'hufu-dispatch:d_1_x');
+  assert.equal(marks[1], path.join(path.dirname(path.join(os.tmpdir(), 'hufu-marks', 'receipt.json')), 'state.json'));
+  assert.equal(judgeMarkedLiveness(marks, [{ role: 'worker', alive: true, command: `node ${stateMark}` }]), 'alive');
+  assert.equal(judgeMarkedLiveness(marks, [{ role: 'worker', alive: true, command: `worker ${dispatchCommandMark('d/1:x')}` }]), 'alive');
+  assert.equal(judgeMarkedLiveness(marks, [{ role: 'worker', alive: true, command: 'notepad.exe' }]), 'dead');
+  assert.equal(judgeMarkedLiveness(marks, [{ role: 'worker', alive: true, command: null }]), 'unknown');
+  assert.equal(judgeMarkedLiveness(marks, [{ role: 'worker', alive: 'unknown', command: 'notepad.exe' }]), 'unknown');
+  assert.equal(judgeMarkedLiveness(marks, [{ role: 'child', alive: true, command: 'codex exec' }]), 'unknown');
+  assert.equal(judgeMarkedLiveness(marks, [{ role: 'worker', alive: false, command: null }, { role: 'child', alive: false, command: null }]), 'unknown');
+  assert.equal(judgeMarkedLiveness(marks, [{ role: 'worker', alive: true, command: 'notepad' }, { role: 'child', alive: true, command: stateMark.toUpperCase() }]), 'alive');
+  store.db.close();
+});
+
+test('isWorktreeProtected keeps waiting_human and cancel_uncertain off the idle and GC paths', async () => {
+  const { store, engine, ad } = boot();
+  store.putTicket(ticket({ id: 'human', worktree: 'D:\\Wt\\Busy\\', state: 'waiting_human' }));
+  store.putTicket(ticket({ id: 'q', worktree: 'd:/wt/busy', branch: 'q', state: 'queued' }));
+  assert.equal(store.isWorktreeProtected('d:/wt/busy', 'local'), 'human');
+  assert.equal(store.worktreeBusy('D:/WT/BUSY', 'local'), 'human');
+  assert.equal((await engine.kick('q')).reason, 'worktree_busy');
+  assert.equal(store.claimWorktreeDispatch('q', engine.blank(store.getTicket('q')!, 'impl', 'coder-a', 'minimax')), false);
+  assert.equal(store.hostActiveCount('local'), 0);
+  store.putTicket(ticket({ id: 'cu', worktree: '/wt/cu', state: 'cancel_uncertain' }));
+  assert.equal(store.isWorktreeProtected('/wt/cu', 'local'), 'cu');
+  assert.equal(store.hostActiveCount('local'), 1);
+  store.putTicket(ticket({ id: 'self', worktree: '/wt/self', state: 'reviewing', head_sha: HEAD }));
+  assert.equal(store.isWorktreeProtected('/wt/self', 'local'), 'self');
+  assert.equal(store.isWorktreeProtected('/wt/self', 'local', 'self'), undefined);
+  for (const state of ['stopped', 'failed', 'queued', 'ready_to_merge', 'merged'] as const) {
+    store.putTicket(ticket({ id: `idle-${state}`, worktree: `/wt/${state}`, branch: state, state, reviewed_sha: HEAD, head_sha: HEAD }));
+    assert.equal(store.isWorktreeProtected(`/wt/${state}`, 'local'), undefined, state);
+  }
+  store.putTicket(ticket({ id: 'fly', worktree: '/wt/fly', state: 'queued' }));
+  store.insertDispatch(sampleDispatch({ dispatch_id: 'd-fly', ticket_id: 'fly', state: 'inflight', finished_at: null }));
+  assert.equal(store.isWorktreeProtected('/wt/fly', 'local'), 'fly');
+  store.putTicket(ticket({ id: 'merged-gc', worktree: '/wt/hold', branch: 'merged-gc', state: 'merged', reviewed_sha: HEAD, head_sha: HEAD }));
+  store.putTicket(ticket({ id: 'hold', worktree: '/wt/hold', branch: 'hold', state: 'waiting_human' }));
+  const blocked = await engine.gcWorktree('merged-gc');
+  assert.equal(blocked.reason, 'worktree_busy');
+  assert.equal(ad.calls.includes('remove'), false);
+  store.putTicket(ticket({ id: 'merged-cu', worktree: '/wt/hold-cu', branch: 'merged-cu', state: 'merged', reviewed_sha: HEAD, head_sha: HEAD }));
+  store.putTicket(ticket({ id: 'hold-cu', worktree: '/wt/hold-cu', branch: 'hold-cu', state: 'cancel_uncertain' }));
+  assert.equal((await engine.gcWorktree('merged-cu')).reason, 'worktree_busy');
+  assert.equal(ad.calls.includes('remove'), false);
+  store.putTicket(ticket({ id: 'gpu', host: 'gpu', worktree: '/wt/hold', branch: 'gpu', state: 'queued' }));
+  assert.equal(store.isWorktreeProtected('/wt/hold', 'gpu'), undefined);
+  assert.equal(store.isWorktreeProtected('/wt/hold'), 'hold');
+  assert.equal((await engine.kick('gpu')).ok, true);
+  store.putTicket(ticket({ id: 'gc-run', worktree: '/wt/gcrun', state: 'merged', reviewed_sha: HEAD, head_sha: HEAD }));
+  store.patchGc('gc-run', 'running', null);
+  assert.equal(store.isWorktreeProtected('/wt/gcrun', 'local'), 'gc-run');
+  store.db.close();
+});
+
+test('finishStuckReview cancels the same-round sibling and writes one decision card', async () => {
+  const cancelled: string[] = [];
+  const { store, engine } = boot(tmp(), adapter({
+    async cancel(id) { cancelled.push(id); return { remote: 'dead' }; },
+  }));
+  const handle = `${HEAD}#round`;
+  store.putTicket(ticket({ id: 'stk', worktree: '/wt/stk', state: 'reviewing', head_sha: HEAD, author_family: 'coder-a', revision: 2 }));
+  store.audit('stk', 'review_bound', 'enter', null, { round_handle: handle });
+  const stuck = engine.blank(store.getTicket('stk')!, 'review', 'reviewer-a', 'openai', handle);
+  const sibling = engine.blank(store.getTicket('stk')!, 'review', 'reviewer-b', 'grok', handle);
+  const previous = engine.blank(store.getTicket('stk')!, 'review', 'codex', 'openai', `${HEAD}#old`);
+  previous.state = 'pass';
+  previous.finished_at = store.now();
+  store.insertDispatch(stuck);
+  store.insertDispatch(sibling);
+  store.insertDispatch(previous);
+  await engine.finishStuckReview(stuck.dispatch_id, 'review_timeout');
+  assert.deepEqual(cancelled, [sibling.dispatch_id]);
+  assert.equal(store.dispatch(stuck.dispatch_id)!.state, 'error');
+  assert.equal(store.dispatch(stuck.dispatch_id)!.error_code, 'review_timeout');
+  assert.notEqual(store.dispatch(stuck.dispatch_id)!.finished_at, null);
+  assert.equal(store.dispatch(sibling.dispatch_id)!.state, 'cancelled');
+  assert.notEqual(store.dispatch(sibling.dispatch_id)!.finished_at, null);
+  assert.equal(store.dispatch(previous.dispatch_id)!.state, 'pass');
+  assert.equal(store.getTicket('stk')!.state, 'waiting_human');
+  assert.equal(store.hasInflight('stk'), false);
+  const card = store.listOpenCards().find((c) => c.id === 'card:stk:review_stuck:2');
+  assert.ok(card);
+  assert.equal(card.kind, 'ask');
+  assert.equal(card.title, '审查异常，请裁决');
+  assert.equal(card.body, 'review_timeout');
+  assert.deepEqual(JSON.parse(card.options_json ?? '[]'), ['retry_review', 'stop']);
+  await engine.finishStuckReview(stuck.dispatch_id, 'review_timeout');
+  assert.equal(store.listOpenCards().filter((c) => c.id === 'card:stk:review_stuck:2').length, 1);
+  store.db.close();
+
+  const uncertain = boot(tmp(), adapter({ async cancel() { return { remote: 'unknown' }; } }));
+  const uHandle = `${HEAD}#u`;
+  uncertain.store.putTicket(ticket({ id: 'stu', worktree: '/wt/stu', state: 'reviewing', head_sha: HEAD, author_family: 'coder-a', revision: 3 }));
+  const left = uncertain.engine.blank(uncertain.store.getTicket('stu')!, 'review', 'reviewer-a', 'openai', uHandle);
+  const right = uncertain.engine.blank(uncertain.store.getTicket('stu')!, 'review', 'reviewer-b', 'grok', uHandle);
+  uncertain.store.insertDispatch(left);
+  uncertain.store.insertDispatch(right);
+  await uncertain.engine.finishStuckReview(left.dispatch_id, 'stuck');
+  assert.equal(uncertain.store.getTicket('stu')!.state, 'cancel_uncertain');
+  assert.equal(uncertain.store.hasInflight('stu'), false);
+  assert.equal(uncertain.store.dispatch(left.dispatch_id)!.state, 'error');
+  assert.notEqual(uncertain.store.dispatch(right.dispatch_id)!.finished_at, null);
+  assert.equal(uncertain.store.listOpenCards().some((c) => c.id === 'card:stu:review_stuck:3'), false);
+  uncertain.store.db.close();
+});
+
+test('generic card stop reaches a terminal state and clears inflight marks', async () => {
+  const { store, engine } = boot(tmp(), adapter({ async cancel() { return { remote: 'dead' }; } }));
+  store.putTicket(ticket({ id: 'gst', worktree: '/wt/gst', state: 'queued' }));
+  const live = engine.blank(store.getTicket('gst')!, 'impl', 'coder-a', 'minimax');
+  store.insertDispatch(live);
+  store.putCard({ id: 'card:gst:err', ticket_id: 'gst', expected_revision: 1, kind: 'error', title: 'boom', body: 'x', options_json: JSON.stringify(['retry', 'stop']), decision: null, decided_at: null });
+  store.putCard({ id: 'card:gst:other', ticket_id: 'gst', expected_revision: 1, kind: 'ask', title: 'q', body: 'b', options_json: null, decision: null, decided_at: null });
+  assert.equal((await engine.answerCard('card:gst:err', 'stop')).ok, true);
+  assert.equal(store.getTicket('gst')!.state, 'stopped');
+  assert.equal(store.hasInflight('gst'), false);
+  assert.equal(store.dispatch(live.dispatch_id)!.state, 'cancelled');
+  assert.notEqual(store.dispatch(live.dispatch_id)!.finished_at, null);
+  assert.equal((store.db.prepare(`SELECT decision FROM cards WHERE id='card:gst:err'`).get() as { decision: string }).decision, 'stop');
+  assert.equal((store.db.prepare(`SELECT decision FROM cards WHERE id='card:gst:other'`).get() as { decision: string }).decision, 'cancelled');
+  assert.ok(store.why('gst').some((e) => e.event_type === 'stop' && e.summary === 'card_stop'));
+  store.putTicket(ticket({ id: 'gwh', worktree: '/wt/gwh', state: 'waiting_human' }));
+  store.putCard({ id: 'card:gwh', ticket_id: 'gwh', expected_revision: 1, kind: 'ask', title: 'q', body: 'b', options_json: JSON.stringify(['stop']), decision: null, decided_at: null });
+  assert.equal((await engine.answerCard('card:gwh', '停止')).ok, true);
+  assert.equal(store.getTicket('gwh')!.state, 'stopped');
+  store.putTicket(ticket({ id: 'ggc', worktree: '/wt/ggc', state: 'queued' }));
+  store.putCard({ id: 'card:ggc', ticket_id: 'ggc', expected_revision: 1, kind: 'gc_blocked', title: 'gc', body: 'b', options_json: null, decision: null, decided_at: null });
+  assert.equal((await engine.answerCard('card:ggc', 'stop')).ok, true);
+  assert.equal(store.getTicket('ggc')!.state, 'stopped');
+  store.putTicket(ticket({ id: 'gcap', worktree: '/wt/gcap', state: 'waiting_human' }));
+  store.putCard({ id: 'card:gcap:review_cap:1', ticket_id: 'gcap', expected_revision: 1, kind: 'ask', title: 'cap', body: 'b', options_json: JSON.stringify(['stop']), decision: null, decided_at: null });
+  assert.equal((await engine.answerCard('card:gcap:review_cap:1', 'stop')).ok, false);
+  assert.equal(store.getTicket('gcap')!.state, 'waiting_human');
+  store.putTicket(ticket({ id: 'gmd', worktree: '/wt/gmd', state: 'merged', reviewed_sha: HEAD, head_sha: HEAD }));
+  store.putCard({ id: 'card:gmd', ticket_id: 'gmd', expected_revision: 1, kind: 'error', title: 'e', body: 'b', options_json: null, decision: null, decided_at: null });
+  const mergedStop = await engine.answerCard('card:gmd', 'stop');
+  assert.equal(mergedStop.ok, false);
+  assert.match(mergedStop.err ?? '', /cannot stop/);
+  store.db.close();
+
+  const locked = boot(tmp(), adapter({ async cancel() { return { remote: 'unknown' }; } }));
+  locked.store.putTicket(ticket({ id: 'gu', worktree: '/wt/gu', state: 'waiting_human' }));
+  const pending = locked.engine.blank(locked.store.getTicket('gu')!, 'impl', 'coder-a', 'minimax');
+  locked.store.insertDispatch(pending);
+  locked.store.putCard({ id: 'card:gu', ticket_id: 'gu', expected_revision: 1, kind: 'ask', title: 'q', body: 'b', options_json: JSON.stringify(['stop']), decision: null, decided_at: null });
+  assert.equal((await locked.engine.answerCard('card:gu', 'stop')).ok, true);
+  assert.equal(locked.store.getTicket('gu')!.state, 'cancel_uncertain');
+  assert.equal(locked.store.hasInflight('gu'), false);
+  assert.notEqual(locked.store.dispatch(pending.dispatch_id)!.finished_at, null);
+  assert.equal((locked.store.db.prepare(`SELECT decision FROM cards WHERE id='card:gu'`).get() as { decision: string }).decision, 'stop');
+  locked.store.db.close();
+});
+
+test('windows codex review preset keeps ephemeral and drops the read-only sandbox', () => {
+  const win: string[] = codexReviewArgs('win32');
+  assert.equal(win.some((arg) => arg === '--ephemeral'), true);
+  assert.equal(win.some((arg) => arg === '--dangerously-bypass-approvals-and-sandbox'), true);
+  assert.equal(win.some((arg) => arg === '--sandbox'), false);
+  assert.equal(win.some((arg) => arg === 'read-only'), false);
+  assert.deepEqual(win, [...CODEX_REVIEW_ARGS_WINDOWS]);
+  assert.deepEqual(codexReviewArgs('linux'), [...CODEX_REVIEW_ARGS_POSIX]);
+  assert.deepEqual(codexReviewArgs('darwin'), [...CODEX_REVIEW_ARGS_POSIX]);
+  const injected = withDefaultCodexReview(undefined, 'win32');
+  assert.equal(injected?.codex?.command, 'codex');
+  assert.deepEqual(injected?.codex?.args, ['exec', '--dangerously-bypass-approvals-and-sandbox', '--ephemeral', '-']);
+  assert.deepEqual(injected?.codex?.review_args, [...CODEX_REVIEW_ARGS_WINDOWS]);
+  assert.equal(injected?.codex?.review_diff_mode, 'inline');
+  assert.equal(injected?.codex?.family, 'openai');
+  assert.equal(injected?.codex?.prompt_mode, 'stdin');
+  const mixed = withDefaultCodexReview({ claude: { command: 'claude', args: ['-p'] } }, 'win32');
+  assert.equal(mixed?.claude?.command, 'claude');
+  assert.deepEqual(mixed?.codex?.review_args, [...CODEX_REVIEW_ARGS_WINDOWS]);
+  const replaced = withDefaultCodexReview({ codex: { command: 'codex', args: ['keep-impl'], review_args: [...CODEX_REVIEW_ARGS_POSIX], family: 'openai', prompt_mode: 'stdin' } }, 'win32');
+  assert.deepEqual(replaced?.codex?.review_args, [...CODEX_REVIEW_ARGS_WINDOWS]);
+  assert.deepEqual(replaced?.codex?.args, ['keep-impl']);
+  const custom = withDefaultCodexReview({ codex: { command: 'codex', args: ['exec'], review_args: ['exec', '--ephemeral', '-'] } }, 'win32');
+  assert.deepEqual(custom?.codex?.review_args, ['exec', '--ephemeral', '-']);
+  assert.equal(withDefaultCodexReview(undefined, 'linux'), undefined);
+  const posix = { codex: { command: 'codex', args: ['exec'], review_args: [...CODEX_REVIEW_ARGS_POSIX] } };
+  assert.equal(withDefaultCodexReview(posix, 'darwin'), posix);
 });

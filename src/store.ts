@@ -5,7 +5,8 @@ import { DatabaseSync, type SQLInputValue } from 'node:sqlite';
 import type { AuditRecord, CardRecord, DispatchRecord, ExecutorLiveStatus, GcRecord, GcState, ModelScoreDay, ModelScoreItem, TicketRecord } from './types.ts';
 import { isSelfPluginDir, nearestReal, normWtKey, pathHash, resolveWorkspace } from './workspace.ts';
 
-const BUSY = `('launching','running','reviewing','merging','cancel_uncertain')`;
+const PROTECTED_STATES = ['launching', 'running', 'reviewing', 'merging', 'waiting_human', 'cancel_uncertain'] as const;
+const PROTECTED_SQL = `(${PROTECTED_STATES.map((s) => `'${s}'`).join(',')})`;
 const asP = (row: object) => row as Record<string, SQLInputValue>;
 const SHA_RE = /^[0-9a-f]{40}$/;
 const isHead = (v: unknown): v is string => typeof v === 'string' && SHA_RE.test(v);
@@ -119,10 +120,11 @@ CREATE TABLE IF NOT EXISTS audit_log (seq INTEGER PRIMARY KEY AUTOINCREMENT, tic
       return { ok: true, ticket: this.getTicket(t.id)! };
     });
   }
-  worktreeBusy(worktree: string, host?: string, excludeTicketId?: string): string | undefined {
+  /** 工作树占用的唯一判定：waiting_human 与 cancel_uncertain 跟在飞态一样受保护，不能当空闲，也不能被 GC 删掉。 */
+  isWorktreeProtected(worktree: string, host?: string, excludeTicketId?: string): string | undefined {
     const key = normWtKey(worktree), hClause = host ? ' AND host=?' : '', exClause = excludeTicketId ? ' AND id!=?' : '';
     const args = [...(host ? [key, host] : [key]), ...(excludeTicketId ? [excludeTicketId] : [])];
-    const t = this.db.prepare(`SELECT id FROM tickets WHERE RTRIM(LOWER(REPLACE(worktree,'\\','/')),'/')=?${hClause}${exClause} AND state IN ${BUSY}`).get(...args) as { id: string } | undefined;
+    const t = this.db.prepare(`SELECT id FROM tickets WHERE RTRIM(LOWER(REPLACE(worktree,'\\','/')),'/')=?${hClause}${exClause} AND state IN ${PROTECTED_SQL}`).get(...args) as { id: string } | undefined;
     if (t) return t.id;
     const dExClause = excludeTicketId ? ' AND d.ticket_id!=?' : '';
     const d = this.db.prepare(`SELECT d.ticket_id FROM dispatches d JOIN tickets t ON t.id=d.ticket_id WHERE RTRIM(LOWER(REPLACE(t.worktree,'\\','/')),'/')=?${host ? ' AND d.host=?' : ''}${dExClause} AND d.finished_at IS NULL LIMIT 1`).get(...args) as { ticket_id: string } | undefined;
@@ -130,10 +132,13 @@ CREATE TABLE IF NOT EXISTS audit_log (seq INTEGER PRIMARY KEY AUTOINCREMENT, tic
     const gExClause = excludeTicketId ? ' AND ticket_id!=?' : '';
     return (this.db.prepare(`SELECT ticket_id FROM gc_queue WHERE RTRIM(LOWER(REPLACE(worktree,'\\','/')),'/')=?${hClause}${gExClause} AND state='running'`).get(...args) as { ticket_id: string } | undefined)?.ticket_id;
   }
+  worktreeBusy(worktree: string, host?: string, excludeTicketId?: string): string | undefined {
+    return this.isWorktreeProtected(worktree, host, excludeTicketId);
+  }
   claimWorktreeDispatch(ticketId: string, d: DispatchRecord, authorFamily?: string, maxHostInFlight?: number | null): boolean {
     return this.tx(() => {
       const t = this.getTicket(ticketId);
-      if (!t || this.worktreeBusy(t.worktree, t.host) || t.state !== 'queued') return false;
+      if (!t || this.isWorktreeProtected(t.worktree, t.host) || t.state !== 'queued') return false;
       if (maxHostInFlight != null && this.hostActiveCount(t.host) >= maxHostInFlight) return false;
       t.state = 'launching'; if (authorFamily) t.author_family = authorFamily;
       this.saveTicket(t); this.insertDispatch(d); this.audit(ticketId, 'claim_worktree', d.dispatch_id, d.dispatch_id);
