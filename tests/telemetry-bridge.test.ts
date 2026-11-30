@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { HufuEngine } from '../src/engine.ts';
 
 const SECRET_EMAIL = 'person@example.com';
 const SECRET_TOKEN = 'sk-test-fixture';
@@ -165,6 +166,88 @@ test('normalizeOrcaAccounts parses pools and strips email and token', () => {
   assert.deepEqual(normalizeOrcaAccounts(null, now), {});
 });
 
+test('normalizeOrcaAccounts reads live rateLimits windows and strips account secrets', () => {
+  const weeklyReset = Date.parse('2026-12-01T03:00:00.000Z');
+  const monthlyReset = '2026-12-01T06:30:00.000Z';
+  const sessionReset = Date.parse('2026-12-01T02:00:00.000Z');
+  const parsed = normalizeOrcaAccounts({
+    ok: true,
+    _meta: { email: SECRET_EMAIL, token: SECRET_TOKEN },
+    result: {
+      codex: { accounts: [{ email: SECRET_EMAIL, token: SECRET_TOKEN, api_key: 'fixture-api-key' }] },
+      inactiveCodexAccounts: [{ email: SECRET_EMAIL, token: SECRET_TOKEN }],
+      rateLimits: {
+        codex: {
+          provider: 'codex',
+          status: 'ok',
+          email: SECRET_EMAIL,
+          token: SECRET_TOKEN,
+          session: null,
+          weekly: { usedPercent: 96, windowMinutes: 10080, resetsAt: weeklyReset, resetDescription: `owner ${SECRET_EMAIL}` },
+          planType: 'plan-should-not-leak',
+          error: `Bearer ${SECRET_TOKEN}`,
+        },
+        claude: { status: 'unavailable', weekly: { usedPercent: 99, resetsAt: weeklyReset }, error: SECRET_EMAIL },
+        cursor: {
+          status: 'ok',
+          weekly: { usedPercent: 10, resetsAt: weeklyReset },
+          monthly: { usedPercent: 82, resetsAt: monthlyReset },
+          buckets: [{ name: SECRET_EMAIL, usedPercent: 40, resetsAt: monthlyReset, token: SECRET_TOKEN }],
+        },
+        zcode: {
+          status: 'ok',
+          weekly: { usedPercent: 10, resetsAt: weeklyReset },
+          buckets: [{ name: 'Auto', usedPercent: 88, resetsAt: sessionReset }],
+        },
+        grok: {
+          status: 'ok',
+          session: { usedPercent: 99, resetsAt: Date.parse('2026-11-01T00:00:00.000Z') },
+          weekly: { usedPercent: 12, resetsAt: '2026-12-01T12:00:00.000Z' },
+        },
+        muse: { status: 'ok', weekly: { usedPercent: 90, resetsAt: Date.parse('2026-11-01T00:00:00.000Z') } },
+        kimi: { status: 'ok', weekly: null, session: null },
+        minimaxApiKeyConfigured: true,
+        inactiveClaudeAccounts: [{ email: SECRET_EMAIL }],
+      },
+    },
+  }, now);
+  const codex = parsed.codex;
+  const cursor = parsed.cursor;
+  const zcode = parsed.zcode;
+  const grok = parsed.grok;
+  assert.ok(codex);
+  assert.equal(codex.decision, 'blocked');
+  assert.equal(codex.soft_warn, true);
+  assert.equal(codex.used_pct, 96);
+  assert.equal(codex.cap_pct, null);
+  assert.equal(codex.hours_to_reset, 3);
+  assert.equal(codex.reason, 'used_pct>=95');
+  assert.equal(codex.burn_pressure, undefined);
+  assert.ok(cursor);
+  assert.equal(cursor.decision, 'caution');
+  assert.equal(cursor.used_pct, 82);
+  assert.equal(cursor.hours_to_reset, 6.5);
+  assert.ok(zcode);
+  assert.equal(zcode.used_pct, 88);
+  assert.equal(zcode.decision, 'caution');
+  assert.equal(zcode.hours_to_reset, 2);
+  assert.ok(grok);
+  assert.equal(grok.used_pct, 12);
+  assert.equal(grok.decision, 'ok');
+  assert.equal(grok.soft_warn, false);
+  assert.equal(grok.hours_to_reset, 12);
+  assert.equal(parsed.claude, undefined);
+  assert.equal(parsed.muse, undefined);
+  assert.equal(parsed.kimi, undefined);
+  assert.equal(Object.hasOwn(parsed, 'minimaxApiKeyConfigured'), false);
+  const encoded = JSON.stringify(parsed);
+  assertRedacted(encoded);
+  assert.equal(encoded.includes('plan-should-not-leak'), false);
+  assert.equal(encoded.includes('resetDescription'), false);
+  assert.equal(encoded.includes('inactive'), false);
+  assert.equal(encoded.includes('ApiKey'), false);
+});
+
 test('collectTelemetry returns an orca snapshot and does not call fallback', async () => {
   const calls: string[] = [];
   const snap = await collectTelemetry({
@@ -259,6 +342,130 @@ test('collectTelemetry uses fallback JSON when orca returns nothing', async () =
   assertRedacted(JSON.stringify(byEnv));
 });
 
+test('collectTelemetry reads an Orca rateLimits envelope and skips fallback', async () => {
+  const calls: string[] = [];
+  const snap = await collectTelemetry({
+    now,
+    argv: ['--fallback-cmd', 'should-not-run'],
+    env: { HUFU_TELEMETRY_FALLBACK_CMD: 'should-not-run' },
+    runner: async (command, args, opts) => {
+      calls.push(command);
+      assert.equal(opts.shell, false);
+      assert.equal(opts.windowsHide, true);
+      assert.ok(opts.timeout <= 4000);
+      assert.deepEqual(args, ['account', 'list', '--json']);
+      return {
+        code: 0,
+        stdout: JSON.stringify({
+          ok: true,
+          result: {
+            codex: { accounts: [{ email: SECRET_EMAIL, token: SECRET_TOKEN }] },
+            rateLimits: {
+              codex: {
+                status: 'ok',
+                email: SECRET_EMAIL,
+                token: SECRET_TOKEN,
+                weekly: { usedPercent: 96, resetsAt: Date.parse('2026-12-01T03:00:00.000Z'), resetDescription: SECRET_EMAIL },
+              },
+            },
+          },
+        }),
+        stderr: SECRET_TOKEN,
+      };
+    },
+  });
+  assert.deepEqual(calls, ['orca']);
+  assert.equal(snap.source, 'orca');
+  assert.equal(snap.stale, false);
+  assert.equal(snap.checked_at, '2026-12-01T00:00:00.000Z');
+  assert.equal(snap.pools.codex?.decision, 'blocked');
+  assert.equal(snap.pools.codex?.used_pct, 96);
+  assert.equal(snap.pools.codex?.hours_to_reset, 3);
+  const encoded = JSON.stringify(snap);
+  assertRedacted(encoded);
+  assert.equal(encoded.includes('should-not-run'), false);
+});
+
+test('fallback redacts bearer tokens and jwt text on a valid snapshot', async () => {
+  const marker = 'fixtureopaquecredentialecho';
+  const jwt = 'aaaa-bbbb.cccc-dddd.eeee-ffff';
+  const snap = await collectTelemetry({
+    now,
+    argv: ['--fallback-cmd', 'probe'],
+    env: {},
+    runner: async (command) => {
+      if (command === 'orca') return { code: 0, stdout: '[]', stderr: '' };
+      return {
+        code: 0,
+        stdout: JSON.stringify({
+          source: 'custom',
+          stale: false,
+          checked_at: '2026-12-01T03:00:00.000Z',
+          pools: {
+            codex: {
+              pool: 'codex',
+              decision: 'ADMIT',
+              used_pct: 19,
+              cap_pct: 80,
+              hours_to_reset: 1,
+              soft_warn: false,
+              reason: `Authorization: Bearer ${marker}; signed diagnostic ${jwt}`,
+            },
+          },
+        }),
+        stderr: '',
+      };
+    },
+  });
+  assert.equal(snap.source, 'custom');
+  assert.equal(snap.pools.codex?.decision, 'ADMIT');
+  assert.equal(snap.pools.codex?.used_pct, 19);
+  assert.equal(snap.pools.codex?.reason?.includes(marker), false);
+  assert.equal(snap.pools.codex?.reason?.includes(jwt), false);
+  assert.equal(snap.pools.codex?.reason?.includes('[redacted]'), true);
+  assertRedacted(JSON.stringify(snap));
+});
+
+test('incomplete fallback DENY fail-opens and keeps both reviewers', async () => {
+  const runner: Runner = async (command) => ({
+    code: 0,
+    stdout: command === 'orca' ? '[]' : JSON.stringify({ pools: { codex: { decision: 'DENY' } } }),
+    stderr: '',
+  });
+  const snap = await collectTelemetry({ now, argv: ['--fallback-cmd', 'probe'], env: {}, runner });
+  assert.equal(snap.source, 'unmetered');
+  assert.equal(snap.stale, false);
+  assert.equal(snap.checked_at, '2026-12-01T00:00:00.000Z');
+  assert.deepEqual(snap.pools, {});
+  const engine = new HufuEngine(
+    { getMetaJson: () => null } as never,
+    {} as never,
+    { reviewExecutors: ['codex', 'gemini'], telemetryMode: 'gate', getTelemetry: () => snap },
+  );
+  assert.deepEqual(engine.selectReviewers('claude'), ['codex', 'gemini']);
+
+  const explicit = await collectTelemetry({
+    now,
+    argv: ['--fallback-cmd', 'probe'],
+    env: {},
+    runner: async (command) => ({
+      code: 0,
+      stdout: command === 'orca'
+        ? '[]'
+        : JSON.stringify({
+          source: 'custom',
+          stale: false,
+          checked_at: '2026-12-01T00:00:00.000Z',
+          pools: { codex: { pool: 'codex', decision: 'DENY', used_pct: null, cap_pct: null, hours_to_reset: null } },
+        }),
+      stderr: '',
+    }),
+  });
+  assert.equal(explicit.source, 'custom');
+  assert.equal(explicit.pools.codex?.decision, 'DENY');
+  assert.equal(explicit.pools.codex?.used_pct, null);
+});
+
 test('collectTelemetry returns unmetered when fallback is not a snapshot', async () => {
   const snap = await collectTelemetry({
     now,
@@ -337,6 +544,52 @@ test('CLI smoke test emits one redacted snapshot line', async () => {
     assert.equal(snap.pools.grok?.soft_warn, false);
     assertRedacted(result.stdout);
     assertRedacted(result.stderr);
+  } finally {
+    fs.rmSync(isolated.dir, { recursive: true, force: true });
+  }
+});
+
+test('CLI smoke test drops bearer markers from source, pool, decision, and reason', async () => {
+  const isolated = isolatedEnv();
+  const markers = {
+    source: 'fixtureopaquecredentialalpha',
+    key: 'fixtureopaquecredentialbravo',
+    pool: 'fixtureopaquecredentialcharlie',
+    decision: 'fixtureopaquecredentialdelta',
+    reason: 'fixtureopaquecredentialecho',
+    jwt: 'aaaa-bbbb.cccc-dddd.eeee-ffff',
+  };
+  const payload = {
+    source: markers.source,
+    stale: false,
+    checked_at: '2026-12-01T00:00:00.000Z',
+    pools: {
+      [markers.key]: {
+        pool: markers.pool,
+        decision: markers.decision,
+        used_pct: 19,
+        cap_pct: 80,
+        hours_to_reset: 1,
+        reason: `Authorization: Bearer ${markers.reason}; signed diagnostic ${markers.jwt}`,
+      },
+    },
+  };
+  const script = `process.stdout.write(${JSON.stringify(JSON.stringify(payload))})`;
+  try {
+    const result = await runCli([
+      '--fallback-cmd', process.execPath,
+      '--fallback-arg', '-e',
+      '--fallback-arg', script,
+    ], isolated.env);
+    assert.equal(result.code, 0);
+    for (const marker of Object.values(markers)) {
+      assert.equal(result.stdout.includes(marker), false);
+      assert.equal(result.stderr.includes(marker), false);
+    }
+    const snap = parseLine(result.stdout);
+    assert.equal(snap.source === 'fallback' || snap.source === 'unmetered', true);
+    assert.equal(Object.hasOwn(snap.pools, markers.key), false);
+    assertRedacted(result.stdout);
   } finally {
     fs.rmSync(isolated.dir, { recursive: true, force: true });
   }
