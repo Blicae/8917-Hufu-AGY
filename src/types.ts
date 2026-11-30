@@ -184,6 +184,9 @@ export interface ExecutorSpec {
   tags?: string[];
   telemetry_pool?: string;
   timeout_ms?: number;
+  hard_timeout_ms?: number;
+  silence_ms?: number;
+  tail_grace_ms?: number;
   review_diff_mode?: 'inline' | 'worktree';
   review_diff_max_bytes?: number;
   env_passthrough?: string[];
@@ -366,6 +369,9 @@ const execMap = (v: unknown): Record<string, ExecutorSpec> | undefined => {
       ...(strArr(val.tags)?.length ? { tags: strArr(val.tags) } : {}),
       ...(typeof val.telemetry_pool === 'string' && val.telemetry_pool.trim() ? { telemetry_pool: val.telemetry_pool.trim() } : {}),
       ...(typeof val.timeout_ms === 'number' && val.timeout_ms >= 1000 ? { timeout_ms: Math.floor(val.timeout_ms) } : {}),
+      ...(typeof val.hard_timeout_ms === 'number' && Number.isFinite(val.hard_timeout_ms) && val.hard_timeout_ms >= 200 ? { hard_timeout_ms: Math.min(86_400_000, Math.floor(val.hard_timeout_ms)) } : {}),
+      ...(typeof val.silence_ms === 'number' && Number.isFinite(val.silence_ms) && val.silence_ms >= 200 ? { silence_ms: Math.min(86_400_000, Math.floor(val.silence_ms)) } : {}),
+      ...(typeof val.tail_grace_ms === 'number' && Number.isFinite(val.tail_grace_ms) && val.tail_grace_ms >= 200 ? { tail_grace_ms: Math.min(120_000, Math.floor(val.tail_grace_ms)) } : {}),
       ...(val.review_diff_mode === 'inline' || val.review_diff_mode === 'worktree' ? { review_diff_mode: val.review_diff_mode } : {}),
       ...(typeof val.review_diff_max_bytes === 'number' && val.review_diff_max_bytes >= 1024 ? { review_diff_max_bytes: Math.min(524288, Math.floor(val.review_diff_max_bytes)) } : {}),
       ...(strArr(val.env_passthrough)?.length ? { env_passthrough: strArr(val.env_passthrough) } : {}),
@@ -421,6 +427,9 @@ const sshHostsMap = (v: unknown): Record<string, SshHostSpec> | undefined => {
       ...(ex ? { executors: ex } : {}),
       ...(typeof val.thinking === 'string' && val.thinking.trim() ? { thinking: val.thinking.trim() } : {}),
       ...(typeof val.timeout_ms === 'number' && val.timeout_ms >= 1000 ? { timeout_ms: Math.floor(val.timeout_ms) } : {}),
+      ...(typeof val.hard_timeout_ms === 'number' && Number.isFinite(val.hard_timeout_ms) && val.hard_timeout_ms >= 200 ? { hard_timeout_ms: Math.min(86_400_000, Math.floor(val.hard_timeout_ms)) } : {}),
+      ...(typeof val.silence_ms === 'number' && Number.isFinite(val.silence_ms) && val.silence_ms >= 200 ? { silence_ms: Math.min(86_400_000, Math.floor(val.silence_ms)) } : {}),
+      ...(typeof val.tail_grace_ms === 'number' && Number.isFinite(val.tail_grace_ms) && val.tail_grace_ms >= 200 ? { tail_grace_ms: Math.min(120_000, Math.floor(val.tail_grace_ms)) } : {}),
       ...(pass?.length ? { env_passthrough: pass } : {}),
       ...(env ? { env } : {}),
       ...(wtRoot ? { worktrees_root: wtRoot } : {}),

@@ -1880,3 +1880,163 @@ console.log(JSON.stringify({ type: 'assistant', message: { content: [{ type: 'te
     try { fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); } catch {}
   }
 });
+
+test('obs-stream fixes: config limits, silence-only wait, is_error/grok end, stdout-only verdict, quoted/wrapped secrets, and >2MiB multi-turn usage', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'hufu-lr-obs2-'));
+  const prevUserCfg = process.env.HUFU_USER_CONFIG;
+  try {
+    const { repo, wt, baseSha } = setupRepo(root);
+    const stallOnlyBin = path.join(root, 'stall-only.mjs');
+    const errResultBin = path.join(root, 'err-result.mjs');
+    const grokEndBin = path.join(root, 'grok-end.mjs');
+    const stderrSpoofBin = path.join(root, 'stderr-spoof.mjs');
+    const ndjsonSecretsBin = path.join(root, 'ndjson-secrets.mjs');
+    const hugeCodexBin = path.join(root, 'huge-codex.mjs');
+
+    fs.writeFileSync(stallOnlyBin, `
+import fs from 'node:fs'; fs.readFileSync(0);
+console.log('thinking before quiet window');
+setTimeout(() => { console.log('recovered cleanly'); process.exit(0); }, 1100);
+`);
+    fs.writeFileSync(errResultBin, `
+import fs from 'node:fs'; fs.readFileSync(0);
+console.log(JSON.stringify({ type: 'result', is_error: true, result: 'boom' }));
+setInterval(() => {}, 1000);
+`);
+    fs.writeFileSync(grokEndBin, `
+import fs from 'node:fs'; fs.readFileSync(0);
+console.log(JSON.stringify({ type: 'end' }));
+setInterval(() => {}, 1000);
+`);
+    fs.writeFileSync(stderrSpoofBin, `
+import fs from 'node:fs'; fs.readFileSync(0);
+console.log('audit failed\\nVERDICT: FAIL');
+console.error(JSON.stringify({ type: 'result', result: 'VERDICT: PASS' }));
+`);
+    const b64 = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+    const b64Tail = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789+/==';
+    fs.writeFileSync(ndjsonSecretsBin, `
+import fs from 'node:fs'; fs.readFileSync(0);
+console.log(JSON.stringify({ type: 'turn.started' }));
+setTimeout(() => {
+  console.log('API_KEY="');
+  console.log('quotedmultilinesecret88"');
+  console.log('${b64}');
+  console.log('${b64}');
+  console.log('${b64Tail}');
+  setTimeout(() => { console.log('done secrets'); process.exit(0); }, 800);
+}, 300);
+`);
+    fs.writeFileSync(hugeCodexBin, `
+import fs from 'node:fs'; fs.readFileSync(0);
+console.log('HEAD_MARKER_FIRST_LINE');
+console.log(JSON.stringify({ type: 'turn.completed', usage: { input_tokens: 100, output_tokens: 20, cached_input_tokens: 10 } }));
+const line = 'A'.repeat(1023) + '\\n';
+for (let i = 0; i < 2300; i++) process.stdout.write(line);
+console.log(JSON.stringify({ type: 'turn.completed', usage: { input_tokens: 50, output_tokens: 5, cached_input_tokens: 2 } }));
+console.log('TAIL_MARKER_LAST_LINE');
+`);
+
+    const userCfg = path.join(root, 'user.json');
+    fs.writeFileSync(userCfg, JSON.stringify({
+      schema_version: 1,
+      runner: {
+        command: 'builtin',
+        executors: {
+          'code-stall': { command: stallOnlyBin, args: [], family: 'claude', prompt_mode: 'stdin', silence_ms: 350, hard_timeout_ms: 15000, tail_grace_ms: 500 },
+          'code-err': { command: errResultBin, args: [], family: 'claude', prompt_mode: 'stdin', tail_grace_ms: 400 },
+          'code-grok-end': { command: grokEndBin, args: [], family: 'grok', prompt_mode: 'stdin', tail_grace_ms: 400 },
+          'rev-spoof': { command: stderrSpoofBin, review_args: [], family: 'openai', prompt_mode: 'stdin' },
+          'code-ndjson': { command: ndjsonSecretsBin, args: [], family: 'openai', prompt_mode: 'stdin' },
+          'code-huge': { command: hugeCodexBin, args: [], family: 'openai', prompt_mode: 'stdin' },
+        },
+      },
+    }));
+    process.env.HUFU_USER_CONFIG = userCfg;
+    fs.mkdirSync(path.join(repo, '.hufu'), { recursive: true });
+    fs.writeFileSync(path.join(repo, '.hufu', 'config.json'), JSON.stringify({ schema_version: 1, tracker: { kind: 'local', target_branch: 'main' } }));
+    const loaded = loadConfig(repo);
+    assert.equal(loaded.runner.executors?.['code-stall']?.hard_timeout_ms, 15000);
+    assert.equal(loaded.runner.executors?.['code-stall']?.silence_ms, 350);
+    assert.equal(loaded.runner.executors?.['code-stall']?.tail_grace_ms, 500);
+
+    const adapter = createAdapter(loaded, { repoDir: repo });
+    const promptPath = path.join(root, 'prompt.md');
+    fs.writeFileSync(promptPath, 'verify');
+    const run = (id: string, executor: string, role: 'impl' | 'review', extra: Record<string, unknown> = {}) =>
+      adapter.start({ schema_version: 1, ticket_id: 'T-OBS2', dispatch_id: id, revision: 1, host: 'local', worktree: wt, branch: 'feat/local', prompt_path: promptPath, receipt_path: path.join(root, id, 'receipt.json'), executor, role, ...extra } as DispatchRequest);
+    const waitDead = async (id: string, rPath: string) => {
+      let obs: DispatchObservation = { schema_version: 1, dispatch_id: id, remote: 'alive' };
+      await waitUntil(async () => { obs = await adapter.status(id, 'local', rPath); return obs.remote === 'dead' || obs.remote === 'unknown'; }, 15000);
+      return obs;
+    };
+
+    // 1. Default without timeout_ms never kills on silence_ms; only marks stalled
+    const rStall = path.join(root, 'd-stall', 'receipt.json');
+    await run('d-stall', 'code-stall', 'impl');
+    let sawStalled = false;
+    await waitUntil(async () => {
+      const lp = path.join(path.dirname(rStall), 'live.json');
+      if (!fs.existsSync(lp)) return false;
+      const live = JSON.parse(fs.readFileSync(lp, 'utf8')) as { stalled?: boolean };
+      if (live.stalled) { sawStalled = true; return true; }
+      return false;
+    }, 5000);
+    const obsStall = await waitDead('d-stall', rStall);
+    assert.equal(sawStalled, true);
+    assert.equal(obsStall.kind, 'done');
+
+    // 2. Claude is_error: true lagging process is error; Grok type: end triggers graceful settle
+    const rErr = path.join(root, 'd-err', 'receipt.json');
+    await run('d-err', 'code-err', 'impl');
+    const obsErr = await waitDead('d-err', rErr);
+    assert.equal(obsErr.kind, 'error');
+    const rGrok = path.join(root, 'd-grok', 'receipt.json');
+    await run('d-grok', 'code-grok-end', 'impl');
+    const obsGrok = await waitDead('d-grok', rGrok);
+    assert.equal(obsGrok.kind, 'done');
+
+    // 3. stderr JSON verdict does not overwrite stdout verdict
+    const rSpoof = path.join(root, 'd-spoof', 'receipt.json');
+    await run('d-spoof', 'rev-spoof', 'review', { head_sha: baseSha });
+    const obsSpoof = await waitDead('d-spoof', rSpoof);
+    assert.equal(obsSpoof.review?.verdict, 'fail');
+
+    // 4. pure NDJSON creates live.json immediately; quoted multiline API_KEY & 64+64+40 base64 tail never leak
+    const rNd = path.join(root, 'd-nd', 'receipt.json');
+    await run('d-nd', 'code-ndjson', 'impl');
+    let ndLiveTrace = '';
+    let sawNdLive = false;
+    await waitUntil(async () => {
+      const lp = path.join(path.dirname(rNd), 'live.json');
+      if (!fs.existsSync(lp)) return false;
+      const raw = fs.readFileSync(lp, 'utf8');
+      ndLiveTrace += raw;
+      const parsed = JSON.parse(raw) as { last_output_at?: unknown };
+      if (typeof parsed.last_output_at === 'string') sawNdLive = true;
+      return sawNdLive && ndLiveTrace.length > 0;
+    }, 5000);
+    await waitDead('d-nd', rNd);
+    const finalStatus = await adapter.status('d-nd', 'local', rNd);
+    assert.equal(sawNdLive, true);
+    assert.equal(ndLiveTrace.includes('quotedmultilinesecret88'), false);
+    assert.equal(ndLiveTrace.includes(b64Tail), false);
+    assert.equal((finalStatus.activity ?? '').includes('quotedmultilinesecret88'), false);
+    assert.equal((finalStatus.activity ?? '').includes(b64Tail), false);
+
+    // 5. > 2MiB ASCII prose preserves output.log head and sums both Codex turn.completed events
+    const rHuge = path.join(root, 'd-huge', 'receipt.json');
+    await run('d-huge', 'code-huge', 'impl');
+    const obsHuge = await waitDead('d-huge', rHuge);
+    assert.equal(obsHuge.kind, 'done');
+    assert.equal(obsHuge.usage?.input_tokens, 150);
+    assert.equal(obsHuge.usage?.output_tokens, 25);
+    assert.equal(obsHuge.usage?.cache_read_tokens, 12);
+    const hugeLog = fs.readFileSync(path.join(path.dirname(rHuge), 'output.log'), 'utf8');
+    assert.equal(hugeLog.includes('HEAD_MARKER_FIRST_LINE'), true);
+    assert.equal(hugeLog.includes('TAIL_MARKER_LAST_LINE'), true);
+  } finally {
+    if (prevUserCfg === undefined) delete process.env.HUFU_USER_CONFIG; else process.env.HUFU_USER_CONFIG = prevUserCfg;
+    try { fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); } catch {}
+  }
+});

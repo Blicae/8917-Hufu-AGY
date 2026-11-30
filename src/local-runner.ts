@@ -283,6 +283,8 @@ const ANSI_RE = /\x1b\[[0-9;]*[A-Za-z]/g;
 const SILENCE_DEFAULT_MS = 15 * 60 * 1000;
 const TAIL_GRACE_DEFAULT_MS = 30_000;
 const SAFETY_CAP_MS = 6 * 60 * 60 * 1000;
+const MAX_DISK_LOG = 8 * 1024 * 1024;
+const MAX_JSON_LOG = 4 * 1024 * 1024;
 const STEP_KEEP = 8;
 const STEP_MAX = 160;
 const ACTIVITY_MAX = 120;
@@ -307,17 +309,29 @@ function firstMs(min: number, max: number, ...values: unknown[]): number | null 
 }
 
 /** 长串 base64 或超长无空格 token 不进入 activity / recent_steps。 */
-function isGarbageLine(line: string): boolean {
+function isBase64Chunk(line: string): boolean {
+  const s = line.trim();
+  if (!s || /\s/.test(s)) return false;
+  return /^[A-Za-z0-9+/_-]{64,}={0,2}$/.test(s);
+}
+
+function isBase64Tail(line: string): boolean {
+  const s = line.trim();
+  return Boolean(s) && !/\s/.test(s) && /^[A-Za-z0-9+/]{8,}={0,2}$/.test(s);
+}
+
+function isGarbageLine(line: string, prevWasBase64 = false): boolean {
   const s = line.trim();
   if (!s) return true;
   if (!/\s/.test(s) && s.length >= 180) return true;
-  if (!/\s/.test(s) && s.length >= 64 && /^[A-Za-z0-9+/_=-]+$/.test(s)) return true;
+  if (isBase64Chunk(s)) return true;
+  if (prevWasBase64 && isBase64Tail(s)) return true;
   if (/[A-Za-z0-9+/]{100,}={0,2}/.test(s)) return true;
   return false;
 }
 
 const LIVE_CONTEXT_LINES = 8;
-const DANGLING_KV_RE = /(?:^|[^A-Za-z0-9_])["']?[A-Za-z0-9_]*(?:token|secret|password|api_key|private_key|credential)["']?[ \t]*[:=][ \t]*$/i;
+const DANGLING_KV_RE = /(?:^|[^A-Za-z0-9_])["']?[A-Za-z0-9_]*(?:token|secret|password|api_key|private_key|credential)["']?[ \t]*[:=][ \t]*["']?$/i;
 const DANGLING_BEARER_RE = /(?:^|[^A-Za-z0-9_])bearer[ \t]*$/i;
 
 /** 单行再脱敏。键值要整段处理后再截断，避免 120 字边界把 API_KEY 切开后漏进实时状态。 */
@@ -329,22 +343,23 @@ function redactLiveLine(text: string): string {
  * 下一行才出现的 API_KEY / Bearer 值，必须和上一行键一起交给 redactInlineDiff。
  * 返回的 step 已脱敏；keep 是原始行，仅留在内存窗口里供下一行配对。
  */
-function liveStep(line: string, prior: readonly string[]): { step: string; keep: string } {
+function liveStep(line: string, prior: readonly string[], prevWasBase64 = false): { step: string; keep: string; base64: boolean } {
   const physical = line.replace(ANSI_RE, '').replace(/[ \t]+$/g, '');
   const raw = physical.replace(/\s+/g, ' ').trim();
-  if (!raw || isGarbageLine(raw)) return { step: '', keep: '' };
-  if ((raw.startsWith('{') && raw.endsWith('}')) || (raw.startsWith('[') && raw.endsWith(']'))) return { step: '', keep: '' };
+  if (!raw) return { step: '', keep: '', base64: false };
+  if (isGarbageLine(raw, prevWasBase64)) return { step: '', keep: '', base64: isBase64Chunk(raw) || (prevWasBase64 && isBase64Tail(raw)) };
+  if ((raw.startsWith('{') && raw.endsWith('}')) || (raw.startsWith('[') && raw.endsWith(']'))) return { step: '', keep: '', base64: false };
   const window = [...prior, physical].slice(-LIVE_CONTEXT_LINES);
   const redactedLines = redactInlineDiff(redactSecrets(window.join('\n')).text).split(/\r?\n/).map((s) => s.replace(/\s+/g, ' ').trim()).filter(Boolean);
   let last = redactedLines[redactedLines.length - 1] ?? '';
-  if (!last) return { step: '', keep: physical };
+  if (!last) return { step: '', keep: physical, base64: false };
   const again = redactLiveLine(last);
   if (again) last = again;
-  if (isGarbageLine(last)) return { step: '', keep: physical };
+  if (isGarbageLine(last, prevWasBase64)) return { step: '', keep: physical, base64: false };
   const prev = prior[prior.length - 1] ?? '';
   const dangling = DANGLING_KV_RE.test(prev) || DANGLING_BEARER_RE.test(prev);
-  if (dangling && !/\s/.test(raw) && raw.length >= 8 && last.includes(raw)) return { step: '', keep: physical };
-  return { step: last.length > STEP_MAX ? last.slice(0, STEP_MAX) : last, keep: physical };
+  if (dangling && !/\s/.test(raw) && raw.length >= 8 && (last.includes(raw) || raw === last)) return { step: '', keep: physical, base64: false };
+  return { step: last.length > STEP_MAX ? last.slice(0, STEP_MAX) : last, keep: physical, base64: false };
 }
 
 function seesEndMarker(line: string, role: DispatchRequest['role']): boolean {
@@ -354,7 +369,20 @@ function seesEndMarker(line: string, role: DispatchRequest['role']): boolean {
   if (!s.startsWith('{') || !s.endsWith('}')) return false;
   try {
     const obj = JSON.parse(s) as { type?: unknown };
-    return obj?.type === 'result' || obj?.type === 'turn.completed';
+    return obj?.type === 'result' || obj?.type === 'turn.completed' || obj?.type === 'end';
+  } catch {
+    return false;
+  }
+}
+
+function seesProtocolError(line: string): boolean {
+  const s = line.trim();
+  if (!s.startsWith('{') || !s.endsWith('}')) return false;
+  try {
+    const obj = JSON.parse(s) as { type?: unknown; is_error?: unknown; subtype?: unknown };
+    if (!obj || typeof obj !== 'object') return false;
+    if (obj.is_error === true || obj.type === 'error') return true;
+    return obj.type === 'result' && obj.subtype === 'error';
   } catch {
     return false;
   }
@@ -526,31 +554,31 @@ async function handleWorker(statePath: string): Promise<number> {
     }
   }
   const { bin, args, stdinText, modelVersion, thinkingTier } = cmdSpawn(spec, spawnReq, promptText);
-  const timeoutMs = req.timeout_ms ?? spec.timeout_ms ?? (Math.max(1000, Number(process.env.HUFU_WORKER_TIMEOUT_MS) || 1_200_000));
   const limits = req as DispatchRequest & LimitFields;
   const specLimits = spec as ExecutorSpec & LimitFields;
+  const explicitTimeoutMs = firstMs(200, SAFETY_CAP_MS, req.timeout_ms, spec.timeout_ms, process.env.HUFU_WORKER_TIMEOUT_MS);
   const hardTimeoutMs = firstMs(200, SAFETY_CAP_MS, limits.hard_timeout_ms, specLimits.hard_timeout_ms, process.env.HUFU_HARD_TIMEOUT_MS);
   const silenceMs = firstMs(200, SAFETY_CAP_MS, limits.silence_ms, specLimits.silence_ms, process.env.HUFU_SILENCE_MS) ?? SILENCE_DEFAULT_MS;
   const tailGraceMs = firstMs(200, 120_000, limits.tail_grace_ms, specLimits.tail_grace_ms, process.env.HUFU_TAIL_GRACE_MS) ?? TAIL_GRACE_DEFAULT_MS;
   const safetyCapMs = configuredMs(process.env.HUFU_SAFETY_CAP_MS, 60_000, 24 * 60 * 60 * 1000) ?? SAFETY_CAP_MS;
-  const graceMs = Math.min(120_000, Math.max(200, Math.floor(timeoutMs / 2)));
-  const checkMs = Math.min(1000, Math.max(50, Math.floor(Math.min(timeoutMs, silenceMs, tailGraceMs) / 4)));
+  const graceMs = explicitTimeoutMs !== null ? Math.min(120_000, Math.max(200, Math.floor(explicitTimeoutMs / 2))) : 0;
+  const minLimit = Math.min(explicitTimeoutMs ?? SAFETY_CAP_MS, hardTimeoutMs ?? SAFETY_CAP_MS, silenceMs, tailGraceMs);
+  const checkMs = Math.min(1000, Math.max(50, Math.floor(minLimit / 4)));
   let spawnedPid: number | undefined;
   let childStartedMs: number | null = null;
   let childFinishedMs: number | null = null;
-  let firedLimit = timeoutMs;
+  let firedLimit = hardTimeoutMs ?? explicitTimeoutMs ?? safetyCapMs;
   let watcher: fs.FSWatcher | null = null;
   const startedAt = performance.now();
   const logPath = path.join(runDir, 'output.log');
   const asyncTaskkill = (pid: number, force: boolean) => {
     try { const k = spawn('taskkill', [...(force ? ['/F'] : []), '/T', '/PID', String(pid)], { shell: false, windowsHide: true, stdio: 'ignore' }); k.on('error', () => {}); } catch {}
   };
-  const res = await new Promise<{ code: number | null; stdout: string; stderr: string; errCode?: string; timedOut?: boolean; cancelled?: boolean; settled?: boolean; reaped?: boolean; stdinErr?: string }>((resolve) => {
-    let stdout = '', stderr = '', done = false, stdinErr = '', killReason: 'timeout' | 'cancel' | 'settle' | null = null;
-    let lastAct = '', lastOutputAt = 0, lastFsAt = 0, sawOutput = false, stalled = false, markerArmed = false, logBytes = 0, liveQueued = false;
+  const res = await new Promise<{ code: number | null; stdout: string; stderr: string; stdoutJsonLog: string; stderrJsonLog: string; logWrittenBytes: number; errCode?: string; timedOut?: boolean; cancelled?: boolean; settled?: boolean; reaped?: boolean; sawProtocolError?: boolean; stdinErr?: string }>((resolve) => {
+    let stdout = '', stderr = '', stdoutJsonLog = '', stderrJsonLog = '', done = false, stdinErr = '', killReason: 'timeout' | 'cancel' | 'settle' | null = null;
+    let lastAct = '', lastOutputAt = 0, lastFsAt = 0, lastLiveWriteAt = 0, sawOutput = false, liveWritten = false, stalled = false, markerArmed = false, sawProtocolError = false, logBytes = 0, liveQueued = false;
     let prevStamp = 0;
     const recentSteps: string[] = [];
-    const rawWindow: string[] = [];
     let lastOutputIso = new Date().toISOString();
     let timer: ReturnType<typeof setInterval> | undefined;
     let hardTimer: ReturnType<typeof setTimeout> | undefined;
@@ -578,7 +606,11 @@ async function handleWorker(statePath: string): Promise<number> {
         updated_at: new Date().toISOString(),
       };
       if (activity) body.activity = activity;
-      try { writeJsonAtomic(livePath, body); } catch { /* live feed is best-effort */ }
+      try {
+        writeJsonAtomic(livePath, body);
+        liveWritten = true;
+        lastLiveWriteAt = performance.now();
+      } catch { /* live feed is best-effort */ }
     };
     const scheduleLive = () => {
       if (liveQueued) return;
@@ -586,18 +618,22 @@ async function handleWorker(statePath: string): Promise<number> {
       queueMicrotask(() => { liveQueued = false; if (!done) flushLive(); });
     };
     const markOutput = () => {
-      lastOutputAt = performance.now();
+      const monoNow = performance.now();
+      lastOutputAt = monoNow;
       lastOutputIso = new Date().toISOString();
       sawOutput = true;
-      if (!stalled) return;
-      stalled = false;
-      flushLive();
+      if (stalled) {
+        stalled = false;
+        flushLive();
+      } else if (!liveWritten || monoNow - lastLiveWriteAt >= 500) {
+        scheduleLive();
+      }
     };
     const appendLog = (text: string) => {
-      if (!text || logBytes >= MAX_LOG) return;
-      const room = MAX_LOG - logBytes;
+      if (!text || logBytes >= MAX_DISK_LOG) return;
+      const room = MAX_DISK_LOG - logBytes;
       const piece = text.length > room ? text.slice(0, room) : text;
-      try { fs.appendFileSync(logPath, piece, 'utf8'); logBytes += piece.length; } catch { /* tail file is best-effort until the final write */ }
+      try { fs.appendFileSync(logPath, piece, 'utf8'); logBytes += Buffer.byteLength(piece, 'utf8'); } catch { /* tail file is best-effort until the final write */ }
     };
     const settle = (extra: { code: number | null; errCode?: string; reaped: boolean }) => {
       if (done) return;
@@ -609,10 +645,14 @@ async function handleWorker(statePath: string): Promise<number> {
         code: killReason === 'cancel' || killReason === 'timeout' ? null : extra.code,
         stdout,
         stderr,
+        stdoutJsonLog,
+        stderrJsonLog,
+        logWrittenBytes: logBytes,
         ...(extra.errCode ? { errCode: extra.errCode } : {}),
         ...(killReason === 'timeout' ? { timedOut: true } : {}),
         ...(killReason === 'cancel' ? { cancelled: true } : {}),
         ...(killReason === 'settle' ? { settled: true } : {}),
+        ...(sawProtocolError ? { sawProtocolError: true } : {}),
         reaped: extra.reaped,
         stdinErr,
       });
@@ -637,23 +677,29 @@ async function handleWorker(statePath: string): Promise<number> {
       markerArmed = true;
       settleTimer = setTimeout(() => finishKill('settle'), tailGraceMs);
     };
-    const onLine = (line: string) => {
-      if (seesEndMarker(line, req.role)) armSettle();
-      const { step, keep } = liveStep(line, rawWindow);
-      if (keep) {
-        rawWindow.push(keep);
-        if (rawWindow.length > LIVE_CONTEXT_LINES) rawWindow.splice(0, rawWindow.length - LIVE_CONTEXT_LINES);
-      }
-      if (!step || recentSteps[recentSteps.length - 1] === step) return;
-      recentSteps.push(step);
-      if (recentSteps.length > STEP_KEEP) recentSteps.splice(0, recentSteps.length - STEP_KEEP);
-      lastAct = step;
-      scheduleLive();
-    };
-    const bindStream = (stream: NodeJS.ReadableStream | null, sink: (text: string) => void) => {
+    const bindStream = (stream: NodeJS.ReadableStream | null, sink: (text: string) => void, onJsonLine: (jsonLine: string) => void) => {
       const dec = new StringDecoder('utf8');
       let pending = '';
       let ended = false;
+      let prevBase64 = false;
+      const rawWindow: string[] = [];
+      const onLine = (line: string) => {
+        const trimmed = line.trim();
+        if (seesEndMarker(trimmed, req.role)) armSettle();
+        if (seesProtocolError(trimmed)) sawProtocolError = true;
+        if (trimmed.startsWith('{') && trimmed.endsWith('}')) onJsonLine(trimmed);
+        const { step, keep, base64 } = liveStep(line, rawWindow, prevBase64);
+        prevBase64 = base64;
+        if (keep) {
+          rawWindow.push(keep);
+          if (rawWindow.length > LIVE_CONTEXT_LINES) rawWindow.splice(0, rawWindow.length - LIVE_CONTEXT_LINES);
+        }
+        if (!step || recentSteps[recentSteps.length - 1] === step) return;
+        recentSteps.push(step);
+        if (recentSteps.length > STEP_KEEP) recentSteps.splice(0, recentSteps.length - STEP_KEEP);
+        lastAct = step;
+        scheduleLive();
+      };
       const take = (text: string, final: boolean) => {
         if (text) sink(text);
         pending += text;
@@ -702,8 +748,16 @@ async function handleWorker(statePath: string): Promise<number> {
       });
       watcher.on('error', () => {});
     } catch { watcher = null; }
-    bindStream(child.stdout, (text) => { stdout = capTail(stdout, text); appendLog(text); });
-    bindStream(child.stderr, (text) => { stderr = capTail(stderr, text); appendLog(text); });
+    bindStream(
+      child.stdout,
+      (text) => { stdout = capTail(stdout, text); appendLog(text); },
+      (jl) => { if (stdoutJsonLog.length + jl.length + 1 <= MAX_JSON_LOG) stdoutJsonLog += `${jl}\n`; },
+    );
+    bindStream(
+      child.stderr,
+      (text) => { stderr = capTail(stderr, text); appendLog(text); },
+      (jl) => { if (stderrJsonLog.length + jl.length + 1 <= MAX_JSON_LOG) stderrJsonLog += `${jl}\n`; },
+    );
     child.stdin?.on('error', (e) => { stdinErr = (e as NodeJS.ErrnoException).message || 'stdin error'; });
     child.on('error', (e) => { stderr = capTail(stderr, e.message); settle({ code: null, errCode: (e as NodeJS.ErrnoException).code, reaped: true }); });
     child.on('close', (code) => { settle({ code, reaped: true }); });
@@ -719,10 +773,10 @@ async function handleWorker(statePath: string): Promise<number> {
       if (nowStalled !== stalled) { stalled = nowStalled; flushLive(); }
       if (hardTimeoutMs !== null && elapsed >= hardTimeoutMs) { firedLimit = hardTimeoutMs; finishKill('timeout'); return; }
       if (elapsed >= safetyCapMs) { firedLimit = safetyCapMs; finishKill('timeout'); return; }
-      if (markerArmed || elapsed < timeoutMs) return;
+      if (explicitTimeoutMs === null || markerArmed || elapsed < explicitTimeoutMs) return;
       const active = (lastOutputAt > 0 && monoNow - lastOutputAt < graceMs) || (lastFsAt > 0 && monoNow - lastFsAt < graceMs);
       if (active) return;
-      firedLimit = timeoutMs;
+      firedLimit = explicitTimeoutMs;
       finishKill('timeout');
     }, checkMs);
     if (stdinText !== null) child.stdin?.write(stdinText);
@@ -730,13 +784,19 @@ async function handleWorker(statePath: string): Promise<number> {
   });
   try { fs.unlinkSync(livePath); } catch {}
 
-  const combined = capTail([res.stdout, res.stderr].filter(Boolean).join('\n'), '', MAX_LOG);
-  try { fs.writeFileSync(logPath, combined, 'utf8'); } catch {}
+  const combined = capTail([res.stdout, res.stderr].filter(Boolean).join('\n'), '', MAX_DISK_LOG);
+  if (res.logWrittenBytes === 0 && !fs.existsSync(logPath) && combined) {
+    try { fs.writeFileSync(logPath, combined, 'utf8'); } catch {}
+  }
   const afterHead = gitHead(req.worktree);
-  const exitCode = res.settled ? 0 : res.code;
+  const settleOk = Boolean(res.settled && res.reaped && !res.sawProtocolError);
+  const exitCode = res.settled ? (settleOk ? 0 : (typeof res.code === 'number' && res.code !== 0 ? res.code : 1)) : res.code;
   const summary = tailSummary(combined) || (exitCode === 0 ? 'completed' : `exit ${exitCode ?? 'error'}`);
-  const extracted = extractCliUsage(combined, { cli: req.executor, family: familyOfSpec(req.executor, spec) });
-  const usage = extracted.usage ?? undefined;
+  const fam = familyOfSpec(req.executor, spec);
+  const stdoutUsageExt = extractCliUsage(res.stdoutJsonLog || res.stdout, { cli: req.executor, family: fam });
+  const stdoutTextExt = res.stdout ? extractCliUsage(res.stdout, { cli: req.executor, family: fam }) : stdoutUsageExt;
+  const stderrUsage = stdoutUsageExt.usage ? null : extractCliUsage(res.stderrJsonLog || res.stderr, { cli: req.executor, family: fam }).usage;
+  const usage = stdoutUsageExt.usage ?? stderrUsage ?? undefined;
   let obs: DispatchObservation;
   if (res.cancelled) {
     const stillAlive = !res.reaped && isAlive(spawnedPid, true);
@@ -750,11 +810,11 @@ async function handleWorker(statePath: string): Promise<number> {
     try { fs.unlinkSync(childPidFile); } catch {}
     if (res.stdinErr && stdinText) {
       obs = { schema_version: 1, dispatch_id: req.dispatch_id, remote: 'dead', kind: 'error', error_code: 'SPAWN_FAIL', summary: `failed to deliver prompt via stdin: ${res.stdinErr}` };
-    } else if (exitCode !== 0) {
+    } else if (exitCode !== 0 || res.sawProtocolError) {
       const spawnErr = res.errCode === 'ENOENT' || res.errCode === 'EINVAL' || res.errCode === 'EACCES';
       const error_code = spawnErr ? 'SPAWN_FAIL' : quotaFromStderrTail(res.stderr) ? 'QUOTA_FREEZE' : undefined;
       const msg = spawnErr ? `CLI spawn failed (${res.errCode}): ${spec.command}` : summary;
-      obs = { schema_version: 1, dispatch_id: req.dispatch_id, remote: 'dead', kind: 'error', exit_code: exitCode, ...(error_code ? { error_code } : {}), ...(error_code === 'QUOTA_FREEZE' ? { retry_after_sec: 120 } : {}), ...(usage ? { usage } : {}), summary: msg };
+      obs = { schema_version: 1, dispatch_id: req.dispatch_id, remote: 'dead', kind: 'error', ...(exitCode !== null ? { exit_code: exitCode } : {}), ...(error_code ? { error_code } : {}), ...(error_code === 'QUOTA_FREEZE' ? { retry_after_sec: 120 } : {}), ...(usage ? { usage } : {}), summary: msg };
     } else if (req.role === 'review') {
       const sumPath = path.join(runDir, 'review-summary.md');
       fs.writeFileSync(sumPath, res.stdout || combined || 'empty review output', 'utf8');
@@ -762,7 +822,9 @@ async function handleWorker(statePath: string): Promise<number> {
       if (req.head_sha && realHead && req.head_sha !== realHead) {
         obs = { schema_version: 1, dispatch_id: req.dispatch_id, remote: 'dead', kind: 'error', exit_code: 0, summary: 'worktree HEAD changed during review' };
       } else {
-        const verdictText = extracted.assistant_text?.trim() ? extracted.assistant_text : (res.stdout || '');
+        const verdictText = stdoutTextExt.assistant_text?.trim()
+          ? stdoutTextExt.assistant_text
+          : (stdoutUsageExt.assistant_text?.trim() ? stdoutUsageExt.assistant_text : (res.stdout || ''));
         const parsed = parseVerdict(verdictText);
         const verdict = parsed.verdict;
         const passOk = verdict !== 'pass' || Boolean(realHead && realHead === (req.head_sha || realHead));
