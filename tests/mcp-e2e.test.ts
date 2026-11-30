@@ -7,7 +7,7 @@ import { pathToFileURL } from 'node:url';
 import test from 'node:test';
 import { HufuStore, resolveDbPath } from '../src/store.ts';
 import { loadConfig, type TicketState } from '../src/types.ts';
-import { pathHash } from '../src/workspace.ts';
+import { pathHash, resolveWorkspace } from '../src/workspace.ts';
 
 function pkgVersion(): string {
   return (JSON.parse(fs.readFileSync(path.join(process.cwd(), 'package.json'), 'utf8')) as { version: string }).version;
@@ -3645,6 +3645,48 @@ test('mcp submit persists specs, rejects bad verify argv, guards wave file colli
     const whyEvents = why.result.structuredContent.events as Array<{ event_type: string }>;
     assert.ok(whyEvents.length > 10);
     assert.equal(whyEvents.some((e) => e.event_type === 'upsert'), true);
+
+    const argvSecret = 's3cret-value';
+    const titleSecret = 'supersecretvalue';
+    const secretCmds = [[process.execPath, '--password', argvSecret, '-e', 'process.exit(0)']];
+    const secret = await call('hufu_submit_ticket', item('T-SECRET', {
+      title: `rotate PASSWORD=${titleSecret} now`,
+      verify_commands: secretCmds,
+    }));
+    assert.equal(secret.result.isError ?? false, false, errText(secret));
+    assert.equal(JSON.stringify(secret.result).includes(argvSecret), false);
+    assert.match(JSON.stringify(secret.result.structuredContent.ticket.verify_commands), /\[REDACTED_SECRET\]/);
+    const blockedSecret = await call('hufu_submit_ticket', { ...item('T-SECRET-DEP', { depends_on: ['T-DEP-PARENT'], verify_commands: secretCmds }), kick: true });
+    assert.equal(blockedSecret.result.isError ?? false, false, errText(blockedSecret));
+    assert.equal(JSON.stringify(blockedSecret.result).includes(argvSecret), false);
+    const secretWave = await call('hufu_submit_wave', {
+      kick: false,
+      tickets: [item('T-SECRET-W', { title: `wave PASSWORD=${titleSecret}`, verify_commands: secretCmds })],
+    });
+    assert.equal(secretWave.result.isError ?? false, false, errText(secretWave));
+    assert.equal(JSON.stringify(secretWave.result).includes(argvSecret), false);
+    assert.match(JSON.stringify(secretWave.result.structuredContent.tickets), /\[REDACTED_SECRET\]/);
+    const rawStore = new HufuStore(dbPath);
+    try {
+      const raw = rawStore.getTicket('T-SECRET');
+      assert.equal(raw?.verify_commands?.[0]?.includes(argvSecret), true);
+      assert.equal(raw?.title.includes(titleSecret), true);
+    } finally { rawStore.db.close(); }
+    const appended = await call('hufu_append_input', { ticket_id: 'T-SECRET', text: 'follow-up' });
+    assert.equal(appended.result.isError ?? false, false, errText(appended));
+    assert.equal(JSON.stringify(appended.result).includes(argvSecret), false);
+    const stoppedSecret = await call('hufu_stop_ticket', { ticket_id: 'T-SECRET' });
+    assert.equal(stoppedSecret.result.isError ?? false, false, errText(stoppedSecret));
+    assert.equal(stoppedSecret.result.structuredContent.ticket.state, 'stopped');
+    assert.equal(JSON.stringify(stoppedSecret.result).includes(argvSecret), false);
+    const closedSecret = await call('hufu_close_ticket', { ticket_id: 'T-SECRET', resolution: 'stopped', reason: 'redaction check' });
+    assert.equal(closedSecret.result.isError ?? false, false, errText(closedSecret));
+    assert.equal(JSON.stringify(closedSecret.result).includes(argvSecret), false);
+    const whySecret = await call('hufu_why', { ticket_id: 'T-SECRET' });
+    assert.equal(whySecret.result.content[0].text, whySecret.result.structuredContent.summary);
+    assert.match(whySecret.result.structuredContent.summary, /PASSWORD=\[REDACTED_SECRET\]/);
+    assert.equal(JSON.stringify(whySecret.result).includes(titleSecret), false);
+    assert.equal(JSON.stringify(whySecret.result).includes(argvSecret), false);
   } finally {
     await client.close();
     await new Promise((r) => setTimeout(r, 150));
@@ -3727,9 +3769,19 @@ if (op === 'start') {
   row('T-WAIT', 'waiting_human', 'pay');
   row('T-FAIL', 'failed', 'pay');
   row('T-SIB', 'ready_to_merge', 'pay', { branch: 'feat/sib', head_sha: sibSha, hops: 1 });
-  row('T-SOON', 'queued', 'soon');
+  row('T-SOON', 'launching', 'soon');
   row('T-SOON-REV', 'queued', 'soon', { hops: 1, worktree: path.join(root, 'wt-soon-rev') });
   seed.audit('T-SOON-REV', 'impl_done', 'coded');
+  row('T-IDLE', 'queued', 'pay');
+  const shaOnly = 'b'.repeat(40);
+  const shaReceipt = path.join(root, 'sha-receipt.json');
+  fs.writeFileSync(shaReceipt, JSON.stringify({ schema_version: 1, head_sha: shaOnly }));
+  row('T-SHA', 'ready_to_merge', 'pay', { branch: 'feat/sha', head_sha: null, hops: 1 });
+  seed.insertDispatch({
+    dispatch_id: 'D-SHA-IMPL', ticket_id: 'T-SHA', revision: 1, role: 'impl', executor: 'codex', family: 'openai',
+    host: 'local', state: 'done', remote_handle: null, exit_code: 0, error_code: null, retry_after_at: null,
+    receipt_path: shaReceipt, created_at: now, finished_at: now, head_sha: shaOnly,
+  });
   seed.db.close();
 
   const client = new McpClient(path.join(process.cwd(), 'dist', 'mcp-server.mjs'), {
@@ -3782,7 +3834,7 @@ if (op === 'start') {
     assert.equal(revDetail.ticket.reviewed_sha, null);
     assert.equal((await detailOf('T-SOON-REV')).ticket.state, 'queued');
     assert.equal((await whyOf('T-SOON-REV')).events.some((e) => e.event_type === 'review_group_wait'), true);
-    for (const [id, state] of [['T-DEP', 'queued'], ['T-QF', 'queued'], ['T-WAIT', 'waiting_human'], ['T-FAIL', 'failed'], ['T-RUN', 'stopped'], ['T-SIB', 'ready_to_merge'], ['T-SOON', 'queued']] as const) {
+    for (const [id, state] of [['T-DEP', 'queued'], ['T-QF', 'queued'], ['T-WAIT', 'waiting_human'], ['T-FAIL', 'failed'], ['T-RUN', 'stopped'], ['T-SIB', 'ready_to_merge'], ['T-SOON', 'launching'], ['T-IDLE', 'queued'], ['T-SHA', 'ready_to_merge']] as const) {
       assert.equal((await detailOf(id)).ticket.state, state, id);
     }
 
@@ -3800,15 +3852,62 @@ if (op === 'start') {
     assert.match(prompt, /ticket_id: T-SIB/);
     assert.match(prompt, /branch: feat\/sib/);
     assert.ok(prompt.includes(sibSha));
-    for (const id of ['T-FAIL', 'T-QF', 'T-DEP', 'T-RUN', 'T-WAIT', 'T-SOON']) assert.equal(prompt.includes(`ticket_id: ${id}`), false, id);
+    assert.match(prompt, /ticket_id: T-SHA/);
+    assert.match(prompt, /branch: feat\/sha/);
+    assert.ok(prompt.includes(shaOnly));
+    for (const id of ['T-FAIL', 'T-QF', 'T-DEP', 'T-RUN', 'T-WAIT', 'T-SOON', 'T-IDLE']) assert.equal(prompt.includes(`ticket_id: ${id}`), false, id);
     const reviewStarts = starts.filter((s) => s.role === 'review');
     assert.equal(reviewStarts.length, 1);
     assert.equal(reviewStarts[0]?.ticket_id, 'T-REV');
     assert.equal(reviewStarts[0]?.head_sha, revHead);
     assert.equal(reviewStarts[0]?.head_sha === sibSha, false);
+    assert.equal(reviewStarts[0]?.head_sha === shaOnly, false);
   } finally {
     await client.close();
     await new Promise((r) => setTimeout(r, 150));
     try { fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); } catch {}
+  }
+});
+
+test('watch wakes immediately for a ready ticket stored in a non-git workspace database', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hufu-w3nongit-'));
+  assert.equal(resolveWorkspace(dir).isGit, false, dir);
+  const dbPath = resolveDbPath(undefined, dir);
+  const store = new HufuStore(dbPath);
+  const now = store.now();
+  store.putTicket({
+    id: 'T-NONGIT', title: 'non-git ready', state: 'ready_to_merge', revision: 1, host: 'local',
+    worktree: path.join(dir, 'wt'), branch: 'feat/nongit', target_branch: 'main',
+    base_sha: 'a'.repeat(40), head_sha: 'c'.repeat(40), reviewed_sha: 'c'.repeat(40),
+    author_family: 'grok', mr_iid: null, mr_url: null, start_fails: 0, review_fails: 0,
+    hops: 1, pending_input_json: '[]', updated_at: now,
+  });
+  store.db.close();
+  const env: NodeJS.ProcessEnv = { ...process.env };
+  delete env.HUFU_DB_PATH;
+  for (const key of ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_COMMON_DIR', 'GIT_INDEX_FILE', 'GIT_OBJECT_DIRECTORY', 'GIT_NAMESPACE']) delete env[key];
+  const child = spawn(process.execPath, [path.join(process.cwd(), 'dist', 'hooks.mjs'), 'watch', '--cwd', dir, '--interval', '1000', '--timeout', '30', '--json'], {
+    env, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true, shell: false,
+  });
+  let stdout = '';
+  let stderr = '';
+  child.stdout!.setEncoding('utf8');
+  child.stderr!.setEncoding('utf8');
+  child.stdout!.on('data', (chunk: string) => { stdout += chunk; });
+  child.stderr!.on('data', (chunk: string) => { stderr += chunk; });
+  try {
+    const code = await new Promise<number | null>((resolve, reject) => {
+      const timer = setTimeout(() => { child.kill(); reject(new Error(`watch hung\n${stdout}\n${stderr}`)); }, 15000);
+      child.once('error', (err) => { clearTimeout(timer); reject(err); });
+      child.once('close', (status) => { clearTimeout(timer); resolve(status); });
+    });
+    assert.equal(code, 0, stderr || stdout);
+    assert.match(stdout, /"event":"existing"/);
+    assert.match(stdout, /T-NONGIT/);
+    assert.match(stdout, /ready_to_merge/);
+  } finally {
+    if (child.exitCode === null) child.kill();
+    try { fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); } catch {}
+    try { fs.rmSync(path.dirname(dbPath), { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); } catch {}
   }
 });

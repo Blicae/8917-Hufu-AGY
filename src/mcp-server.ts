@@ -6,7 +6,7 @@ import { listUserWorkspaceHints, loadConfig, type WorkspaceSummary } from './typ
 import { isSelfPluginDir, normFsPath, pathHash, resolveWorkspace } from './workspace.ts';
 import { verifyApproveOverride, verifyCancelDead, decideCardAction } from './mcp-cards.ts';
 import { bindMr, runCloseTicket, runGcPrune, runReconcile, runSubmitTicket, runSubmitWave, syncInflight } from './mcp-reconcile.ts';
-import { type Ctx, FLYING, SERVER_VERSION, admissionCfgFor, admissionFor, boardSummary, clearKickPending, depsOf, detectCapabilities, docPreviewRel, ensureFreshHostHealth, enter, errRes, formatWhy, leave, maybeReloadConfig, okRes, openCtx, readDocPreview, readPanelHtml, redactEvents, setCampaign, snapshot, ticketDetail, writeStateMd } from './mcp-snapshot.ts';
+import { type Ctx, FLYING, SERVER_VERSION, admissionCfgFor, admissionFor, boardSummary, clearKickPending, depsOf, detectCapabilities, docPreviewRel, ensureFreshHostHealth, enter, errRes, formatWhy, leave, maybeReloadConfig, okRes, openCtx, presentTicket, readDocPreview, readPanelHtml, redactEvents, setCampaign, snapshot, ticketDetail, writeStateMd } from './mcp-snapshot.ts';
 
 export { detectCapabilities };
 
@@ -230,7 +230,7 @@ async function main(): Promise<void> {
       if (name === 'hufu_bind_mr') {
         const res = await bindMr(c, String(args.ticket_id ?? ''), Number(args.mr_iid), args.mr_url ? String(args.mr_url) : undefined);
         if (!res.ok) return errRes(res.err);
-        flag.mutated = true; return okRes({ ticket: res.ticket });
+        flag.mutated = true; return okRes({ ticket: presentTicket(res.ticket) });
       }
       if (name === 'hufu_why') {
         const id = String(args.ticket_id ?? '');
@@ -251,16 +251,16 @@ async function main(): Promise<void> {
           const blocked_by = deps.filter((dep) => c.store.getTicket(dep)?.state !== 'merged');
           if (blocked_by.length) {
             c.store.audit(tid, 'dep_wait', blocked_by.join(','));
-            return okRes({ ticket: c.store.getTicket(tid), retried: true, kicked: { ok: false, reason: 'blocked_by_deps' }, blocked_by });
+            return okRes({ ticket: presentTicket(c.store.getTicket(tid)), retried: true, kicked: { ok: false, reason: 'blocked_by_deps' }, blocked_by });
           }
           await ensureFreshHostHealth(c, r.ticket.host);
           const adm = admissionFor(c, 'impl', r.ticket.host);
           const kicked = adm.allowCount > 0 ? await c.engine.kick(tid, undefined, admissionCfgFor(c, r.ticket.host)?.max_concurrency) : { ok: false, reason: `admission_${adm.zone}:${adm.reason}` };
-          return okRes({ ticket: c.store.getTicket(tid), retried: true, kicked });
+          return okRes({ ticket: presentTicket(c.store.getTicket(tid)), retried: true, kicked });
         }
         if (!rawText.trim()) return errRes('missing_text: text is required unless retry is true');
         flag.mutated = true;
-        return okRes({ ticket: await c.engine.appendInput(tid, rawText) });
+        return okRes({ ticket: presentTicket(await c.engine.appendInput(tid, rawText)) });
       }
       if (name === 'hufu_answer_card') {
         maybeReloadConfig(c);
@@ -283,7 +283,7 @@ async function main(): Promise<void> {
         flag.mutated = res.ok;
         return res.ok ? okRes({ decided: true }) : errRes(res.err!);
       }
-      if (name === 'hufu_stop_ticket') { const tid = String(args.ticket_id ?? ''); clearKickPending(c, tid); flag.mutated = true; return okRes({ ticket: await c.engine.stopTicket(tid) }); }
+      if (name === 'hufu_stop_ticket') { const tid = String(args.ticket_id ?? ''); clearKickPending(c, tid); flag.mutated = true; return okRes({ ticket: presentTicket(await c.engine.stopTicket(tid)) }); }
       if (name === 'hufu_close_ticket') return runCloseTicket(c, args, flag);
       if (name === 'hufu_reconcile') return await runReconcile(c, args, flag);
       if (name === 'hufu_gc_prune') return await runGcPrune(c, args, flag);

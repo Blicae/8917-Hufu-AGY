@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import { createRequire } from 'node:module';
 import path from 'node:path';
 import type { DatabaseSync as SqliteDatabaseSync } from 'node:sqlite';
+import { resolveDbPath } from './store.ts';
 
 let sqliteMod: typeof import('node:sqlite') | undefined;
 function loadSqlite(): typeof import('node:sqlite') {
@@ -78,7 +79,7 @@ function parseArgs(argv: string[]): WatchRunOpts {
   };
 }
 
-/** `--cwd` selects the repo. Drop inherited GIT_* pins so rev-parse cannot follow the parent process. */
+/** `--cwd` selects the repo. Drop inherited GIT_* pins so rev-parse cannot follow the parent process. A non-git cwd uses the same user-dir database as MCP. */
 function resolveWatchDb(cwd: string): string | null {
   const envDb = process.env.HUFU_DB_PATH?.trim();
   if (envDb) return path.resolve(envDb);
@@ -93,11 +94,9 @@ function resolveWatchDb(cwd: string): string | null {
       env,
       cwd,
     }).trim();
-    if (!common) return null;
-    return path.join(path.resolve(cwd, common), 'hufu', 'hufu.sqlite');
-  } catch {
-    return null;
-  }
+    if (common) return path.join(path.resolve(cwd, common), 'hufu', 'hufu.sqlite');
+  } catch { /* non-git, or git is unavailable */ }
+  return resolveDbPath(undefined, cwd);
 }
 
 function readOpen(db: SqliteDatabaseSync): WatchSnapshot {

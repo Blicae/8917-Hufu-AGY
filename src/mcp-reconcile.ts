@@ -9,7 +9,7 @@ import type { HufuStore } from './store.ts';
 import { assertSha40, fileMatchesAllowed, isSha40, normalizeRepoPath, normalizeReviewGroup, normalizeTicketSpec, type SessionPolicy, type TicketRecord, type TicketSpec, type TrackerSnapshot } from './types.ts';
 import { isInsideReal, isSelfPluginDir, normFsPath, resolveWorkspace } from './workspace.ts';
 import { decideCardAction } from './mcp-cards.ts';
-import { type Ctx, DONE, admissionCfgFor, admissionFor, autoMergeEvidenceOk, clearKickPending, depsOf, ensureFreshHostHealth, enter, errRes, getKickPending, leave, liveAuthorizedConfig, maybeReloadConfig, okRes, oneLine, probeCached, probeIdentityOf, refreshHostHealth, repoOriginHost, sameTarget, setKickPending, setKickPendingDirect, strArr, writeStateMd } from './mcp-snapshot.ts';
+import { type Ctx, DONE, admissionCfgFor, admissionFor, autoMergeEvidenceOk, clearKickPending, depsOf, ensureFreshHostHealth, enter, errRes, getKickPending, leave, liveAuthorizedConfig, maybeReloadConfig, okRes, oneLine, presentTicket, probeCached, probeIdentityOf, refreshHostHealth, repoOriginHost, sameTarget, setKickPending, setKickPendingDirect, strArr, writeStateMd } from './mcp-snapshot.ts';
 
 function withSubmitLock<T>(c: Ctx, fn: (owner: string, lockAtMs: number) => Promise<T>): Promise<T> {
   const prev = c.submitTail ?? Promise.resolve();
@@ -107,7 +107,33 @@ function pendingOf(t: TicketRecord): string[] {
 function depBlocked(c: Ctx, t: TicketRecord): boolean {
   return depsOf(t).some((id) => c.store.getTicket(id)?.state !== 'merged');
 }
-/** 同组仍在编码：queued 且未完成实现（有待输入或 hops===0），且没有被依赖、额度冻结或停住；launching/running 且尚未 impl_done。失败、停止、待人、取消未定、额度冻结与依赖阻塞不等。 */
+function quotaFreezeActive(c: Ctx, p: TicketRecord): boolean {
+  if (c.store.lastEvent(p.id) !== 'quota_freeze') return false;
+  const until = c.store.lastPayload(p.id, 'quota_freeze')?.until;
+  const ms = typeof until === 'string' ? Date.parse(until) : typeof until === 'number' ? until : NaN;
+  return Number.isFinite(ms) && ms > Date.now();
+}
+/** 与 syncInflight 的实现派发条件对齐：只把即将或正在编码的同组票当成阻塞。仅 upsert、未 kick 的排队票没有派发意图。 */
+function implDispatchArmed(c: Ctx, p: TicketRecord): boolean {
+  if (getKickPending(c, p.id)) return true;
+  const pend = pendingOf(p);
+  const ev = c.store.lastEvent(p.id);
+  if (ev === 'append' || ev === 'retry_in_place' || ev === 'review_verdict' || ev === 'review_void' || ev === 'decide_card') return true;
+  if (ev === 'start_fail') return p.start_fails < c.engine.maxStart;
+  if (ev === 'quota_freeze') {
+    const role = c.store.lastPayload(p.id, 'quota_freeze')?.role;
+    const lastDisp = c.store.db.prepare(`SELECT role FROM dispatches WHERE ticket_id=? ORDER BY rowid DESC LIMIT 1`).get(p.id) as { role: string } | undefined;
+    const reviewFreeze = p.hops > 0 && pend.length === 0 && (role === 'review' || (!role && lastDisp?.role === 'review'));
+    return !reviewFreeze && !quotaFreezeActive(c, p);
+  }
+  if (p.hops > 0 && pend.length > 0) return true;
+  if (p.hops === 0 && depsOf(p).length) {
+    const depEv = (c.store.db.prepare(`SELECT event_type FROM audit_log WHERE ticket_id=? AND event_type IN ('dep_wait','dep_unlocked','impl_done','start_fail','quota_freeze') ORDER BY seq DESC LIMIT 1`).get(p.id) as { event_type: string } | undefined)?.event_type;
+    if (depEv === 'dep_wait' || depEv === 'dep_unlocked') return true;
+  }
+  return false;
+}
+/** 同组仍在编码：launching/running 且尚未 impl_done，或 queued 且真有派发意图。失败、停止、待人、取消未定、额度冻结、依赖阻塞、以及只登记未 kick 的票不等。 */
 function peerStillCoding(c: Ctx, self: TicketRecord, open: Set<string>): boolean {
   const group = self.review_group?.trim();
   if (!group) return false;
@@ -116,11 +142,30 @@ function peerStillCoding(c: Ctx, self: TicketRecord, open: Set<string>): boolean
     const pend = pendingOf(p);
     if (p.hops > 0 && pend.length === 0) continue;
     if (p.state === 'launching' || p.state === 'running') return true;
-    if (p.state !== 'queued' || open.has(p.id)) continue;
-    if (depBlocked(c, p) || c.store.lastEvent(p.id) === 'quota_freeze') continue;
-    if (pend.length > 0 || p.hops === 0) return true;
+    if (p.state !== 'queued' || open.has(p.id) || depBlocked(c, p) || quotaFreezeActive(c, p)) continue;
+    if (implDispatchArmed(c, p)) return true;
   }
   return false;
+}
+function shaOrNull(v: unknown): string | null {
+  if (typeof v !== 'string') return null;
+  const s = v.trim().toLowerCase();
+  return isSha40(s) ? s : null;
+}
+/** 票据 head_sha 要到进审才写入。编码回执和 impl 派发上的 SHA 只给同组提示，不回写本票。 */
+function siblingHeadSha(c: Ctx, p: TicketRecord): string | null {
+  const own = shaOrNull(p.head_sha);
+  if (own) return own;
+  const row = c.store.db.prepare(`SELECT head_sha, receipt_path FROM dispatches WHERE ticket_id=? AND role='impl' AND state='done' ORDER BY rowid DESC LIMIT 1`).get(p.id) as { head_sha: string | null; receipt_path: string } | undefined;
+  const dispatched = shaOrNull(row?.head_sha);
+  if (dispatched) return dispatched;
+  const audited = shaOrNull(c.store.lastPayload(p.id, 'impl_done')?.head_sha);
+  if (audited) return audited;
+  if (!row?.receipt_path) return null;
+  try {
+    const raw = JSON.parse(fs.readFileSync(row.receipt_path, 'utf8')) as { head_sha?: unknown };
+    return shaOrNull(raw.head_sha);
+  } catch { return null; }
 }
 function reviewSiblingHints(c: Ctx, self: TicketRecord): ReviewSiblingHint[] {
   const group = self.review_group?.trim();
@@ -131,7 +176,7 @@ function reviewSiblingHints(c: Ctx, self: TicketRecord): ReviewSiblingHint[] {
     const pend = pendingOf(p);
     const ready = p.state === 'queued' && p.hops > 0 && pend.length === 0;
     if (!ready && p.state !== 'reviewing' && p.state !== 'ready_to_merge') continue;
-    out.push({ ticket_id: p.id, branch: p.branch, head_sha: isSha40(p.head_sha) ? p.head_sha : null });
+    out.push({ ticket_id: p.id, branch: p.branch, head_sha: siblingHeadSha(c, p) });
     if (out.length >= 12) break;
   }
   return out;
@@ -767,7 +812,7 @@ export async function runSubmitTicket(c: Ctx, args: Record<string, any>, flag: {
     flag.mutated = true;
     const watch_cmd = watchCommand(c.cwd);
     const blocked_by = deps.filter((dep) => c.store.getTicket(dep)?.state !== 'merged');
-    if (args.kick === true && blocked_by.length) { c.store.audit(record.id, 'dep_wait', blocked_by.join(',')); return okRes({ ticket: c.store.getTicket(record.id), kicked: { ok: false, reason: 'blocked_by_deps' }, blocked_by, watch_cmd }); }
+    if (args.kick === true && blocked_by.length) { c.store.audit(record.id, 'dep_wait', blocked_by.join(',')); return okRes({ ticket: presentTicket(c.store.getTicket(record.id)), kicked: { ok: false, reason: 'blocked_by_deps' }, blocked_by, watch_cmd }); }
     let kicked: { ok: boolean; reason?: string; dispatch_id?: string } | null = null;
     if (args.kick === true) {
       setKickPending(c, record.id, executor);
@@ -784,7 +829,7 @@ export async function runSubmitTicket(c: Ctx, args: Record<string, any>, flag: {
         kicked = { ok: false, reason: `admission_${adm.zone}:${adm.reason}` };
       }
     }
-    return okRes({ ticket: c.store.getTicket(record.id), kicked, blocked_by, watch_cmd });
+    return okRes({ ticket: presentTicket(c.store.getTicket(record.id)), kicked, blocked_by, watch_cmd });
   });
 }
 
@@ -977,7 +1022,7 @@ export async function runSubmitWave(c: Ctx, args: Record<string, any>, flag: { m
       }
     }
     return okRes({
-      tickets: prepped.map((p) => c.store.getTicket(p.record.id)),
+      tickets: prepped.map((p) => presentTicket(c.store.getTicket(p.record.id))),
       kicked,
       queued_for_pace: queuedForPace,
       blocked: blockedIds,
@@ -1003,7 +1048,7 @@ export function runCloseTicket(c: Ctx, args: Record<string, any>, flag: { mutate
   });
   if ('err' in txRes && txRes.err) return errRes(txRes.err);
   flag.mutated = true;
-  return okRes({ ticket: txRes.ticket });
+  return okRes({ ticket: presentTicket(txRes.ticket) });
 }
 
 export async function runReconcile(c: Ctx, args: Record<string, any>, flag: { mutated: boolean }) {
