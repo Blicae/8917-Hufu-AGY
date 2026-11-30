@@ -194,7 +194,7 @@ test('normalizeOrcaAccounts reads live rateLimits windows and strips account sec
           monthly: { usedPercent: 82, resetsAt: monthlyReset },
           buckets: [{ name: SECRET_EMAIL, usedPercent: 40, resetsAt: monthlyReset, token: SECRET_TOKEN }],
         },
-        zcode: {
+        acmecoder: {
           status: 'ok',
           weekly: { usedPercent: 10, resetsAt: weeklyReset },
           buckets: [{ name: 'Auto', usedPercent: 88, resetsAt: sessionReset }],
@@ -213,7 +213,7 @@ test('normalizeOrcaAccounts reads live rateLimits windows and strips account sec
   }, now);
   const codex = parsed.codex;
   const cursor = parsed.cursor;
-  const zcode = parsed.zcode;
+  const acmecoder = parsed.acmecoder;
   const grok = parsed.grok;
   assert.ok(codex);
   assert.equal(codex.decision, 'blocked');
@@ -227,10 +227,10 @@ test('normalizeOrcaAccounts reads live rateLimits windows and strips account sec
   assert.equal(cursor.decision, 'caution');
   assert.equal(cursor.used_pct, 82);
   assert.equal(cursor.hours_to_reset, 6.5);
-  assert.ok(zcode);
-  assert.equal(zcode.used_pct, 88);
-  assert.equal(zcode.decision, 'caution');
-  assert.equal(zcode.hours_to_reset, 2);
+  assert.ok(acmecoder);
+  assert.equal(acmecoder.used_pct, 88);
+  assert.equal(acmecoder.decision, 'caution');
+  assert.equal(acmecoder.hours_to_reset, 2);
   assert.ok(grok);
   assert.equal(grok.used_pct, 12);
   assert.equal(grok.decision, 'ok');
@@ -592,5 +592,41 @@ test('CLI smoke test drops bearer markers from source, pool, decision, and reaso
     assertRedacted(result.stdout);
   } finally {
     fs.rmSync(isolated.dir, { recursive: true, force: true });
+  }
+});
+
+test('pool aliases keep working while malformed fallback snapshots fail-open', async () => {
+  const aliasSnap = await collectTelemetry({
+    now,
+    argv: ['--fallback-cmd', 'probe'],
+    env: {},
+    runner: async (command) => ({
+      code: 0,
+      stdout: command === 'orca'
+        ? JSON.stringify({ accounts: [{ provider: 'codex-business-review', used_pct: 96, cap_pct: 95, hours_to_reset: 2 }] })
+        : 'null',
+      stderr: '',
+    }),
+  });
+  assert.equal(aliasSnap.source, 'orca');
+  assert.equal(aliasSnap.pools['codex-business-review']?.pool, 'codex-business-review');
+  assert.equal(aliasSnap.pools['codex-business-review']?.decision, 'blocked');
+
+  const malformed = [
+    { source: 'custom', checked_at: '2026-12-01T00:00:00.000Z', pools: { codex: { pool: 'codex', decision: 'DENY', used_pct: 96, cap_pct: 95, hours_to_reset: 1 } } },
+    { source: 'custom', stale: false, pools: { codex: { pool: 'codex', decision: 'DENY', used_pct: 96, cap_pct: 95, hours_to_reset: 1 } } },
+    { source: 'custom', stale: false, checked_at: '2026-12-01T00:00:00.000Z', pools: { codex: { decision: 'DENY', used_pct: 96, cap_pct: 95, hours_to_reset: 1 } } },
+    { source: 'custom', stale: false, checked_at: '2026-12-01T00:00:00.000Z', pools: { codex: { pool: 'codex', used_pct: 96, cap_pct: 95, hours_to_reset: 1 } } },
+    { source: 'custom', stale: false, checked_at: '2026-12-01T00:00:00.000Z', pools: { codex: { pool: 'codex', decision: 'DENY', used_pct: '96', cap_pct: 95, hours_to_reset: 1 } } },
+  ];
+  for (const bad of malformed) {
+    const res = await collectTelemetry({
+      now,
+      argv: ['--fallback-cmd', 'probe'],
+      env: {},
+      runner: async (command) => ({ code: 0, stdout: command === 'orca' ? '[]' : JSON.stringify(bad), stderr: '' }),
+    });
+    assert.equal(res.source, 'unmetered');
+    assert.deepEqual(res.pools, {});
   }
 });

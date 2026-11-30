@@ -864,7 +864,8 @@ export function runHook(event: string, cwd: string, transcriptPath?: string, con
       cur.pending_reanchor = true;
       cur.last_checkpoint_turn = cur.user_turns ?? 0;
       cur.last_compaction_tx_bytes = tx.shrunk ? 0 : tx.bytes;
-      cur.warned_ratio = false;
+      const tokensDropped = tx.checkpoints > 0 || cur.context_tokens == null || (prev?.context_tokens != null && cur.context_tokens < prev.context_tokens);
+      if (tokensDropped) cur.warned_ratio = false;
       if (cur.compactions >= cfg.compaction_warn_count) cur.pending_warn = true;
     }
     if (tx.bytes > cfg.transcript_warn_bytes && !cur.warned_tx) cur.pending_warn = true;

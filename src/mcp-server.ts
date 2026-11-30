@@ -1281,9 +1281,7 @@ async function syncInflight(c: Ctx): Promise<void> {
     for (const d of c.store.inflight()) {
       if (c.engine.starting.has(d.dispatch_id)) { lastProbe.set(d.dispatch_id, Date.now()); continue; }
       let handled = false;
-      let sawReceipt = false;
       if (d.receipt_path && fs.existsSync(d.receipt_path)) {
-        sawReceipt = true;
         try {
           const raw: unknown = JSON.parse(fs.readFileSync(d.receipt_path, 'utf8'));
           const row = raw && typeof raw === 'object' ? raw as { schema_version?: unknown } : null;
@@ -1294,7 +1292,7 @@ async function syncInflight(c: Ctx): Promise<void> {
         } catch {}
       }
       if (!handled && d.host === 'local' && d.receipt_path) refreshLocalLive(c, d);
-      if (!handled && !sawReceipt && Date.now() - (lastProbe.get(d.dispatch_id) ?? 0) > 6000) {
+      if (!handled && Date.now() - (lastProbe.get(d.dispatch_id) ?? 0) > 6000) {
         lastProbe.set(d.dispatch_id, Date.now());
         const obs = await c.adapter.status(d.dispatch_id, d.host, d.receipt_path).catch(() => null);
         if (obs && obs.schema_version === 1 && obs.dispatch_id === d.dispatch_id) {
@@ -1596,6 +1594,8 @@ async function main(): Promise<void> {
           const opened = norm ? ctxPool.get(norm) : undefined;
           if (!opened || opened.stale || (pinnedRoot && norm !== normFsPath(pinnedRoot))) return errRes('unknown_workspace');
           bound = opened;
+        } else if (isSelfPluginDir(holder.cur.cwd)) {
+          return errRes('unknown_workspace');
         }
       } else if (args.cwd !== undefined && typeof args.cwd === 'string') {
         const raw = args.cwd.trim(), dir = raw ? resolveRepoDir(raw) : null;
@@ -1687,6 +1687,7 @@ async function main(): Promise<void> {
         return okRes({ ticket: t, merge_gate: t.state === 'ready_to_merge' ? computeMergeGate(c, t, tr) : null, dispatches, events, mr_detail });
       }
       if (name === 'hufu_ui_doc_preview') {
+        if (isSelfPluginDir(c.cwd)) return errRes('unknown_workspace');
         const rel = docPreviewRel(args.doc, args.owner);
         const preview = readDocPreview(c.cwd, rel);
         return okRes(preview, preview.text);

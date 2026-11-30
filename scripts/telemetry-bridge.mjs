@@ -40,7 +40,7 @@ function numOrNull(value) {
 }
 
 function isOpaqueLabel(id) {
-  return id.length >= 20 && !/[._]/.test(id);
+  return id.length >= 24 && !/[._:-]/.test(id);
 }
 
 function hasSecretMaterial(id) {
@@ -276,37 +276,37 @@ function safeSource(value) {
   return id;
 }
 
-function safeDecision(value, used) {
-  if (typeof value === 'string') {
-    const id = value.trim();
-    if (/^[A-Za-z][A-Za-z0-9_]{0,31}$/.test(id) && !hasSecretMaterial(id)) return id;
-  }
-  return decisionFor(used);
+function strictDecision(value) {
+  if (typeof value !== 'string') return '';
+  const id = value.trim();
+  if (!/^[A-Za-z][A-Za-z0-9_]{0,31}$/.test(id) || hasSecretMaterial(id)) return '';
+  return id;
 }
 
-function checkedAt(value, now) {
-  if (typeof value === 'string') {
-    const trimmed = value.trim();
-    if (/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})$/.test(trimmed) && !Number.isNaN(Date.parse(trimmed))) return trimmed;
-  }
-  return clock(now).toISOString();
+function strictCheckedAt(value) {
+  if (typeof value !== 'string') return '';
+  const trimmed = value.trim();
+  if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})$/.test(trimmed)) return '';
+  return Number.isNaN(Date.parse(trimmed)) ? '' : trimmed;
 }
 
-function quotaField(value, key) {
+function strictQuotaField(value, key) {
   if (!value || typeof value !== 'object' || !Object.prototype.hasOwnProperty.call(value, key)) return undefined;
-  if (value[key] === null) return null;
-  const parsed = numOrNull(value[key]);
-  return parsed === null ? undefined : parsed;
+  const raw = value[key];
+  if (raw === null) return null;
+  return typeof raw === 'number' && Number.isFinite(raw) ? raw : undefined;
 }
 
-function acceptSnapshot(raw, now) {
+function acceptSnapshot(raw) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const source = safeSource(raw.source);
+  if (!source || typeof raw.stale !== 'boolean') return null;
+  const checked_at = strictCheckedAt(raw.checked_at);
+  if (!checked_at) return null;
   const poolsIn = raw.pools;
   if (!poolsIn || typeof poolsIn !== 'object' || Array.isArray(poolsIn)) return null;
-  const meta = raw.snapshot_meta && typeof raw.snapshot_meta === 'object' && !Array.isArray(raw.snapshot_meta) ? raw.snapshot_meta : {};
   /** @type {Record<string, { pool: string, decision: string, used_pct: number | null, cap_pct: number | null, hours_to_reset: number | null, soft_warn?: boolean, burn_pressure?: number | null, reason?: string }>} */
   const pools = {};
-  let complete = 0;
   let incomplete = 0;
   for (const [key, value] of Object.entries(poolsIn)) {
     if (!isSafePoolId(key)) continue;
@@ -314,37 +314,42 @@ function acceptSnapshot(raw, now) {
       incomplete += 1;
       continue;
     }
-    const used = quotaField(value, 'used_pct');
-    const cap = quotaField(value, 'cap_pct');
-    const hours = quotaField(value, 'hours_to_reset');
-    // Missing quota fields must not be invented. A lone decision such as DENY is a hard cap upstream.
-    if (used === undefined || cap === undefined || hours === undefined) {
+    const poolName = typeof value.pool === 'string' && isSafePoolId(value.pool.trim()) ? value.pool.trim() : '';
+    const decision = strictDecision(value.decision);
+    const used = strictQuotaField(value, 'used_pct');
+    const cap = strictQuotaField(value, 'cap_pct');
+    const hours = strictQuotaField(value, 'hours_to_reset');
+    // Fallback snapshots must provide valid source, stale, checked_at, pool, decision, and numeric/null quota fields.
+    if (!poolName || !decision || used === undefined || cap === undefined || hours === undefined) {
       incomplete += 1;
       continue;
     }
-    const decision = typeof value.decision === 'string' && value.decision.trim() !== ''
-      ? safeDecision(value.decision, used)
-      : decisionFor(used);
     /** @type {{ pool: string, decision: string, used_pct: number | null, cap_pct: number | null, hours_to_reset: number | null, soft_warn?: boolean, burn_pressure?: number | null, reason?: string }} */
     const row = {
-      pool: typeof value.pool === 'string' && isSafePoolId(value.pool.trim()) ? value.pool.trim() : key,
+      pool: poolName,
       decision,
       used_pct: used,
       cap_pct: cap,
       hours_to_reset: hours,
     };
     if (typeof value.soft_warn === 'boolean') row.soft_warn = value.soft_warn;
-    if (Object.prototype.hasOwnProperty.call(value, 'burn_pressure')) row.burn_pressure = numOrNull(value.burn_pressure);
+    if (Object.prototype.hasOwnProperty.call(value, 'burn_pressure')) {
+      const bp = strictQuotaField(value, 'burn_pressure');
+      if (bp === undefined) {
+        incomplete += 1;
+        continue;
+      }
+      row.burn_pressure = bp;
+    }
     const reason = redactText(value.reason, 200);
     if (reason) row.reason = reason;
     pools[key] = row;
-    complete += 1;
   }
-  if (complete === 0 && incomplete > 0) return null;
+  if (incomplete > 0) return null;
   return {
-    source: safeSource(raw.source) || safeSource(meta.source) || 'fallback',
-    stale: typeof raw.stale === 'boolean' ? raw.stale : meta.stale === true,
-    checked_at: checkedAt(raw.checked_at, now),
+    source,
+    stale: raw.stale,
+    checked_at,
     pools,
   };
 }

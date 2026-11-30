@@ -1145,15 +1145,16 @@ async function openDoc(doc: string, owner?: string): Promise<void> {
   if (doc !== 'state' && doc !== 'handoff') return;
   const seq = ++docSeq;
   const wsAt = selectedWorkspace;
+  const viewWs = last?.workspace_id || selectedWorkspace;
   const title = doc === 'state' ? 'STATE.md' : 'HANDOFF.md';
   docPreview = { title, text: t('docLoading') };
   render();
   try {
     const args: Record<string, string> = { _ui_token: uiToken(), doc };
     if (doc === 'handoff' && owner && /^[0-9a-f]{6,24}$/i.test(owner)) args.owner = owner.toLowerCase();
-    if (selectedWorkspace) args.workspace = selectedWorkspace;
+    if (viewWs) args.workspace = viewWs;
     const res = await app.callServerTool({ name: 'hufu_ui_doc_preview', arguments: args }) as ToolBody;
-    if (seq !== docSeq || wsAt !== selectedWorkspace) return;
+    if (seq !== docSeq || wsAt !== selectedWorkspace || (last?.workspace_id && viewWs && last.workspace_id !== viewWs)) return;
     if (res.isError) docPreview = { title, text: '', err: res.content?.[0]?.text || t('docFail') };
     else {
       const sc = res.structuredContent && typeof res.structuredContent === 'object' ? res.structuredContent as { text?: string; truncated?: boolean } : {};

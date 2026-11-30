@@ -453,6 +453,16 @@ test('append-only ledger creates parents, skips corrupt lines, and aggregates ac
     assert.equal(onlyZero.total_cache_read_tokens, null);
     const badSince = summarizeLedger(read, { sinceIso: 'not-a-date' });
     assert.equal(badSince.runs, 0);
+
+    // 半截未换行坏行后追加新记录时，不能拼接到坏行同一行而丢记录
+    const partialPath = path.join(root, 'partial.jsonl');
+    fs.writeFileSync(partialPath, '{"ts":', 'utf8');
+    appendLedgerEntry(partialPath, entry({ dispatch_id: 'p1', input_tokens: 10 }));
+    appendLedgerEntry(partialPath, entry({ dispatch_id: 'p2', input_tokens: 10 }));
+    appendLedgerEntry(partialPath, entry({ dispatch_id: 'p3', input_tokens: 10 }));
+    const partialRead = readLedgerEntries(partialPath);
+    assert.deepEqual(partialRead.map((row) => row.dispatch_id), ['p1', 'p2', 'p3']);
+    assert.equal(summarizeLedger(partialRead).total_input_tokens, 30);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }

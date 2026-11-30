@@ -966,6 +966,20 @@ test('shrink clears stale context tokens, rearms the 90% reminder, and workspace
     assert.equal(health.context_level, 'critical');
     assert.equal(health.context_tokens, 182000);
     assert.match(bound, /新开一个窗口/);
+
+    const keepDir = path.join(dir, 'shrink-keep');
+    process.env.HUFU_USER_CONFIG = path.join(dir, 'absent-user.json');
+    fs.mkdirSync(path.join(keepDir, '.git'), { recursive: true });
+    fs.mkdirSync(path.join(keepDir, '.hufu'), { recursive: true });
+    const keepTx = path.join(dir, 'shrink-keep.jsonl');
+    const highRow = row({ type: 'PLANNER_RESPONSE', input_tokens: 1000, cache_read_tokens: 469000 });
+    fs.writeFileSync(keepTx, row({ type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'q'.repeat(9000) }) + highRow, 'utf8');
+    assert.match(runHook('PreInvocation', keepDir, keepTx, 'conv-shrink-keep'), /新开一个窗口/);
+    // 文件缩短但仅保留同一条高水位记录时，不应重复弹第二次 90% 换窗提醒
+    fs.writeFileSync(keepTx, highRow, 'utf8');
+    const second = runHook('PreInvocation', keepDir, keepTx, 'conv-shrink-keep');
+    assert.doesNotMatch(second, /新开一个窗口/);
+    cleanupCursor(keepDir, 'conv-shrink-keep');
   } finally {
     if (prevUser === undefined) delete process.env.HUFU_USER_CONFIG; else process.env.HUFU_USER_CONFIG = prevUser;
     if (prevOp === undefined) delete process.env.HUFU_CONFIG; else process.env.HUFU_CONFIG = prevOp;

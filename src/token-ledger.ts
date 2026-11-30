@@ -767,7 +767,23 @@ function parseLedgerLine(line: string): TokenLedgerEntry | null {
 /** 父目录不存在时递归创建。每次只追加一行，不回读、不改写已有行。路径由调用方传入。 */
 export function appendLedgerEntry(filePath: string, entry: TokenLedgerEntry): void {
   fs.mkdirSync(path.dirname(filePath), { recursive: true });
-  fs.appendFileSync(filePath, `${JSON.stringify(canonicalize(entry))}\n`, { encoding: 'utf8', flag: 'a' });
+  let needLeadingNl = false;
+  try {
+    const st = fs.statSync(filePath);
+    if (st.size > 0) {
+      const fd = fs.openSync(filePath, 'r');
+      try {
+        const tail = Buffer.allocUnsafe(1);
+        if (fs.readSync(fd, tail, 0, 1, st.size - 1) === 1 && tail[0] !== 0x0a) needLeadingNl = true;
+      } finally {
+        fs.closeSync(fd);
+      }
+    }
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
+  }
+  const line = `${needLeadingNl ? '\n' : ''}${JSON.stringify(canonicalize(entry))}\n`;
+  fs.appendFileSync(filePath, line, { encoding: 'utf8', flag: 'a' });
 }
 
 /** 文件不存在时返回空数组。空行、半截行和无法识别的 JSON 跳过，不抛错。 */
