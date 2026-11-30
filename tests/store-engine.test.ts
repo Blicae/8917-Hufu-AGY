@@ -2426,3 +2426,62 @@ test('review fixes: worker failures stay scored, heads do not wash, audit redact
   assert.equal(goodAsk.quality, 25);
   askStore.db.close();
 });
+
+test('dual review incomplete rounds, owner_override without impl head_sha, and post-rework new input causality', async () => {
+  const shaA = 'a'.repeat(40), shaB = 'b'.repeat(40);
+  const s1 = new HufuStore(path.join(tmp(), 'hufu.sqlite'));
+  s1.putTicket(ticket({ id: 't-dual-part', worktree: '/wt/dp', state: 'waiting_human', head_sha: shaA, revision: 1 }));
+  s1.audit('t-dual-part', 'review_bound', 'enter', null, { head_sha: shaA, executors: ['rev-a', 'rev-b'] });
+  s1.insertDispatch({
+    dispatch_id: 'dp-impl', ticket_id: 't-dual-part', revision: 1, role: 'impl', executor: 'enc-dp', family: 'grok',
+    host: 'local', state: 'done', remote_handle: null, exit_code: 0, error_code: null, retry_after_at: null,
+    receipt_path: '/r1', created_at: '2026-11-30T10:00:00.000Z', finished_at: '2026-11-30T10:01:00.000Z', head_sha: shaA,
+  });
+  s1.insertDispatch({
+    dispatch_id: 'dp-ra', ticket_id: 't-dual-part', revision: 1, role: 'review', executor: 'rev-a', family: 'openai',
+    host: 'local', state: 'pass', remote_handle: null, exit_code: 0, error_code: null, retry_after_at: null,
+    receipt_path: '/r2', created_at: '2026-11-30T10:01:10.000Z', finished_at: '2026-11-30T10:02:00.000Z', head_sha: shaA, target_dispatch_id: 'dp-impl',
+  });
+  s1.insertDispatch({
+    dispatch_id: 'dp-rb', ticket_id: 't-dual-part', revision: 1, role: 'review', executor: 'rev-b', family: 'claude',
+    host: 'local', state: 'error', remote_handle: null, exit_code: 1, error_code: 'SPAWN_FAIL', retry_after_at: null,
+    receipt_path: '/r3', created_at: '2026-11-30T10:01:10.000Z', finished_at: '2026-11-30T10:01:12.000Z', head_sha: shaA,
+  });
+  s1.audit('t-dual-part', 'review_verdict', 'rev-a:pass', 'dp-ra', { head: shaA });
+  const dpScore = s1.scorecardHistory(7, new Date('2026-11-30T12:00:00.000Z'), { tzOffsetMin: 0 }).flatMap((d) => d.models).find((m) => m.executor === 'enc-dp')!;
+  assert.equal(dpScore.quality, 0);
+  s1.db.close();
+
+  const s2 = new HufuStore(path.join(tmp(), 'hufu.sqlite'));
+  s2.putTicket(ticket({ id: 't-ov-nohead', worktree: '/wt/ovnh', state: 'ready_to_merge', head_sha: shaB, reviewed_sha: shaB, revision: 2 }));
+  s2.insertDispatch({
+    dispatch_id: 'nh-impl', ticket_id: 't-ov-nohead', revision: 1, role: 'impl', executor: 'enc-nh', family: 'grok',
+    host: 'local', state: 'done', remote_handle: null, exit_code: 0, error_code: null, retry_after_at: null,
+    receipt_path: '/nh1', created_at: '2026-11-30T10:00:00.000Z', finished_at: '2026-11-30T10:01:00.000Z', head_sha: null,
+  });
+  s2.insertDispatch({
+    dispatch_id: 'nh-rev1', ticket_id: 't-ov-nohead', revision: 1, role: 'review', executor: 'rev-a', family: 'openai',
+    host: 'local', state: 'pass', remote_handle: null, exit_code: 0, error_code: null, retry_after_at: null,
+    receipt_path: '/nh2', created_at: '2026-11-30T10:01:10.000Z', finished_at: '2026-11-30T10:02:00.000Z', head_sha: shaB, target_dispatch_id: 'nh-impl',
+  });
+  s2.insertDispatch({
+    dispatch_id: 'nh-rev2', ticket_id: 't-ov-nohead', revision: 1, role: 'review', executor: 'rev-b', family: 'claude',
+    host: 'local', state: 'fail', remote_handle: null, exit_code: 0, error_code: null, retry_after_at: null,
+    receipt_path: '/nh3', created_at: '2026-11-30T10:01:10.000Z', finished_at: '2026-11-30T10:02:00.000Z', head_sha: shaB, target_dispatch_id: 'nh-impl',
+  });
+  s2.audit('t-ov-nohead', 'review_verdict', 'rev-a:pass', 'nh-rev1', { head: shaB });
+  s2.audit('t-ov-nohead', 'review_verdict', 'rev-b:fail', 'nh-rev2', { head: shaB });
+  s2.audit('t-ov-nohead', 'owner_override', shaB, null, { revision: 2 });
+  const nhModels = s2.scorecardHistory(7, new Date('2026-11-30T12:00:00.000Z'), { tzOffsetMin: 0 }).flatMap((d) => d.models);
+  assert.equal(nhModels.find((m) => m.executor === 'enc-nh')!.quality, 25);
+  assert.equal(nhModels.find((m) => m.executor === 'rev-b')!.quality, 0);
+  s2.db.close();
+
+  const { store: s3, engine: e3 } = boot();
+  s3.putTicket(ticket({ id: 't-rework-indep', worktree: '/wt/ri', state: 'queued', revision: 1, review_fails: 1 }));
+  s3.audit('t-rework-indep', 'review_verdict', 'rev-a:fail', 'ri-fail-1', { head: shaA });
+  s3.audit('t-rework-indep', 'impl_done', '1', 'ri-rework-1', { head_sha: shaB });
+  const freshAfterIndep = e3.blank({ ...s3.getTicket('t-rework-indep')!, pending_input_json: JSON.stringify(['independent feature request']) }, 'impl', 'coder-a', 'grok');
+  assert.equal(freshAfterIndep.parent_dispatch_id, null);
+  s3.db.close();
+});

@@ -1405,10 +1405,13 @@ export class HufuEngine {
         target_dispatch_id = implId;
       }
     } else {
+      const pend = (() => { try { const v = JSON.parse(t.pending_input_json || '[]') as unknown; return Array.isArray(v) ? v.map(String) : []; } catch { return []; } })();
+      const hasReviewFail = pend.some((x) => x.startsWith('review_fail:'));
       const lastFail = this.store.db.prepare(`SELECT dispatch_id, seq FROM audit_log WHERE ticket_id=? AND event_type='review_verdict' AND summary LIKE '%:fail' AND dispatch_id IS NOT NULL ORDER BY seq DESC LIMIT 1`).get(t.id) as { dispatch_id: string; seq: number } | undefined;
       if (lastFail) {
         const closed = this.store.db.prepare(`SELECT 1 AS x FROM audit_log WHERE ticket_id=? AND seq>? AND (event_type IN ('ready','owner_override','merged') OR (event_type='review_verdict' AND summary LIKE '%:pass')) LIMIT 1`).get(t.id, lastFail.seq);
-        if (!closed) parent_dispatch_id = lastFail.dispatch_id;
+        const reworkDone = !hasReviewFail && Boolean(this.store.db.prepare(`SELECT 1 AS x FROM audit_log WHERE ticket_id=? AND seq>? AND event_type='impl_done' LIMIT 1`).get(t.id, lastFail.seq));
+        if (!closed && !reworkDone) parent_dispatch_id = lastFail.dispatch_id;
       }
     }
     return { dispatch_id, ticket_id: t.id, revision: t.revision, role, executor, family, host: t.host, state: 'inflight', remote_handle: handle, exit_code: null, error_code: null, retry_after_at: null, receipt_path: path.join(this.store.dbDir, 'runs', safe, 'receipt.json'), created_at: this.store.now(), finished_at: null, run_id, parent_dispatch_id, target_dispatch_id };
