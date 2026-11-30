@@ -59,8 +59,8 @@ export function evaluateAdmission(
   const maxConc = typeof cfg?.max_concurrency === 'number' && Number.isFinite(cfg.max_concurrency) && cfg.max_concurrency >= 1
     ? Math.floor(cfg.max_concurrency) : null;
   const est = ctx.role === 'review'
-    ? Math.max(0.25, Number(cfg?.est_mem_per_review_gib) || 1.5)
-    : Math.max(0.25, Number(cfg?.est_mem_per_ticket_gib) || 3.5);
+    ? Math.max(0.25, Number(cfg?.est_mem_per_review_gib) || 0.5)
+    : Math.max(0.25, Number(cfg?.est_mem_per_ticket_gib) || 0.8);
   const cores = probe?.cpu_cores || 4;
   const defaultBurst = Math.min(8, Math.max(2, Math.floor(cores / 2)));
   const burst = Math.min(16, Math.max(1, Number(cfg?.burst_step) || defaultBurst));
@@ -83,7 +83,7 @@ export function evaluateAdmission(
 
   const memReserve = typeof cfg?.mem_reserve_gib === 'number' && cfg.mem_reserve_gib >= 0
     ? cfg.mem_reserve_gib
-    : Math.max(probe.mem_total_gib >= 32 ? 8 : 2, Math.round(probe.mem_total_gib * 0.15 * 10) / 10);
+    : Math.min(4, Math.max(2, Math.round(probe.mem_total_gib * 0.1 * 10) / 10));
 
   if (maxConc != null && ctx.inFlight >= maxConc) return red('max_concurrency_reached');
   if (ctx.recent429 >= 3) return red('api_429_backoff');
@@ -92,12 +92,20 @@ export function evaluateAdmission(
   if (probe.mem_avail_gib < memReserve) return red('mem_low');
 
   if (ctx.recent429 >= 1) return yellow('api_429_caution');
-  if (probe.mem_avail_gib < memReserve + est * 2) return yellow('mem_warm');
-  if (probe.load_ratio != null && probe.load_ratio >= 1.3) return yellow('load_warm');
-  if (probe.disk_used_pct >= 85) return yellow('disk_warm');
 
   const headroom = Math.max(0, Math.floor((probe.mem_avail_gib - memReserve) / est));
   const capLeft = maxConc != null ? Math.max(0, maxConc - ctx.inFlight) : Infinity;
+  if (probe.mem_avail_gib < memReserve + est * 2) {
+    const allowCount = Math.min(
+      burst,
+      capLeft,
+      Math.max(ctx.inFlight === 0 ? 1 : 0, Math.min(2, Math.max(0, headroom - ctx.inFlight))),
+    );
+    return { zone: 'yellow', allowCount, headroom, paceMs, reason: 'mem_warm' };
+  }
+  if (probe.load_ratio != null && probe.load_ratio >= 1.3) return yellow('load_warm');
+  if (probe.disk_used_pct >= 85) return yellow('disk_warm');
+
   const allowCount = Math.min(burst, headroom, capLeft);
   return {
     zone: allowCount > 0 ? 'green' : 'yellow',

@@ -52,28 +52,28 @@ test('evaluateAdmission caps green bursts, drips yellow, and stops on red', () =
   assert.equal(open.zone, 'green');
   assert.equal(open.reason, 'healthy');
   assert.equal(open.allowCount, 4);
-  assert.equal(open.headroom, 8);
+  assert.equal(open.headroom, 45);
   assert.equal(open.paceMs, 6000);
 
   const tight = evaluateAdmission(host({ mem_avail_gib: 18 }), { mem_reserve_gib: 10 }, ctx());
   assert.equal(tight.zone, 'green');
-  assert.equal(tight.headroom, 2);
-  assert.equal(tight.allowCount, 2);
+  assert.equal(tight.headroom, 10);
+  assert.equal(tight.allowCount, 4);
 
   const capped = evaluateAdmission(healthy, { max_concurrency: 3, burst_step: 8 }, ctx({ inFlight: 1 }));
   assert.equal(capped.zone, 'green');
   assert.equal(capped.allowCount, 2);
-  assert.equal(capped.headroom, 8);
+  assert.equal(capped.headroom, 45);
 
   const review = evaluateAdmission(healthy, { est_mem_per_review_gib: 1.5, pace_interval_ms: 8000 }, ctx({ role: 'review' }));
   assert.equal(review.allowCount, 4);
-  assert.equal(review.headroom, 20);
+  assert.equal(review.headroom, 24);
   assert.equal(review.paceMs, 8000);
 
   const reserved = evaluateAdmission(healthy, { mem_reserve_gib: 30 }, ctx());
   assert.equal(reserved.zone, 'green');
-  assert.equal(reserved.headroom, 2);
-  assert.equal(reserved.allowCount, 2);
+  assert.equal(reserved.headroom, 12);
+  assert.equal(reserved.allowCount, 4);
 
   const caution = evaluateAdmission(healthy, undefined, ctx({ recent429: 1 }));
   assert.deepEqual(
@@ -85,16 +85,18 @@ test('evaluateAdmission caps green bursts, drips yellow, and stops on red', () =
   assert.equal(busyCaution.allowCount, 0);
   assert.equal(busyCaution.reason, 'api_429_caution');
 
-  const warm = evaluateAdmission(host({ mem_avail_gib: 12 }), undefined, ctx());
+  const warm = evaluateAdmission(host({ mem_avail_gib: 5 }), undefined, ctx());
+  assert.equal(warm.zone, 'yellow');
   assert.equal(warm.reason, 'mem_warm');
   assert.equal(warm.allowCount, 1);
+  assert.equal(warm.headroom, 1);
   assert.equal(evaluateAdmission(host({ load_ratio: 1.3 }), undefined, ctx()).reason, 'load_warm');
   assert.equal(evaluateAdmission(host({ disk_used_pct: 85, disk_avail_gib: 20 }), undefined, ctx()).reason, 'disk_warm');
   assert.equal(evaluateAdmission(host({ load_ratio: null, load1: null }), undefined, ctx()).reason, 'healthy');
 
   assert.equal(evaluateAdmission(healthy, { max_concurrency: 2 }, ctx({ inFlight: 2, recent429: 5 })).reason, 'max_concurrency_reached');
   assert.equal(evaluateAdmission(healthy, undefined, ctx({ recent429: 3 })).reason, 'api_429_backoff');
-  assert.equal(evaluateAdmission(host({ mem_avail_gib: 7 }), undefined, ctx()).reason, 'mem_low');
+  assert.equal(evaluateAdmission(host({ mem_avail_gib: 3 }), undefined, ctx()).reason, 'mem_low');
   assert.equal(evaluateAdmission(host({ mem_avail_gib: 1, disk_avail_gib: 1 }), undefined, ctx()).reason, 'disk_low');
   assert.equal(evaluateAdmission(host({ mem_avail_gib: 1, load_ratio: 3 }), undefined, ctx()).reason, 'load_high');
   assert.equal(evaluateAdmission(host({ disk_avail_gib: 14 }), undefined, ctx()).reason, 'disk_low');
@@ -133,6 +135,116 @@ test('evaluateAdmission caps green bursts, drips yellow, and stops on red', () =
   const paced = evaluateAdmission(null, undefined, ctx({ inFlight: 1 }));
   assert.equal(paced.allowCount, 2);
   assert.equal(paced.reason, 'probe_unavailable');
+});
+
+test('calibrated defaults keep a 6.4 GiB desktop green and soften mem_warm', () => {
+  const desk32 = evaluateAdmission(host({ mem_total_gib: 32, mem_avail_gib: 6.4, cpu_cores: 8 }), undefined, ctx());
+  assert.deepEqual(
+    { zone: desk32.zone, reason: desk32.reason, headroom: desk32.headroom, allowCount: desk32.allowCount },
+    { zone: 'green', reason: 'healthy', headroom: 4, allowCount: 4 },
+  );
+  const desk32Wide = evaluateAdmission(host({ mem_total_gib: 32, mem_avail_gib: 6.4, cpu_cores: 16 }), undefined, ctx());
+  assert.equal(desk32Wide.headroom, 4);
+  assert.equal(desk32Wide.allowCount, 4);
+
+  const desk64 = evaluateAdmission(host({ mem_total_gib: 64, mem_avail_gib: 6.4, cpu_cores: 8 }), undefined, ctx());
+  assert.deepEqual(
+    { zone: desk64.zone, reason: desk64.reason, headroom: desk64.headroom, allowCount: desk64.allowCount },
+    { zone: 'green', reason: 'healthy', headroom: 3, allowCount: 3 },
+  );
+  const desk64Wide = evaluateAdmission(host({ mem_total_gib: 64, mem_avail_gib: 6.4, cpu_cores: 16 }), undefined, ctx());
+  assert.equal(desk64Wide.allowCount, 3);
+
+  const mid = evaluateAdmission(host({ mem_total_gib: 24, mem_avail_gib: 6.4, cpu_cores: 8 }), undefined, ctx());
+  assert.equal(mid.zone, 'green');
+  assert.equal(mid.headroom, 5);
+  assert.equal(mid.allowCount, 4);
+
+  const reviewDefault = evaluateAdmission(host(), undefined, ctx({ role: 'review' }));
+  assert.equal(reviewDefault.zone, 'green');
+  assert.equal(reviewDefault.headroom, 72);
+  assert.equal(reviewDefault.allowCount, 4);
+
+  const aboveSmallReserve = evaluateAdmission(host({ mem_total_gib: 32, mem_avail_gib: 3.5 }), undefined, ctx());
+  assert.equal(aboveSmallReserve.zone, 'yellow');
+  assert.equal(aboveSmallReserve.reason, 'mem_warm');
+  assert.equal(aboveSmallReserve.headroom, 0);
+  assert.equal(aboveSmallReserve.allowCount, 1);
+  assert.equal(evaluateAdmission(host({ mem_total_gib: 64, mem_avail_gib: 3.5 }), undefined, ctx()).reason, 'mem_low');
+
+  const floored = evaluateAdmission(host({ mem_total_gib: 8, mem_avail_gib: 2.5, cpu_cores: 4 }), undefined, ctx());
+  assert.equal(floored.reason, 'mem_warm');
+  assert.equal(floored.headroom, 0);
+  assert.equal(floored.allowCount, 1);
+
+  const warmIdle = evaluateAdmission(host({ mem_avail_gib: 5.5, cpu_cores: 16 }), { burst_step: 8, max_concurrency: 8 }, ctx());
+  assert.equal(warmIdle.zone, 'yellow');
+  assert.equal(warmIdle.reason, 'mem_warm');
+  assert.equal(warmIdle.headroom, 1);
+  assert.equal(warmIdle.allowCount, 1);
+  const warmHeld = evaluateAdmission(host({ mem_avail_gib: 5.5 }), { burst_step: 8 }, ctx({ inFlight: 1 }));
+  assert.equal(warmHeld.reason, 'mem_warm');
+  assert.equal(warmHeld.allowCount, 0);
+  const warmFull = evaluateAdmission(host({ mem_avail_gib: 5.5 }), { burst_step: 8, max_concurrency: 8 }, ctx({ inFlight: 2 }));
+  assert.equal(warmFull.reason, 'mem_warm');
+  assert.equal(warmFull.allowCount, 0);
+  const warmEmpty = evaluateAdmission(host({ mem_avail_gib: 4.4 }), undefined, ctx());
+  assert.equal(warmEmpty.reason, 'mem_warm');
+  assert.equal(warmEmpty.headroom, 0);
+  assert.equal(warmEmpty.allowCount, 1);
+  assert.equal(evaluateAdmission(host({ mem_avail_gib: 4.4 }), undefined, ctx({ inFlight: 1 })).allowCount, 0);
+  const justGreen = evaluateAdmission(host({ mem_avail_gib: 5.7, cpu_cores: 16 }), { burst_step: 8 }, ctx());
+  assert.equal(justGreen.zone, 'green');
+  assert.equal(justGreen.reason, 'healthy');
+  assert.equal(justGreen.headroom, 2);
+  assert.equal(justGreen.allowCount, 2);
+
+  const reviewWarm = evaluateAdmission(host({ mem_avail_gib: 4.6 }), undefined, ctx({ role: 'review' }));
+  assert.equal(reviewWarm.reason, 'mem_warm');
+  assert.equal(reviewWarm.headroom, 1);
+  assert.equal(reviewWarm.allowCount, 1);
+  assert.equal(evaluateAdmission(host({ mem_avail_gib: 4.6 }), undefined, ctx()).headroom, 0);
+
+  const estZone = evaluateAdmission(host({ mem_avail_gib: 10 }), { est_mem_per_ticket_gib: 3.5 }, ctx());
+  assert.equal(estZone.zone, 'yellow');
+  assert.equal(estZone.reason, 'mem_warm');
+  assert.equal(estZone.headroom, 1);
+  assert.equal(estZone.allowCount, 1);
+  const estGreen = evaluateAdmission(host({ mem_avail_gib: 12 }), { est_mem_per_ticket_gib: 3.5 }, ctx());
+  assert.equal(estGreen.zone, 'green');
+  assert.equal(estGreen.headroom, 2);
+  assert.equal(estGreen.allowCount, 2);
+  const reserveCut = evaluateAdmission(host({ mem_avail_gib: 40 }), { mem_reserve_gib: 37 }, ctx());
+  assert.equal(reserveCut.zone, 'green');
+  assert.equal(reserveCut.headroom, 3);
+  assert.equal(reserveCut.allowCount, 3);
+  const reserveLow = evaluateAdmission(host({ mem_avail_gib: 12 }), { mem_reserve_gib: 30 }, ctx());
+  assert.equal(reserveLow.zone, 'red');
+  assert.equal(reserveLow.reason, 'mem_low');
+  assert.equal(reserveLow.allowCount, 0);
+
+  const caution = evaluateAdmission(host({ mem_avail_gib: 5 }), undefined, ctx({ recent429: 1 }));
+  assert.deepEqual(
+    { zone: caution.zone, allowCount: caution.allowCount, headroom: caution.headroom, reason: caution.reason },
+    { zone: 'yellow', allowCount: 1, headroom: 0, reason: 'api_429_caution' },
+  );
+  const cautionBusy = evaluateAdmission(host({ mem_avail_gib: 5 }), undefined, ctx({ recent429: 1, inFlight: 1 }));
+  assert.equal(cautionBusy.allowCount, 0);
+  assert.equal(cautionBusy.reason, 'api_429_caution');
+  const loadIdle = evaluateAdmission(host({ load_ratio: 1.3 }), undefined, ctx());
+  assert.equal(loadIdle.reason, 'load_warm');
+  assert.equal(loadIdle.allowCount, 1);
+  assert.equal(loadIdle.headroom, 0);
+  assert.equal(evaluateAdmission(host({ load_ratio: 1.3 }), undefined, ctx({ inFlight: 2 })).allowCount, 0);
+  const diskIdle = evaluateAdmission(host({ disk_used_pct: 85, disk_avail_gib: 20 }), undefined, ctx());
+  assert.equal(diskIdle.reason, 'disk_warm');
+  assert.equal(diskIdle.allowCount, 1);
+  assert.equal(diskIdle.headroom, 0);
+  assert.equal(evaluateAdmission(host({ disk_used_pct: 85, disk_avail_gib: 20 }), undefined, ctx({ inFlight: 1 })).allowCount, 0);
+  assert.equal(
+    evaluateAdmission(host({ mem_avail_gib: 5 }), { max_concurrency: 2 }, ctx({ inFlight: 2 })).reason,
+    'max_concurrency_reached',
+  );
 });
 
 test('Recent429Tracker expires hits outside the 60s window', () => {
