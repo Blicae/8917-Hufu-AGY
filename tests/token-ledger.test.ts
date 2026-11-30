@@ -222,6 +222,109 @@ test('grok and OpenAI-compatible JSON map prompt and cached token details', () =
   assert.deepEqual(summed.usage, usage(6, 4, 0));
 });
 
+test('grok headless json keeps text and VERDICT and is not classified as claude', () => {
+  const headless = {
+    text: 'Reviewed the diff.\n\nVERDICT: PASS',
+    thought: 'hidden reasoning',
+    stopReason: 'end_turn',
+    sessionId: 'sess-grok',
+    requestId: 'req-grok',
+    cwd: '/repo',
+    num_turns: 2,
+    usage: {
+      input_tokens: 7210,
+      cache_read_input_tokens: 41000,
+      cache_creation_input_tokens: 120,
+      output_tokens: 1893,
+      reasoning_tokens: 412,
+      total_tokens: 50103,
+    },
+    modelUsage: {
+      'grok-test': { inputTokens: 9999, outputTokens: 9999, cacheReadInputTokens: 9999, cacheCreationInputTokens: 50 },
+    },
+  };
+  const raw = ['note: not a json object {', JSON.stringify(headless, null, 2)].join('\n');
+  const hinted = extractCliUsage(raw, { cli: 'grok' });
+  const plain = extractCliUsage(raw);
+  assert.equal(hinted.format, 'openai_compat');
+  assert.equal(plain.format, 'openai_compat');
+  assert.equal(hinted.assistant_text, 'Reviewed the diff.\n\nVERDICT: PASS');
+  assert.equal(plain.assistant_text, hinted.assistant_text);
+  assert.equal(hinted.assistant_text?.includes('hidden reasoning'), false);
+  assert.deepEqual(hinted.usage, usage(7210, 1893, 41000));
+  assert.deepEqual(plain.usage, hinted.usage);
+
+  const minimal = {
+    text: 'VERDICT: PASS',
+    usage: { input_tokens: 9, output_tokens: 2, cache_read_input_tokens: 0, cache_creation_input_tokens: 5, reasoning_tokens: 4, total_tokens: 99 },
+  };
+  const mini = extractCliUsage(JSON.stringify(minimal), { cli: 'grok', family: 'xai' });
+  assert.equal(mini.format, 'openai_compat');
+  assert.equal(mini.assistant_text, 'VERDICT: PASS');
+  assert.deepEqual(mini.usage, usage(9, 2, 0));
+
+  const incomplete = { text: 'partial reply\nVERDICT: PASS', stopReason: 'end_turn', sessionId: 'sess-partial', usage_is_incomplete: true };
+  const missing = extractCliUsage(JSON.stringify(incomplete), { cli: 'grok' });
+  assert.equal(missing.format, 'openai_compat');
+  assert.equal(missing.assistant_text, 'partial reply\nVERDICT: PASS');
+  assert.equal(missing.usage, null);
+
+  const modelsOnly = {
+    text: 'from models',
+    sessionId: 'sess-models',
+    stopReason: 'end_turn',
+    modelUsage: {
+      'grok-test': { inputTokens: 4, outputTokens: 2, cacheReadInputTokens: 1, cacheCreationInputTokens: 9 },
+      'grok-mini': { inputTokens: 3, outputTokens: 1, cacheReadInputTokens: 0 },
+    },
+  };
+  assert.deepEqual(extractCliUsage(JSON.stringify(modelsOnly)).usage, usage(7, 3, 1));
+});
+
+test('grok streaming-json concatenates text chunks and keeps the end usage total', () => {
+  const lines = [
+    { type: 'thought', data: 'hidden reasoning' },
+    { type: 'tool_call', toolCallId: 'call_1', toolName: 'read_file', status: 'in_progress' },
+    { type: 'text', data: 'Reviewed the diff.\n\n' },
+    { type: 'usage', messageId: 'resp_1', stopReason: 'end_turn', usage: { input_tokens: 100, output_tokens: 10, cache_read_input_tokens: 5, cache_creation_input_tokens: 1, reasoning_tokens: 3 } },
+    { type: 'text', data: 'VERDICT: PASS' },
+    {
+      type: 'end', stopReason: 'end_turn', sessionId: 'sess-stream', requestId: 'req-stream', cwd: '/repo', num_turns: 2,
+      usage: { input_tokens: 200, output_tokens: 20, cache_read_input_tokens: 8, cache_creation_input_tokens: 4, reasoning_tokens: 6, total_tokens: 999 },
+      modelUsage: { 'grok-test': { inputTokens: 999, outputTokens: 999, cacheReadInputTokens: 999 } },
+    },
+  ];
+  const got = extractCliUsage(lines.map((row) => JSON.stringify(row)).join('\n'), { cli: 'grok' });
+  assert.equal(got.format, 'openai_compat');
+  assert.equal(extractCliUsage(lines.map((row) => JSON.stringify(row)).join('\n')).format, 'openai_compat');
+  assert.equal(got.assistant_text, 'Reviewed the diff.\n\nVERDICT: PASS');
+  assert.equal(got.assistant_text?.includes('hidden reasoning'), false);
+  assert.deepEqual(got.usage, usage(200, 20, 8));
+
+  const turns = [
+    { type: 'text', data: 'A' },
+    { type: 'usage', messageId: 'resp_a', usage: { input_tokens: 10, output_tokens: 1, cache_read_input_tokens: 2 } },
+    { type: 'text', data: 'B' },
+    { type: 'usage', messageId: 'resp_b', usage: { input_tokens: 4, output_tokens: 1, cache_read_input_tokens: null, reasoning_tokens: 9 } },
+  ];
+  const summed = extractCliUsage(turns.map((row) => JSON.stringify(row)).join('\n'));
+  assert.equal(summed.format, 'openai_compat');
+  assert.equal(summed.assistant_text, 'AB');
+  assert.deepEqual(summed.usage, usage(14, 2, 2));
+
+  const failed = {
+    type: 'error',
+    message: 'interrupted before the verdict line',
+    text: 'partial\nVERDICT: PASS',
+    cwd: '/repo',
+    usage: { input_tokens: 3, output_tokens: 1, cache_read_input_tokens: 0, reasoning_tokens: 8 },
+  };
+  const err = extractCliUsage(JSON.stringify(failed), { cli: 'grok' });
+  assert.equal(err.format, 'openai_compat');
+  assert.equal(err.assistant_text, 'partial\nVERDICT: PASS');
+  assert.deepEqual(err.usage, usage(3, 1, 0));
+});
+
 test('Pi JSONL sums assistant turns and ignores user rows', () => {
   const lines = [
     { type: 'session', version: 3, id: 'sess-pi', timestamp: '2026-04-02T00:00:00.000Z', cwd: '/work' },

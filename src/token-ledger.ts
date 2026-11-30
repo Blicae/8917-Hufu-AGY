@@ -2,6 +2,7 @@
  * 5-CLI 结构化 Token / 正文提取，以及只追加的跨仓跨机 JSONL usage 账本。
  * 与 runner / verdict 解耦：只解析调用方给的文本、只追加调用方给的路径。
  * 无法确认的用量保持 null，绝不把“没上报”写成 0。
+ * Grok 无头 json 的正文在 text（streaming-json 在 type:text 的 data），用量字段名与 Claude 相同，不能按 result 解析。
  */
 import fs from 'node:fs';
 import path from 'node:path';
@@ -69,6 +70,8 @@ interface Bucket {
   events: number;
   delta: Acc;
   snap: Acc | null;
+  /** Grok `end` / 单对象 json 的 usage 已是全程合计，不能再和中途 usage 行相加。 */
+  finalSnap: boolean;
   hasTurnUsage: boolean;
   primary: string[];
   secondary: string[];
@@ -137,7 +140,7 @@ function accFromUsage(u: CliTokenUsage): Acc {
 }
 
 function newBucket(secondarySep: string): Bucket {
-  return { events: 0, delta: newAcc(), snap: null, hasTurnUsage: false, primary: [], secondary: [], secondarySep };
+  return { events: 0, delta: newAcc(), snap: null, finalSnap: false, hasTurnUsage: false, primary: [], secondary: [], secondarySep };
 }
 
 function createBags(): Bags {
@@ -479,6 +482,89 @@ function openAITexts(o: Record<string, unknown>): { finals: string[]; deltas: st
   return { finals, deltas };
 }
 
+function hasGrokSpend(o: Record<string, unknown>): boolean {
+  if (!isRecord(o.usage)) return false;
+  return hasOwn(o.usage, 'cache_read_input_tokens') || hasOwn(o.usage, 'cache_creation_input_tokens')
+    || hasOwn(o.usage, 'reasoning_tokens') || hasOwn(o.usage, 'input_tokens') || hasOwn(o.usage, 'output_tokens');
+}
+
+/**
+ * `grok --output-format json` 没有 `type: "result"`。正文在 `text`，用量字段名却与 Claude 相同。
+ * 必须先于 Claude 认领，否则 `cache_read_input_tokens` / `modelUsage` 会把 VERDICT 正文丢掉。
+ */
+function isGrokNative(o: Record<string, unknown>): boolean {
+  if (typeof o.type === 'string') return false;
+  if (Array.isArray(o.choices) || Array.isArray(o.output)) return false;
+  if (o.object === 'chat.completion' || o.object === 'chat.completion.chunk' || o.object === 'response') return false;
+  const hasId = typeof o.sessionId === 'string' || typeof o.requestId === 'string';
+  const hasStop = typeof o.stopReason === 'string';
+  const incomplete = o.usage_is_incomplete === true;
+  const hasText = typeof o.text === 'string';
+  const spend = hasGrokSpend(o) || isRecord(o.modelUsage);
+  if (hasText && (spend || hasStop || hasId || incomplete)) return true;
+  if ((hasId || hasStop) && (spend || incomplete || (hasId && hasStop))) return true;
+  return incomplete && (hasText || spend || hasId || hasStop);
+}
+
+function isGrokUsageEvent(o: Record<string, unknown>): boolean {
+  if (o.type !== 'usage' || !isRecord(o.usage)) return false;
+  return hasOwn(o.usage, 'cache_read_input_tokens') || hasOwn(o.usage, 'reasoning_tokens')
+    || typeof o.messageId === 'string' || typeof o.signature === 'string';
+}
+
+function isGrokEnd(o: Record<string, unknown>): boolean {
+  if (o.type !== 'end') return false;
+  return typeof o.sessionId === 'string' || typeof o.requestId === 'string' || typeof o.stopReason === 'string'
+    || isRecord(o.modelUsage) || hasGrokSpend(o);
+}
+
+/** 有 usage 对象时以它为准，不用 modelUsage 再加一遍。cache 创建与 reasoning 不并进三个账本字段。 */
+function applyGrokFinal(bucket: Bucket, o: Record<string, unknown>): void {
+  let chosen: CliTokenUsage | null = null;
+  if (isRecord(o.usage)) chosen = claudeUsage(o.usage) ?? openAIUsage(o.usage);
+  else chosen = claudeModelUsage(o.modelUsage);
+  if (!chosen) return;
+  if (!bucket.snap) bucket.snap = accFromUsage(chosen);
+  else addUsage(bucket.snap, chosen);
+  bucket.finalSnap = true;
+}
+
+function absorbGrok(o: Record<string, unknown>, bucket: Bucket): boolean {
+  if (o.type === 'text' && typeof o.data === 'string' && !isRecord(o.message)) {
+    bucket.events++;
+    if (o.data.length > 0) bucket.secondary.push(o.data);
+    return true;
+  }
+  if (o.type === 'thought' && typeof o.data === 'string') {
+    bucket.events++;
+    return true;
+  }
+  if (isGrokUsageEvent(o) && isRecord(o.usage)) {
+    bucket.events++;
+    const usage = claudeUsage(o.usage) ?? openAIUsage(o.usage);
+    if (usage) addUsage(bucket.delta, usage);
+    return true;
+  }
+  if (isGrokEnd(o)) {
+    bucket.events++;
+    applyGrokFinal(bucket, o);
+    return true;
+  }
+  if (o.type === 'error' && (typeof o.text === 'string' || hasGrokSpend(o) || isRecord(o.modelUsage))) {
+    bucket.events++;
+    if (typeof o.text === 'string') pushPiece(bucket.primary, o.text);
+    applyGrokFinal(bucket, o);
+    return true;
+  }
+  if (isGrokNative(o)) {
+    bucket.events++;
+    if (typeof o.text === 'string') pushPiece(bucket.primary, o.text);
+    applyGrokFinal(bucket, o);
+    return true;
+  }
+  return false;
+}
+
 function absorbOpenAI(o: Record<string, unknown>, bucket: Bucket): boolean {
   if (!isOpenAI(o)) return false;
   bucket.events++;
@@ -533,6 +619,7 @@ function absorbGeneric(o: Record<string, unknown>, bucket: Bucket): boolean {
 function absorb(o: Record<string, unknown>, bags: Bags): void {
   if (absorbCodex(o, bags.codex)) return;
   if (absorbGemini(o, bags.gemini)) return;
+  if (absorbGrok(o, bags.openai_compat)) return;
   if (absorbClaude(o, bags.claude)) return;
   if (absorbOpenAI(o, bags.openai_compat)) return;
   absorbGeneric(o, bags.generic);
@@ -592,6 +679,7 @@ function choose(bags: Bags, hint?: CliUsageHint): { format: CliUsageFormat; buck
  * 同一轮里快照和增量不同时相加，避免把会话总量和中途消息再加一遍。
  */
 function bucketUsage(kind: UsageKind, bucket: Bucket): CliTokenUsage | null {
+  if (bucket.finalSnap && bucket.snap && meaningful(bucket.snap)) return accToUsage(bucket.snap);
   if (kind === 'codex') {
     if (bucket.hasTurnUsage) return accToUsage(bucket.delta);
     return bucket.snap ? accToUsage(bucket.snap) : null;
