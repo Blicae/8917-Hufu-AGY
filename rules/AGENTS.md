@@ -8,3 +8,4 @@
 - 收到【虎符滚动检查点（软提醒）】或需换窗交接时，先完整回答用户请求，再按 `hufu-handoff` 技能规范顺手覆写指定槽位（`.hufu/handoffs/<owner>.md` 或 `.hufu/HANDOFF.md`，Plan/只读模式则直接忽略，绝不拦截或省略对用户的正式回复）。
 - 首次初始化环境、接入本机 CLI / 远端 SSH 算力机或额度探针时，按 `hufu-setup` 技能四步先扫、先探、再配、自检落盘至 `~/.hufu/config.json` 与仓内声明配置。
 - 无论通过 `hufu_*` 还是主会话手动异家族盲审，一律严格遵守「最多 2 轮复核（第 2 轮仅核对上轮阻塞项与修法回归、不扩面找新边角，多条件极端边界与普通单测不判 FAIL），满 2 轮自动熔断交由用户拍板（`approve_override` / `retry_review` / `stop`）」。
+- 发完波次或票据后，可将 `node <plugin_dist>/hooks.mjs watch --cwd <repo>` 挂为后台任务（零 Token 待机，到态即退出唤醒主会话，严禁轮询）。
