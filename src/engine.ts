@@ -891,8 +891,10 @@ export class HufuEngine {
       const obsFam = rawObsFam ? (normalizeFamilyName(rawObsFam) || rawObsFam.toLowerCase()) : '';
       const expFam = this.fam(d0.executor, d0.host);
       if (!obsFam || !expFam || obsFam !== expFam) { this.finishStuckReview(d0.dispatch_id, 'family_mismatch', obs); return; }
-      const askInvalid = obs.review.verdict === 'ask' && !explicitReviewAsk(obs.summary, obs.review.summary_path);
-      const ok = await this.submitReview(d0.ticket_id, d0.executor, obs.review.verdict, obs.review.head_sha, d0.dispatch_id, obs.summary, ledger, obs.review.verdict_invalid === true || askInvalid);
+      const verdictInvalid = typeof obs.review.verdict_invalid === 'boolean'
+        ? obs.review.verdict_invalid
+        : (obs.review.verdict === 'ask' && !explicitReviewAsk(obs.summary, obs.review.summary_path));
+      const ok = await this.submitReview(d0.ticket_id, d0.executor, obs.review.verdict, obs.review.head_sha, d0.dispatch_id, obs.summary, ledger, verdictInvalid);
       if (!ok.ok && !ok.voided) this.finishStuckReview(d0.dispatch_id, 'review_mismatch', obs);
       return;
     }

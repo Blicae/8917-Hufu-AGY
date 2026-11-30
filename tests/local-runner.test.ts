@@ -1284,8 +1284,10 @@ if (mode === 'meta') {
   const secret = 'supersecretvalue';
   const tail = 'Z'.repeat(1182);
   process.stdout.write('H'.repeat(400) + 'API_KEY=' + secret + '\\n' + tail);
-} else if (mode === 'argv') {
+  } else if (mode === 'argv') {
   console.log(JSON.stringify({ argv: process.argv.slice(2) }));
+} else if (mode === 'longline') {
+  console.log('a'.repeat(16000) + ' ok');
 } else {
   console.error('unknown mode ' + mode);
   process.exit(2);
@@ -1302,6 +1304,8 @@ if (mode === 'meta') {
           'meta-flag': { command: mockCli, args: ['argv', '--model', 'actual-m'], model: 'default-m', thinking: 'low', family: 'claude', prompt_mode: 'stdin' },
           'meta-eq': { command: mockCli, args: ['argv', '--model=actual-m'], model: 'default-m', family: 'claude', prompt_mode: 'stdin' },
           'meta-req': { command: mockCli, args: ['argv'], model: 'actual-m', family: 'claude', prompt_mode: 'stdin' },
+          'meta-dd': { command: mockCli, args: ['argv', '--', '--model=literal-prompt'], model: 'configured-m', family: 'openai', prompt_mode: 'stdin' },
+          'long-local': { command: mockCli, args: ['longline'], family: 'claude', prompt_mode: 'stdin' },
           'code-noise': { command: mockCli, args: ['noise'], family: 'claude', prompt_mode: 'stdin' },
           'code-quota-tail': { command: mockCli, args: ['quota-tail'], family: 'claude', prompt_mode: 'stdin' },
           'code-quota-buried': { command: mockCli, args: ['quota-buried'], family: 'claude', prompt_mode: 'stdin' },
@@ -1482,6 +1486,10 @@ if (mode === 'meta') {
         'inject-ssh': { command: process.execPath, args: [mockCli, 'argv'], model: 'actual-m', prompt_mode: 'stdin' as const, family: 'claude' },
         'host-think': { command: process.execPath, args: [mockCli, 'argv', '--thinking', '{thinking}'], prompt_mode: 'stdin' as const, family: 'claude' },
         'host-spec': { command: process.execPath, args: [mockCli, 'argv', '--thinking', '{thinking}'], thinking: 'spec-tier', prompt_mode: 'stdin' as const, family: 'claude' },
+        'dd-ssh': { command: process.execPath, args: [mockCli, 'argv', '--', '--model=literal-prompt'], model: 'configured-m', prompt_mode: 'stdin' as const, family: 'openai' },
+        'effort-ssh': { command: process.execPath, args: [mockCli, 'argv', '--effort', 'low'], prompt_mode: 'stdin' as const, family: 'claude' },
+        'no-think-ssh': { command: process.execPath, args: [mockCli, 'argv'], prompt_mode: 'stdin' as const, family: 'claude' },
+        'long-ssh': { command: process.execPath, args: [mockCli, 'longline'], prompt_mode: 'stdin' as const, family: 'claude' },
       },
     };
     const sshRun = (did: string) => {
@@ -1596,6 +1604,46 @@ if (mode === 'meta') {
     assert.equal(String(rawSshSecret.summary).includes('supersecretvalue'), false);
     assert.match(String(rawSshSecret.summary), /REDACTED/);
     assert.ok((rawSshSecret.summary ?? '').length <= 1200);
+
+    // End-of-options '--' must not block model injection, and --effort/host thinking must match actual argv
+    const t0Redact = performance.now();
+    const fastLong = redactInlineDiff(`${'a'.repeat(64000)} token=secret123456`);
+    assert.ok(performance.now() - t0Redact < 500, '64KB single-line redaction should be fast');
+    assert.equal(fastLong.includes('secret123456'), false);
+
+    const rDd = await start('d-dd', 'meta-dd', 'impl', { model: 'req-ignored' });
+    const rawDd = readRaw(await poll('d-dd', rDd).then(() => rDd));
+    assert.equal(rawDd.model_version, 'configured-m');
+    assert.deepEqual(argvOf(rawDd), ['argv', '--model', 'configured-m', '--', '--model=literal-prompt']);
+
+    const t0LocalLong = Date.now();
+    const rLongLocal = await start('d-longlocal', 'long-local', 'impl');
+    const rawLongLocal = readRaw(await poll('d-longlocal', rLongLocal).then(() => rLongLocal));
+    assert.equal(rawLongLocal.kind, 'done');
+    assert.ok(Date.now() - t0LocalLong < 5000);
+
+    const ddSshStart = await sshStart('dddssh', 'dd-ssh', 'impl');
+    assert.equal(ddSshStart.code, 0);
+    const rawDdSsh = await waitRemote('dddssh');
+    assert.equal(rawDdSsh.model_version, 'configured-m');
+    assert.deepEqual(argvOf(rawDdSsh), ['argv', '--model', 'configured-m', '--', '--model=literal-prompt']);
+
+    const effortSshStart = await sshStart('deffort', 'effort-ssh', 'impl', {}, 'think-box');
+    assert.equal(effortSshStart.code, 0);
+    const rawEffortSsh = await waitRemote('deffort');
+    assert.equal(rawEffortSsh.thinking, 'low', JSON.stringify(rawEffortSsh));
+
+    const noThinkSshStart = await sshStart('dnothink', 'no-think-ssh', 'impl', {}, 'think-box');
+    assert.equal(noThinkSshStart.code, 0);
+    const rawNoThinkSsh = await waitRemote('dnothink');
+    assert.equal(Object.hasOwn(rawNoThinkSsh, 'thinking'), false, JSON.stringify(rawNoThinkSsh));
+
+    const t0SshLong = Date.now();
+    const longSshStart = await sshStart('dlongssh', 'long-ssh', 'impl');
+    assert.equal(longSshStart.code, 0);
+    const rawLongSsh = await waitRemote('dlongssh');
+    assert.equal(rawLongSsh.kind, 'done');
+    assert.ok(Date.now() - t0SshLong < 5000);
   } finally {
     if (prevUserCfg === undefined) delete process.env.HUFU_USER_CONFIG; else process.env.HUFU_USER_CONFIG = prevUserCfg;
     try { fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); } catch {}

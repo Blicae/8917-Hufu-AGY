@@ -76,7 +76,7 @@ const INLINE_BEARER_RE = new RegExp(`(?<![A-Za-z0-9_])(?<![^\\r\\n]-)${BEARER_CI
 const Q_LINE_VAL = `"(?:\\\\.|[^"\\\\\\r\\n])*"?|'(?:\\\\.|[^'\\\\\\r\\n])*'?`;
 const KV_VAL_CORE = `${Q_LINE_VAL}|[^\\s'",}\\]\\\`\\\\]+(?:\\\\(?![ \\t]*\\r?\\n)[^\\s'",}\\]\\\`\\\\]*)*(?:${WRAP_CONT})*`;
 const KV_NEXT_LINE = `(?:\\\\[ \\t]*)?(?:\\r?\\n${NO_NEWLINE_RE.source})?\\r?\\n[+\\- ]?[ \\t]*(?:${Q_LINE_VAL}|${KV_LINE_TOK})(?:${WRAP_CONT})*`;
-const INLINE_KV_RE = new RegExp(`(["']?[A-Za-z0-9_]*(?:${KV_NAMES_CI})["']?[ \\t]*[:=][ \\t]*)(${KV_VAL_CORE}|${KV_NEXT_LINE})`, 'g');
+const INLINE_KV_RE = new RegExp(`(?<![A-Za-z0-9_])(["']?[A-Za-z0-9_]*(?:${KV_NAMES_CI})["']?[ \\t]*[:=][ \\t]*)(${KV_VAL_CORE}|${KV_NEXT_LINE})`, 'g');
 
 function lineStartChar(text: string, offset: number): string {
   return offset === 0 ? (text[0] ?? '') : (text[text.lastIndexOf('\n', offset - 1) + 1] ?? '');

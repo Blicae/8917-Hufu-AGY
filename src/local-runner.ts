@@ -150,6 +150,7 @@ function resolvedThinking(req: DispatchRequest, spec: ExecutorSpec): string {
 function modelFromArgs(args: readonly string[]): string {
   for (let i = 0; i < args.length; i++) {
     const a = args[i] ?? '';
+    if (a === '--') break;
     if ((a === '--model' || a === '-m') && args[i + 1]) {
       const next = args[i + 1]!.trim();
       if (next && !next.startsWith('-') && !next.includes('{')) return next;
@@ -162,7 +163,11 @@ function modelFromArgs(args: readonly string[]): string {
 }
 
 function hasModelFlag(args: readonly string[]): boolean {
-  return args.some((a) => a === '--model' || a === '-m' || a.startsWith('--model='));
+  for (const a of args) {
+    if (a === '--') break;
+    if (a === '--model' || a === '-m' || a.startsWith('--model=')) return true;
+  }
+  return false;
 }
 
 /** 回执模型取最终 argv，不采用请求里未进入启动参数的 model。 */
@@ -171,6 +176,31 @@ function launchedModel(args: readonly string[], raw: readonly string[], specMode
   if (flagged) return flagged;
   if (specModel && raw.some((x) => x.includes('{model}'))) return specModel;
   return '';
+}
+
+function thinkingFromArgs(args: readonly string[]): string {
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i] ?? '';
+    if (a === '--') break;
+    if ((a === '--effort' || a === '--reasoning-effort' || a === '--thinking') && args[i + 1]) {
+      const next = args[i + 1]!.trim();
+      if (next && !next.startsWith('-') && !next.includes('{')) return next;
+    }
+    const eq = /^--(?:effort|reasoning-effort|thinking)=(.*)$/.exec(a);
+    const inline = eq?.[1]?.trim() ?? '';
+    if (inline && !inline.includes('{')) return inline;
+    if ((a === '-c' || a === '--config') && args[i + 1]) {
+      const m = /^model_reasoning_effort\s*=\s*["']?([^"'\s]+)["']?$/i.exec(args[i + 1]!.trim());
+      if (m?.[1] && !m[1].includes('{')) return m[1];
+    }
+  }
+  return '';
+}
+
+function launchedThinking(args: readonly string[], raw: readonly string[], req: DispatchRequest, spec: ExecutorSpec): string {
+  const flagged = thinkingFromArgs(args);
+  if (flagged) return flagged;
+  return resolvedThinking(req, spec);
 }
 
 function isQuotaNoiseLine(raw: string): boolean {
@@ -235,13 +265,14 @@ function parseVerdict(text: string): { verdict: 'pass' | 'fail' | 'ask'; verdict
 function cmdSpawn(spec: ExecutorSpec, req: DispatchRequest, promptText: string): { bin: string; args: string[]; stdinText: string | null; modelVersion: string; thinkingTier: string } {
   const raw = req.role === 'review' && Array.isArray(spec.review_args) ? spec.review_args : (spec.args ?? []);
   const specModel = textField(spec.model);
-  const thinkingTier = resolvedThinking(req, spec);
-  const args = expandArgs(raw, req, specModel, thinkingTier);
+  const templateThinking = resolvedThinking(req, spec);
+  const args = expandArgs(raw, req, specModel, templateThinking);
   if (specModel && !raw.some((x) => x.includes('{model}')) && !hasModelFlag(args)) {
     const pos = args.findIndex((a, i) => a === '--' || (a === '-' && i === args.length - 1));
     args.splice(pos >= 0 ? pos : args.length, 0, '--model', specModel);
   }
   const modelVersion = launchedModel(args, raw, specModel);
+  const thinkingTier = launchedThinking(args, raw, req, spec);
   const mode = spec.prompt_mode === 'file' ? 'file' : 'stdin';
   let stdinText: string | null = null;
   if (mode === 'file') { if (!raw.some((x) => x.includes('{prompt_file}'))) args.push(req.prompt_path); }
@@ -249,9 +280,14 @@ function cmdSpawn(spec: ExecutorSpec, req: DispatchRequest, promptText: string):
   return { ...resolveBin(spec.command, args), stdinText, modelVersion, thinkingTier };
 }
 
-/** 先对全文脱敏再取尾部，避免 1200 字截断切掉 API_KEY= 前缀后凭据残留进回执。 */
+/** 仅在有界尾窗上执行脱敏，再取 1200 字尾部，既防切掉前缀漏密又防百万字节拖慢耗时。 */
 function tailSummary(text: string): string {
-  const clean = redactInlineDiff(redactSecrets(text).text).trim();
+  let slice = text.length > 8192 ? text.slice(-8192) : text;
+  if (text.length > 8192) {
+    const nl = slice.indexOf('\n');
+    slice = nl >= 0 && nl < 4096 ? slice.slice(nl + 1) : text.slice(-4096);
+  }
+  const clean = redactInlineDiff(redactSecrets(slice).text).trim();
   return clean.length > 1200 ? clean.slice(-1200) : clean;
 }
 
@@ -434,6 +470,7 @@ async function handleWorker(statePath: string): Promise<number> {
   const checkMs = Math.min(5000, Math.max(100, Math.floor(timeoutMs / 4)));
   let spawnedPid: number | undefined;
   let childStartedMs: number | null = null;
+  let childFinishedMs: number | null = null;
   let lastLiveAt = 0, lastAct = '', lastOutputAt = 0, graceNotified = false;
   const startedAt = performance.now();
   const pushLive = (raw: string) => {
@@ -459,6 +496,7 @@ async function handleWorker(statePath: string): Promise<number> {
     const settle = (extra: { code: number | null; errCode?: string; reaped: boolean }) => {
       if (done) return;
       done = true;
+      childFinishedMs = Date.now();
       clearAllTimers();
       resolve({
         code: killReason ? null : extra.code,
@@ -559,7 +597,7 @@ async function handleWorker(statePath: string): Promise<number> {
   }
   if (modelVersion) obs.model_version = modelVersion;
   if (thinkingTier) obs.thinking = thinkingTier;
-  if (childStartedMs !== null) Object.assign(obs, { worker_duration_ms: Math.max(0, Date.now() - childStartedMs) });
+  if (childStartedMs !== null) Object.assign(obs, { worker_duration_ms: Math.max(0, (childFinishedMs ?? Date.now()) - childStartedMs) });
   writeJsonAtomic(req.receipt_path, obs);
   return 0;
 }

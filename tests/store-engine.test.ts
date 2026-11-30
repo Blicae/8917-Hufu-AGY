@@ -2484,4 +2484,23 @@ test('dual review incomplete rounds, owner_override without impl head_sha, and p
   const freshAfterIndep = e3.blank({ ...s3.getTicket('t-rework-indep')!, pending_input_json: JSON.stringify(['independent feature request']) }, 'impl', 'coder-a', 'grok');
   assert.equal(freshAfterIndep.parent_dispatch_id, null);
   s3.db.close();
+
+  const { store: askS, engine: askE } = boot();
+  askS.putTicket(ticket({ id: 't-ssh-ask', worktree: '/wt/ssh-ask', state: 'reviewing', head_sha: HEAD, revision: 1 }));
+  askS.audit('t-ssh-ask', 'review_bound', 'enter', null, { head_sha: HEAD, executors: ['reviewer-a'], round_handle: `${HEAD}#rh1` });
+  askS.insertDispatch({
+    dispatch_id: 'ssh-ask-d1', ticket_id: 't-ssh-ask', revision: 1, role: 'review', executor: 'reviewer-a', family: 'openai',
+    host: 'gpu-box', state: 'running', remote_handle: `${HEAD}#rh1`, exit_code: null, error_code: null, retry_after_at: null,
+    receipt_path: '/nonexistent/remote/review-summary.md', created_at: '2026-11-30T10:00:00.000Z', finished_at: null,
+  });
+  await askE.ingest({
+    schema_version: 1, dispatch_id: 'ssh-ask-d1', remote: 'dead', kind: 'done', exit_code: 0,
+    summary: 'long stderr crowded out the verdict line',
+    review: { family: 'openai', head_sha: HEAD, verdict: 'ask', verdict_invalid: false, summary_path: '/nonexistent/remote/review-summary.md' },
+  });
+  assert.equal(askS.getTicket('t-ssh-ask')!.state, 'waiting_human');
+  const sshAskScore = askS.scorecardHistory(7, new Date(), { tzOffsetMin: 0 }).flatMap((d) => d.models).find((m) => m.executor === 'reviewer-a');
+  assert.ok(sshAskScore);
+  assert.equal(sshAskScore.quality, 25);
+  askS.db.close();
 });

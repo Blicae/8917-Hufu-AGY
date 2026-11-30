@@ -53,7 +53,7 @@ INLINE_BEARER_RE = re.compile(rf"(?<![A-Za-z0-9_])(?<![^\r\n]-){_BEARER_CI}((?:{
 _Q_LINE_VAL = r"\"(?:\\.|[^\"\\\r\n])*\"?|'(?:\\.|[^'\\\r\n])*'?"
 _KV_VAL_CORE = rf"{_Q_LINE_VAL}|[^\s'\",}}\]\x60\\]+(?:\\(?![ \t]*\r?\n)[^\s'\",}}\]\x60\\]*)*(?:{_WRAP_CONT})*"
 _KV_NEXT_LINE = rf"(?:\\[ \t]*)?(?:\r?\n\\ No newline at end of file)?\r?\n[+\- ]?[ \t]*(?:{_Q_LINE_VAL}|{_KV_LINE_TOK})(?:{_WRAP_CONT})*"
-INLINE_KV_RE = re.compile(rf"([\"']?[A-Za-z0-9_]*(?:{_KV_NAMES_CI})[\"']?[ \t]*[:=][ \t]*)({_KV_VAL_CORE}|{_KV_NEXT_LINE})")
+INLINE_KV_RE = re.compile(rf"(?<![A-Za-z0-9_])([\"']?[A-Za-z0-9_]*(?:{_KV_NAMES_CI})[\"']?[ \t]*[:=][ \t]*)({_KV_VAL_CORE}|{_KV_NEXT_LINE})")
 INLINE_TOKEN_RE = re.compile(r"(?:\b(?:gh[pousr]_[A-Za-z0-9_]{10,}|github_pat_[A-Za-z0-9_]{20,}|glpat-[A-Za-z0-9_-]{10,}|gldt-[A-Za-z0-9_-]{10,}|glrt-[A-Za-z0-9_-]{10,}|AKIA[0-9A-Z]{16}|sk-[A-Za-z0-9_-]{16,}|xox[baprs]-[A-Za-z0-9-]{16,})\b|(?<![A-Za-z0-9_-])AIza[0-9A-Za-z_-]{35}(?![A-Za-z0-9_-]))")
 
 def _line_start_char(text: str, pos: int) -> str:
@@ -274,6 +274,8 @@ def resolved_thinking(req: dict, spec: dict, host_cfg: dict) -> str:
 def model_from_argv(args: list) -> str:
     for i, item in enumerate(args):
         s = str(item)
+        if s == "--":
+            break
         if s in ("--model", "-m") and i + 1 < len(args):
             nxt = str(args[i + 1]).strip()
             if nxt and not nxt.startswith("-") and "{" not in nxt:
@@ -285,7 +287,13 @@ def model_from_argv(args: list) -> str:
     return ""
 
 def _has_model_flag(args: list) -> bool:
-    return any(str(a) == "--model" or str(a) == "-m" or str(a).startswith("--model=") for a in args)
+    for a in args:
+        s = str(a)
+        if s == "--":
+            break
+        if s == "--model" or s == "-m" or s.startswith("--model="):
+            return True
+    return False
 
 def launched_model(args: list, raw_args: list, spec: dict) -> str:
     flagged = model_from_argv(args)
@@ -294,6 +302,38 @@ def launched_model(args: list, raw_args: list, spec: dict) -> str:
     model = _text(spec.get("model"))
     if model and any("{model}" in str(x) for x in raw_args):
         return model
+    return ""
+
+def thinking_from_argv(args: list) -> str:
+    for i, item in enumerate(args):
+        s = str(item)
+        if s == "--":
+            break
+        if s in ("--effort", "--reasoning-effort", "--thinking") and i + 1 < len(args):
+            nxt = str(args[i + 1]).strip()
+            if nxt and not nxt.startswith("-") and "{" not in nxt:
+                return nxt
+        m_eq = re.match(r"^--(?:effort|reasoning-effort|thinking)=(.+)$", s)
+        if m_eq:
+            val = m_eq.group(1).strip()
+            if val and "{" not in val:
+                return val
+        if s in ("-c", "--config") and i + 1 < len(args):
+            m_cfg = re.match(r'^model_reasoning_effort\s*=\s*["\']?([^"\'\s]+)["\']?$', str(args[i + 1]).strip(), re.I)
+            if m_cfg and "{" not in m_cfg.group(1):
+                return m_cfg.group(1)
+    return ""
+
+def launched_thinking(args: list, raw_args: list, req: dict, spec: dict, host_cfg: dict) -> str:
+    flagged = thinking_from_argv(args)
+    if flagged:
+        return flagged
+    if any("{thinking}" in str(x) for x in raw_args):
+        return resolved_thinking(req, spec, host_cfg)
+    for src in (req.get("thinking"), spec.get("thinking")):
+        s = _text(src)
+        if s:
+            return s
     return ""
 
 def expand_args(raw_args: list, req: dict, spec: dict, prompt_file: Path, host_cfg: dict) -> list:
@@ -388,8 +428,12 @@ def parse_verdict(text: str):
     return "ask", True
 
 def tail_summary(text: str) -> str:
-    # Redact the full buffer before the 1200-char tail so a cut cannot drop an API_KEY= prefix and keep the value.
-    clean = redact_inline(text or "").strip()
+    src = text or ""
+    if len(src) > 8192:
+        chunk = src[-8192:]
+        nl = chunk.find("\n")
+        src = chunk[nl + 1:] if 0 <= nl < 4096 else src[-4096:]
+    clean = redact_inline(src).strip()
     return clean[-1200:] if clean else ""
 
 def extract_usage(text: str):
@@ -476,15 +520,17 @@ def run_worker(state_file: Path) -> int:
     hard_max_s = min(timeout_s * 2.0, timeout_s + 900.0)
     poll_s = min(1.0, max(0.05, timeout_s / 4.0))
     started_ms = None
+    finished_ms = None
     def _finalize(obs):
         model = launched_model(args, raw_args, spec)
-        thinking = resolved_thinking(req, spec, host_cfg)
+        thinking = launched_thinking(args, raw_args, req, spec, host_cfg)
         if model:
             obs["model_version"] = model
         if thinking:
             obs["thinking"] = thinking
         if started_ms is not None:
-            obs["worker_duration_ms"] = max(0, int(time.time() * 1000) - int(started_ms))
+            end_ms = finished_ms if finished_ms is not None else int(time.time() * 1000)
+            obs["worker_duration_ms"] = max(0, int(end_ms) - int(started_ms))
         atomic_write(rpath, obs)
     started_ms = int(time.time() * 1000)
     try:
@@ -573,6 +619,7 @@ def run_worker(state_file: Path) -> int:
             proc.wait(timeout=2.0)
         except Exception:
             pass
+    finished_ms = int(time.time() * 1000)
     t_in.join(timeout=1.0)
     t_out.join(timeout=2.0)
     t_err.join(timeout=2.0)
