@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { redactSecrets } from './env.ts';
 import { loadConfig, type HandoffCompass, type HandoffConfig, type HandoffDiagnostic, type HandoffSlotSummary, type HufuConfig } from './types.ts';
+import { runWatch } from './watch.ts';
 import { isInsideReal, isSelfPluginDir, normFsPath, resolveWorkspace } from './workspace.ts';
 
 const MAX = 2048, HANDOFF_MAX = 4096, WARN = 2 * 1024 * 1024, MAX_SCAN_TAIL = 262144, MAX_SCAN_DELTA = 4 * 1024 * 1024;
@@ -967,6 +968,11 @@ function eventArg(argv: string[]): string {
 }
 
 async function main(): Promise<void> {
+  const argv = process.argv.slice(2);
+  if (argv[0] === 'watch') {
+    try { await runWatch(argv.slice(1)); } catch { /* standby watcher stays exit 0 */ }
+    process.exit(0);
+  }
   if (process.env.HUFU_DISABLE_HOOKS === '1' || process.env.HUFU_WORKER === '1') return;
   const chunks: Buffer[] = [];
   if (!process.stdin.isTTY) for await (const c of process.stdin) chunks.push(Buffer.from(c));
