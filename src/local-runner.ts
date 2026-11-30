@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { performance } from 'node:perf_hooks';
 import { fileURLToPath } from 'node:url';
-import { buildWorkerEnv, redactInlineDiff } from './env.ts';
+import { buildWorkerEnv, redactInlineDiff, redactSecrets } from './env.ts';
 import { envJson, readJson, writeJsonAtomic } from './runner-io.ts';
 import { isSha40, normalizeFamilyName, type DispatchObservation, type DispatchRequest, type ExecutorSpec } from './types.ts';
 
@@ -18,6 +18,10 @@ const PRESETS: Record<string, ExecutorSpec> = {
   pi: { command: 'pi', args: ['-p', '--no-session', '--no-mcp', '--no-skills', '--no-approve', '@{prompt_file}'], review_args: ['-p', '--no-session', '--no-mcp', '--no-skills', '--no-approve', '--tools', 'read,grep,find,ls', '@{prompt_file}'], family: 'pi', prompt_mode: 'file' },
 };
 const QUOTA_RE = /\b429\b|rate[-_ ]?limit|quota exceeded|too many requests|usage limit/i;
+const QUOTA_TAIL_CHARS = 2048;
+const DIFF_LINE_RE = /^(?:diff --git\b|index [0-9a-f]{7,}|@@ |\\ No newline at end of file|--- |\+\+\+ |[+-]{3}\s|[+-])/;
+const ASSERT_LINE_RE = /^(?:not ok\b|ok \d+\b|#|AssertionError\b|assert(?:ion)?(?:[.:\s]|$)|Expected\b|Received\b|actual:|expected:|operator:|Traceback\b|FAILED\b|pytest\b|vitest\b|jest\b)/i;
+const CLI_HEAD_RE = /^(?:fatal|error|exception|api error|http error)\b|^(?:HTTP\/\d+(?:\.\d+)?\s+429\b|HTTP\s+429\b|429\b)|^(?:quota exceeded|too many requests|usage limit(?: reached)?|rate[-_ ]?limit(?: exceeded)?)[.!]?$/i;
 const MAX_MEM = 262144, MAX_LOG = 2 * 1024 * 1024;
 const capTail = (cur: string, add: string, limit = MAX_MEM) => {
   const next = cur + add;
@@ -135,18 +139,90 @@ function gitHead(worktree: string): string | null {
   } catch { return null; }
 }
 
-/** 仅按最后一条非空行判定审査结论，防正文幻觉或撤回误放行。 */
-function parseVerdict(text: string): 'pass' | 'fail' | 'ask' {
+function textField(v: unknown): string {
+  return typeof v === 'string' ? v.trim() : '';
+}
+
+function configuredModel(spec: ExecutorSpec, req: DispatchRequest): string {
+  const reqModel = textField((req as DispatchRequest & { model?: unknown }).model);
+  if (reqModel) return reqModel;
+  const specModel = textField(spec.model);
+  if (specModel) return specModel;
+  const raw = req.role === 'review' && Array.isArray(spec.review_args) ? spec.review_args : (spec.args ?? []);
+  for (let i = 0; i < raw.length; i++) {
+    const a = raw[i] ?? '';
+    if ((a === '--model' || a === '-m') && raw[i + 1]) {
+      const next = raw[i + 1]!.trim();
+      if (next && !next.startsWith('-') && !next.includes('{')) return next;
+    }
+    const eq = /^--model=(.+)$/.exec(a);
+    const inline = eq?.[1]?.trim() ?? '';
+    if (inline && !inline.includes('{')) return inline;
+  }
+  return '';
+}
+
+function configuredThinking(spec: ExecutorSpec, req: DispatchRequest): string {
+  return textField(req.thinking) || textField(spec.thinking);
+}
+
+function isQuotaNoiseLine(raw: string): boolean {
+  if (!raw || raw[0] === ' ' || raw[0] === '\t') return true;
+  const s = raw.trim();
+  return !s || DIFF_LINE_RE.test(s) || ASSERT_LINE_RE.test(s);
+}
+
+function protocolQuota(line: string): boolean {
+  if (!line.startsWith('{') || !line.endsWith('}')) return false;
+  try {
+    const obj = JSON.parse(line) as unknown;
+    if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return false;
+    const rec = obj as Record<string, unknown>;
+    const err = rec.error;
+    const errObj = err && typeof err === 'object' && !Array.isArray(err) ? err as Record<string, unknown> : null;
+    const status = rec.status ?? rec.status_code ?? rec.code ?? errObj?.status ?? errObj?.code ?? errObj?.status_code;
+    const isErr = rec.type === 'error' || rec.is_error === true || err != null || status === 429 || status === '429';
+    return Boolean(isErr) && QUOTA_RE.test(line);
+  } catch {
+    return false;
+  }
+}
+
+/** 非 0 退出只看 stderr 末段 2KB：CLI 错误头或协议 JSON 尾，跳过断言与 diff 上下文。 */
+function quotaFromStderrTail(stderr: string): boolean {
+  if (!stderr) return false;
+  let tail = stderr.length > QUOTA_TAIL_CHARS ? stderr.slice(-QUOTA_TAIL_CHARS) : stderr;
+  if (stderr.length > QUOTA_TAIL_CHARS) {
+    const nl = tail.indexOf('\n');
+    if (nl >= 0) tail = tail.slice(nl + 1);
+  }
+  const kept: string[] = [];
+  for (const raw of tail.split(/\r?\n/)) {
+    if (!raw.trim() || isQuotaNoiseLine(raw)) continue;
+    kept.push(raw.trim());
+  }
+  for (let i = kept.length - 1; i >= 0; i--) {
+    const ln = kept[i]!;
+    if (ln.startsWith('{') && ln.endsWith('}')) {
+      if (protocolQuota(ln)) return true;
+      break;
+    }
+  }
+  return kept.some((ln) => CLI_HEAD_RE.test(ln) && QUOTA_RE.test(ln));
+}
+
+/** 仅按最后一条非空行判定。合法 VERDICT 头 verdict_invalid=false；缺头则 ask 且 verdict_invalid=true。 */
+function parseVerdict(text: string): { verdict: 'pass' | 'fail' | 'ask'; verdict_invalid: boolean } {
   const lines = text.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
   const last = lines[lines.length - 1];
-  if (!last) return 'ask';
+  if (!last) return { verdict: 'ask', verdict_invalid: true };
   const m = last.match(/^VERDICT:\s*(PASS|FAIL|ASK)\s*$/i);
-  if (m?.[1]) return m[1].toLowerCase() as 'pass' | 'fail' | 'ask';
+  if (m?.[1]) return { verdict: m[1].toLowerCase() as 'pass' | 'fail' | 'ask', verdict_invalid: false };
   try {
     const obj = JSON.parse(last) as { verdict?: unknown };
-    if (obj && (obj.verdict === 'pass' || obj.verdict === 'fail' || obj.verdict === 'ask')) return obj.verdict;
+    if (obj && (obj.verdict === 'pass' || obj.verdict === 'fail' || obj.verdict === 'ask')) return { verdict: obj.verdict, verdict_invalid: false };
   } catch {}
-  return 'ask';
+  return { verdict: 'ask', verdict_invalid: true };
 }
 
 function cmdSpawn(spec: ExecutorSpec, req: DispatchRequest, promptText: string): { bin: string; args: string[]; stdinText: string | null } {
@@ -163,8 +239,9 @@ function cmdSpawn(spec: ExecutorSpec, req: DispatchRequest, promptText: string):
   return { ...resolveBin(spec.command, args), stdinText };
 }
 
+/** 先对全文脱敏再取尾部，避免 1200 字截断切掉 API_KEY= 前缀后凭据残留进回执。 */
 function tailSummary(text: string): string {
-  const clean = text.trim();
+  const clean = redactInlineDiff(redactSecrets(text).text).trim();
   return clean.length > 1200 ? clean.slice(-1200) : clean;
 }
 
@@ -346,6 +423,7 @@ async function handleWorker(statePath: string): Promise<number> {
   const hardMaxMs = Math.min(timeoutMs * 2, timeoutMs + 900_000);
   const checkMs = Math.min(5000, Math.max(100, Math.floor(timeoutMs / 4)));
   let spawnedPid: number | undefined;
+  let childStartedMs: number | null = null;
   let lastLiveAt = 0, lastAct = '', lastOutputAt = 0, graceNotified = false;
   const startedAt = performance.now();
   const pushLive = (raw: string) => {
@@ -362,6 +440,7 @@ async function handleWorker(statePath: string): Promise<number> {
   const res = await new Promise<{ code: number | null; stdout: string; stderr: string; errCode?: string; timedOut?: boolean; cancelled?: boolean; reaped?: boolean; stdinErr?: string }>((resolve) => {
     let stdout = '', stderr = '', done = false, stdinErr = '', killReason: 'timeout' | 'cancel' | null = null;
     const env = buildWorkerEnv(process.env, spec.env_passthrough, spec.env);
+    childStartedMs = Date.now();
     const child = spawn(bin, args, { cwd: req.worktree, shell: false, windowsHide: true, env, stdio: ['pipe', 'pipe', 'pipe'], ...(process.platform !== 'win32' ? { detached: true } : {}) });
     spawnedPid = child.pid;
     if (child.pid) try { fs.writeFileSync(childPidFile, String(child.pid), 'utf8'); } catch {}
@@ -443,7 +522,7 @@ async function handleWorker(statePath: string): Promise<number> {
       obs = { schema_version: 1, dispatch_id: req.dispatch_id, remote: 'dead', kind: 'error', error_code: 'SPAWN_FAIL', summary: `failed to deliver prompt via stdin: ${res.stdinErr}` };
     } else if (res.code !== 0) {
       const spawnErr = res.errCode === 'ENOENT' || res.errCode === 'EINVAL' || res.errCode === 'EACCES';
-      const error_code = spawnErr ? 'SPAWN_FAIL' : QUOTA_RE.test(combined) ? 'QUOTA_FREEZE' : undefined;
+      const error_code = spawnErr ? 'SPAWN_FAIL' : quotaFromStderrTail(res.stderr) ? 'QUOTA_FREEZE' : undefined;
       const msg = spawnErr ? `CLI spawn failed (${res.errCode}): ${spec.command}` : summary;
       obs = { schema_version: 1, dispatch_id: req.dispatch_id, remote: 'dead', kind: 'error', exit_code: res.code, ...(error_code ? { error_code } : {}), ...(error_code === 'QUOTA_FREEZE' ? { retry_after_sec: 120 } : {}), ...(usage ? { usage } : {}), summary: msg };
     } else if (req.role === 'review') {
@@ -453,16 +532,26 @@ async function handleWorker(statePath: string): Promise<number> {
       if (req.head_sha && realHead && req.head_sha !== realHead) {
         obs = { schema_version: 1, dispatch_id: req.dispatch_id, remote: 'dead', kind: 'error', exit_code: 0, summary: 'worktree HEAD changed during review' };
       } else {
-        const verdict = parseVerdict(res.stdout);
+        const parsed = parseVerdict(res.stdout);
+        const verdict = parsed.verdict;
         const passOk = verdict !== 'pass' || Boolean(realHead && realHead === (req.head_sha || realHead));
-        obs = realHead && passOk
-          ? { schema_version: 1, dispatch_id: req.dispatch_id, remote: 'dead', kind: 'done', exit_code: 0, review: { family: familyOfSpec(req.executor, spec), head_sha: realHead, verdict, summary_path: sumPath }, ...(usage ? { usage } : {}), summary }
-          : { schema_version: 1, dispatch_id: req.dispatch_id, remote: 'dead', kind: 'error', exit_code: 0, summary: 'missing 40-char head_sha for review' };
+        if (!(realHead && passOk)) {
+          obs = { schema_version: 1, dispatch_id: req.dispatch_id, remote: 'dead', kind: 'error', exit_code: 0, summary: 'missing 40-char head_sha for review' };
+        } else {
+          const review = { family: familyOfSpec(req.executor, spec), head_sha: realHead, verdict, summary_path: sumPath };
+          Object.assign(review, { verdict_invalid: parsed.verdict_invalid });
+          obs = { schema_version: 1, dispatch_id: req.dispatch_id, remote: 'dead', kind: 'done', exit_code: 0, review, ...(usage ? { usage } : {}), summary };
+        }
       }
     } else {
       obs = { schema_version: 1, dispatch_id: req.dispatch_id, remote: 'dead', kind: 'done', exit_code: 0, ...(afterHead ? { head_sha: afterHead } : {}), ...(usage ? { usage } : {}), summary };
     }
   }
+  const modelVersion = configuredModel(spec, req);
+  const thinkingTier = configuredThinking(spec, req);
+  if (modelVersion) obs.model_version = modelVersion;
+  if (thinkingTier) obs.thinking = thinkingTier;
+  if (childStartedMs !== null) Object.assign(obs, { worker_duration_ms: Math.max(0, Date.now() - childStartedMs) });
   writeJsonAtomic(req.receipt_path, obs);
   return 0;
 }

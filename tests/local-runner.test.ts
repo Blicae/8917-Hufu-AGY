@@ -1215,3 +1215,322 @@ test('v0.2.8 REMOTE_PY redacts quoted/JSON secrets before inline truncation and 
     try { fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); } catch {}
   }
 });
+
+type RawReceipt = {
+  worker_duration_ms?: number;
+  model_version?: string;
+  thinking?: string;
+  error_code?: string;
+  retry_after_sec?: number;
+  kind?: string;
+  exit_code?: number | null;
+  remote?: string;
+  summary?: string;
+  review?: { verdict?: string; verdict_invalid?: boolean };
+};
+
+test('runner receipt records real duration and model metadata, ignores non-header 429, and marks invalid verdicts', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'hufu-lr-meta-'));
+  const prevUserCfg = process.env.HUFU_USER_CONFIG;
+  try {
+    const { repo, wt, baseSha } = setupRepo(root);
+    const mockCli = path.join(root, 'mock-meta.mjs');
+    fs.writeFileSync(mockCli, `
+import fs from 'node:fs';
+const mode = process.argv[2];
+try { fs.readFileSync(0, 'utf8'); } catch {}
+if (mode === 'meta') {
+  const until = Date.now() + 200;
+  while (Date.now() < until) {}
+  console.log('meta ok');
+} else if (mode === 'fast') {
+  console.log('fast ok');
+} else if (mode === 'noise') {
+  console.log('stdout test log HTTP 429 and rate limit discussion');
+  console.error([
+    'not ok 1 - assertion output mentions HTTP 429',
+    '# Subtest: rate limit',
+    'diff --git a/src/app.ts b/src/app.ts',
+    '+ too many requests',
+    'AssertionError: quota exceeded while comparing output',
+    '  error: \\'HTTP 429\\'',
+    '  actual: 429',
+    'code discussion: rate limit is not a CLI error header',
+    'Error: tests failed',
+  ].join('\\n'));
+  process.exit(1);
+} else if (mode === 'quota-tail') {
+  console.log('stdout test log still mentions HTTP 429');
+  console.error('not ok 1 - fixture mentions HTTP 429\\nHTTP 429 Too Many Requests');
+  process.exit(1);
+} else if (mode === 'quota-buried') {
+  console.error('HTTP 429 Too Many Requests\\n' + 'x'.repeat(3000));
+  process.exit(1);
+} else if (mode === 'quota-json') {
+  console.error('{"type":"error","error":{"message":"429 rate limit"}}');
+  process.exit(1);
+} else if (mode === 'ok429') {
+  console.error('HTTP 429 Too Many Requests');
+  console.log('completed despite log text');
+} else if (mode === 'ask') {
+  console.log('need a human\\nVERDICT: ASK');
+} else if (mode === 'ask-json') {
+  console.log('{"verdict":"ask"}');
+} else if (mode === 'ask-bad') {
+  console.log('ambiguous output without a verdict header');
+} else if (mode === 'pass') {
+  console.log('looks good\\nVERDICT: PASS');
+} else if (mode === 'secret-tail') {
+  const secret = 'supersecretvalue';
+  const tail = 'Z'.repeat(1182);
+  process.stdout.write('H'.repeat(400) + 'API_KEY=' + secret + '\\n' + tail);
+} else {
+  console.error('unknown mode ' + mode);
+  process.exit(2);
+}
+`);
+    const userCfg = path.join(root, 'user-config.json');
+    fs.writeFileSync(userCfg, JSON.stringify({
+      schema_version: 1,
+      runner: {
+        command: 'builtin',
+        executors: {
+          'meta-over': { command: mockCli, args: ['meta'], model: 'fixture-runner-model', thinking: 'low', family: 'claude', prompt_mode: 'stdin' },
+          'meta-arg': { command: mockCli, args: ['fast', '--model', 'fixture-arg-model'], thinking: 'med', family: 'claude', prompt_mode: 'stdin' },
+          'code-noise': { command: mockCli, args: ['noise'], family: 'claude', prompt_mode: 'stdin' },
+          'code-quota-tail': { command: mockCli, args: ['quota-tail'], family: 'claude', prompt_mode: 'stdin' },
+          'code-quota-buried': { command: mockCli, args: ['quota-buried'], family: 'claude', prompt_mode: 'stdin' },
+          'code-quota-json': { command: mockCli, args: ['quota-json'], family: 'claude', prompt_mode: 'stdin' },
+          'code-ok429': { command: mockCli, args: ['ok429'], family: 'claude', prompt_mode: 'stdin' },
+          'rev-ask': { command: mockCli, review_args: ['ask'], model: 'fixture-review-model', thinking: 'low', family: 'openai', prompt_mode: 'stdin' },
+          'rev-ask-json': { command: mockCli, review_args: ['ask-json'], family: 'openai', prompt_mode: 'stdin' },
+          'rev-ask-bad': { command: mockCli, review_args: ['ask-bad'], family: 'gemini', prompt_mode: 'stdin' },
+          'rev-pass': { command: mockCli, review_args: ['pass'], family: 'openai', prompt_mode: 'stdin' },
+          'code-secret': { command: mockCli, args: ['secret-tail'], family: 'claude', prompt_mode: 'stdin' },
+        },
+      },
+    }));
+    process.env.HUFU_USER_CONFIG = userCfg;
+    fs.mkdirSync(path.join(repo, '.hufu'), { recursive: true });
+    fs.writeFileSync(path.join(repo, '.hufu', 'config.json'), JSON.stringify({ schema_version: 1, tracker: { kind: 'local', target_branch: 'main' } }));
+    const cfg = loadConfig(repo);
+    const adapter = createAdapter(cfg, { repoDir: repo });
+    const promptPath = path.join(root, 'prompt.md');
+    fs.writeFileSync(promptPath, 'run test');
+    const readRaw = (p: string): RawReceipt => JSON.parse(fs.readFileSync(p, 'utf8')) as RawReceipt;
+    const poll = async (id: string, receipt: string): Promise<DispatchObservation> => {
+      let obs: DispatchObservation = { schema_version: 1, dispatch_id: id, remote: 'alive' };
+      await waitUntil(async () => {
+        obs = await adapter.status(id, 'local', receipt);
+        return obs.remote === 'dead' || obs.remote === 'unknown';
+      }, 15000);
+      return obs;
+    };
+    const start = (id: string, executor: string, role: 'impl' | 'review', extra: { thinking?: string; head_sha?: string } = {}) => {
+      const receipt = path.join(root, id, 'receipt.json');
+      return adapter.start({
+        schema_version: 1, ticket_id: 'T-META', dispatch_id: id, revision: 1, host: 'local', worktree: wt, branch: 'feat/local',
+        prompt_path: promptPath, receipt_path: receipt, executor, role, ...extra,
+      }).then(() => receipt);
+    };
+
+    const rMeta = await start('d-meta', 'meta-over', 'impl', { thinking: 'high' });
+    const obsMeta = await poll('d-meta', rMeta);
+    const rawMeta = readRaw(rMeta);
+    assert.equal(obsMeta.kind, 'done');
+    assert.equal(obsMeta.model_version, 'fixture-runner-model');
+    assert.equal(obsMeta.thinking, 'high');
+    assert.equal(rawMeta.model_version, 'fixture-runner-model');
+    assert.equal(rawMeta.thinking, 'high');
+    assert.equal(Number.isInteger(rawMeta.worker_duration_ms), true);
+    assert.ok((rawMeta.worker_duration_ms ?? -1) >= 100, `worker_duration_ms=${rawMeta.worker_duration_ms}`);
+
+    const rArg = await start('d-arg', 'meta-arg', 'impl');
+    const obsArg = await poll('d-arg', rArg);
+    const rawArg = readRaw(rArg);
+    assert.equal(obsArg.kind, 'done');
+    assert.equal(rawArg.model_version, 'fixture-arg-model');
+    assert.equal(rawArg.thinking, 'med');
+    assert.equal(obsArg.model_version, 'fixture-arg-model');
+    assert.equal(obsArg.thinking, 'med');
+    assert.equal(Number.isInteger(rawArg.worker_duration_ms), true);
+    assert.ok((rawArg.worker_duration_ms ?? -1) >= 0);
+
+    const rNoise = await start('d-noise', 'code-noise', 'impl');
+    const obsNoise = await poll('d-noise', rNoise);
+    const rawNoise = readRaw(rNoise);
+    assert.equal(obsNoise.remote, 'dead');
+    assert.equal(obsNoise.error_code, undefined, JSON.stringify(rawNoise));
+    assert.equal(rawNoise.error_code, undefined);
+    assert.equal(rawNoise.exit_code, 1);
+    assert.equal(Object.hasOwn(rawNoise, 'model_version'), false);
+    assert.equal(Object.hasOwn(rawNoise, 'thinking'), false);
+
+    const rBuried = await start('d-buried', 'code-quota-buried', 'impl');
+    const obsBuried = await poll('d-buried', rBuried);
+    assert.equal(obsBuried.error_code, undefined, JSON.stringify(readRaw(rBuried)));
+
+    const rOk = await start('d-ok429', 'code-ok429', 'impl');
+    const obsOk = await poll('d-ok429', rOk);
+    const rawOk = readRaw(rOk);
+    assert.equal(obsOk.kind, 'done');
+    assert.equal(obsOk.error_code, undefined);
+    assert.equal(rawOk.error_code, undefined);
+
+    const rQuota = await start('d-quota', 'code-quota-tail', 'impl');
+    const obsQuota = await poll('d-quota', rQuota);
+    const rawQuota = readRaw(rQuota);
+    assert.equal(obsQuota.error_code, 'QUOTA_FREEZE');
+    assert.equal(obsQuota.retry_after_sec, 120);
+    assert.equal(rawQuota.error_code, 'QUOTA_FREEZE');
+    assert.equal(rawQuota.retry_after_sec, 120);
+
+    const rJson = await start('d-qjson', 'code-quota-json', 'impl');
+    const obsJson = await poll('d-qjson', rJson);
+    assert.equal(obsJson.error_code, 'QUOTA_FREEZE');
+    assert.equal(readRaw(rJson).retry_after_sec, 120);
+
+    const rAsk = await start('d-ask', 'rev-ask', 'review', { thinking: 'max', head_sha: baseSha });
+    const obsAsk = await poll('d-ask', rAsk);
+    const rawAsk = readRaw(rAsk);
+    assert.equal(obsAsk.review?.verdict, 'ask');
+    assert.equal(rawAsk.review?.verdict, 'ask');
+    assert.equal(rawAsk.review?.verdict_invalid, false);
+    assert.equal((obsAsk.review as { verdict_invalid?: boolean } | undefined)?.verdict_invalid, false);
+    assert.equal(rawAsk.model_version, 'fixture-review-model');
+    assert.equal(rawAsk.thinking, 'max');
+    assert.equal(obsAsk.thinking, 'max');
+
+    const rAskJson = await start('d-ask-json', 'rev-ask-json', 'review', { head_sha: baseSha });
+    const obsAskJson = await poll('d-ask-json', rAskJson);
+    const rawAskJson = readRaw(rAskJson);
+    assert.equal(obsAskJson.review?.verdict, 'ask');
+    assert.equal(rawAskJson.review?.verdict_invalid, false);
+
+    const rBad = await start('d-ask-bad', 'rev-ask-bad', 'review', { head_sha: baseSha });
+    const obsBad = await poll('d-ask-bad', rBad);
+    const rawBad = readRaw(rBad);
+    assert.equal(obsBad.review?.verdict, 'ask');
+    assert.equal(rawBad.review?.verdict, 'ask');
+    assert.equal(rawBad.review?.verdict_invalid, true);
+    assert.equal((obsBad.review as { verdict_invalid?: boolean } | undefined)?.verdict_invalid, true);
+
+    const rPass = await start('d-pass', 'rev-pass', 'review', { head_sha: baseSha });
+    const rawPass = readRaw(await poll('d-pass', rPass).then(() => rPass));
+    assert.equal(rawPass.review?.verdict, 'pass');
+    assert.equal(rawPass.review?.verdict_invalid, false);
+
+    const rSecret = await start('d-secret', 'code-secret', 'impl');
+    const obsSecret = await poll('d-secret', rSecret);
+    const rawSecret = readRaw(rSecret);
+    const secretLog = fs.readFileSync(path.join(root, 'd-secret', 'output.log'), 'utf8');
+    assert.equal(obsSecret.kind, 'done');
+    assert.equal(secretLog.trim().slice(-1200).includes('supersecretvalue'), true);
+    assert.equal(String(rawSecret.summary).includes('supersecretvalue'), false);
+    assert.match(String(rawSecret.summary), /REDACTED/);
+    assert.ok((rawSecret.summary ?? '').length <= 1200);
+
+    const py = findPython();
+    const runsDir = path.join(root, 'ssh-runs');
+    const localPyExec = async (_bin: string, args: string[], opts: { stdinText?: string; timeoutMs?: number }) => {
+      const remoteCmd = args[args.length - 1] ?? '';
+      const m = remoteCmd.match(/-c\s+"([^"]+)"/);
+      assert.ok(m?.[1], 'expected inline -c bootstrap');
+      return defaultSshExec(py, ['-u', '-c', m[1]!], opts);
+    };
+    const sshEnv = {
+      sshHosts: { 'gpu-box': { ssh_host: 'compute.example.internal', runs_dir: runsDir } },
+      executors: {
+        'meta-ssh': { command: process.execPath, args: [mockCli, 'meta'], model: 'fixture-spec-model', thinking: 'low', prompt_mode: 'stdin' as const, family: 'claude' },
+        'noise-ssh': { command: process.execPath, args: [mockCli, 'noise'], prompt_mode: 'stdin' as const, family: 'claude' },
+        'quota-ssh': { command: process.execPath, args: [mockCli, 'quota-tail'], prompt_mode: 'stdin' as const, family: 'claude' },
+        'ask-ssh': { command: process.execPath, args: [mockCli, 'ask'], review_args: [mockCli, 'ask'], model: 'fixture-spec-model', thinking: 'low', prompt_mode: 'stdin' as const, family: 'openai' },
+        'bad-ssh': { command: process.execPath, args: [mockCli, 'ask-bad'], review_args: [mockCli, 'ask-bad'], thinking: 'med', prompt_mode: 'stdin' as const, family: 'gemini' },
+        'secret-ssh': { command: process.execPath, args: [mockCli, 'secret-tail'], prompt_mode: 'stdin' as const, family: 'claude' },
+      },
+    };
+    const sshRun = (did: string) => {
+      const prefix = (did.replace(/[^A-Za-z0-9._-]/g, '_').replace(/^[._]+|[._]+$/g, '') || 'dispatch').slice(0, 64);
+      const digest = crypto.createHash('sha256').update(did, 'utf8').digest('hex').slice(0, 16);
+      return path.join(runsDir, `${prefix}_${digest}`);
+    };
+    const waitRemote = async (did: string): Promise<RawReceipt> => {
+      const file = path.join(sshRun(did), 'receipt.json');
+      let raw: RawReceipt = {};
+      await waitUntil(() => {
+        try { raw = readRaw(file); } catch { return false; }
+        return raw.remote === 'dead' || raw.remote === 'unknown';
+      }, 20000);
+      return raw;
+    };
+    const sshStart = (did: string, executor: string, role: 'impl' | 'review', extra: Record<string, unknown> = {}) => runSshOp('start', {
+      dispatch_id: did, host: 'gpu-box', worktree: wt, branch: 'feat/local', prompt_path: promptPath,
+      receipt_path: path.join(root, `${did}-local.json`), executor, role, ...extra,
+    }, sshEnv, localPyExec);
+
+    const metaStart = await sshStart('dmeta', 'meta-ssh', 'impl', { model: 'fixture-req-model', thinking: 'high' });
+    assert.equal(metaStart.code, 0, JSON.stringify(metaStart.out));
+    const rawSshMeta = await waitRemote('dmeta');
+    assert.equal(rawSshMeta.kind, 'done', JSON.stringify(rawSshMeta));
+    assert.equal(rawSshMeta.model_version, 'fixture-req-model');
+    assert.equal(rawSshMeta.thinking, 'high');
+    assert.equal(Number.isInteger(rawSshMeta.worker_duration_ms), true);
+    assert.ok((rawSshMeta.worker_duration_ms ?? -1) >= 100, `ssh worker_duration_ms=${rawSshMeta.worker_duration_ms}`);
+    const metaDir = sshRun('dmeta');
+    assert.equal(fs.existsSync(runsDir), true);
+    assert.equal(fs.existsSync(path.join(metaDir, 'worker.py')), true);
+    assert.equal(fs.existsSync(path.join(metaDir, 'output.log')), true);
+    assert.equal(fs.existsSync(path.join(metaDir, 'receipt.json')), true);
+    if (process.platform !== 'win32') {
+      const modeOf = (p: string) => fs.statSync(p).mode & 0o777;
+      assert.equal(modeOf(runsDir), 0o700);
+      assert.equal(modeOf(path.join(metaDir, 'worker.py')), 0o600);
+      assert.equal(modeOf(path.join(metaDir, 'output.log')), 0o600);
+      assert.equal(modeOf(path.join(metaDir, 'receipt.json')), 0o600);
+    }
+
+    const noiseStart = await sshStart('dnoise', 'noise-ssh', 'impl');
+    assert.equal(noiseStart.code, 0, JSON.stringify(noiseStart.out));
+    const rawSshNoise = await waitRemote('dnoise');
+    assert.equal(rawSshNoise.error_code, undefined, JSON.stringify(rawSshNoise));
+    assert.equal(rawSshNoise.exit_code, 1);
+    assert.equal(Object.hasOwn(rawSshNoise, 'model_version'), false);
+
+    const quotaStart = await sshStart('dquota', 'quota-ssh', 'impl');
+    assert.equal(quotaStart.code, 0, JSON.stringify(quotaStart.out));
+    const rawSshQuota = await waitRemote('dquota');
+    assert.equal(rawSshQuota.error_code, 'QUOTA_FREEZE', JSON.stringify(rawSshQuota));
+    assert.equal(rawSshQuota.retry_after_sec, 120);
+
+    const askStart = await sshStart('dask', 'ask-ssh', 'review', { model: 'fixture-req-model', thinking: 'high', head_sha: baseSha });
+    assert.equal(askStart.code, 0, JSON.stringify(askStart.out));
+    const rawSshAsk = await waitRemote('dask');
+    assert.equal(rawSshAsk.review?.verdict, 'ask', JSON.stringify(rawSshAsk));
+    assert.equal(rawSshAsk.review?.verdict_invalid, false);
+    assert.equal(rawSshAsk.model_version, 'fixture-req-model');
+    assert.equal(rawSshAsk.thinking, 'high');
+    assert.equal(fs.existsSync(path.join(sshRun('dask'), 'review-summary.md')), true);
+    if (process.platform !== 'win32') assert.equal(fs.statSync(path.join(sshRun('dask'), 'review-summary.md')).mode & 0o777, 0o600);
+
+    const badStart = await sshStart('dbad', 'bad-ssh', 'review', { head_sha: baseSha });
+    assert.equal(badStart.code, 0, JSON.stringify(badStart.out));
+    const rawSshBad = await waitRemote('dbad');
+    assert.equal(rawSshBad.review?.verdict, 'ask', JSON.stringify(rawSshBad));
+    assert.equal(rawSshBad.review?.verdict_invalid, true);
+    assert.equal(rawSshBad.thinking, 'med');
+    assert.equal(Object.hasOwn(rawSshBad, 'model_version'), false);
+
+    const secretSshStart = await sshStart('dsecret', 'secret-ssh', 'impl');
+    assert.equal(secretSshStart.code, 0, JSON.stringify(secretSshStart.out));
+    const rawSshSecret = await waitRemote('dsecret');
+    const sshSecretLog = fs.readFileSync(path.join(sshRun('dsecret'), 'output.log'), 'utf8');
+    assert.equal(rawSshSecret.kind, 'done', JSON.stringify(rawSshSecret));
+    assert.equal(sshSecretLog.trim().slice(-1200).includes('supersecretvalue'), true);
+    assert.equal(String(rawSshSecret.summary).includes('supersecretvalue'), false);
+    assert.match(String(rawSshSecret.summary), /REDACTED/);
+    assert.ok((rawSshSecret.summary ?? '').length <= 1200);
+  } finally {
+    if (prevUserCfg === undefined) delete process.env.HUFU_USER_CONFIG; else process.env.HUFU_USER_CONFIG = prevUserCfg;
+    try { fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); } catch {}
+  }
+});

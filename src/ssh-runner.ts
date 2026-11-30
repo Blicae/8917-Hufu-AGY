@@ -85,15 +85,19 @@ def redact_inline(text: str) -> str:
     out = INLINE_KV_RE.sub(_sub_kv, out)
     return INLINE_TOKEN_RE.sub("[REDACTED]", out)
 
+def _mode(p: Path, mode: int) -> None:
+    try:
+        os.chmod(p, mode)
+    except OSError:
+        pass
+
 def atomic_write(p: Path, obj) -> None:
     p.parent.mkdir(parents=True, exist_ok=True)
     tmp = p.with_name(f"{p.name}.tmp.{os.getpid()}.{int(time.time() * 1000)}")
     tmp.write_text(json.dumps(obj, ensure_ascii=False), encoding="utf-8")
-    try:
-        os.chmod(tmp, 0o600)
-    except OSError:
-        pass
+    _mode(tmp, 0o600)
     os.replace(tmp, p)
+    _mode(p, 0o600)
 
 def read_json(p: Path):
     try:
@@ -157,7 +161,10 @@ def runs_root(host_cfg: dict) -> Path:
     expanded = Path(os.path.expanduser(raw))
     if expanded.is_symlink():
         raise ValueError("unsafe runs_root symlink")
-    return expanded.resolve()
+    root = expanded.resolve()
+    root.mkdir(parents=True, exist_ok=True)
+    _mode(root, 0o700)
+    return root
 
 def validate_id(did: str) -> Path:
     if not isinstance(did, str) or not DISPATCH_RE.fullmatch(did):
@@ -283,21 +290,96 @@ def git_head(wt: str):
     s = r.stdout.strip() if r.returncode == 0 else ""
     return s if SHA40_RE.fullmatch(s) else None
 
-def parse_verdict(text: str) -> str:
-    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+_DIFF_LINE_RE = re.compile(r"^(?:diff --git\b|index [0-9a-f]{7,}|@@ |\\ No newline at end of file|--- |\+\+\+ |[+-]{3}\s|[+-])")
+_ASSERT_LINE_RE = re.compile(r"^(?:not ok\b|ok \d+\b|#|AssertionError\b|assert(?:ion)?(?:[.:\s]|$)|Expected\b|Received\b|actual:|expected:|operator:|Traceback\b|FAILED\b|pytest\b|vitest\b|jest\b)", re.I)
+_CLI_HEAD_RE = re.compile(r"^(?:fatal|error|exception|api error|http error)\b|^(?:HTTP/\d+(?:\.\d+)?\s+429\b|HTTP\s+429\b|429\b)|^(?:quota exceeded|too many requests|usage limit(?: reached)?|rate[-_ ]?limit(?: exceeded)?)[.!]?$", re.I)
+
+def configured_model(spec: dict, req: dict) -> str:
+    for src in (req.get("model"), spec.get("model")):
+        if isinstance(src, str) and src.strip():
+            return src.strip()
+    raw = spec.get("review_args") if req.get("role") == "review" and isinstance(spec.get("review_args"), list) else (spec.get("args") or [])
+    if not isinstance(raw, list):
+        return ""
+    for i, item in enumerate(raw):
+        s = str(item)
+        if s in ("--model", "-m") and i + 1 < len(raw):
+            nxt = str(raw[i + 1]).strip()
+            if nxt and not nxt.startswith("-") and "{" not in nxt:
+                return nxt
+        if s.startswith("--model="):
+            nxt = s.split("=", 1)[1].strip()
+            if nxt and "{" not in nxt:
+                return nxt
+    return ""
+
+def configured_thinking(req: dict, spec: dict) -> str:
+    for src in (req.get("thinking"), spec.get("thinking")):
+        if isinstance(src, str) and src.strip():
+            return src.strip()
+    return ""
+
+def _quota_noise(raw: str) -> bool:
+    if not raw or raw[0] in (" ", "\t"):
+        return True
+    s = raw.strip()
+    return (not s) or bool(_DIFF_LINE_RE.match(s) or _ASSERT_LINE_RE.match(s))
+
+def _protocol_quota(line: str) -> bool:
+    if not (line.startswith("{") and line.endswith("}")):
+        return False
+    try:
+        obj = json.loads(line)
+    except Exception:
+        return False
+    if not isinstance(obj, dict):
+        return False
+    err = obj.get("error")
+    err_obj = err if isinstance(err, dict) else {}
+    status = obj.get("status", obj.get("status_code", obj.get("code", err_obj.get("status", err_obj.get("code", err_obj.get("status_code"))))))
+    is_err = obj.get("type") == "error" or obj.get("is_error") is True or err is not None or status in (429, "429")
+    return bool(is_err and QUOTA_RE.search(line))
+
+def quota_from_stderr(stderr: str) -> bool:
+    if not stderr:
+        return False
+    tail = stderr[-2048:]
+    if len(stderr) > 2048:
+        nl = tail.find("\n")
+        if nl >= 0:
+            tail = tail[nl + 1:]
+    kept = []
+    for raw in tail.splitlines():
+        if not raw.strip() or _quota_noise(raw):
+            continue
+        kept.append(raw.strip())
+    for ln in reversed(kept):
+        if ln.startswith("{") and ln.endswith("}"):
+            if _protocol_quota(ln):
+                return True
+            break
+    return any(_CLI_HEAD_RE.match(ln) and QUOTA_RE.search(ln) for ln in kept)
+
+def parse_verdict(text: str):
+    lines = [ln.strip() for ln in (text or "").splitlines() if ln.strip()]
     if not lines:
-        return "ask"
+        return "ask", True
     last = lines[-1]
     m = re.fullmatch(r"VERDICT:\s*(PASS|FAIL|ASK)", last, re.I)
     if m:
-        return m.group(1).lower()
+        return m.group(1).lower(), False
     try:
         obj = json.loads(last)
         if isinstance(obj, dict) and obj.get("verdict") in ("pass", "fail", "ask"):
-            return obj["verdict"]
+            return obj["verdict"], False
     except Exception:
         pass
-    return "ask"
+    return "ask", True
+
+def tail_summary(text: str) -> str:
+    # Redact the full buffer before the 1200-char tail so a cut cannot drop an API_KEY= prefix and keep the value.
+    clean = redact_inline(text or "").strip()
+    return clean[-1200:] if clean else ""
 
 def extract_usage(text: str):
     for ln in reversed([x.strip() for x in text[-4096:].splitlines() if x.strip()]):
@@ -382,11 +464,23 @@ def run_worker(state_file: Path) -> int:
     grace_s = min(120.0, max(0.5, timeout_s / 2.0))
     hard_max_s = min(timeout_s * 2.0, timeout_s + 900.0)
     poll_s = min(1.0, max(0.05, timeout_s / 4.0))
+    started_ms = None
+    def _finalize(obs):
+        model = configured_model(spec, req)
+        thinking = configured_thinking(req, spec)
+        if model:
+            obs["model_version"] = model
+        if thinking:
+            obs["thinking"] = thinking
+        if started_ms is not None:
+            obs["worker_duration_ms"] = max(0, int(time.time() * 1000) - int(started_ms))
+        atomic_write(rpath, obs)
+    started_ms = int(time.time() * 1000)
     try:
         proc = subprocess.Popen(cmd, cwd=req["worktree"], env=env, stdin=subprocess.PIPE if stdin_text is not None else subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
     except OSError as exc:
         obs = {"schema_version": 1, "dispatch_id": did, "remote": "dead", "kind": "error", "error_code": "SPAWN_FAIL", "summary": f"CLI spawn failed: {spec.get('command')} ({exc})"}
-        atomic_write(rpath, obs)
+        _finalize(obs)
         return 0
     cpid_file.write_text(str(proc.pid), encoding="utf-8")
     start_t = time.monotonic()
@@ -478,8 +572,10 @@ def run_worker(state_file: Path) -> int:
     out_txt = "".join(out_chunks)
     err_txt = "".join(err_chunks)
     combined = "\n".join(x for x in (out_txt, err_txt) if x)[-2097152:]
+    log_path = rdir / "output.log"
     try:
-        (rdir / "output.log").write_text(combined, encoding="utf-8")
+        log_path.write_text(combined, encoding="utf-8")
+        _mode(log_path, 0o600)
     except Exception:
         pass
     try:
@@ -487,7 +583,7 @@ def run_worker(state_file: Path) -> int:
     except Exception:
         pass
     after_head = git_head(req["worktree"])
-    summary = (combined.strip()[-1200:] if combined.strip() else ("completed" if proc.returncode == 0 else f"exit {proc.returncode}"))
+    summary = tail_summary(combined) or ("completed" if proc.returncode == 0 else f"exit {proc.returncode}")
     usage = extract_usage(combined)
     if cancelled:
         obs = {"schema_version": 1, "dispatch_id": did, "remote": "dead", "kind": "error", "summary": "cancelled"}
@@ -495,25 +591,26 @@ def run_worker(state_file: Path) -> int:
         still = is_alive(proc.pid) or is_pg_alive(proc.pid)
         obs = {"schema_version": 1, "dispatch_id": did, "remote": "unknown" if still else "dead", "kind": "error", "error_code": "INFRA_TIMEOUT", "summary": f"worker timeout after {int(timeout_s)}s"}
     elif proc.returncode != 0:
-        qf = bool(QUOTA_RE.search(combined))
+        qf = quota_from_stderr(err_txt)
         obs = {"schema_version": 1, "dispatch_id": did, "remote": "dead", "kind": "error", "exit_code": proc.returncode, **({"error_code": "QUOTA_FREEZE", "retry_after_sec": 120} if qf else {}), **({"usage": usage} if usage else {}), "summary": summary}
     elif req.get("role") == "review":
         sum_path = rdir / "review-summary.md"
         sum_path.write_text(out_txt or combined or "empty review output", encoding="utf-8")
+        _mode(sum_path, 0o600)
         real = after_head.lower() if isinstance(after_head, str) and SHA40_RE.fullmatch(after_head) else ""
         want = req.get("head_sha") if isinstance(req.get("head_sha"), str) else ""
         if want and real and want != real:
             obs = {"schema_version": 1, "dispatch_id": did, "remote": "dead", "kind": "error", "exit_code": 0, "summary": "worktree HEAD changed during review"}
         else:
-            verdict = parse_verdict(out_txt)
+            verdict, verdict_invalid = parse_verdict(out_txt)
             pass_ok = verdict != "pass" or bool(real and real == (want or real))
             if real and pass_ok:
-                obs = {"schema_version": 1, "dispatch_id": did, "remote": "dead", "kind": "done", "exit_code": 0, "review": {"family": resolve_family(req["executor"], spec, families), "head_sha": real, "verdict": verdict, "summary_path": str(sum_path)}, **({"usage": usage} if usage else {}), "summary": summary}
+                obs = {"schema_version": 1, "dispatch_id": did, "remote": "dead", "kind": "done", "exit_code": 0, "review": {"family": resolve_family(req["executor"], spec, families), "head_sha": real, "verdict": verdict, "verdict_invalid": bool(verdict_invalid), "summary_path": str(sum_path)}, **({"usage": usage} if usage else {}), "summary": summary}
             else:
                 obs = {"schema_version": 1, "dispatch_id": did, "remote": "dead", "kind": "error", "exit_code": 0, "summary": "missing 40-char head_sha for review"}
     else:
         obs = {"schema_version": 1, "dispatch_id": did, "remote": "dead", "kind": "done", "exit_code": 0, **({"head_sha": after_head} if after_head else {}), **({"usage": usage} if usage else {}), "summary": summary}
-    atomic_write(rpath, obs)
+    _finalize(obs)
     return 0
 
 def handle_start(payload: dict) -> dict:
@@ -604,6 +701,7 @@ def handle_start(payload: dict) -> dict:
     atomic_write(r_path, started)
     worker_py = rdir / "worker.py"
     worker_py.write_text(str(payload.get("script") or ""), encoding="utf-8")
+    _mode(worker_py, 0o600)
     argv = [sys.executable, "-u", str(worker_py), "--worker", str(st_path)]
     worker_env = os.environ.copy()
     if merged_env:
