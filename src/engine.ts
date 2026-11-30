@@ -980,25 +980,30 @@ export class HufuEngine {
     this.store.setMetaJson(fk, { until: effUntil, since: this.store.now(), reason });
     return effUntil;
   }
+  private reviewStuckCardId(ticketId: string, rev: number): string {
+    return `card:${ticketId}:review_stuck:${rev}`;
+  }
+  private putReviewStuckCard(t: TicketRecord, err: string, dispatchId: string, rev = t.revision): void {
+    const cardId = this.reviewStuckCardId(t.id, rev);
+    if (this.store.db.prepare(`SELECT 1 FROM cards WHERE id=?`).get(cardId)) return;
+    this.store.putCard({
+      id: cardId, ticket_id: t.id, expected_revision: rev, kind: 'ask', title: '审查异常，请裁决', body: err,
+      options_json: JSON.stringify(['retry_review', 'stop']), decision: null, decided_at: null,
+    });
+    this.audit(t.id, 'review_error', err, dispatchId);
+  }
   private sealStuckReview(t: TicketRecord, err: string, dispatchId: string): void {
     if (t.state !== 'reviewing') return;
     t.state = 'waiting_human';
     this.store.saveTicket(t);
-    const cardId = `card:${t.id}:review_stuck:${t.revision}`;
-    if (!this.store.db.prepare(`SELECT 1 FROM cards WHERE id=?`).get(cardId)) {
-      this.store.putCard({
-        id: cardId, ticket_id: t.id, expected_revision: t.revision, kind: 'ask', title: '审查异常，请裁决', body: err,
-        options_json: JSON.stringify(['retry_review', 'stop']), decision: null, decided_at: null,
-      });
-    }
-    this.audit(t.id, 'review_error', err, dispatchId);
+    this.putReviewStuckCard(t, err, dispatchId);
   }
   async finishStuckReview(dispatchId: string, err: string, obs?: DispatchObservation): Promise<void> {
     const d0 = this.store.dispatch(dispatchId);
     const ledger = d0 ? this.obsLedger(d0, obs) : undefined;
     const plan = this.store.tx(() => {
       const d = this.store.dispatch(dispatchId), t = d ? this.store.getTicket(d.ticket_id) : undefined;
-      const none = { sealed: true, siblings: [] as Array<{ dispatch_id: string; host: string; receipt_path: string }>, ticketId: '', rev: 0 };
+      const none = { siblings: [] as Array<{ dispatch_id: string; host: string; receipt_path: string }>, ticketId: '', rev: 0, armed: false };
       if (!d || d.finished_at) return none;
       if (d.role === 'review' && this.roundQuotaFrozen(d.ticket_id, d.revision, d.remote_handle ?? '')) {
         this.store.finishDispatch(dispatchId, 'cancelled', 'QUOTA_FREEZE_SIBLING', 0, null, ledger);
@@ -1009,17 +1014,18 @@ export class HufuEngine {
       const siblings = d.role === 'review'
         ? this.store.db.prepare(`SELECT dispatch_id, host, receipt_path FROM dispatches WHERE ticket_id=? AND revision=? AND role='review' AND dispatch_id!=? AND finished_at IS NULL AND ((? IS NOT NULL AND remote_handle=?) OR (? IS NULL AND remote_handle IS NULL))`).all(d.ticket_id, d.revision, d.dispatch_id, handle, handle, handle) as Array<{ dispatch_id: string; host: string; receipt_path: string }>
         : [];
-      if (!siblings.length) { this.sealStuckReview(t, err, dispatchId); return none; }
-      return { sealed: false, siblings, ticketId: t.id, rev: t.revision };
+      // 裁决卡必须和本次收口在同一事务里落库，取消兄弟在事务外 await。否则轮询看见进程退出会按通用失败重新排队，retry_review / stop 补不回来。
+      this.sealStuckReview(t, err, dispatchId);
+      return { siblings, ticketId: t.id, rev: t.revision, armed: true };
     });
     for (const s of plan.siblings) await this.cancelDispatch(s);
-    if (plan.sealed) return;
+    if (!plan.armed) return;
     this.store.tx(() => {
       const t = this.store.getTicket(plan.ticketId);
-      if (!t || t.revision !== plan.rev || t.state !== 'reviewing') return;
-      const open = this.store.db.prepare(`SELECT 1 AS x FROM dispatches WHERE ticket_id=? AND revision=? AND role='review' AND finished_at IS NULL LIMIT 1`).get(plan.ticketId, plan.rev);
-      if (open) return;
-      this.sealStuckReview(t, err, dispatchId);
+      if (!t || t.revision !== plan.rev) return;
+      if (this.store.db.prepare(`SELECT 1 FROM cards WHERE id=?`).get(this.reviewStuckCardId(t.id, plan.rev))) return;
+      if (t.state === 'reviewing') { this.sealStuckReview(t, err, dispatchId); return; }
+      if (t.state === 'waiting_human' || t.state === 'cancel_uncertain') this.putReviewStuckCard(t, err, dispatchId, plan.rev);
     });
   }
   private gcOwner(): string { return `${process.pid}:${BOOT_ID}:${new Date().toISOString()}`; }

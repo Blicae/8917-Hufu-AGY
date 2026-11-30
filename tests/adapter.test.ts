@@ -255,10 +255,42 @@ test('adapter finishStuckReview closes sibling reviews onto one decision card', 
   uncertain.store.insertDispatch(right);
   await uncertain.engine.finishStuckReview(left.dispatch_id, 'stuck');
   assert.equal(uncertain.store.getTicket('stu')!.state, 'cancel_uncertain');
+  assert.notEqual(uncertain.store.getTicket('stu')!.state, 'queued');
   assert.notEqual(uncertain.store.getTicket('stu')!.state, 'reviewing');
-  assert.equal(uncertain.store.listOpenCards().some((c) => c.id.endsWith(':review_stuck:4')), false);
+  const held = uncertain.store.listOpenCards().find((c) => c.id === 'card:stu:review_stuck:4');
+  assert.ok(held);
+  assert.deepEqual(JSON.parse(held.options_json ?? '[]'), ['retry_review', 'stop']);
   assert.equal(uncertain.store.hasInflight('stu'), false);
   uncertain.store.db.close();
+
+  let raceEng: HufuEngine | undefined;
+  const race = boot(engineAdapter({
+    async cancel(id) {
+      await raceEng!.ingest({
+        schema_version: 1, dispatch_id: id, remote: 'dead', kind: 'done', exit_code: 0, summary: 'l_uncertain',
+        review: { family: 'grok', head_sha: HEAD, verdict: 'fail', summary_path: '' },
+      });
+      return { remote: 'dead' };
+    },
+  }));
+  raceEng = race.engine;
+  const raceHandle = `${HEAD}#gap`;
+  race.store.putTicket(ticket({ id: 'gap', worktree: '/wt/gap', state: 'reviewing', head_sha: HEAD, author_family: 'coder-a', revision: 5 }));
+  race.store.audit('gap', 'review_bound', 'enter', null, { round_handle: raceHandle, executors: ['reviewer-a', 'reviewer-b'] });
+  const gapStuck = race.engine.blank(race.store.getTicket('gap')!, 'review', 'reviewer-a', 'openai', raceHandle);
+  const gapSibling = race.engine.blank(race.store.getTicket('gap')!, 'review', 'reviewer-b', 'grok', raceHandle);
+  race.store.insertDispatch(gapStuck);
+  race.store.insertDispatch(gapSibling);
+  await race.engine.finishStuckReview(gapStuck.dispatch_id, 'review_timeout');
+  assert.equal(race.store.getTicket('gap')!.state, 'waiting_human');
+  assert.notEqual(race.store.getTicket('gap')!.state, 'queued');
+  assert.equal(race.store.getTicket('gap')!.review_fails, 0);
+  assert.equal(race.store.getTicket('gap')!.pending_input_json.includes('review_fail:'), false);
+  const gapCard = race.store.listOpenCards().find((c) => c.id === 'card:gap:review_stuck:5');
+  assert.ok(gapCard);
+  assert.equal(gapCard.body, 'review_timeout');
+  assert.deepEqual(JSON.parse(gapCard.options_json ?? '[]'), ['retry_review', 'stop']);
+  race.store.db.close();
 });
 
 test('adapter generic card stop clears inflight and does not fall back to queued', async () => {

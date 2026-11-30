@@ -2636,11 +2636,72 @@ test('finishStuckReview cancels the same-round sibling and writes one decision c
   uncertain.store.insertDispatch(right);
   await uncertain.engine.finishStuckReview(left.dispatch_id, 'stuck');
   assert.equal(uncertain.store.getTicket('stu')!.state, 'cancel_uncertain');
+  assert.notEqual(uncertain.store.getTicket('stu')!.state, 'queued');
   assert.equal(uncertain.store.hasInflight('stu'), false);
   assert.equal(uncertain.store.dispatch(left.dispatch_id)!.state, 'error');
   assert.notEqual(uncertain.store.dispatch(right.dispatch_id)!.finished_at, null);
-  assert.equal(uncertain.store.listOpenCards().some((c) => c.id === 'card:stu:review_stuck:3'), false);
+  const stuckCard = uncertain.store.listOpenCards().find((c) => c.id === 'card:stu:review_stuck:3');
+  assert.ok(stuckCard);
+  assert.deepEqual(JSON.parse(stuckCard.options_json ?? '[]'), ['retry_review', 'stop']);
+  const openOther = Number((uncertain.store.db.prepare(`SELECT COUNT(*) c FROM cards WHERE ticket_id='stu' AND kind!='cancel_uncertain' AND decision IS NULL`).get() as { c: number }).c);
+  assert.equal(openOther, 1);
   uncertain.store.db.close();
+
+  let raceEng: HufuEngine | undefined;
+  const race = boot(tmp(), adapter({
+    async cancel(id) {
+      await raceEng!.ingest({
+        schema_version: 1, dispatch_id: id, remote: 'dead', kind: 'done', exit_code: 0, summary: 'l_uncertain',
+        review: { family: 'grok', head_sha: HEAD, verdict: 'fail', summary_path: '' },
+      });
+      return { remote: 'dead' };
+    },
+  }));
+  raceEng = race.engine;
+  const raceHandle = `${HEAD}#gap`;
+  race.store.putTicket(ticket({ id: 'gap', worktree: '/wt/gap', state: 'reviewing', head_sha: HEAD, author_family: 'coder-a', revision: 2 }));
+  race.store.audit('gap', 'review_bound', 'enter', null, { round_handle: raceHandle, executors: ['reviewer-a', 'reviewer-b'] });
+  const gapStuck = race.engine.blank(race.store.getTicket('gap')!, 'review', 'reviewer-a', 'openai', raceHandle);
+  const gapSibling = race.engine.blank(race.store.getTicket('gap')!, 'review', 'reviewer-b', 'grok', raceHandle);
+  race.store.insertDispatch(gapStuck);
+  race.store.insertDispatch(gapSibling);
+  await race.engine.finishStuckReview(gapStuck.dispatch_id, 'review_timeout');
+  assert.equal(race.store.getTicket('gap')!.state, 'waiting_human');
+  assert.notEqual(race.store.getTicket('gap')!.state, 'queued');
+  assert.equal(race.store.getTicket('gap')!.review_fails, 0);
+  assert.equal(race.store.getTicket('gap')!.pending_input_json.includes('review_fail:'), false);
+  assert.equal(race.store.hasInflight('gap'), false);
+  const gapCard = race.store.listOpenCards().find((c) => c.id === 'card:gap:review_stuck:2');
+  assert.ok(gapCard);
+  assert.equal(gapCard.body, 'review_timeout');
+  assert.deepEqual(JSON.parse(gapCard.options_json ?? '[]'), ['retry_review', 'stop']);
+  race.store.db.close();
+
+  let phase: 'unknown' | 'dead' = 'unknown';
+  const later = boot(tmp(), adapter({
+    async status(id): Promise<DispatchObservation> {
+      return phase === 'unknown'
+        ? { schema_version: 1, dispatch_id: id, remote: 'unknown', summary: 'probe blind' }
+        : { schema_version: 1, dispatch_id: id, remote: 'dead', kind: 'error', error_code: 'INFRA_TIMEOUT', summary: 'gone' };
+    },
+  }));
+  later.store.putTicket(ticket({ id: 'later', worktree: '/wt/later', state: 'reviewing', head_sha: HEAD, author_family: 'coder-a' }));
+  const laterRow = later.engine.blank(later.store.getTicket('later')!, 'review', 'reviewer-a', 'openai', `${HEAD}#later`);
+  later.store.insertDispatch(laterRow);
+  await later.engine.reconcileOnBoot();
+  assert.equal(later.store.dispatch(laterRow.dispatch_id)!.finished_at, null);
+  assert.equal(later.store.getTicket('later')!.state, 'reviewing');
+  assert.equal(later.store.listOpenCards().some((c) => c.id === 'card:later:review_stuck:1'), false);
+  assert.ok(later.store.why('later').some((e) => e.event_type === 'liveness_unknown'));
+  phase = 'dead';
+  await later.engine.reconcileOnBoot();
+  assert.equal(later.store.getTicket('later')!.state, 'waiting_human');
+  assert.notEqual(later.store.getTicket('later')!.state, 'queued');
+  assert.equal(later.store.hasInflight('later'), false);
+  const laterCard = later.store.listOpenCards().find((c) => c.id === 'card:later:review_stuck:1');
+  assert.ok(laterCard);
+  assert.deepEqual(JSON.parse(laterCard.options_json ?? '[]'), ['retry_review', 'stop']);
+  later.store.db.close();
 });
 
 test('generic card stop reaches a terminal state and clears inflight marks', async () => {
