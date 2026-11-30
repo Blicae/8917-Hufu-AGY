@@ -987,4 +987,3 @@ export async function runGcPrune(c: Ctx, args: Record<string, any>, flag: { muta
   }
   return okRes({ dry_run: dryRun, confirmed, force_dirty: forceDirty, preview, pruned, healed, skipped });
 }
-

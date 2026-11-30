@@ -901,4 +901,3 @@ export function setCampaign(c: Ctx, args: Record<string, any>, flag: { mutated: 
   flag.mutated = true;
   return okRes({ plan: c.store.getMetaJson('campaign_plan'), release: c.store.getMetaJson('release_state'), policy: c.store.getMetaJson(`session_policy:${c.sessionId}`), auto_merge: isAutoMergeActive(c.cfg), gc_auto_delete: Boolean(c.cfg.gc.auto_delete), workflow: c.cfg.workflow });
 }
-
