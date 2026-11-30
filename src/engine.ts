@@ -4,7 +4,7 @@ import path from 'node:path';
 import { toObs } from './adapter.ts';
 import { redactInlineDiff, redactSecrets } from './env.ts';
 import { HufuStore } from './store.ts';
-import { DEFAULT_ALLOWED_IGNORED_DIRS, isSha40, normalizeFamilyName, resolveExecutorFamily, type DispatchObservation, type DispatchRecord, type ExecutorSpec, type GcRecord, type RemoveWorktreeResult, type RoutingConfig, type RunnerAdapter, type SessionPolicy, type Sha40, type SshHostSpec, type TelemetryPool, type TelemetrySnapshot, type TicketRecord, type TrackerKind, type WorkflowConfig, type WorktreeInspection } from './types.ts';
+import { DEFAULT_ALLOWED_IGNORED_DIRS, isSha40, normalizeFamilyName, resolveExecutorFamily, type CardRecord, type DispatchObservation, type DispatchRecord, type ExecutorSpec, type GcRecord, type RemoveWorktreeResult, type RoutingConfig, type RunnerAdapter, type SessionPolicy, type Sha40, type SshHostSpec, type TelemetryPool, type TelemetrySnapshot, type TicketRecord, type TrackerKind, type WorkflowConfig, type WorktreeInspection } from './types.ts';
 import { normWtKey } from './workspace.ts';
 
 export function executorFreezeKey(executor: string, host?: string): string {
@@ -279,7 +279,7 @@ export class HufuEngine {
     if (!fam && this.sshHosts?.[t.host]?.executors?.[chosen]) return { ok: false, reason: `unknown_family:${chosen}` };
     const d = this.blank(t, 'impl', chosen, fam || chosen);
     if (!this.store.claimWorktreeDispatch(id, d, fam || chosen, maxHostInFlight)) {
-      return { ok: false, reason: maxHostInFlight != null && !this.store.worktreeBusy(t.worktree, t.host) ? 'max_concurrency_reached' : 'worktree_busy' };
+      return { ok: false, reason: maxHostInFlight != null && !this.store.isWorktreeProtected(t.worktree, t.host) ? 'max_concurrency_reached' : 'worktree_busy' };
     }
     this.store.tx(() => this.audit(id, 'route', routeReason, d.dispatch_id, { role: 'impl', executor: chosen, family: fam }));
     this.starting.add(d.dispatch_id);
@@ -387,7 +387,7 @@ export class HufuEngine {
   async beginReviews(id: string, maxParallel?: number, maxHostInFlight?: number | null): Promise<{ ok: boolean; reason?: string; executors?: string[] }> {
     const t = this.store.getTicket(id);
     if (!t || t.state !== 'queued') return { ok: false, reason: t ? 'invalid_state' : 'missing' };
-    if (this.store.worktreeBusy(t.worktree, t.host)) return { ok: false, reason: 'worktree_busy' };
+    if (this.store.isWorktreeProtected(t.worktree, t.host)) return { ok: false, reason: 'worktree_busy' };
     const rev = t.revision, insp = await this.adapter.inspectWorktree(t.host, t.worktree);
     if (!insp.clean || !insp.head_sha || insp.head_sha === t.base_sha) {
       this.store.tx(() => { const cur = this.store.getTicket(id)!; if (cur.revision === rev && cur.state === 'queued') { cur.state = 'waiting_human'; this.store.saveTicket(cur); this.audit(id, 'gate_reject', 'clean_commit'); } });
@@ -425,7 +425,7 @@ export class HufuEngine {
     if (this.workflow.review_mode === 'none') {
       const ready = this.store.tx(() => {
         const cur = this.store.getTicket(id);
-        if (!cur || cur.revision !== rev || cur.state !== 'queued' || this.store.worktreeBusy(cur.worktree, cur.host)) return false;
+        if (!cur || cur.revision !== rev || cur.state !== 'queued' || this.store.isWorktreeProtected(cur.worktree, cur.host)) return false;
         this.audit(id, 'review_bound', 'enter', null, { head_sha: insp.head_sha, round_handle: `${insp.head_sha}#none`, merge_base: bound?.merge_base ?? null, target_tip: anchorTip, executors: [], review_mode: 'none', project: this.project, tracker_kind: resolvedKind, mr_iid: t.mr_iid, mr_host: mrHost, target_branch: boundTarget });
         cur.state = 'ready_to_merge'; cur.head_sha = insp.head_sha; cur.reviewed_sha = insp.head_sha; this.store.saveTicket(cur);
         this.audit(id, 'ready', insp.head_sha!);
@@ -475,7 +475,7 @@ export class HufuEngine {
     const roundHandle = `${insp.head_sha}#${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}-${++this.seq}`, dispatches: DispatchRecord[] = [];
     const ok = this.store.tx(() => {
       const cur = this.store.getTicket(id);
-      if (!cur || cur.revision !== rev || cur.state !== 'queued' || this.store.worktreeBusy(cur.worktree, cur.host)) return false;
+      if (!cur || cur.revision !== rev || cur.state !== 'queued' || this.store.isWorktreeProtected(cur.worktree, cur.host)) return false;
       const txAuthor = this.normAuthorFam(cur.author_family, cur.host);
       const pickedFams = new Set<string>();
       const validExecs: string[] = [];
@@ -521,7 +521,7 @@ export class HufuEngine {
   /** 顺序补跑双审轮次中尚未启动的其余异族审查器，遵守单轮总并发上限。 */
   async continueReviewRound(id: string, maxParallel = 1, maxHostInFlight?: number | null): Promise<{ ok: boolean; reason?: string; executors?: string[]; startedCount: number }> {
     const t = this.store.getTicket(id);
-    if (!t || t.state !== 'reviewing' || !t.head_sha || this.store.worktreeBusy(t.worktree, t.host, id)) return { ok: false, reason: 'stale_or_busy', startedCount: 0 };
+    if (!t || t.state !== 'reviewing' || !t.head_sha || this.store.isWorktreeProtected(t.worktree, t.host, id)) return { ok: false, reason: 'stale_or_busy', startedCount: 0 };
     const bound = this.store.lastPayload(id, 'review_bound');
     const roundHandle = typeof bound?.round_handle === 'string' ? bound.round_handle : '';
     const need = Array.isArray(bound?.executors) ? (bound!.executors as string[]) : [];
@@ -536,7 +536,7 @@ export class HufuEngine {
       if (afterReady && afterReady.revision === rev && afterReady.state === 'reviewing' && afterReady.head_sha === headSha) {
         this.store.tx(() => {
           const cur = this.store.getTicket(id);
-          if (cur && cur.revision === rev && cur.state === 'reviewing' && !this.store.worktreeBusy(cur.worktree, cur.host, id)) {
+          if (cur && cur.revision === rev && cur.state === 'reviewing' && !this.store.isWorktreeProtected(cur.worktree, cur.host, id)) {
             cur.state = 'waiting_human'; this.store.saveTicket(cur);
             this.store.putCard({ id: `card:${id}:no_reviewer:${rev}`, ticket_id: id, expected_revision: rev, kind: 'error', title: '无异族审查器', body: `审查模式 ${this.workflow.review_mode} 缺少足够非作者且彼此异族的审查器。`, options_json: null, decision: null, decided_at: null });
             this.audit(id, 'self_review', 'no_cross_family_reviewer');
@@ -566,7 +566,7 @@ export class HufuEngine {
         const until = frozenEx.map((ex) => this.isFrozen(ex, t.host)).filter((u): u is string => Boolean(u)).sort()[0] ?? new Date(Date.now() + 60_000).toISOString();
         this.store.tx(() => {
           const cur = this.store.getTicket(id);
-          if (cur && cur.revision === rev && cur.state === 'reviewing' && !this.store.worktreeBusy(cur.worktree, cur.host, id)) {
+          if (cur && cur.revision === rev && cur.state === 'reviewing' && !this.store.isWorktreeProtected(cur.worktree, cur.host, id)) {
             cur.state = 'queued'; this.store.saveTicket(cur);
             this.audit(id, 'quota_freeze', 'all_reviewers_frozen', null, { until, executors: remaining, role: 'review' });
           }
@@ -575,7 +575,7 @@ export class HufuEngine {
       }
       this.store.tx(() => {
         const cur = this.store.getTicket(id);
-        if (cur && cur.revision === rev && cur.state === 'reviewing' && !this.store.worktreeBusy(cur.worktree, cur.host, id)) {
+        if (cur && cur.revision === rev && cur.state === 'reviewing' && !this.store.isWorktreeProtected(cur.worktree, cur.host, id)) {
           cur.state = 'waiting_human'; this.store.saveTicket(cur);
           this.store.putCard({ id: `card:${id}:no_reviewer:${rev}`, ticket_id: id, expected_revision: rev, kind: 'error', title: '无异族审查器', body: `审查模式 ${this.workflow.review_mode} 缺少足够非作者且彼此异族的审查器。`, options_json: null, decision: null, decided_at: null });
           this.audit(id, 'self_review', 'no_cross_family_reviewer');
@@ -599,7 +599,7 @@ export class HufuEngine {
     const dispatches: DispatchRecord[] = [];
     const ok = this.store.tx(() => {
       const cur = this.store.getTicket(id);
-      if (!cur || cur.revision !== rev || cur.state !== 'reviewing' || cur.head_sha !== headSha || this.store.worktreeBusy(cur.worktree, cur.host, id)) return false;
+      if (!cur || cur.revision !== rev || cur.state !== 'reviewing' || cur.head_sha !== headSha || this.store.isWorktreeProtected(cur.worktree, cur.host, id)) return false;
       const txRows = this.store.db.prepare(`SELECT executor, family, state, finished_at FROM dispatches WHERE ticket_id=? AND role='review' AND revision=? AND remote_handle=?`).all(id, rev, roundHandle) as Array<{ executor: string; family: string; state: string; finished_at: string | null }>;
       if (txRows.some((r) => !r.finished_at)) return false;
       const txAuthor = this.normAuthorFam(cur.author_family, cur.host);
@@ -655,7 +655,7 @@ export class HufuEngine {
         if (afterReady && afterReady.revision === rev && afterReady.state === 'reviewing' && afterReady.head_sha === headSha) {
           this.store.tx(() => {
             const cur = this.store.getTicket(id);
-            if (cur && cur.revision === rev && cur.state === 'reviewing' && !this.store.worktreeBusy(cur.worktree, cur.host, id)) {
+            if (cur && cur.revision === rev && cur.state === 'reviewing' && !this.store.isWorktreeProtected(cur.worktree, cur.host, id)) {
               cur.state = 'waiting_human'; this.store.saveTicket(cur);
               this.store.putCard({ id: `card:${id}:no_reviewer:${rev}`, ticket_id: id, expected_revision: rev, kind: 'error', title: '无异族审查器', body: `审查模式 ${this.workflow.review_mode} 缺少足够非作者且彼此异族的审查器。`, options_json: null, decision: null, decided_at: null });
               this.audit(id, 'self_review', 'no_cross_family_reviewer');
@@ -890,12 +890,12 @@ export class HufuEngine {
       const rawObsFam = typeof obs.review.family === 'string' ? obs.review.family.trim() : '';
       const obsFam = rawObsFam ? (normalizeFamilyName(rawObsFam) || rawObsFam.toLowerCase()) : '';
       const expFam = this.fam(d0.executor, d0.host);
-      if (!obsFam || !expFam || obsFam !== expFam) { this.finishStuckReview(d0.dispatch_id, 'family_mismatch', obs); return; }
+      if (!obsFam || !expFam || obsFam !== expFam) { await this.finishStuckReview(d0.dispatch_id, 'family_mismatch', obs); return; }
       const verdictInvalid = typeof obs.review.verdict_invalid === 'boolean'
         ? obs.review.verdict_invalid
         : (obs.review.verdict === 'ask' && !explicitReviewAsk(obs.summary, obs.review.summary_path));
       const ok = await this.submitReview(d0.ticket_id, d0.executor, obs.review.verdict, obs.review.head_sha, d0.dispatch_id, obs.summary, ledger, verdictInvalid);
-      if (!ok.ok && !ok.voided) this.finishStuckReview(d0.dispatch_id, 'review_mismatch', obs);
+      if (!ok.ok && !ok.voided) await this.finishStuckReview(d0.dispatch_id, 'review_mismatch', obs);
       return;
     }
     if (d0.role === 'review' && obs.error_code === 'QUOTA_FREEZE') {
@@ -927,7 +927,7 @@ export class HufuEngine {
       });
       return;
     }
-    if (d0.role === 'review') { this.finishStuckReview(d0.dispatch_id, obs.error_code ?? 'review_error', obs); return; }
+    if (d0.role === 'review') { await this.finishStuckReview(d0.dispatch_id, obs.error_code ?? 'review_error', obs); return; }
     let quotaExecutor: string | undefined;
     this.store.tx(() => {
       const d = this.store.dispatch(obs.dispatch_id), t = d ? this.store.getTicket(d.ticket_id) : undefined;
@@ -980,15 +980,52 @@ export class HufuEngine {
     this.store.setMetaJson(fk, { until: effUntil, since: this.store.now(), reason });
     return effUntil;
   }
-  finishStuckReview(dispatchId: string, err: string, obs?: DispatchObservation): void {
+  private reviewStuckCardId(ticketId: string, rev: number): string {
+    return `card:${ticketId}:review_stuck:${rev}`;
+  }
+  private putReviewStuckCard(t: TicketRecord, err: string, dispatchId: string, rev = t.revision): void {
+    const cardId = this.reviewStuckCardId(t.id, rev);
+    if (this.store.db.prepare(`SELECT 1 FROM cards WHERE id=?`).get(cardId)) return;
+    this.store.putCard({
+      id: cardId, ticket_id: t.id, expected_revision: rev, kind: 'ask', title: '审查异常，请裁决', body: err,
+      options_json: JSON.stringify(['retry_review', 'stop']), decision: null, decided_at: null,
+    });
+    this.audit(t.id, 'review_error', err, dispatchId);
+  }
+  private sealStuckReview(t: TicketRecord, err: string, dispatchId: string): void {
+    if (t.state !== 'reviewing') return;
+    t.state = 'waiting_human';
+    this.store.saveTicket(t);
+    this.putReviewStuckCard(t, err, dispatchId);
+  }
+  async finishStuckReview(dispatchId: string, err: string, obs?: DispatchObservation): Promise<void> {
     const d0 = this.store.dispatch(dispatchId);
     const ledger = d0 ? this.obsLedger(d0, obs) : undefined;
-    this.store.tx(() => {
+    const plan = this.store.tx(() => {
       const d = this.store.dispatch(dispatchId), t = d ? this.store.getTicket(d.ticket_id) : undefined;
-      if (!d || d.finished_at) return;
-      if (d.role === 'review' && this.roundQuotaFrozen(d.ticket_id, d.revision, d.remote_handle ?? '')) { this.store.finishDispatch(dispatchId, 'cancelled', 'QUOTA_FREEZE_SIBLING', 0, null, ledger); return; }
-      if (!this.store.finishDispatch(dispatchId, 'error', err, 1, null, ledger) || !t) return;
-      if (t.state === 'reviewing' && t.revision === d.revision) { t.state = 'waiting_human'; this.store.saveTicket(t); this.audit(t.id, 'review_error', err, dispatchId); }
+      const none = { siblings: [] as Array<{ dispatch_id: string; host: string; receipt_path: string }>, ticketId: '', rev: 0, armed: false };
+      if (!d || d.finished_at) return none;
+      if (d.role === 'review' && this.roundQuotaFrozen(d.ticket_id, d.revision, d.remote_handle ?? '')) {
+        this.store.finishDispatch(dispatchId, 'cancelled', 'QUOTA_FREEZE_SIBLING', 0, null, ledger);
+        return none;
+      }
+      if (!this.store.finishDispatch(dispatchId, 'error', err, 1, null, ledger) || !t || t.state !== 'reviewing' || t.revision !== d.revision) return none;
+      const handle = d.remote_handle;
+      const siblings = d.role === 'review'
+        ? this.store.db.prepare(`SELECT dispatch_id, host, receipt_path FROM dispatches WHERE ticket_id=? AND revision=? AND role='review' AND dispatch_id!=? AND finished_at IS NULL AND ((? IS NOT NULL AND remote_handle=?) OR (? IS NULL AND remote_handle IS NULL))`).all(d.ticket_id, d.revision, d.dispatch_id, handle, handle, handle) as Array<{ dispatch_id: string; host: string; receipt_path: string }>
+        : [];
+      // 裁决卡必须和本次收口在同一事务里落库，取消兄弟在事务外 await。否则轮询看见进程退出会按通用失败重新排队，retry_review / stop 补不回来。
+      this.sealStuckReview(t, err, dispatchId);
+      return { siblings, ticketId: t.id, rev: t.revision, armed: true };
+    });
+    for (const s of plan.siblings) await this.cancelDispatch(s);
+    if (!plan.armed) return;
+    this.store.tx(() => {
+      const t = this.store.getTicket(plan.ticketId);
+      if (!t || t.revision !== plan.rev) return;
+      if (this.store.db.prepare(`SELECT 1 FROM cards WHERE id=?`).get(this.reviewStuckCardId(t.id, plan.rev))) return;
+      if (t.state === 'reviewing') { this.sealStuckReview(t, err, dispatchId); return; }
+      if (t.state === 'waiting_human' || t.state === 'cancel_uncertain') this.putReviewStuckCard(t, err, dispatchId, plan.rev);
     });
   }
   private gcOwner(): string { return `${process.pid}:${BOOT_ID}:${new Date().toISOString()}`; }
@@ -1049,7 +1086,7 @@ export class HufuEngine {
         if (this.store.inflight().length > before) throw new Error('reconcile alive must not add a dispatch');
         continue;
       }
-      if (obs.remote === 'unknown') this.lockUncertainById(d.dispatch_id, obs.exit_code ?? null, obs.error_code ?? 'CANCEL_UNKNOWN', obs);
+      if (obs.remote === 'unknown') this.noteLivenessUnknown(d, obs);
       else await this.ingest(obs);
     }
     for (const t of this.store.listTickets().filter((x) => x.state === 'reviewing')) {
@@ -1074,6 +1111,14 @@ export class HufuEngine {
       await this.maybeReady(t.id, t.head_sha, t.revision, roundHandle);
     }
   }
+  /** status 观测到 unknown 时只留痕，不结束在飞 dispatch，等下一次观测。 */
+  noteLivenessUnknown(d: DispatchRecord, obs?: DispatchObservation): void {
+    this.store.tx(() => {
+      const cur = this.store.dispatch(d.dispatch_id);
+      if (!cur || cur.finished_at) return;
+      this.audit(cur.ticket_id, 'liveness_unknown', cur.dispatch_id, cur.dispatch_id, { remote: 'unknown', summary: obs?.summary ?? 'status unknown; keep inflight' });
+    });
+  }
   lockUncertainById(dispatchId: string, exitCode: number | null, errorCode = 'CANCEL_UNKNOWN', obs?: DispatchObservation): void {
     const d0 = this.store.dispatch(dispatchId);
     const ledger = d0 ? this.obsLedger(d0, obs) : undefined;
@@ -1091,7 +1136,7 @@ export class HufuEngine {
       if (!cur) return { ok: false, err: 'missing_ticket' };
       if (cur.state !== 'failed') return { ok: false, err: `ticket state is ${cur.state}, expected failed` };
       if (this.store.hasInflight(id)) return { ok: false, err: 'ticket has inflight dispatch' };
-      if (this.store.worktreeBusy(cur.worktree, cur.host)) return { ok: false, err: 'worktree_busy' };
+      if (this.store.isWorktreeProtected(cur.worktree, cur.host)) return { ok: false, err: 'worktree_busy' };
       const wtKey = normWtKey(cur.worktree);
       const conflict = this.store.listTickets().find((x) =>
         x.id !== id && x.host === cur.host &&
@@ -1129,6 +1174,35 @@ export class HufuEngine {
       this.store.saveTicket(t); this.audit(id, 'append', String(t.revision), null, { text: safeText });
       return t;
     });
+  }
+  /** 通用待裁决卡选 stop：落到 stopped，并清掉在飞标记。取消结果未知时保持 cancel_uncertain，不把票放回排队。 */
+  async answerCard(cardId: string, decision: string): Promise<{ ok: boolean; err?: string }> {
+    const meta = this.store.db.prepare(`SELECT * FROM cards WHERE id=?`).get(cardId) as CardRecord | undefined;
+    if (!meta || meta.decision) return { ok: false, err: 'card already decided, missing, or stale revision' };
+    const t0 = this.store.getTicket(meta.ticket_id);
+    if (!t0 || t0.revision !== meta.expected_revision) return { ok: false, err: 'card already decided, missing, or stale revision' };
+    const isRevCap = /^card:.+:review_cap:\d+$/.test(cardId);
+    const generic = meta.kind === 'ask' || meta.kind === 'error' || meta.kind === 'gc_blocked';
+    const stop = decision === 'stop' || decision === '停止';
+    if (!stop || !generic || isRevCap) return { ok: false, err: 'unsupported_decision' };
+    if (t0.state === 'merged' || t0.state === 'merging') return { ok: false, err: `cannot stop in state ${t0.state}` };
+    if (t0.state === 'cancel_uncertain') return { ok: false, err: 'ticket locked in cancel_uncertain; decide cancel_uncertain card first' };
+    let uncertain = false;
+    for (const d of this.store.inflight().filter((x) => x.ticket_id === t0.id)) {
+      if (!(await this.cancelDispatch(d))) uncertain = true;
+    }
+    const ok = this.store.decideCard(cardId, decision, () => {
+      const t = this.store.getTicket(meta.ticket_id);
+      if (!t || t.revision !== meta.expected_revision || t.state === 'merged' || t.state === 'merging') return false;
+      const rows = this.store.db.prepare(`SELECT dispatch_id FROM dispatches WHERE ticket_id=? AND finished_at IS NULL`).all(t.id) as Array<{ dispatch_id: string }>;
+      for (const row of rows) this.store.finishDispatch(row.dispatch_id, 'cancelled', 'stopped', 0, null);
+      if (uncertain || t.state === 'cancel_uncertain') return;
+      t.state = 'stopped';
+      this.store.saveTicket(t);
+      this.store.db.prepare(`UPDATE cards SET decision='cancelled', decided_at=? WHERE ticket_id=? AND decision IS NULL AND id!=? AND kind!='cancel_uncertain'`).run(this.store.now(), t.id, cardId);
+      this.audit(t.id, 'stop', 'card_stop', null, { card_id: cardId });
+    });
+    return ok ? { ok: true } : { ok: false, err: 'card already decided, missing, or stale revision' };
   }
   async stopTicket(id: string): Promise<TicketRecord> {
     const t0 = this.store.getTicket(id)!;
@@ -1187,7 +1261,7 @@ export class HufuEngine {
       const curGc = this.store.db.prepare(`SELECT state, reason FROM gc_queue WHERE ticket_id=?`).get(id) as { state?: string; reason?: string | null } | undefined;
       if (curGc?.state === 'done') return 'already_done';
       prevGc = { state: (curGc?.state && curGc.state !== 'running' ? curGc.state : 'ready') as GcRecord['state'], reason: curGc?.reason ?? null };
-      if (curGc?.state === 'running' || this.store.worktreeBusy(cur.worktree, cur.host)) return 'worktree_busy';
+      if (curGc?.state === 'running' || this.store.isWorktreeProtected(cur.worktree, cur.host)) return 'worktree_busy';
       this.store.patchGc(id, 'running', null);
       this.store.setMetaJson(`gc_lock:${id}`, lockOwner);
       return null;

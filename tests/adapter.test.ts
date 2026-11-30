@@ -1,0 +1,379 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+import { CODEX_REVIEW_ARGS_POSIX, CODEX_REVIEW_ARGS_WINDOWS, codexReviewArgs, commandMarksFor, createAdapter, dispatchCommandMark, judgeMarkedLiveness, withDefaultCodexReview, type RunnerExec } from '../src/adapter.ts';
+import { HufuEngine } from '../src/engine.ts';
+import { HufuStore } from '../src/store.ts';
+import type { HufuConfig, RunnerAdapter, TicketRecord, WorktreeInspection } from '../src/types.ts';
+
+const HEAD = 'b'.repeat(40);
+const BASE = '1'.repeat(40);
+
+function cfg(over: Partial<HufuConfig> = {}): HufuConfig {
+  return {
+    schema_version: 1,
+    budgets: { max_start_fails: 3, max_review_fails: 2, max_hops: 8 },
+    hooks: { state_md_max_bytes: 2048, transcript_warn_bytes: 2097152 },
+    ...over,
+    tracker: { kind: 'gitlab' as const, cli: 'glab', project: 'grp/proj', target_branch: 'main', ...over.tracker },
+    runner: { command: process.execPath, args: [] as string[], target_host: 'local', coding_executors: [], review_executors: [], ...over.runner },
+    gc: { auto_delete: false, allowed_ignored_dirs: ['.venv', 'node_modules'], ...over.gc },
+  };
+}
+
+function ticket(p: Partial<TicketRecord> = {}): TicketRecord {
+  return {
+    id: 't1', title: 't', state: 'queued', revision: 1, host: 'local', worktree: '/wt/a', branch: 'feat',
+    target_branch: 'main', base_sha: BASE, head_sha: null, reviewed_sha: null, author_family: 'coder-a',
+    mr_iid: 7, mr_url: null, start_fails: 0, review_fails: 0, hops: 0, pending_input_json: '[]',
+    updated_at: '2026-01-01T00:00:00.000Z', ...p,
+  };
+}
+
+function engineAdapter(over: Partial<RunnerAdapter> = {}): RunnerAdapter & { calls: string[] } {
+  const calls: string[] = [];
+  return {
+    calls,
+    async start(req) { calls.push(`start:${req.dispatch_id}`); return { schema_version: 1, dispatch_id: req.dispatch_id, remote: 'alive', kind: 'started' }; },
+    async status(id) { calls.push(`status:${id}`); return { schema_version: 1, dispatch_id: id, remote: 'alive' }; },
+    async cancel(id) { calls.push(`cancel:${id}`); return { remote: 'dead' }; },
+    async probeTracker() { return { schema_version: 1, project: 'p', iid: 7, url: 'u', state: 'opened', source_sha: HEAD, result_sha: null, target_tip: HEAD, ci_state: 'success', ci_head_sha: HEAD }; },
+    async inspectWorktree(): Promise<WorktreeInspection> { return { clean: true, head_sha: HEAD, stash_count: 0, extra_ignored: [], status_text: '' }; },
+    async removeWorktreeSafe() { calls.push('remove'); return { removed: true }; },
+    async mergeMr() { calls.push('merge'); return { merged: true }; },
+    async checkMergeBase() { return { merge_base: BASE, is_ancestor: true, mr_head_contains: true }; },
+    ...over,
+  };
+}
+
+function boot(ad = engineAdapter()) {
+  const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'hufu-ad-')));
+  const store = new HufuStore(path.join(dir, 'hufu.sqlite'));
+  const engine = new HufuEngine(store, ad, { project: 'p', families: { 'coder-a': 'minimax', 'reviewer-a': 'openai', 'reviewer-b': 'grok', codex: 'openai' } });
+  return { dir, store, engine, ad };
+}
+
+function markAdapter(opts: {
+  id?: string;
+  stdout?: unknown;
+  code?: number | null;
+  timedOut?: boolean;
+  workerPid?: number;
+  childPid?: number;
+  probePid?: (pid: number) => boolean | 'unknown';
+  readProcessCommand?: (pid: number) => string | null;
+  platform?: NodeJS.Platform;
+  command?: string;
+  executors?: HufuConfig['runner']['executors'];
+}) {
+  const id = opts.id ?? 'd-mark';
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hufu-mark-'));
+  const receipt = path.join(dir, 'receipt.json');
+  if (opts.workerPid) fs.writeFileSync(path.join(dir, 'worker.pid'), String(opts.workerPid));
+  if (opts.childPid) fs.writeFileSync(path.join(dir, 'child.pid'), String(opts.childPid));
+  const envs: NodeJS.ProcessEnv[] = [];
+  const exec: RunnerExec = async (_bin, _args, run) => {
+    if (run.env) envs.push(run.env);
+    const stdout = typeof opts.stdout === 'string' ? opts.stdout : JSON.stringify(opts.stdout ?? { schema_version: 1, dispatch_id: id, remote: 'alive' });
+    return { code: opts.code === undefined ? 0 : opts.code, stdout, stderr: '', ...(opts.timedOut ? { timedOut: true } : {}) };
+  };
+  const ad = createAdapter(cfg({ runner: { command: opts.command ?? process.execPath, args: [], target_host: 'local', coding_executors: [], review_executors: [], ...(opts.executors ? { executors: opts.executors } : {}) } }), {
+    exec, platform: opts.platform ?? 'linux', probePid: opts.probePid ?? (() => false), readProcessCommand: opts.readProcessCommand ?? (() => null),
+  });
+  return { ad, receipt, dir, envs, id, statePath: path.join(dir, 'state.json') };
+}
+
+test('command mark keeps unknown inflight and treats a recycled worker pid as dead', async () => {
+  const marks = commandMarksFor('d/1:x', path.join(os.tmpdir(), 'hufu-marks', 'receipt.json'));
+  const stateMark = marks[1]!.replace(/\\/g, '/');
+  assert.equal(dispatchCommandMark('d/1:x'), 'hufu-dispatch:d_1_x');
+  assert.equal(judgeMarkedLiveness(marks, [{ role: 'worker', alive: true, command: `node ${stateMark}` }]), 'alive');
+  assert.equal(judgeMarkedLiveness(marks, [{ role: 'worker', alive: true, command: 'notepad.exe' }]), 'dead');
+  assert.equal(judgeMarkedLiveness(marks, [{ role: 'worker', alive: true, command: null }]), 'unknown');
+  assert.equal(judgeMarkedLiveness(marks, [{ role: 'child', alive: true, command: 'codex exec' }]), 'unknown');
+  assert.equal(judgeMarkedLiveness(marks, [{ role: 'worker', alive: false, command: null }]), 'unknown');
+  assert.equal(judgeMarkedLiveness(marks, [{ role: 'worker', alive: true, command: 'notepad' }, { role: 'child', alive: true, command: stateMark.toUpperCase() }]), 'alive');
+
+  const own = markAdapter({ id: 'd-own', workerPid: 11, childPid: 12, probePid: () => true, readProcessCommand: () => null });
+  const ownObs = await createAdapter(cfg(), {
+    exec: async () => ({ code: 0, stdout: JSON.stringify({ schema_version: 1, dispatch_id: own.id, remote: 'alive' }), stderr: '' }),
+    platform: 'linux',
+    probePid: () => true,
+    readProcessCommand: (pid) => pid === 12 ? 'codex exec --ephemeral -' : `node worker --state ${own.statePath.replace(/\\/g, '/').toUpperCase()}`,
+  }).status(own.id, 'local', own.receipt);
+  assert.equal(ownObs.remote, 'alive');
+  assert.equal(ownObs.kind, undefined);
+
+  const reused = markAdapter({
+    id: 'd-reuse',
+    workerPid: 42,
+    probePid: () => true,
+    readProcessCommand: () => 'C:\\Windows\\System32\\notepad.exe',
+  });
+  const reusedObs = await reused.ad.status(reused.id, 'local', reused.receipt);
+  assert.equal(reusedObs.remote, 'dead');
+  assert.equal(reusedObs.kind, 'error');
+  assert.equal(reusedObs.summary, 'pid reused: command mark mismatch');
+
+  const unreadable = markAdapter({ workerPid: 7, probePid: () => true, readProcessCommand: () => null });
+  const unreadObs = await unreadable.ad.status(unreadable.id, 'local', unreadable.receipt);
+  assert.equal(unreadObs.remote, 'unknown');
+  assert.equal(unreadObs.kind, undefined);
+  assert.equal(unreadObs.summary, 'command mark unverified; keep inflight');
+
+  const signaled = markAdapter({ workerPid: 8, probePid: () => 'unknown' });
+  const signaledObs = await signaled.ad.status(signaled.id, 'local', signaled.receipt);
+  assert.equal(signaledObs.remote, 'unknown');
+  assert.equal(signaledObs.kind, undefined);
+
+  const childOnly = markAdapter({ childPid: 9, probePid: () => true, readProcessCommand: () => 'codex exec --sandbox read-only --ephemeral -' });
+  assert.equal((await childOnly.ad.status(childOnly.id, 'local', childOnly.receipt)).remote, 'unknown');
+
+  const allDead = markAdapter({ workerPid: 10, childPid: 13, probePid: () => false });
+  assert.equal((await allDead.ad.status(allDead.id, 'local', allDead.receipt)).remote, 'unknown');
+
+  const trusted = markAdapter({ id: 'd-trust' });
+  const trustedObs = await trusted.ad.status(trusted.id, 'local', trusted.receipt);
+  assert.equal(trustedObs.remote, 'alive');
+  assert.equal(trustedObs.kind, undefined);
+
+  const passed = markAdapter({ id: 'd-pass', stdout: { schema_version: 1, dispatch_id: 'd-pass', remote: 'unknown', summary: 'runner unsure' } });
+  const passedObs = await passed.ad.status(passed.id, 'local', passed.receipt);
+  assert.equal(passedObs.remote, 'unknown');
+  assert.equal(passedObs.kind, undefined);
+  assert.equal(passedObs.summary, 'runner unsure');
+
+  const quota = markAdapter({
+    id: 'd-quota',
+    workerPid: 99,
+    probePid: () => true,
+    readProcessCommand: () => 'notepad.exe',
+    stdout: { schema_version: 1, dispatch_id: 'd-quota', remote: 'dead', kind: 'error', error_code: 'QUOTA_FREEZE', summary: 'freeze' },
+  });
+  const quotaObs = await quota.ad.status(quota.id, 'local', quota.receipt);
+  assert.equal(quotaObs.remote, 'dead');
+  assert.equal(quotaObs.error_code, 'QUOTA_FREEZE');
+  assert.equal(quotaObs.summary, 'freeze');
+
+  const reuseEngine = markAdapter({
+    id: 'd-reuse-eng',
+    workerPid: 4242,
+    probePid: () => true,
+    readProcessCommand: () => 'notepad.exe',
+    stdout: { schema_version: 1, dispatch_id: 'd-reuse-eng', remote: 'alive' },
+  });
+  const reuseStore = new HufuStore(path.join(reuseEngine.dir, 'hufu.sqlite'));
+  const reuseEng = new HufuEngine(reuseStore, reuseEngine.ad, { project: 'p', families: { 'coder-a': 'minimax' } });
+  reuseStore.putTicket(ticket({ id: 'reuse', worktree: '/wt/reuse' }));
+  assert.equal(reuseStore.claimWorktreeDispatch('reuse', {
+    dispatch_id: 'd-reuse-eng', ticket_id: 'reuse', revision: 1, role: 'impl', executor: 'coder-a', family: 'minimax',
+    host: 'local', state: 'inflight', remote_handle: null, exit_code: null, error_code: null, retry_after_at: null,
+    receipt_path: reuseEngine.receipt, created_at: '2026-01-01T00:00:00.000Z', finished_at: null,
+  }), true);
+  await reuseEng.reconcileOnBoot();
+  assert.equal(reuseStore.dispatch('d-reuse-eng')!.state, 'error');
+  assert.notEqual(reuseStore.dispatch('d-reuse-eng')!.state, 'done');
+  assert.equal(reuseStore.hasInflight('reuse'), false);
+  assert.equal(reuseStore.getTicket('reuse')!.state, 'queued');
+  assert.equal(reuseStore.getTicket('reuse')!.start_fails, 1);
+  reuseStore.db.close();
+
+  const keep = markAdapter({ id: 'd-keep', timedOut: true, code: null, stdout: '' });
+  const keepStore = new HufuStore(path.join(keep.dir, 'hufu.sqlite'));
+  const keepEng = new HufuEngine(keepStore, keep.ad, { project: 'p', families: { 'coder-a': 'minimax' } });
+  keepStore.putTicket(ticket({ id: 'keep', worktree: '/wt/keep' }));
+  assert.equal(keepStore.claimWorktreeDispatch('keep', {
+    dispatch_id: 'd-keep', ticket_id: 'keep', revision: 1, role: 'impl', executor: 'coder-a', family: 'minimax',
+    host: 'local', state: 'inflight', remote_handle: null, exit_code: null, error_code: null, retry_after_at: null,
+    receipt_path: keep.receipt, created_at: '2026-01-01T00:00:00.000Z', finished_at: null,
+  }), true);
+  await keepEng.reconcileOnBoot();
+  assert.equal(keepStore.dispatch('d-keep')!.finished_at, null);
+  assert.equal(keepStore.getTicket('keep')!.state, 'launching');
+  assert.equal(keepStore.hasInflight('keep'), true);
+  assert.ok(keepStore.why('keep').some((e) => e.event_type === 'liveness_unknown'));
+  keepStore.putTicket(ticket({ id: 'keep2', worktree: '/wt/keep', branch: 'other' }));
+  assert.equal((await keepEng.kick('keep2')).reason, 'worktree_busy');
+  await keepEng.ingest({ schema_version: 1, dispatch_id: 'd-keep', remote: 'unknown', kind: 'error', error_code: 'SPAWN_FAIL', summary: 'lost start' });
+  assert.equal(keepStore.getTicket('keep')!.state, 'cancel_uncertain');
+  assert.equal(keepStore.hasInflight('keep'), false);
+  keepStore.db.close();
+});
+
+test('adapter occupancy guard blocks waiting_human and cancel_uncertain worktrees', async () => {
+  const { store, engine, ad } = boot();
+  store.putTicket(ticket({ id: 'human', worktree: 'D:\\Wt\\Busy\\', state: 'waiting_human' }));
+  store.putTicket(ticket({ id: 'q', worktree: 'd:/wt/busy', branch: 'q' }));
+  assert.equal(store.isWorktreeProtected('D:/wt/busy/', 'local'), 'human');
+  assert.equal(store.worktreeBusy('d:/wt/busy', 'local'), 'human');
+  assert.equal((await engine.kick('q')).reason, 'worktree_busy');
+  assert.equal(store.claimWorktreeDispatch('q', engine.blank(store.getTicket('q')!, 'impl', 'coder-a', 'minimax')), false);
+  assert.equal(store.hostActiveCount('local'), 0);
+  store.putTicket(ticket({ id: 'cu', worktree: '/wt/cu', state: 'cancel_uncertain' }));
+  assert.equal(store.isWorktreeProtected('/wt/cu', 'local'), 'cu');
+  store.putTicket(ticket({ id: 'gone', worktree: '/wt/gone', state: 'stopped' }));
+  assert.equal(store.isWorktreeProtected('/wt/gone', 'local'), undefined);
+  store.putTicket(ticket({ id: 'merged', worktree: '/wt/hold', branch: 'merged', state: 'merged', reviewed_sha: HEAD, head_sha: HEAD }));
+  store.putTicket(ticket({ id: 'hold', worktree: '/wt/hold', branch: 'hold', state: 'waiting_human' }));
+  assert.equal((await engine.gcWorktree('merged')).reason, 'worktree_busy');
+  store.putTicket(ticket({ id: 'merged-cu', worktree: '/wt/hold-cu', branch: 'mcu', state: 'merged', reviewed_sha: HEAD, head_sha: HEAD }));
+  store.putTicket(ticket({ id: 'hold-cu', worktree: '/wt/hold-cu', branch: 'hcu', state: 'cancel_uncertain' }));
+  assert.equal((await engine.gcWorktree('merged-cu')).reason, 'worktree_busy');
+  assert.equal(ad.calls.includes('remove'), false);
+  store.putTicket(ticket({ id: 'gpu', host: 'gpu', worktree: '/wt/hold', branch: 'gpu' }));
+  assert.equal(store.isWorktreeProtected('/wt/hold', 'gpu'), undefined);
+  assert.equal((await engine.kick('gpu')).ok, true);
+  store.db.close();
+});
+
+test('adapter finishStuckReview closes sibling reviews onto one decision card', async () => {
+  const cancelled: string[] = [];
+  const { store, engine } = boot(engineAdapter({ async cancel(id) { cancelled.push(id); return { remote: 'dead' }; } }));
+  const handle = `${HEAD}#round`;
+  store.putTicket(ticket({ id: 'stk', worktree: '/wt/stk', state: 'reviewing', head_sha: HEAD, revision: 2 }));
+  const stuck = engine.blank(store.getTicket('stk')!, 'review', 'reviewer-a', 'openai', handle);
+  const sibling = engine.blank(store.getTicket('stk')!, 'review', 'reviewer-b', 'grok', handle);
+  store.insertDispatch(stuck);
+  store.insertDispatch(sibling);
+  await engine.finishStuckReview(stuck.dispatch_id, 'review_timeout');
+  assert.deepEqual(cancelled, [sibling.dispatch_id]);
+  assert.equal(store.getTicket('stk')!.state, 'waiting_human');
+  assert.equal(store.hasInflight('stk'), false);
+  assert.equal(store.dispatch(sibling.dispatch_id)!.state, 'cancelled');
+  const card = store.listOpenCards().find((c) => c.id === 'card:stk:review_stuck:2');
+  assert.ok(card);
+  assert.deepEqual(JSON.parse(card.options_json ?? '[]'), ['retry_review', 'stop']);
+  store.db.close();
+
+  const uncertain = boot(engineAdapter({ async cancel() { return { remote: 'unknown' }; } }));
+  uncertain.store.putTicket(ticket({ id: 'stu', worktree: '/wt/stu', state: 'reviewing', head_sha: HEAD, revision: 4 }));
+  const left = uncertain.engine.blank(uncertain.store.getTicket('stu')!, 'review', 'reviewer-a', 'openai', handle);
+  const right = uncertain.engine.blank(uncertain.store.getTicket('stu')!, 'review', 'reviewer-b', 'grok', handle);
+  uncertain.store.insertDispatch(left);
+  uncertain.store.insertDispatch(right);
+  await uncertain.engine.finishStuckReview(left.dispatch_id, 'stuck');
+  assert.equal(uncertain.store.getTicket('stu')!.state, 'cancel_uncertain');
+  assert.notEqual(uncertain.store.getTicket('stu')!.state, 'queued');
+  assert.notEqual(uncertain.store.getTicket('stu')!.state, 'reviewing');
+  const held = uncertain.store.listOpenCards().find((c) => c.id === 'card:stu:review_stuck:4');
+  assert.ok(held);
+  assert.deepEqual(JSON.parse(held.options_json ?? '[]'), ['retry_review', 'stop']);
+  assert.equal(uncertain.store.hasInflight('stu'), false);
+  uncertain.store.db.close();
+
+  let raceEng: HufuEngine | undefined;
+  const race = boot(engineAdapter({
+    async cancel(id) {
+      await raceEng!.ingest({
+        schema_version: 1, dispatch_id: id, remote: 'dead', kind: 'done', exit_code: 0, summary: 'l_uncertain',
+        review: { family: 'grok', head_sha: HEAD, verdict: 'fail', summary_path: '' },
+      });
+      return { remote: 'dead' };
+    },
+  }));
+  raceEng = race.engine;
+  const raceHandle = `${HEAD}#gap`;
+  race.store.putTicket(ticket({ id: 'gap', worktree: '/wt/gap', state: 'reviewing', head_sha: HEAD, author_family: 'coder-a', revision: 5 }));
+  race.store.audit('gap', 'review_bound', 'enter', null, { round_handle: raceHandle, executors: ['reviewer-a', 'reviewer-b'] });
+  const gapStuck = race.engine.blank(race.store.getTicket('gap')!, 'review', 'reviewer-a', 'openai', raceHandle);
+  const gapSibling = race.engine.blank(race.store.getTicket('gap')!, 'review', 'reviewer-b', 'grok', raceHandle);
+  race.store.insertDispatch(gapStuck);
+  race.store.insertDispatch(gapSibling);
+  await race.engine.finishStuckReview(gapStuck.dispatch_id, 'review_timeout');
+  assert.equal(race.store.getTicket('gap')!.state, 'waiting_human');
+  assert.notEqual(race.store.getTicket('gap')!.state, 'queued');
+  assert.equal(race.store.getTicket('gap')!.review_fails, 0);
+  assert.equal(race.store.getTicket('gap')!.pending_input_json.includes('review_fail:'), false);
+  const gapCard = race.store.listOpenCards().find((c) => c.id === 'card:gap:review_stuck:5');
+  assert.ok(gapCard);
+  assert.equal(gapCard.body, 'review_timeout');
+  assert.deepEqual(JSON.parse(gapCard.options_json ?? '[]'), ['retry_review', 'stop']);
+  race.store.db.close();
+});
+
+test('adapter generic card stop clears inflight and does not fall back to queued', async () => {
+  const { store, engine } = boot();
+  store.putTicket(ticket({ id: 'gst', worktree: '/wt/gst', state: 'queued' }));
+  const live = engine.blank(store.getTicket('gst')!, 'impl', 'coder-a', 'minimax');
+  store.insertDispatch(live);
+  store.putCard({ id: 'card:gst', ticket_id: 'gst', expected_revision: 1, kind: 'error', title: 'boom', body: 'x', options_json: JSON.stringify(['retry', 'stop']), decision: null, decided_at: null });
+  assert.equal((await engine.answerCard('card:gst', 'stop')).ok, true);
+  assert.equal(store.getTicket('gst')!.state, 'stopped');
+  assert.equal(store.hasInflight('gst'), false);
+  assert.notEqual(store.dispatch(live.dispatch_id)!.finished_at, null);
+  assert.equal((store.db.prepare(`SELECT decision FROM cards WHERE id='card:gst'`).get() as { decision: string }).decision, 'stop');
+  store.putTicket(ticket({ id: 'gcap', worktree: '/wt/gcap', state: 'waiting_human' }));
+  store.putCard({ id: 'card:gcap:review_cap:1', ticket_id: 'gcap', expected_revision: 1, kind: 'ask', title: 'cap', body: 'b', options_json: null, decision: null, decided_at: null });
+  assert.equal((await engine.answerCard('card:gcap:review_cap:1', 'stop')).ok, false);
+  assert.equal(store.getTicket('gcap')!.state, 'waiting_human');
+  store.db.close();
+
+  const locked = boot(engineAdapter({ async cancel() { return { remote: 'unknown' }; } }));
+  locked.store.putTicket(ticket({ id: 'gu', worktree: '/wt/gu', state: 'running' }));
+  const pending = locked.engine.blank(locked.store.getTicket('gu')!, 'impl', 'coder-a', 'minimax');
+  locked.store.insertDispatch(pending);
+  locked.store.putCard({ id: 'card:gu', ticket_id: 'gu', expected_revision: 1, kind: 'ask', title: 'q', body: 'b', options_json: null, decision: null, decided_at: null });
+  assert.equal((await locked.engine.answerCard('card:gu', '停止')).ok, true);
+  assert.equal(locked.store.getTicket('gu')!.state, 'cancel_uncertain');
+  assert.equal(locked.store.hasInflight('gu'), false);
+  assert.notEqual(locked.store.dispatch(pending.dispatch_id)!.finished_at, null);
+  locked.store.db.close();
+});
+
+test('windows builtin codex review args bypass the read-only sandbox and keep ephemeral', async () => {
+  const winArgs: string[] = codexReviewArgs('win32');
+  assert.equal(winArgs.some((arg) => arg === '--ephemeral'), true);
+  assert.equal(winArgs.some((arg) => arg === '--sandbox'), false);
+  assert.deepEqual(winArgs, [...CODEX_REVIEW_ARGS_WINDOWS]);
+  assert.deepEqual(codexReviewArgs('linux'), [...CODEX_REVIEW_ARGS_POSIX]);
+  const injected = withDefaultCodexReview(undefined, 'win32');
+  assert.deepEqual(injected?.codex?.review_args, [...CODEX_REVIEW_ARGS_WINDOWS]);
+  assert.equal(withDefaultCodexReview({ codex: { command: 'codex', review_args: ['exec', '--ephemeral', '-'] } }, 'win32')?.codex?.review_args?.some((arg) => arg === 'read-only'), false);
+  assert.deepEqual(withDefaultCodexReview({ codex: { command: 'codex', review_args: ['exec', '--ephemeral', '-'] } }, 'win32')?.codex?.review_args, ['exec', '--ephemeral', '-']);
+  assert.equal(withDefaultCodexReview(undefined, 'linux'), undefined);
+
+  const win = markAdapter({ command: 'builtin', platform: 'win32', id: 'd-win' });
+  await win.ad.status(win.id, 'local', win.receipt);
+  const winDoc = JSON.parse(String(win.envs[0]?.HUFU_RUNNER_EXECUTORS_JSON)) as { codex: { command: string; review_args: string[]; args: string[]; prompt_mode: string } };
+  assert.equal(winDoc.codex.command, 'codex');
+  assert.equal(winDoc.codex.review_args.some((arg) => arg === '--ephemeral'), true);
+  assert.equal(winDoc.codex.review_args.some((arg) => arg === 'read-only'), false);
+  assert.deepEqual(winDoc.codex.review_args, [...CODEX_REVIEW_ARGS_WINDOWS]);
+  assert.equal(winDoc.codex.prompt_mode, 'stdin');
+  assert.equal(winDoc.codex.args.some((arg) => arg === '--ephemeral'), true);
+
+  const linux = markAdapter({ command: 'builtin', platform: 'linux', id: 'd-lin' });
+  await linux.ad.status(linux.id, 'local', linux.receipt);
+  assert.equal(linux.envs[0]?.HUFU_RUNNER_EXECUTORS_JSON, undefined);
+
+  const custom = markAdapter({
+    command: 'builtin', platform: 'win32', id: 'd-custom',
+    executors: { codex: { command: 'codex', args: ['exec', '--ephemeral', '-'], review_args: ['exec', '--sandbox', 'workspace-write', '--ephemeral', '-'], family: 'openai', prompt_mode: 'stdin', review_diff_mode: 'inline' } },
+  });
+  await custom.ad.status(custom.id, 'local', custom.receipt);
+  const customDoc = JSON.parse(String(custom.envs[0]?.HUFU_RUNNER_EXECUTORS_JSON)) as { codex: { review_args: string[] } };
+  assert.deepEqual(customDoc.codex.review_args, ['exec', '--sandbox', 'workspace-write', '--ephemeral', '-']);
+
+  const replaced = markAdapter({
+    command: 'builtin', platform: 'win32', id: 'd-repl',
+    executors: { codex: { command: 'codex', args: ['keep-impl'], review_args: [...CODEX_REVIEW_ARGS_POSIX], family: 'openai', prompt_mode: 'stdin' } },
+  });
+  await replaced.ad.status(replaced.id, 'local', replaced.receipt);
+  const replacedDoc = JSON.parse(String(replaced.envs[0]?.HUFU_RUNNER_EXECUTORS_JSON)) as { codex: { review_args: string[]; args: string[] } };
+  assert.deepEqual(replacedDoc.codex.review_args, [...CODEX_REVIEW_ARGS_WINDOWS]);
+  assert.deepEqual(replacedDoc.codex.args, ['keep-impl']);
+
+  const remote = markAdapter({
+    command: 'builtin', platform: 'win32', id: 'd-remote',
+    executors: { codex: { command: 'codex', review_args: [...CODEX_REVIEW_ARGS_POSIX] } },
+  });
+  await remote.ad.status(remote.id, 'gpu-box', remote.receipt);
+  const remoteDoc = JSON.parse(String(remote.envs[0]?.HUFU_RUNNER_EXECUTORS_JSON)) as { codex: { review_args: string[] } };
+  assert.deepEqual(remoteDoc.codex.review_args, [...CODEX_REVIEW_ARGS_POSIX]);
+
+  const remoteBare = markAdapter({ command: 'builtin', platform: 'win32', id: 'd-remote-bare' });
+  await remoteBare.ad.status(remoteBare.id, 'gpu-box', remoteBare.receipt);
+  assert.equal(remoteBare.envs[0]?.HUFU_RUNNER_EXECUTORS_JSON, undefined);
+});
