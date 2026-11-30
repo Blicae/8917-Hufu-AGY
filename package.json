@@ -1,0 +1,25 @@
+{
+  "name": "hufu-agy",
+  "version": "0.2.10",
+  "private": true,
+  "description": "Lightweight headless multi-agent orchestration plugin for Antigravity Desktop (macOS & Windows).",
+  "type": "module",
+  "license": "MIT",
+  "engines": {
+    "node": ">=24.0.0"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "node --test tests/*.test.ts",
+    "build": "node scripts/build.ts",
+    "install:plugin": "npm run build && node scripts/install-plugin.ts",
+    "loc": "node scripts/loc.ts"
+  },
+  "dependencies": {},
+  "devDependencies": {
+    "@modelcontextprotocol/ext-apps": "^1.0.0",
+    "@types/node": "^24.0.0",
+    "esbuild": "^0.28.0",
+    "typescript": "^5.8.0"
+  }
+}

@@ -1,0 +1,11 @@
+node_modules/
+dist/
+.env
+.env.*
+*.local.json
+.hufu/
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+.DS_Store
+Thumbs.db

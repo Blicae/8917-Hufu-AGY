@@ -1,0 +1,22 @@
+{
+  "hufu": {
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "node dist/hooks.mjs --event SessionStart"
+      }
+    ],
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "node dist/hooks.mjs --event PreInvocation"
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "node dist/hooks.mjs --event Stop"
+      }
+    ]
+  }
+}

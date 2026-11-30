@@ -1,0 +1,151 @@
+import assert from 'node:assert/strict';
+import os from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+import { evaluateAdmission, probeLocalHost, Recent429Tracker } from '../src/admission.ts';
+import type { HostHealthSnapshot } from '../src/types.ts';
+
+const ctx = (over: Partial<{ inFlight: number; role: 'impl' | 'review'; recent429: number }> = {}) => ({
+  inFlight: 0, role: 'impl' as const, recent429: 0, ...over,
+});
+
+function host(over: Partial<HostHealthSnapshot> = {}): HostHealthSnapshot {
+  return {
+    host: 'local', sampled_at: '2026-01-01T00:00:00.000Z',
+    mem_total_gib: 64, mem_avail_gib: 40, mem_used_pct: 37.5, cpu_cores: 8,
+    load1: 0.4, load_ratio: 0.05, disk_avail_gib: 200, disk_used_pct: 40,
+    in_flight: 0, recent_429_count_60s: 0, zone: 'green', ...over,
+  };
+}
+
+test('probeLocalHost reads real memory and disk, and hides the fake Windows load average', () => {
+  const snap = probeLocalHost(os.tmpdir(), 'local', 2, 1);
+  assert.equal(snap.host, 'local');
+  assert.equal(snap.in_flight, 2);
+  assert.equal(snap.recent_429_count_60s, 1);
+  assert.ok(snap.mem_total_gib > 0);
+  assert.ok(snap.mem_avail_gib >= 0);
+  assert.ok(snap.mem_avail_gib <= snap.mem_total_gib + 0.2);
+  assert.ok(snap.cpu_cores >= 1);
+  assert.ok(snap.disk_avail_gib > 0);
+  assert.ok(snap.disk_used_pct >= 0 && snap.disk_used_pct <= 100);
+  assert.ok(Number.isFinite(snap.mem_used_pct));
+  assert.match(snap.sampled_at, /^\d{4}-\d{2}-\d{2}T/);
+  assert.ok(snap.zone === 'green' || snap.zone === 'yellow' || snap.zone === 'red');
+  assert.equal(typeof snap.reason, 'string');
+  if (process.platform === 'win32') {
+    assert.equal(snap.load1, null);
+    assert.equal(snap.load_ratio, null);
+  } else {
+    assert.equal(typeof snap.load1, 'number');
+    assert.equal(typeof snap.load_ratio, 'number');
+    assert.equal(snap.load_ratio, Math.round((snap.load1! / snap.cpu_cores) * 100) / 100);
+  }
+  const missing = probeLocalHost(path.join(os.tmpdir(), 'hufu-missing-admission', 'nested', 'dir'));
+  assert.ok(missing.disk_avail_gib > 0);
+  assert.equal(missing.host, 'local');
+});
+
+test('evaluateAdmission caps green bursts, drips yellow, and stops on red', () => {
+  const healthy = host();
+  const open = evaluateAdmission(healthy, undefined, ctx());
+  assert.equal(open.zone, 'green');
+  assert.equal(open.reason, 'healthy');
+  assert.equal(open.allowCount, 4);
+  assert.equal(open.headroom, 8);
+  assert.equal(open.paceMs, 6000);
+
+  const tight = evaluateAdmission(host({ mem_avail_gib: 18 }), { mem_reserve_gib: 10 }, ctx());
+  assert.equal(tight.zone, 'green');
+  assert.equal(tight.headroom, 2);
+  assert.equal(tight.allowCount, 2);
+
+  const capped = evaluateAdmission(healthy, { max_concurrency: 3, burst_step: 8 }, ctx({ inFlight: 1 }));
+  assert.equal(capped.zone, 'green');
+  assert.equal(capped.allowCount, 2);
+  assert.equal(capped.headroom, 8);
+
+  const review = evaluateAdmission(healthy, { est_mem_per_review_gib: 1.5, pace_interval_ms: 8000 }, ctx({ role: 'review' }));
+  assert.equal(review.allowCount, 4);
+  assert.equal(review.headroom, 20);
+  assert.equal(review.paceMs, 8000);
+
+  const reserved = evaluateAdmission(healthy, { mem_reserve_gib: 30 }, ctx());
+  assert.equal(reserved.zone, 'green');
+  assert.equal(reserved.headroom, 2);
+  assert.equal(reserved.allowCount, 2);
+
+  const caution = evaluateAdmission(healthy, undefined, ctx({ recent429: 1 }));
+  assert.deepEqual(
+    { zone: caution.zone, allowCount: caution.allowCount, reason: caution.reason },
+    { zone: 'yellow', allowCount: 1, reason: 'api_429_caution' },
+  );
+  const busyCaution = evaluateAdmission(healthy, undefined, ctx({ recent429: 2, inFlight: 3 }));
+  assert.equal(busyCaution.zone, 'yellow');
+  assert.equal(busyCaution.allowCount, 0);
+  assert.equal(busyCaution.reason, 'api_429_caution');
+
+  const warm = evaluateAdmission(host({ mem_avail_gib: 12 }), undefined, ctx());
+  assert.equal(warm.reason, 'mem_warm');
+  assert.equal(warm.allowCount, 1);
+  assert.equal(evaluateAdmission(host({ load_ratio: 1.3 }), undefined, ctx()).reason, 'load_warm');
+  assert.equal(evaluateAdmission(host({ disk_used_pct: 85, disk_avail_gib: 20 }), undefined, ctx()).reason, 'disk_warm');
+  assert.equal(evaluateAdmission(host({ load_ratio: null, load1: null }), undefined, ctx()).reason, 'healthy');
+
+  assert.equal(evaluateAdmission(healthy, { max_concurrency: 2 }, ctx({ inFlight: 2, recent429: 5 })).reason, 'max_concurrency_reached');
+  assert.equal(evaluateAdmission(healthy, undefined, ctx({ recent429: 3 })).reason, 'api_429_backoff');
+  assert.equal(evaluateAdmission(host({ mem_avail_gib: 7 }), undefined, ctx()).reason, 'mem_low');
+  assert.equal(evaluateAdmission(host({ mem_avail_gib: 1, disk_avail_gib: 1 }), undefined, ctx()).reason, 'disk_low');
+  assert.equal(evaluateAdmission(host({ mem_avail_gib: 1, load_ratio: 3 }), undefined, ctx()).reason, 'load_high');
+  assert.equal(evaluateAdmission(host({ disk_avail_gib: 14 }), undefined, ctx()).reason, 'disk_low');
+  assert.equal(evaluateAdmission(host({ disk_used_pct: 90, disk_avail_gib: 20 }), undefined, ctx()).reason, 'disk_low');
+  assert.equal(evaluateAdmission(host({ load_ratio: 2 }), undefined, ctx()).reason, 'load_high');
+  for (const stop of [
+    evaluateAdmission(healthy, { max_concurrency: 1 }, ctx({ inFlight: 1 })),
+    evaluateAdmission(healthy, undefined, ctx({ recent429: 3 })),
+    evaluateAdmission(host({ mem_avail_gib: 1 }), undefined, ctx()),
+    evaluateAdmission(host({ disk_avail_gib: 1 }), undefined, ctx()),
+    evaluateAdmission(host({ load_ratio: 3 }), undefined, ctx()),
+  ]) {
+    assert.equal(stop.zone, 'red');
+    assert.equal(stop.allowCount, 0);
+    assert.equal(stop.headroom, 0);
+  }
+
+  const disabled = evaluateAdmission(healthy, { enabled: false, max_concurrency: 4, burst_step: 3 }, ctx({ inFlight: 1 }));
+  assert.equal(disabled.zone, 'green');
+  assert.equal(disabled.reason, 'admission_disabled');
+  assert.equal(disabled.allowCount, 3);
+  assert.equal(disabled.headroom, 3);
+  assert.equal(evaluateAdmission(healthy, { enabled: false }, ctx({ recent429: 3 })).reason, 'api_429_backoff');
+  assert.equal(evaluateAdmission(healthy, { enabled: false, max_concurrency: 1 }, ctx({ inFlight: 1 })).reason, 'max_concurrency_reached');
+  assert.equal(evaluateAdmission(healthy, { enabled: false, max_concurrency: 1 }, ctx({ inFlight: 1, recent429: 3 })).reason, 'api_429_backoff');
+
+  const blind = evaluateAdmission(null, { pace_interval_ms: 500, burst_step: 20 }, ctx());
+  assert.equal(blind.reason, 'probe_unavailable');
+  assert.equal(blind.zone, 'green');
+  assert.equal(blind.allowCount, 16);
+  assert.equal(blind.paceMs, 1000);
+  assert.equal(evaluateAdmission(null, { pace_interval_ms: 0 }, ctx()).paceMs, 6000);
+  assert.equal(evaluateAdmission(null, { pace_interval_ms: 90000 }, ctx()).paceMs, 60000);
+  assert.equal(evaluateAdmission(null, { max_concurrency: 2 }, ctx({ inFlight: 2 })).reason, 'max_concurrency_reached');
+  assert.equal(evaluateAdmission(null, undefined, ctx({ recent429: 3 })).reason, 'api_429_backoff');
+  const paced = evaluateAdmission(null, undefined, ctx({ inFlight: 1 }));
+  assert.equal(paced.allowCount, 2);
+  assert.equal(paced.reason, 'probe_unavailable');
+});
+
+test('Recent429Tracker expires hits outside the 60s window', () => {
+  const tracker = new Recent429Tracker();
+  const t0 = 1_700_000_000_000;
+  tracker.record('codex', t0);
+  tracker.record('codex', t0 + 1000);
+  tracker.record('claude', t0 + 2000);
+  assert.equal(tracker.count('codex', t0 + 30_000), 2);
+  assert.equal(tracker.count('claude', t0 + 30_000), 1);
+  assert.equal(tracker.totalCount(t0 + 30_000), 3);
+  assert.equal(tracker.count('codex', t0 + 60_000), 1);
+  assert.equal(tracker.count('codex', t0 + 61_000), 0);
+  assert.equal(tracker.totalCount(t0 + 62_000), 0);
+  assert.equal(tracker.count('nobody', t0), 0);
+});

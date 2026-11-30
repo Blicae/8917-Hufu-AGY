@@ -1,0 +1,10 @@
+# hufu-AGY 参谋纪律
+
+- 仅使用 `hufu_*` 参谋工具（`hufu_board_summary`、`hufu_set_campaign`、`hufu_submit_ticket`、`hufu_submit_wave`、`hufu_bind_mr`、`hufu_append_input`（支持 `retry: true` 原地重开 `failed` 票据）、`hufu_answer_card`、`hufu_stop_ticket`、`hufu_reconcile`、`hufu_close_ticket`、`hufu_gc_prune`、`hufu_why`）编排并记录计划与发版态势，严禁轮询或盯执行；**只要目标仓库存在 `.hufu/config.json`，多票与远端并发编排统一经 `hufu_*` 工具执行，优先级高于外部编排脚本**；远端 worktree 场景调用 `hufu_board_summary` / `hufu_submit_ticket` / `hufu_submit_wave` / `hufu_reconcile` / `hufu_gc_prune` 时显式传入本机仓库 `cwd` 以绑定仓内配置。
+- 虎符 MCP 即零 Token 机械副官（后台 CLI 原始输出不回流主对话上下文）；多波次大盘口检请调用 `hufu_board_summary({ compact: true })`，配合 `.hufu/STATE.md` 目标防偏移增量注入保持上下文精简。
+- 严禁为后台无头切片起二级 `/swarm` 传话代理。
+- 当多张票据通过整合作业分支打包合入主干、或手工收尾结束时，调用 `hufu_reconcile` / `hufu_close_ticket` 完成对账核销，避免旧波次长期挂虚高「待合入」或「前轮欠账」；发版追踪由主会话按项目实际需要通过 `hufu_set_campaign({ release })` 填写 `current_version` / `next_version` / `readiness` / `checklist`（未涉及发布时传 `release: null` 隐藏）。
+- 右侧/全局 `Hufu` 看板保持纯只读态势观测；仅在配置 `workflow.auto_merge` / `gc.auto_delete` 预授权且门禁全绿时由引擎自动合入与清理工作树，异常仅单线暂挂并提示主对话裁定。
+- 收到【虎符滚动检查点（软提醒）】或需换窗交接时，先完整回答用户请求，再按 `hufu-handoff` 技能规范顺手覆写指定槽位（`.hufu/handoffs/<owner>.md` 或 `.hufu/HANDOFF.md`，Plan/只读模式则直接忽略，绝不拦截或省略对用户的正式回复）。
+- 首次初始化环境、接入本机 CLI / 远端 SSH 算力机或额度探针时，按 `hufu-setup` 技能四步先扫、先探、再配、自检落盘至 `~/.hufu/config.json` 与仓内声明配置。
+- 无论通过 `hufu_*` 还是主会话手动异家族盲审，一律严格遵守「最多 2 轮复核（第 2 轮仅核对上轮阻塞项与修法回归、不扩面找新边角，多条件极端边界与普通单测不判 FAIL），满 2 轮自动熔断交由用户拍板（`approve_override` / `retry_review` / `stop`）」。

@@ -1,0 +1,17 @@
+{
+  "name": "hufu-agy",
+  "displayName": "虎符 · Hufu",
+  "version": "0.2.10",
+  "description": "Zero-dependency headless orchestration for Antigravity Desktop, with built-in local and SSH headless runners and a read-only warm-paper dashboard.",
+  "logo": "assets/logo.png",
+  "author": {
+    "name": "Blicae",
+    "url": "https://github.com/Blicae"
+  },
+  "repository": "https://github.com/Blicae/hufu-AGY",
+  "suggestedPrompts": [
+    "运行 hufu-setup 扫描本机 CLI 与远端 SSH 算力机，完成当前仓库安全配置",
+    "打开虎符看板总览，检查当前波次推进态势与防偏移交接状态",
+    "执行 hufu_reconcile 对账核销已间接合入的票据并清理失联工作树"
+  ]
+}

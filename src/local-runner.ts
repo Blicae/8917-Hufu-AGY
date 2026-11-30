@@ -1,0 +1,476 @@
+import { execFileSync, spawn } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { performance } from 'node:perf_hooks';
+import { fileURLToPath } from 'node:url';
+import { buildWorkerEnv, redactInlineDiff } from './env.ts';
+import { envJson, readJson, writeJsonAtomic } from './runner-io.ts';
+import { isSha40, normalizeFamilyName, type DispatchObservation, type DispatchRequest, type ExecutorSpec } from './types.ts';
+
+type StateFile = { req: DispatchRequest; spec: ExecutorSpec; started_at: string };
+
+const PRESETS: Record<string, ExecutorSpec> = {
+  claude: { command: 'claude', args: ['-p', '--output-format', 'text', '--dangerously-skip-permissions'], review_args: ['-p', '--output-format', 'text', '--permission-mode', 'plan'], family: 'claude', prompt_mode: 'stdin' },
+  codex: { command: 'codex', args: ['exec', '--dangerously-bypass-approvals-and-sandbox', '--ephemeral', '-'], review_args: ['exec', '--sandbox', 'read-only', '--ephemeral', '-'], review_diff_mode: 'inline', family: 'openai', prompt_mode: 'stdin' },
+  gemini: { command: 'gemini', args: ['--yolo'], review_args: [], review_diff_mode: 'inline', family: 'gemini', prompt_mode: 'stdin' },
+  grok: { command: 'grok', args: ['--prompt-file', '{prompt_file}', '--cwd', '{worktree}', '--no-memory', '--no-subagents', '--disable-web-search', '--always-approve'], review_args: ['--prompt-file', '{prompt_file}', '--cwd', '{worktree}', '--no-memory', '--no-subagents', '--disable-web-search', '--tools', 'Read,Grep,Glob', '--disallowed-tools', 'Write', '--always-approve'], family: 'grok', prompt_mode: 'file' },
+  pi: { command: 'pi', args: ['-p', '--no-session', '--no-mcp', '--no-skills', '--no-approve', '@{prompt_file}'], review_args: ['-p', '--no-session', '--no-mcp', '--no-skills', '--no-approve', '--tools', 'read,grep,find,ls', '@{prompt_file}'], family: 'pi', prompt_mode: 'file' },
+};
+const QUOTA_RE = /\b429\b|rate[-_ ]?limit|quota exceeded|too many requests|usage limit/i;
+const MAX_MEM = 262144, MAX_LOG = 2 * 1024 * 1024;
+const capTail = (cur: string, add: string, limit = MAX_MEM) => {
+  const next = cur + add;
+  return next.length > limit ? next.slice(-limit) : next;
+};
+
+function readPidFile(file: string): number | null {
+  try { const n = Number(fs.readFileSync(file, 'utf8').trim()); return Number.isInteger(n) && n > 0 ? n : null; } catch { return null; }
+}
+
+function isAlive(pid: number | null | undefined, group = false): boolean {
+  if (!pid || !Number.isInteger(pid) || pid <= 0) return false;
+  if (group && process.platform !== 'win32') {
+    try { process.kill(-pid, 0); return true; } catch (e) { if ((e as NodeJS.ErrnoException).code === 'EPERM') return true; }
+  }
+  try { process.kill(pid, 0); return true; } catch (e) { return (e as NodeJS.ErrnoException).code === 'EPERM'; }
+}
+
+const sleepSync = (ms: number) => {
+  try { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms); } catch {}
+};
+
+function killPosix(pid: number, sig: NodeJS.Signals): void {
+  try { process.kill(-pid, sig); } catch { /* group absent or permission */ }
+  try { process.kill(pid, sig); } catch { /* pid vanished */ }
+}
+
+function killPid(pid: number | null | undefined, group = false): void {
+  if (!isAlive(pid, group) || !pid) return;
+  try {
+    if (process.platform === 'win32') {
+      try { execFileSync('taskkill', ['/T', '/PID', String(pid)], { shell: false, windowsHide: true, stdio: 'ignore' }); } catch { /* already exiting */ }
+      const softUntil = Date.now() + 800;
+      while (isAlive(pid) && Date.now() < softUntil) sleepSync(50);
+      if (isAlive(pid)) {
+        try { execFileSync('taskkill', ['/F', '/T', '/PID', String(pid)], { shell: false, windowsHide: true, stdio: 'ignore' }); } catch { /* force kill best-effort */ }
+        const hardUntil = Date.now() + 400;
+        while (isAlive(pid) && Date.now() < hardUntil) sleepSync(50);
+      }
+      return;
+    }
+    if (group) killPosix(pid, 'SIGTERM'); else try { process.kill(pid, 'SIGTERM'); } catch { /* pid vanished */ }
+    const softUntil = Date.now() + 800;
+    while (isAlive(pid, group) && Date.now() < softUntil) sleepSync(50);
+    if (isAlive(pid, group)) {
+      if (group) killPosix(pid, 'SIGKILL'); else try { process.kill(pid, 'SIGKILL'); } catch { /* pid vanished */ }
+      const hardUntil = Date.now() + 400;
+      while (isAlive(pid, group) && Date.now() < hardUntil) sleepSync(50);
+    }
+  } catch { /* liveness is rechecked by the caller */ }
+}
+
+function resolveSpec(executor: string): ExecutorSpec | null {
+  const custom = envJson<Record<string, ExecutorSpec>>('HUFU_RUNNER_EXECUTORS_JSON');
+  if (custom?.[executor]?.command) return custom[executor]!;
+  const lo = executor.toLowerCase();
+  return PRESETS[lo] ?? null;
+}
+
+function familyOfSpec(executor: string, spec: ExecutorSpec): string {
+  const fams = envJson<Record<string, string>>('HUFU_RUNNER_FAMILIES_JSON');
+  const apply = (s: string) => normalizeFamilyName(s) || s.trim().toLowerCase();
+  if (fams) {
+    const exact = fams[executor] ?? fams[executor.toLowerCase()];
+    if (exact) return apply(exact);
+  }
+  if (spec.family) return apply(spec.family);
+  const cmdBase = path.basename(spec.command).replace(/\.(?:exe|cmd|bat|mjs|cjs|js)$/i, '');
+  return normalizeFamilyName(executor) || normalizeFamilyName(cmdBase) || '';
+}
+
+function expandArgs(rawArgs: string[], req: DispatchRequest, model?: string, thinking?: string): string[] {
+  const th = req.thinking ?? thinking ?? '';
+  const map: Record<string, string> = {
+    '{prompt_file}': req.prompt_path, '{worktree}': req.worktree, '{branch}': req.branch,
+    '{role}': req.role, '{ticket_id}': req.ticket_id, '{dispatch_id}': req.dispatch_id,
+    ...(model ? { '{model}': model } : {}),
+    ...(th ? { '{thinking}': th } : {}),
+  };
+  return rawArgs.map((a) => Object.entries(map).reduce((s, [k, v]) => s.split(k).join(v), a));
+}
+
+function resolveBin(cmd: string, args: string[]): { bin: string; args: string[] } {
+  if (/\.(?:mjs|cjs|js)$/i.test(cmd)) return { bin: process.execPath, args: [cmd, ...args] };
+  if (process.platform !== 'win32' || /\.(?:exe|com)$/i.test(cmd)) return { bin: cmd, args };
+  const dirs = (process.env.PATH ?? '').split(path.delimiter).filter(Boolean);
+  const direct = (p: string) => { try { return fs.statSync(p).isFile(); } catch { return false; } };
+  if (path.isAbsolute(cmd)) {
+    if (direct(cmd) && !/\.(?:cmd|bat)$/i.test(cmd)) return { bin: cmd, args };
+  } else {
+    for (const d of dirs) { const exe = path.join(d, `${cmd}.exe`); if (direct(exe)) return { bin: exe, args }; }
+    if (cmd.toLowerCase() === 'claude') {
+      const localExe = path.join(os.homedir(), '.local', 'bin', 'claude.exe');
+      if (direct(localExe)) return { bin: localExe, args };
+    }
+  }
+  const cmdFile = path.isAbsolute(cmd) ? (/\.(?:cmd|bat)$/i.test(cmd) && direct(cmd) ? cmd : '') : dirs.flatMap((d) => [path.join(d, `${cmd}.cmd`), path.join(d, `${cmd}.bat`)]).find(direct);
+  if (cmdFile) {
+    try {
+      const txt = fs.readFileSync(cmdFile, 'utf8');
+      const m = txt.match(/"%dp0%\\([^"\r\n]+\.(?:cjs|mjs|js))"/i) ?? txt.match(/"%~dp0([^"\r\n]+\.(?:cjs|mjs|js))"/i);
+      if (m?.[1]) {
+        const entry = path.resolve(path.dirname(cmdFile), m[1].replace(/\\/g, path.sep));
+        if (direct(entry)) return { bin: process.execPath, args: [entry, ...args] };
+      }
+    } catch {}
+  }
+  return { bin: cmd, args };
+}
+
+function gitHead(worktree: string): string | null {
+  try {
+    const sha = execFileSync('git', ['-C', worktree, 'rev-parse', 'HEAD'], { encoding: 'utf8', shell: false, windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] }).trim();
+    return isSha40(sha) ? sha : null;
+  } catch { return null; }
+}
+
+/** 仅按最后一条非空行判定审査结论，防正文幻觉或撤回误放行。 */
+function parseVerdict(text: string): 'pass' | 'fail' | 'ask' {
+  const lines = text.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+  const last = lines[lines.length - 1];
+  if (!last) return 'ask';
+  const m = last.match(/^VERDICT:\s*(PASS|FAIL|ASK)\s*$/i);
+  if (m?.[1]) return m[1].toLowerCase() as 'pass' | 'fail' | 'ask';
+  try {
+    const obj = JSON.parse(last) as { verdict?: unknown };
+    if (obj && (obj.verdict === 'pass' || obj.verdict === 'fail' || obj.verdict === 'ask')) return obj.verdict;
+  } catch {}
+  return 'ask';
+}
+
+function cmdSpawn(spec: ExecutorSpec, req: DispatchRequest, promptText: string): { bin: string; args: string[]; stdinText: string | null } {
+  const raw = req.role === 'review' && Array.isArray(spec.review_args) ? spec.review_args : (spec.args ?? []);
+  const args = expandArgs(raw, req, spec.model, spec.thinking);
+  const mode = spec.prompt_mode === 'file' ? 'file' : 'stdin';
+  if (spec.model && !raw.some((x) => x.includes('{model}')) && !args.includes('--model') && !args.includes('-m')) {
+    const pos = args.findIndex((a, i) => a === '--' || (a === '-' && i === args.length - 1));
+    args.splice(pos >= 0 ? pos : args.length, 0, '--model', spec.model);
+  }
+  let stdinText: string | null = null;
+  if (mode === 'file') { if (!raw.some((x) => x.includes('{prompt_file}'))) args.push(req.prompt_path); }
+  else stdinText = promptText;
+  return { ...resolveBin(spec.command, args), stdinText };
+}
+
+function tailSummary(text: string): string {
+  const clean = text.trim();
+  return clean.length > 1200 ? clean.slice(-1200) : clean;
+}
+
+const ANSI_RE = /\x1b\[[0-9;]*[A-Za-z]/g;
+function pickLiveActivity(text: string): string {
+  const clean = text.replace(ANSI_RE, '');
+  const lines = clean.split(/\r?\n/).map((l) => l.replace(/\s+/g, ' ').trim()).filter(Boolean);
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const ln = lines[i]!;
+    if (ln.startsWith('{') && ln.endsWith('}')) continue;
+    return ln.slice(0, 120);
+  }
+  return '';
+}
+
+function extractUsage(text: string): DispatchObservation['usage'] | undefined {
+  const tail = text.slice(-4096);
+  const lines = tail.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+  const nonNeg = (v: unknown): number | null => typeof v === 'number' && Number.isFinite(v) && v >= 0 ? Math.floor(v) : null;
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const ln = lines[i]!;
+    if (!ln.startsWith('{') || !ln.endsWith('}')) continue;
+    try {
+      const doc = JSON.parse(ln) as Record<string, unknown>;
+      const src = doc.usage && typeof doc.usage === 'object' ? (doc.usage as Record<string, unknown>) : doc;
+      const inT = nonNeg(src.input_tokens) ?? nonNeg(src.prompt_tokens);
+      const outT = nonNeg(src.output_tokens) ?? nonNeg(src.completion_tokens);
+      const cacheT = nonNeg(src.cache_read_input_tokens) ?? nonNeg(src.cache_read_tokens) ?? nonNeg(src.cached_tokens);
+      if (inT !== null || outT !== null || cacheT !== null) return { input_tokens: inT, output_tokens: outT, cache_read_tokens: cacheT };
+    } catch {}
+  }
+  return undefined;
+}
+
+function handleStart(reqFile: string): number {
+  const req = readJson<DispatchRequest>(reqFile);
+  if (!req?.dispatch_id || !req.receipt_path || !req.worktree || !req.prompt_path || !req.executor) {
+    process.stdout.write(JSON.stringify({ schema_version: 1, dispatch_id: req?.dispatch_id ?? '', remote: 'dead', kind: 'error', error_code: 'SPAWN_FAIL', summary: 'invalid dispatch request' }));
+    return 1;
+  }
+  if (req.host && req.host !== 'local') {
+    const err: DispatchObservation = { schema_version: 1, dispatch_id: req.dispatch_id, remote: 'dead', kind: 'error', error_code: 'UNSUPPORTED', summary: `builtin local-runner supports host=local only (got ${req.host})` };
+    writeJsonAtomic(req.receipt_path, err);
+    process.stdout.write(JSON.stringify(err));
+    return 0;
+  }
+  const spec = resolveSpec(req.executor);
+  if (!spec) {
+    const err: DispatchObservation = { schema_version: 1, dispatch_id: req.dispatch_id, remote: 'dead', kind: 'error', error_code: 'UNSUPPORTED', summary: `unknown executor: ${req.executor} (configure runner.executors)` };
+    writeJsonAtomic(req.receipt_path, err);
+    process.stdout.write(JSON.stringify(err));
+    return 0;
+  }
+  const runDir = path.dirname(req.receipt_path);
+  const statePath = path.join(runDir, 'state.json');
+  const diskSpec: ExecutorSpec = { ...spec };
+  delete diskSpec.env;
+  const state: StateFile = { req, spec: diskSpec, started_at: new Date().toISOString() };
+  const started: DispatchObservation = { schema_version: 1, dispatch_id: req.dispatch_id, remote: 'alive', kind: 'started' };
+  writeJsonAtomic(statePath, state);
+  writeJsonAtomic(req.receipt_path, started);
+  const workerEnv: NodeJS.ProcessEnv = { ...process.env };
+  if (spec.env && Object.keys(spec.env).length) workerEnv.HUFU_SPEC_ENV_JSON = JSON.stringify(spec.env);
+  const worker = spawn(process.execPath, [fileURLToPath(import.meta.url), 'worker', '--state', statePath], { detached: true, stdio: 'ignore', windowsHide: true, shell: false, env: workerEnv });
+  if (worker.pid) fs.writeFileSync(path.join(runDir, 'worker.pid'), String(worker.pid), 'utf8');
+  worker.unref();
+  process.stdout.write(JSON.stringify(started));
+  return 0;
+}
+
+function handleStatus(reqFile: string): number {
+  const req = readJson<{ dispatch_id?: string; receipt_path?: string }>(reqFile);
+  const id = req?.dispatch_id ?? '', rPath = req?.receipt_path ?? '';
+  const receipt = rPath ? readJson<DispatchObservation>(rPath) : null;
+  if (receipt && (receipt.remote === 'dead' || receipt.remote === 'unknown')) { process.stdout.write(JSON.stringify(receipt)); return 0; }
+  const runDir = rPath ? path.dirname(rPath) : '';
+  const state = runDir ? readJson<StateFile>(path.join(runDir, 'state.json')) : null;
+  const workerPid = runDir ? readPidFile(path.join(runDir, 'worker.pid')) : null;
+  const childPid = runDir ? readPidFile(path.join(runDir, 'child.pid')) : null;
+  if (state && state.req?.dispatch_id === id && (isAlive(workerPid) || isAlive(childPid))) {
+    const live = runDir ? readJson<{ activity?: unknown }>(path.join(runDir, 'live.json')) : null;
+    const activity = typeof live?.activity === 'string' && live.activity.trim() ? live.activity.trim().slice(0, 120) : undefined;
+    process.stdout.write(JSON.stringify({ schema_version: 1, dispatch_id: id, remote: 'alive', kind: 'started', ...(activity ? { activity } : {}) } satisfies DispatchObservation));
+    return 0;
+  }
+  const latest = rPath ? readJson<DispatchObservation>(rPath) : null;
+  if (latest && (latest.remote === 'dead' || latest.remote === 'unknown')) { process.stdout.write(JSON.stringify(latest)); return 0; }
+  const dead: DispatchObservation = { schema_version: 1, dispatch_id: id, remote: 'dead', kind: 'error', summary: 'worker exited without receipt' };
+  if (rPath) writeJsonAtomic(rPath, dead);
+  process.stdout.write(JSON.stringify(dead));
+  return 0;
+}
+
+function handleCancel(reqFile: string): number {
+  const req = readJson<{ dispatch_id?: string; receipt_path?: string }>(reqFile);
+  const id = req?.dispatch_id ?? '', rPath = req?.receipt_path ?? '';
+  const receipt = rPath ? readJson<DispatchObservation>(rPath) : null;
+  if (receipt?.remote === 'dead') { process.stdout.write(JSON.stringify({ schema_version: 1, dispatch_id: id, remote: 'dead' })); return 0; }
+  const runDir = rPath ? path.dirname(rPath) : '';
+  const state = runDir ? readJson<StateFile>(path.join(runDir, 'state.json')) : null;
+  if (!state || state.req?.dispatch_id !== id) {
+    process.stdout.write(JSON.stringify({ schema_version: 1, dispatch_id: id, remote: 'unknown' }));
+    return 0;
+  }
+  const workerPid = runDir ? readPidFile(path.join(runDir, 'worker.pid')) : null;
+  const childPid = runDir ? readPidFile(path.join(runDir, 'child.pid')) : null;
+  if (runDir) writeJsonAtomic(path.join(runDir, 'cancel.flag'), { cancelled_at: new Date().toISOString() });
+  killPid(childPid, true);
+  killPid(workerPid, true);
+  const childPidAfter = runDir ? readPidFile(path.join(runDir, 'child.pid')) : null;
+  if (childPidAfter && childPidAfter !== childPid) killPid(childPidAfter, true);
+  const remote: 'dead' | 'unknown' = (!isAlive(childPid, true) && !isAlive(childPidAfter, true) && !isAlive(workerPid, true)) ? 'dead' : 'unknown';
+  if (remote === 'dead' && rPath && !receipt?.remote?.match(/^(?:dead|unknown)$/)) {
+    writeJsonAtomic(rPath, { schema_version: 1, dispatch_id: id, remote: 'dead', kind: 'error', summary: 'cancelled' } satisfies DispatchObservation);
+  }
+  process.stdout.write(JSON.stringify({ schema_version: 1, dispatch_id: id, remote }));
+  return 0;
+}
+
+async function handleWorker(statePath: string): Promise<number> {
+  const state = readJson<StateFile>(statePath);
+  if (!state) return 1;
+  const injected = envJson<Record<string, string>>('HUFU_SPEC_ENV_JSON');
+  delete process.env.HUFU_SPEC_ENV_JSON;
+  const spec: ExecutorSpec = injected ? { ...state.spec, env: injected } : state.spec;
+  const { req } = state, runDir = path.dirname(req.receipt_path), childPidFile = path.join(runDir, 'child.pid'), livePath = path.join(runDir, 'live.json');
+  if (fs.existsSync(path.join(runDir, 'cancel.flag'))) {
+    writeJsonAtomic(req.receipt_path, { schema_version: 1, dispatch_id: req.dispatch_id, remote: 'dead', kind: 'error', summary: 'cancelled before spawn' } satisfies DispatchObservation);
+    return 0;
+  }
+  let promptText = '';
+  try { promptText = fs.readFileSync(req.prompt_path, 'utf8'); } catch (e) {
+    writeJsonAtomic(req.receipt_path, { schema_version: 1, dispatch_id: req.dispatch_id, remote: 'dead', kind: 'error', error_code: 'SPAWN_FAIL', summary: `failed to read prompt: ${(e as Error).message}` } satisfies DispatchObservation);
+    return 0;
+  }
+  let spawnReq = req;
+  if (req.role === 'review' && spec.review_diff_mode === 'inline') {
+    if (!isSha40(req.base_sha) || !isSha40(req.head_sha)) {
+      writeJsonAtomic(req.receipt_path, { schema_version: 1, dispatch_id: req.dispatch_id, remote: 'dead', kind: 'error', error_code: 'SPAWN_FAIL', summary: 'inline review requires valid 40-char base_sha and head_sha' } satisfies DispatchObservation);
+      return 0;
+    }
+    const diffRange = `${req.base_sha}..${req.head_sha}`;
+    const rawCap = Number(spec.review_diff_max_bytes);
+    const capBytes = Number.isFinite(rawCap) ? Math.min(524_288, Math.max(1024, Math.floor(rawCap))) : 122_880;
+    const gitDiffSync = (gArgs: string[]) => execFileSync('git', ['-C', req.worktree, ...gArgs], { encoding: 'utf8', shell: false, windowsHide: true, maxBuffer: 4 * 1024 * 1024, env: { ...process.env, GIT_TERMINAL_PROMPT: '0' }, stdio: ['ignore', 'pipe', 'pipe'] });
+    let statOut = '', diffOut = '';
+    try {
+      statOut = gitDiffSync(['diff', '--stat', diffRange]);
+      diffOut = gitDiffSync(['diff', diffRange]);
+    } catch (e) {
+      const err = e as { stderr?: unknown; message?: string };
+      const msg = (typeof err.stderr === 'string' ? err.stderr : err.message || 'git diff failed').trim().slice(0, 200);
+      writeJsonAtomic(req.receipt_path, { schema_version: 1, dispatch_id: req.dispatch_id, remote: 'dead', kind: 'error', error_code: 'SPAWN_FAIL', summary: `inline review git diff failed: ${msg}` } satisfies DispatchObservation);
+      return 0;
+    }
+    const fence = '```';
+    const blocks: string[] = [];
+    const safeStat = redactInlineDiff(statOut.trim());
+    if (safeStat) blocks.push(`### diff --stat\n${fence}text\n${safeStat.slice(0, 4000)}\n${fence}`);
+    const safeDiff = redactInlineDiff(diffOut);
+    const rawBuf = Buffer.from(safeDiff, 'utf8');
+    let clipped = safeDiff;
+    if (rawBuf.length > capBytes) {
+      let end = capBytes;
+      while (end > 0 && (rawBuf[end]! & 0xc0) === 0x80) end -= 1;
+      clipped = `${rawBuf.subarray(0, end).toString('utf8')}\n... [diff truncated at ${capBytes} bytes]`;
+    }
+    blocks.push(clipped.trim() ? `### diff\n${fence}diff\n${clipped.trim()}\n${fence}` : `(empty diff for ${diffRange})`);
+    promptText = `${redactInlineDiff(promptText).trimEnd()}\n\n## Inline Diff (read-only reference)\n\n${blocks.join('\n\n')}\n`;
+    if (spec.prompt_mode === 'file') {
+      const inlinePath = path.join(runDir, 'prompt-inline.md');
+      fs.writeFileSync(inlinePath, promptText, 'utf8');
+      spawnReq = { ...req, prompt_path: inlinePath };
+    }
+  }
+  const { bin, args, stdinText } = cmdSpawn(spec, spawnReq, promptText);
+  const timeoutMs = req.timeout_ms ?? spec.timeout_ms ?? (Math.max(1000, Number(process.env.HUFU_WORKER_TIMEOUT_MS) || 1_200_000));
+  const graceMs = Math.min(120_000, Math.max(200, Math.floor(timeoutMs / 2)));
+  const hardMaxMs = Math.min(timeoutMs * 2, timeoutMs + 900_000);
+  const checkMs = Math.min(5000, Math.max(100, Math.floor(timeoutMs / 4)));
+  let spawnedPid: number | undefined;
+  let lastLiveAt = 0, lastAct = '', lastOutputAt = 0, graceNotified = false;
+  const startedAt = performance.now();
+  const pushLive = (raw: string) => {
+    const monoNow = performance.now();
+    lastOutputAt = monoNow;
+    const act = pickLiveActivity(raw);
+    if (!act || act === lastAct || (lastLiveAt !== 0 && monoNow - lastLiveAt < 2000)) return;
+    lastLiveAt = monoNow; lastAct = act;
+    try { writeJsonAtomic(livePath, { activity: act, updated_at: new Date().toISOString() }); } catch {}
+  };
+  const asyncTaskkill = (pid: number, force: boolean) => {
+    try { const k = spawn('taskkill', [...(force ? ['/F'] : []), '/T', '/PID', String(pid)], { shell: false, windowsHide: true, stdio: 'ignore' }); k.on('error', () => {}); } catch {}
+  };
+  const res = await new Promise<{ code: number | null; stdout: string; stderr: string; errCode?: string; timedOut?: boolean; cancelled?: boolean; reaped?: boolean; stdinErr?: string }>((resolve) => {
+    let stdout = '', stderr = '', done = false, stdinErr = '', killReason: 'timeout' | 'cancel' | null = null;
+    const env = buildWorkerEnv(process.env, spec.env_passthrough, spec.env);
+    const child = spawn(bin, args, { cwd: req.worktree, shell: false, windowsHide: true, env, stdio: ['pipe', 'pipe', 'pipe'], ...(process.platform !== 'win32' ? { detached: true } : {}) });
+    spawnedPid = child.pid;
+    if (child.pid) try { fs.writeFileSync(childPidFile, String(child.pid), 'utf8'); } catch {}
+    let timer: ReturnType<typeof setInterval>, hardTimer: ReturnType<typeof setTimeout> | undefined, giveUpTimer: ReturnType<typeof setTimeout> | undefined;
+    const clearAllTimers = () => { clearInterval(timer); if (hardTimer) clearTimeout(hardTimer); if (giveUpTimer) clearTimeout(giveUpTimer); };
+    const settle = (extra: { code: number | null; errCode?: string; reaped: boolean }) => {
+      if (done) return;
+      done = true;
+      clearAllTimers();
+      resolve({
+        code: killReason ? null : extra.code,
+        stdout,
+        stderr,
+        ...(extra.errCode ? { errCode: extra.errCode } : {}),
+        ...(killReason === 'timeout' ? { timedOut: true } : {}),
+        ...(killReason === 'cancel' ? { cancelled: true } : {}),
+        reaped: extra.reaped,
+        stdinErr,
+      });
+    };
+    const finishKill = (why: 'timeout' | 'cancel') => {
+      if (done || killReason) return;
+      killReason = why;
+      clearInterval(timer);
+      const pid = child.pid;
+      if (!pid) { settle({ code: null, reaped: true }); return; }
+      if (process.platform === 'win32') asyncTaskkill(pid, false); else killPosix(pid, 'SIGTERM');
+      hardTimer = setTimeout(() => {
+        if (done) return;
+        if (process.platform === 'win32') asyncTaskkill(pid, true); else killPosix(pid, 'SIGKILL');
+        try { child.kill('SIGKILL'); } catch {}
+      }, 800);
+      giveUpTimer = setTimeout(() => { settle({ code: null, reaped: false }); }, 2800);
+    };
+    if (fs.existsSync(path.join(runDir, 'cancel.flag'))) { finishKill('cancel'); return; }
+    timer = setInterval(() => {
+      if (done || killReason) return;
+      if (fs.existsSync(path.join(runDir, 'cancel.flag'))) { finishKill('cancel'); return; }
+      const monoNow = performance.now(), elapsed = monoNow - startedAt;
+      if (elapsed < timeoutMs) return;
+      const activeRecently = lastOutputAt > startedAt && (monoNow - lastOutputAt) < graceMs;
+      if (activeRecently && elapsed < hardMaxMs) {
+        if (!graceNotified) {
+          graceNotified = true;
+          const act = `${(lastAct || '运行中').slice(0, 96)} (执行活跃，自动续命中)`;
+          try { writeJsonAtomic(livePath, { activity: act, updated_at: new Date().toISOString() }); } catch {}
+        }
+        return;
+      }
+      finishKill('timeout');
+    }, checkMs);
+    child.stdout?.on('data', (c) => { const s = String(c); stdout = capTail(stdout, s); pushLive(s); });
+    child.stderr?.on('data', (c) => { const s = String(c); stderr = capTail(stderr, s); pushLive(s); });
+    child.stdin?.on('error', (e) => { stdinErr = (e as NodeJS.ErrnoException).message || 'stdin error'; });
+    child.on('error', (e) => { stderr = capTail(stderr, e.message); settle({ code: null, errCode: (e as NodeJS.ErrnoException).code, reaped: true }); });
+    child.on('close', (code) => { settle({ code, reaped: true }); });
+    if (stdinText !== null) child.stdin?.write(stdinText);
+    child.stdin?.end();
+  });
+  try { fs.unlinkSync(livePath); } catch {}
+
+  const combined = capTail([res.stdout, res.stderr].filter(Boolean).join('\n'), '', MAX_LOG);
+  try { fs.writeFileSync(path.join(runDir, 'output.log'), combined, 'utf8'); } catch {}
+  const afterHead = gitHead(req.worktree);
+  const summary = tailSummary(combined) || (res.code === 0 ? 'completed' : `exit ${res.code ?? 'error'}`);
+  const usage = extractUsage(combined);
+  let obs: DispatchObservation;
+  if (res.cancelled) {
+    const stillAlive = !res.reaped && isAlive(spawnedPid, true);
+    if (!stillAlive) try { fs.unlinkSync(childPidFile); } catch {}
+    obs = { schema_version: 1, dispatch_id: req.dispatch_id, remote: stillAlive ? 'unknown' : 'dead', kind: 'error', summary: 'cancelled' };
+  } else if (res.timedOut) {
+    const stillAlive = !res.reaped && isAlive(spawnedPid, true);
+    if (!stillAlive) try { fs.unlinkSync(childPidFile); } catch {}
+    obs = { schema_version: 1, dispatch_id: req.dispatch_id, remote: stillAlive ? 'unknown' : 'dead', kind: 'error', error_code: 'INFRA_TIMEOUT', summary: `worker timeout after ${timeoutMs}ms` };
+  } else {
+    try { fs.unlinkSync(childPidFile); } catch {}
+    if (res.stdinErr && stdinText) {
+      obs = { schema_version: 1, dispatch_id: req.dispatch_id, remote: 'dead', kind: 'error', error_code: 'SPAWN_FAIL', summary: `failed to deliver prompt via stdin: ${res.stdinErr}` };
+    } else if (res.code !== 0) {
+      const spawnErr = res.errCode === 'ENOENT' || res.errCode === 'EINVAL' || res.errCode === 'EACCES';
+      const error_code = spawnErr ? 'SPAWN_FAIL' : QUOTA_RE.test(combined) ? 'QUOTA_FREEZE' : undefined;
+      const msg = spawnErr ? `CLI spawn failed (${res.errCode}): ${spec.command}` : summary;
+      obs = { schema_version: 1, dispatch_id: req.dispatch_id, remote: 'dead', kind: 'error', exit_code: res.code, ...(error_code ? { error_code } : {}), ...(error_code === 'QUOTA_FREEZE' ? { retry_after_sec: 120 } : {}), ...(usage ? { usage } : {}), summary: msg };
+    } else if (req.role === 'review') {
+      const sumPath = path.join(runDir, 'review-summary.md');
+      fs.writeFileSync(sumPath, res.stdout || combined || 'empty review output', 'utf8');
+      const realHead = afterHead && /^[0-9a-f]{40}$/i.test(afterHead) ? afterHead.toLowerCase() : '';
+      if (req.head_sha && realHead && req.head_sha !== realHead) {
+        obs = { schema_version: 1, dispatch_id: req.dispatch_id, remote: 'dead', kind: 'error', exit_code: 0, summary: 'worktree HEAD changed during review' };
+      } else {
+        const verdict = parseVerdict(res.stdout);
+        const passOk = verdict !== 'pass' || Boolean(realHead && realHead === (req.head_sha || realHead));
+        obs = realHead && passOk
+          ? { schema_version: 1, dispatch_id: req.dispatch_id, remote: 'dead', kind: 'done', exit_code: 0, review: { family: familyOfSpec(req.executor, spec), head_sha: realHead, verdict, summary_path: sumPath }, ...(usage ? { usage } : {}), summary }
+          : { schema_version: 1, dispatch_id: req.dispatch_id, remote: 'dead', kind: 'error', exit_code: 0, summary: 'missing 40-char head_sha for review' };
+      }
+    } else {
+      obs = { schema_version: 1, dispatch_id: req.dispatch_id, remote: 'dead', kind: 'done', exit_code: 0, ...(afterHead ? { head_sha: afterHead } : {}), ...(usage ? { usage } : {}), summary };
+    }
+  }
+  writeJsonAtomic(req.receipt_path, obs);
+  return 0;
+}
+
+const argv = process.argv.slice(2), cmd = argv[0];
+const argAfter = (flag: string): string => { const i = argv.indexOf(flag); return i >= 0 ? (argv[i + 1] ?? '') : ''; };
+if (cmd === 'start') process.exitCode = handleStart(argAfter('--request'));
+else if (cmd === 'status') process.exitCode = handleStatus(argAfter('--request'));
+else if (cmd === 'cancel') process.exitCode = handleCancel(argAfter('--request'));
+else if (cmd === 'worker') void handleWorker(argAfter('--state')).then((c) => { process.exitCode = c; });
+else { process.stderr.write('usage: local-runner <start|status|cancel|worker>\n'); process.exitCode = 1; }

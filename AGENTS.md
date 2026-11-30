@@ -1,0 +1,38 @@
+# hufu-AGY · Agent 开发协作地图
+
+> 本文件是项目级 Agent 入口（保持极短地图化）。
+> **[docs/SPEC-v1.3.md](./docs/SPEC-v1.3.md) 与 [docs/TICKETS-v1.md](./docs/TICKETS-v1.md) 是历史一期设计归档**，只保留当时的施工边界与票单。现行行为以当前代码与 [CHANGELOG.md](./CHANGELOG.md) 为准。
+
+## 铁律（违反任一条直接拒收）
+
+1. **简洁优先与零运行时依赖**：核心代码保持克制、极简、高内聚，避免过度抽象；`package.json` **零运行时 `dependencies`**（仅构建期允许 `devDependencies`），数据持久化只用 Node 24 内置 `node:sqlite`。
+2. **安全与开源卫生红线**：
+   - 严禁写入任何凭据、Token、私钥、真实人名、客户业务正文或私有内网主机名/IP；
+   - 运行态 SQLite 库只能放在 `git-common-dir/hufu/hufu.sqlite` 或用户目录 `~/.hufu/`，**绝不放进可删除的 worktree 或插件目录**；
+   - 派发 Worker 时环境变量剥离推送凭据，`spawn` 永远 `shell: false`，prompt/diff 走文件传参（防 Windows 8,191 字节命令行截断）。
+3. **权责隔离红线**：
+   - 面板为纯只读态势看板（无输入表单与写按钮，仅调用 `hufu_ui_poll`）；预授权开启（`workflow.auto_merge` / `gc.auto_delete`）且门禁全绿时，由引擎自动执行合入与工作树安全清理，异常仅单线暂挂并提示主对话；
+   - 严禁在 `BEGIN IMMEDIATE` 与 `COMMIT` 之间出现 `await`、`spawn` 或网络调用；
+   - 严禁在 TS 侧手写进程树强杀/Job Object/SSH 远端查杀（取消一律走 `adapter.ts` 调用执行底座命令）。
+4. **范围边界红线（禁止擅自堆复杂框架）**：
+   - 不做独立后台 Daemon、不做复合硬插话 `interrupt`、不做 `--resume` 多厂商续接、不做真 Event Sourcing 重放、不做回执重写追问、不挂 `PreToolUse`/`PostToolUse` Hook（仅 `SessionStart`、`PreInvocation` 增量状态注入、`Stop`）；`0.1.1+` 支持轻量化 `wave` 与 `depends_on` 自动解锁、多 Tracker（`auto`/`gitlab`/`github`/`local`）及可配置 `review_mode`；`0.2.8` 看板为暖纸/暖暗双主题纯只读四页签（总览 / 战报 / 评分 / 策略），顶栏展示版本标识，面板打开时按活跃状态自适应节流刷新，隐藏标签页暂停轮询，并保留计划目标与发版态势记录、SQLite 7 日+当日实时评分聚合、会话临时置顶策略与可选插件化 `telemetry.command` 额度透传。
+5. **工程质量与交付纪律**：
+   - TDD 先红后绿（使用 Node 24 内置 `node --test`），测试夹具必须回放真实命令样本，不造假绿；
+   - 实现与审查必须异家族分离，严禁自审；
+   - 版本与变更纪律：严格使用三段式语义版本 `X.Y.Z`（禁 `v1`/`v2`）——常规迭代默认只升末段（`0.1.0` → `0.1.1`）；中段（`0.2.0`）仅在用户明确确认中版本时进位，首段（`1.0.0`）仅在用户明确宣布正式版/大跨度升级时进位，严禁擅自升中段或首段；发布时同步更新 `package.json`、`plugin.json` 与 `CHANGELOG.md`（按标准变更记录格式）；
+   - 开源提交署名统一使用 `Blicae <248330750+Blicae@users.noreply.github.com>`（仓库局部配置）。
+
+## 0.2.8 行为摘要
+
+- 动态健康准入：派发前做 `host_probe`（远端即 `ssh-runner` 的 `host-probe`），按 Paced Burst 小批放行，不把一整波同时拉起。
+- 瘦提交：`hufu_submit_ticket` 只需标题与分支；同一波用 `hufu_submit_wave`。省略的 `base_sha` / worktree 由 `resolve-ref` 与 `ensure-worktree` 补齐。
+- `failed` 票用 `hufu_append_input(..., retry: true)` 重新入队。
+- 远端共用环境写在 `runner.ssh_hosts.<host>.env`（如 `PATH`、`PI_CODING_AGENT_DIR`、`CODEX_HOME`），不复制到每个执行器。省略 `admission` 即用内置安全默认。
+
+## 常用命令
+
+```bash
+npm run typecheck   # tsc --noEmit
+npm test            # node --test tests/*.test.ts
+npm run build       # 构建 dist/*.mjs 与单文件 dist/app.html
+```

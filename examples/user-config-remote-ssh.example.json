@@ -1,0 +1,43 @@
+{
+  "schema_version": 1,
+  "active_profile": "remote-ssh",
+  "trusted_workspaces": [],
+  "workspace_bindings": [
+    { "match_path": "/abs/path/to/local-synced-repo", "profile": "remote-ssh" }
+  ],
+  "profiles": {
+    "remote-ssh": {
+      "runner": {
+        "command": "builtin",
+        "target_host": "gpu-box",
+        "hosts": ["local", "gpu-box"],
+        "local_fallback": true,
+        "coding_executors": ["codex", "claude"],
+        "review_executors": ["claude", "gemini", "codex"],
+        "ssh_hosts": {
+          "gpu-box": {
+            "ssh_host": "my-compute-host",
+            "repo_dir": "/home/user/workspace/my-repo",
+            "worktrees_root": "/home/user/workspace/worktrees",
+            "runs_dir": "~/.hufu/runs",
+            "thinking": "high",
+            "timeout_ms": 1200000,
+            "env": {
+              "PATH": "/home/user/.local/bin:/usr/local/bin:/usr/bin:/bin",
+              "PI_CODING_AGENT_DIR": "/home/user/.pi/agent",
+              "CODEX_HOME": "/home/user/.codex"
+            },
+            "admission": {
+              "max_concurrency": 2,
+              "burst_step": 1,
+              "pace_interval_ms": 8000
+            }
+          }
+        }
+      },
+      "workflow": {
+        "review_mode": "single"
+      }
+    }
+  }
+}

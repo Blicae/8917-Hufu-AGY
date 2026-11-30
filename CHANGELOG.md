@@ -1,0 +1,304 @@
+# 更新日志（Changelog）
+
+本文件按 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.0.0/) 与三段式语义版本（`X.Y.Z`）记录 `hufu-AGY` 的发布变更。
+
+## [0.2.10] - 2026-11-30
+
+### 修复与改进
+
+- **多工作区 / 多项目物理隔离与侧边栏串台修复（[workspace.ts](./src/workspace.ts)、[types.ts](./src/types.ts)、[mcp-server.ts](./src/mcp-server.ts)、[panel.ts](./src/ui/panel.ts)、[panel.css](./src/ui/panel.css)）**：
+  - 修复 `isSelfPluginDir()` 将带 `.git` 的插件源码仓库本身误判为安装目录导致拒绝绑定的问题；
+  - 将 MCP 控制面从全局单仓实例升级为「多工作区上下文池（`ctxPool`）」，不再因首个绑定的项目锁死整个进程或无故报 `cwd_conflict`（仅显式设置 `HUFU_CWD` 时保持严格锁定），同时按 `ticket_id` / `card_id` 精确归属路由，并响应 `notifications/roots/list_changed` 自动跟随当前活动项目，确保每个仓库各自读写自己的 `hufu.sqlite`、绝不串台；
+  - 区分 Antigravity 宿主表面语义：从对话内打开的右侧面板（`aux_pane`）严格聚焦锁定当前项目；从左侧全局栏打开的总看板（`global`）在顶栏提供紧凑只读项目切换器，支持多项目间独立秒切观测。
+
+### 验证
+
+- `npm run typecheck` 通过（`tsc --noEmit`）
+- `npm run build` 通过（`dist/mcp-server.mjs`、`dist/hooks.mjs`、`dist/local-runner.mjs`、`dist/ssh-runner.mjs`、`dist/app.html`）
+- `npm test` 全部通过（`96/96` 用例全绿、0 失败 0 跳过）
+- `npm run loc` 通过（`src/` 合计 `9,532` 行；`package.json` 运行时 `dependencies` 为 `{}`；全仓开源卫生正则 `git grep` 零私有信息命中）
+
+## [0.2.9] - 2026-11-30
+
+### 新增
+
+- **两轮收敛、第 2 轮增量复核锁与防挑刺审查护栏（[engine.ts](./src/engine.ts)）**：
+  - `beginReviews()` 拦截同提交重复复审：若工作树当前 `head_sha` 等于上一轮失败审查提交 `prevFail.head`，直接阻断并挂出 `card:<id>:same_head:<rev>`（`same_head_after_fail`），要求产生新提交后方可复核；
+  - `beginReviews()` 与 `continueReviewRound()` 在第 2 轮（`review_fails >= 1`）通过 `isAncestor(prevFail.head, head_sha)` 自动收窄 `diff_base` 为 `prevFail.head`（若分支历史已改写则回退至全量基线并保留 `review_bound.merge_base` 不被覆盖），同时通过 `buildReviewPrompt()` 注入上一轮阻塞摘要、强制锁死「仅核对上轮阻塞项是否修好及修法有无新阻塞、禁止扩面找新边角与报建议」，并明确写出 4 条防挑刺硬规则（真实用法触发路径、多条件凑齐算建议不判 `FAIL`、同类问题归并报全、普通单测降权审查）。
+- **两轮熔断负责人裁决闭环（[engine.ts](./src/engine.ts)、[mcp-server.ts](./src/mcp-server.ts)）**：
+  - `submitReview()` 达 `max_review_fails`（默认 `2`）后，`card:<id>:review_cap:<rev>` 选项升级为 `['approve_override', 'retry_review', 'stop']`；
+  - 新增 `verifyApproveOverride()`，对 `approve_override` 实时核验工作树干净且 `HEAD` 与已入审 `review_bound.head_sha` 一致，通过后写入 `owner_override` 审计并转 `ready_to_merge`；`autoMergeEvidenceOk()` 同步支持基于 `cards.decision = 'approve_override'` 与 `owner_override` 审计凭证的可信自动合入放行；
+  - 修复 `retry_review` 清零漏洞：不再将 `review_fails` 重置为 `0`，改为置为 `Math.max(0, Math.min(maxReview, 2) - 1)`，严格只多放行 1 轮返修复核。
+- **开箱即用双场景适配与引导（[README.md](./README.md)、[README.en.md](./README.en.md)、[hufu-setup](./skills/hufu-setup/SKILL.md)、[rules/AGENTS.md](./rules/AGENTS.md)）**：
+  - 精简 [user-config-local.example.json](./examples/user-config-local.example.json)（纯本机开发）与 [user-config-remote-ssh.example.json](./examples/user-config-remote-ssh.example.json)（本机控盘 + 自有远端 Linux SSH 算力机），直接复用内置 5-CLI 预设、消除过时 `executors` 覆写与默认不存在的探针路径；
+  - [hufu-setup](./skills/hufu-setup/SKILL.md) 与中英文 README 补齐双场景分流清单、非登录 SSH 冒烟探测与 `Windows PowerShell / macOS / Linux` 插件安装指引；[rules/AGENTS.md](./rules/AGENTS.md) 明确参谋手动与自动审查统一遵守 2 轮封顶规则。
+
+### 验证
+
+- `npm run typecheck` 通过（`tsc --noEmit`）
+- `npm run build` 通过（`dist/mcp-server.mjs`、`dist/hooks.mjs`、`dist/local-runner.mjs`、`dist/ssh-runner.mjs`、`dist/app.html`）
+- `npm test` 全部通过（`94/94` 用例全绿、0 失败 0 跳过）
+- `npm run loc` 通过（`src/` 合计 `9,337` 行；`package.json` 运行时 `dependencies` 为 `{}`；全仓开源卫生正则 `git grep` 零私有信息命中）
+
+## [0.2.8] - 2026-11-30
+
+### 新增
+
+- **动态宿主机健康准入与 Paced Burst 渐进放行**：新增 [admission.ts](./src/admission.ts)、[adapter.ts](./src/adapter.ts) `hostProbe` 与 [ssh-runner.ts](./src/ssh-runner.ts) `host-probe`，按宿主机内存、负载比、可用磁盘与最近 60 秒 429 频次分 `green / yellow / red` 三区门控（`inFlight === 0` 单票保底滴灌与可配置 `admission` 阈值），并在 [engine.ts](./src/engine.ts) / [mcp-server.ts](./src/mcp-server.ts) 实现分批渐进拉起与按主机隔离的 429 记录。
+- **瘦提交 `hufu_submit_ticket` 与整波次原子 DAG 提交 `hufu_submit_wave`**：[mcp-server.ts](./src/mcp-server.ts)、[adapter.ts](./src/adapter.ts) 与 [ssh-runner.ts](./src/ssh-runner.ts) 支持仅传 `id` / `title` 自动派生分支、解析 `base_sha` 并按需初始化隔离工作树（`resolve-ref` / `ensure-worktree`），以及单次原子校验环路依赖并持久化整波次的 `hufu_submit_wave`。
+- **主机级公共环境与远端非登录探活**：[types.ts](./src/types.ts)、[mcp-server.ts](./src/mcp-server.ts) 与 [ssh-runner.ts](./src/ssh-runner.ts) 新增 `runner.ssh_hosts.<host>.env`（执行器 `env` 可逐键覆盖，两者均不落盘 `state.json`）；[hufu-setup](./skills/hufu-setup/SKILL.md) 补齐非登录 SSH 环境目录（`PI_CODING_AGENT_DIR`、`CODEX_HOME`、`PATH`）与只读鉴权探活指引。
+- **失败票原地重试（`hufu_append_input(..., retry: true)`）**：[engine.ts](./src/engine.ts) 新增 `retryInPlace()` 并在 `hufu_append_input` 支持 `retry: true`，原地重置 `failed` 票的连续失败计数与退避冷却并重新入队（同步校验工作树/分支未被后继活跃票占用），无需作废旧票重提。
+- **Orca 对齐 5-CLI 内置预设与本机内联审查脱敏**：[local-runner.ts](./src/local-runner.ts) 与 [ssh-runner.ts](./src/ssh-runner.ts) 对称内置 `claude`、`codex`、`gemini`、`grok`、`pi` 预设，并让本机 `local-runner` 对称支持 `review_diff_mode: "inline"` 与先全量脱敏再截断，详见 [RUNNER-PROTOCOL.md](./docs/RUNNER-PROTOCOL.md)。
+- **看板宿主机健康胶囊、Antigravity 原生主题自适配与 Swarm 式瀑布流减噪**：[panel.ts](./src/ui/panel.ts) 与 [panel.css](./src/ui/panel.css) 顶栏新增只读 `#host-pill` 宿主机健康胶囊，默认 `themePref: "auto"` 跟随宿主 `getHostContext()` / `onhostcontextchanged` 与 CSS 变量同步亮暗主题（支持 `auto → light → dark`）；移除总览与战报中 `按批次 / 第 X 波` 折叠分组，改为按任务编号（`tk-id`）与北京时间（`UTC+8`）展示的 Swarm 式任务瀑布流（默认展示「全量流水」，保留「交付纪要」视图）；严格限定仅已合入（`merged`）在顶栏、任务行与门禁横幅显示实心绿点，已过检待合入统一改为空心绿环，并以北京时间 `00:00` 为界自动收起前一日已合入及已取消任务（勾选「显示历史已合入 / 已取消」可随时展开），降低长期项目对注意力的争夺。
+
+### 修复与加固
+
+- **工作树与分支安全边界**：[adapter.ts](./src/adapter.ts) `ensureWorktree` 与 [ssh-runner.ts](./src/ssh-runner.ts) `_parse_worktrees` 校验 `git worktree list --porcelain` 注册状态及目标分支提交，在非 Windows 卷区分路径大小写，拒绝覆盖游离目录、已注册他支或指向不同 commit 的同名分支，并返回 `branch_created` 标志；[mcp-server.ts](./src/mcp-server.ts) 与 [store.ts](./src/store.ts) 通过 SQLite `acquireMetaLock` 为提交流程提供带 30 秒心跳续约的跨进程串行锁 `withSubmitLock` 并在最终入库事务二次复核持锁与工作树占用，`rollbackPreSubmit()` 逐项核对活跃占用并透传 `keep_branch` 至本机/内置 SSH `gc`（仅在新建分支时删分支、对非内建外部 Runner 拒绝发送以防误删既有分支），[engine.ts](./src/engine.ts) `savePromptExclusive()` 原子创建且结合提交窗口防复写与误清；单票与波次内显式 `target_branch` 无法解析时均直接报错（不因波次 `HEAD` 回退而放行）；`uniqueSlug` 缩短并在 `hufu_submit_wave` 按宿主机隔离 `worktree`/`branch` 且顺序对称拦截碰撞；本机与远端 `resolve-ref` 均严格校验证明为合法 commit（不被同名轻量 tag 劫持且远端强制要求 `host_cfg.repo_dir`）。
+- **内联审查脱敏与 UTF-8 引用解析**：[env.ts](./src/env.ts) `redactInlineDiff`、[local-runner.ts](./src/local-runner.ts) 与 [ssh-runner.ts](./src/ssh-runner.ts) `redact_inline` 对称补齐 PEM 私钥、Slack 凭据、转义引号/JSON 与未加引号多行键值及跨 `\ No newline at end of file` 的多行 `Bearer` 遮蔽，坚持先整段匹配多行私钥/`Bearer`/键值再兜底独立令牌，并消除全局忽略大小写标志以免紧随 `Bearer` 行的正常代码 `continue` 被误吞；远端 `resolve-ref` 支持 UTF-8 分支名并优先解析 `refs/heads/<ref>`。
+- **信任隔离、家族防自审与主机级 429 隔离**：[types.ts](./src/types.ts) `stripUntrusted` 拦截不可信非对象配置区块覆写（`runner`、`tracker`、`workflow` 等）并在主控显式配置 `tracker.kind` 时无条件阻止仓内配置跨平台改写（含域名包含 `github`/`gitlab` 的自托管实例）；新增 `resolveExecutorFamily()` 与内置 `pi` 家族映射，[mcp-server.ts](./src/mcp-server.ts) 热重载同步更新 `engine.sshHosts` 且在 `computeMergeGate` / `autoMergeEvidenceOk` 统一使用宿主机级家族解析，[engine.ts](./src/engine.ts) 在 `beginReviews` 与 `continueReviewRound` 的 `store.tx` 事务内二次核验作者/审查不同家族（并在无待审项竞态时安全转为 `nothing_pending -> maybeReady`）且按宿主 `hostActiveCount` 原子核查 `max_concurrency`；`executorFreezeKey()` 对远端主机与含冒号执行器名做转义隔离，避免 429 冷却串台。
+- **准入红线、并发收口与波次原子回滚**：[admission.ts](./src/admission.ts) 将 `disk_low` 与 `load_high` 置于 `mem_low` 之前，[mcp-server.ts](./src/mcp-server.ts) `admissionFor` 仅在磁盘/负载/429 均未触红时启用低内存单票滴灌；[store.ts](./src/store.ts) `hostActiveCount()` 精准叠加在飞派发、未结 `cancel_uncertain` 卡片与无卡 `cancel_uncertain` 票据并在 SQLite `BEGIN IMMEDIATE` 事务内原子强制 `maxHostInFlight`、支持顺序完成双审；`hufu_submit_wave` 先写工作树（全程 `try/catch` 回滚）与 prompt 后入库并按波次规模放大 `kick_pending` 租约及节流异常清理防止多进程抢跑与死租；[RUNNER-PROTOCOL.md](./docs/RUNNER-PROTOCOL.md) 对齐 `host`、`branch_created`、`repo_dir` 与 `gc` `keep_branch` 外部契约；[mcp-server.ts](./src/mcp-server.ts) `trackKeyOf` / [panel.ts](./src/ui/panel.ts) `rowKeyOf` 按宿主机隔离轨道分组，`done` 列表按最近更新时间统一排序。
+
+### 验证
+
+- `npm run typecheck` 通过（`tsc --noEmit`）
+- `npm run build` 通过（`dist/mcp-server.mjs`、`dist/hooks.mjs`、`dist/local-runner.mjs`、`dist/ssh-runner.mjs`、`dist/app.html`）
+- `npm test` 全部通过（`92/92` 用例全绿、0 失败 0 跳过）
+- `npm run loc` 通过（`src/` 合计 `9,193` 行；`package.json` 运行时 `dependencies` 为 `{}`；全仓开源卫生正则 `rg` 0 命中）
+
+## [0.2.7] - 2026-11-30
+
+### 新增
+
+- **远端内联审查 Diff 喂审（`review_diff_mode: "inline"`）**：[types.ts](./src/types.ts)、[engine.ts](./src/engine.ts) 与 [ssh-runner.ts](./src/ssh-runner.ts) 支持在远端审查前按统一验证后的 `base_sha..head_sha` 与字节上限（默认 `122880` 字节）生成 `git diff` 与 `--stat` 内联附加到 `prompt.txt`，规避只读沙箱受限环境下的容器阻塞；缺少合法 SHA 或 `git diff` 失败时直接 `SPAWN_FAIL` 阻断，绝不静默放行无补丁审查。
+- **远端 SSH 返修上下文透传（`context_text`）**：[ssh-runner.ts](./src/ssh-runner.ts) 在远端派发 `start` 时随 payload 一并携带 `context_text` 并落盘为 `<rdir>/context.json`（`0600` 权限），同步将 `prompt.txt` 与 `state.json` 中的本机 Windows/正反斜杠 `context.json` 路径改写为远端真实路径，彻底解决 Windows 主控 + Linux 远端解卡返修指令丢失问题。
+- **看板版本胶囊与自适应准实时刷新**：[mcp-server.ts](./src/mcp-server.ts)、[panel.ts](./src/ui/panel.ts) 与 [panel.css](./src/ui/panel.css) 在构建期注入单一 `__HUFU_VERSION__` 与服务端版本对比横幅，支持 `1.5s / 3s / 8s` 自适应刷新、焦点回流唤醒、隐藏标签页暂停与 `token_stale` 停轮询；本地每秒平滑递增运行耗时，且仅 `.tick-elapsed` 变更时不重建视图 DOM，避免轮询丢失键盘焦点。
+- **全仓规范与说明对齐**：补充 `dist/ssh-runner.mjs`、`runner.ssh_hosts`、`{thinking}`、`context_text` 说明与规则优先级约束；构建与安装清单对齐 `assets/` 并内置缺失入口/版本不一致硬门禁；`package-lock.json` 正式入库支持直接 `npm ci`。
+
+### 变更
+
+- **默认忽略目录跟随插件升级**：[types.ts](./src/types.ts) 中省略 `gc.allowed_ignored_dirs` 即继承内置最新默认（支持 `@defaults` 显式展开、`extra_allowed_ignored_dirs` 追加、`exclude_ignored_dirs` 剔除）；旧自定义清单缺失内置目录时在 `config_meta.warnings` 提示；示例与初始化技能瘦身不再整段抄写默认列表。
+- **独立提示词命名空间与脱敏复用**：[engine.ts](./src/engine.ts) 迁移票据提示词至 `tickets/v2/<prefix>_<sha8>/prompt.md` 并对历史唯一 ASCII/中文旧目录做无冲突兼容回读；[env.ts](./src/env.ts) 抽离单一 `redactSecrets()` 共用脱敏器，统一覆盖 [hooks.ts](./src/hooks.ts) 与 [mcp-server.ts](./src/mcp-server.ts)。
+
+### 修复
+
+- **不可信仓库与状态边界加固**：未列入 `trusted_workspaces` 的仓库配置完整校验并剥离不匹配或无 `origin` 的 `tracker` 配置与 `gc` 白名单扩写，`configSignature()` 纳入远端 `origin` 变化并绑定完整 `probeIdentityOf` + `mr_iid` 详情重验；`writeStateMd()` 改用随机名 + `O_EXCL` 排他写防外部符号链接替换；`readPanelHtml()` 移除仓库内 `cwd/dist/app.html` 回退；`reconcileTicketMerge()` 在 `viaDirect` 与 `viaAncestor` 均严禁 `curSha === base_sha` 零提交票误核销。
+- **跨实例 GC 并发锁、POSIX 进程组清理与协议硬化**：[engine.ts](./src/engine.ts) 对 `gc_lock` 释放、`persistDrop` 与收尾更新执行事务内 `owner` CAS 核验并保护本进程活跃 GC；[local-runner.ts](./src/local-runner.ts) 在 POSIX 使用独立进程组查杀与组存活判定并关闭 `spawn` 后立即取消窗口；[hooks.ts](./src/hooks.ts) 修复 `highToken`（360k）高水位短路并扩展 `gldt-`/`glrt-`/`AKIA`/`AIza`/多行 `Bearer` 及 `-` 边界脱敏（先脱敏后截断）与 UID 隔离临时目录；[mcp-server.ts](./src/mcp-server.ts) 加固 LSP 单行 `Content-Length` 匹配、16KB 帧头/16MB 正文上限及战报/实时活动/因果链深层脱敏。
+
+### 验证
+
+- `npm run typecheck` 通过（`tsc --noEmit`）
+- `npm run build` 通过（`dist/mcp-server.mjs`、`dist/hooks.mjs`、`dist/local-runner.mjs`、`dist/ssh-runner.mjs`、`dist/app.html`）
+- `npm test` 全部通过（`78/78` 用例全绿、0 失败 0 跳过，覆盖四层信任边界、`gc_lock` CAS、中文票号哈希与兼容、SSH `context.json` 路径改写与内联 Diff 失败闭环、零提交票禁直接核销、Hook/MCP 全链路脱敏、LSP 帧限与面板版本/轮询/状态边界）
+- `npm run loc` 通过（`src/` 合计 `7,531` 行，较 `0.2.6` 收尾基线 `6,857` 行新增 `+674` 行；`package.json` 运行时 `dependencies` 为 `{}`；全仓开源卫生正则 `rg` 0 命中）
+- 异家族独立只读复核（两轮内联代码与安全审计）：Round-1（9 项 P1 + 4 项 P2）与 Round-2 发现（含脱敏正则连字符边界回归及全部细化项）已全部修复并经 78/78 实测闭环
+
+## [0.2.6] - 2026-11-30
+
+### 修复与新增
+
+- **废除 `Stop` 强拦截、改由 `PreInvocation` 软提醒（P0）**：[hooks.ts](./src/hooks.ts)、[hufu-handoff](./skills/hufu-handoff/SKILL.md) 与 [AGENTS.md](./rules/AGENTS.md) 彻底移除 `Stop` Hook 的 `decision: "continue"` 强拦截（根治桌面端模型正式回复被折叠或吞没的问题）；`Stop` 仅静默持久化转录扫描游标与会话健康投影并恒返空，滚动交接提示改为下一轮 `PreInvocation` 以轻量软提醒注入。
+- **MCP 重载/重启侧栏显式断连提示（P0）**：[mcp-server.ts](./src/mcp-server.ts) 在旧侧栏使用过期 `_ui_token` 轮询 `hufu_ui_poll` / `hufu_ui_ticket_detail` 时返回 `token_stale` 错误码；[panel.ts](./src/ui/panel.ts) 与 [panel.css](./src/ui/panel.css) 新增 `#conn-banner` 警示条与「已断开」状态标识，彻底消除侧栏静默冻结假象。
+- **拆分 `stopped`（已取消）与 `failed`（异常）统计（P1）**：[types.ts](./src/types.ts)、[mcp-server.ts](./src/mcp-server.ts) 与 [panel.ts](./src/ui/panel.ts) 将 `stopped` 从 `failed` 与全盘推进率分母中拆出（按 `已合 / (总数 - 已取消)` 计算，中性灰格 `.mx-cancel` 渲染）。
+- **`hufu_reconcile` 批量核销终态未合旧账（P1）**：[mcp-server.ts](./src/mcp-server.ts) `hufu_reconcile` 新增 `include_terminal_non_merged?: boolean`（并在显式传 `ticket_ids` + `force_close: true` 时放行 `stopped`/`failed`），支持按 `MR`/`isAncestor` 自动或批量归档早年失败但已通过整合分支合入的旧票。
+- **根治 `gc_queue` 阻塞堆积与新增 `hufu_gc_prune`（P1）**：[types.ts](./src/types.ts) 默认 `allowed_ignored_dirs` 扩充 `.pytest_cache`、`.mypy_cache`、`.ruff_cache`、`.vitest`、`coverage`、`htmlcov`；[engine.ts](./src/engine.ts) `gcWorktree()` 兼容 `0.2.4` 遗留空载荷与常规合并事件以 100% 自愈 `missing_worktree`；[adapter.ts](./src/adapter.ts)、[ssh-runner.ts](./src/ssh-runner.ts)、[mcp-server.ts](./src/mcp-server.ts) 与 [AGENTS.md](./rules/AGENTS.md) 新增受控 `hufu_gc_prune` 工具（默认 `dry_run=true` 只预览，需 `dry_run=false, confirm=true` 才清理，支持 `force_dirty` 且仅操作 `state='merged'` 非主工作树）。
+- **交接快照三态展示与 8KB 可配上限（P1/P2）**：[hooks.ts](./src/hooks.ts)、[types.ts](./src/types.ts) 与 [hufu-handoff](./skills/hufu-handoff/SKILL.md) 将交接快照默认上限设为 `4096` 字节（`4KB`）、支持通过 `hooks.handoff.max_bytes` 放宽至 `8192` 字节（`8KB`）；[panel.ts](./src/ui/panel.ts) 细化三态展示（`本窗已建档` / `本窗待建档·可接棒 <owner>` / `无交接快照`），补强待合/异常票距今耗时与对账建议提示，并在战报按批次视图新增「折叠已完成批次」快捷开关。
+- **水墨虎插件与看板双端 Logo 定稿**：定版高清精修去噪水墨虎徽章（[logo.png](./assets/logo.png) `512×512` 作为插件图标），并由 [build.ts](./scripts/build.ts) 将 `64×64` 高清微缩图（[logo-panel.png](./assets/logo-panel.png)）构建期内联进单文件 `dist/app.html`，同步展示于右侧看板顶栏 `<h1>虎符</h1>` 左侧及页面 favicon（零外链、适配暖白/暖暗双主题）。
+
+### 验证
+
+- `npm run typecheck`、`npm run build`、`npm test`（覆盖 `Stop` 零拦截与 `PreInvocation` 软提醒及冷却退避、`token_stale`、`stopped` 分母剥离、`include_terminal_non_merged`、历史 `missing_worktree` 自愈、`hufu_gc_prune` 预览与强清、`DEF_DIRS` 与 `8KB max_bytes`）全部通过
+
+## [0.2.5] - 2026-11-30
+
+### 修复与新增
+
+- **修复内置 `ssh-runner` 拒绝含冒号 `dispatch_id`（P0）**：[ssh-runner.ts](./src/ssh-runner.ts) 的 `DISPATCH_RE` 放行 `:` 并提升上限至 256 字符（兼容 `<ticket>:<role>:<executor>:<rev>:<ts>-<n>` 规则）；`run_dir_for()` 将非 `[A-Za-z0-9._-]` 字符安全归一为 `_` 且校验目录未逃逸 `runs_root`。
+- **修复 `hufu_reconcile` 缺失工作树自愈恒为空（P1）**：[engine.ts](./src/engine.ts) `gcWorktree()` 新增 `healMissingOnly?: boolean` 只核销不删目录保护分支（允许人工收口审计票据自愈并关闭 `gc_blocked` 卡片；工作树尚在磁盘时立即恢复原状态不触发删除），[mcp-server.ts](./src/mcp-server.ts) 中 `hufu_reconcile`（覆盖 `blocked`/`deferred`/`ready`）与 `syncInflight` 停止传入导致短路的 `() => false`。
+- **对账提示与紧凑摘要可读性优化**：`hufu_reconcile` 未匹配合并且未传 `force_close` 时保留 `reason: "not_merged_yet"` 并附带变基/整合分支手动核销 `hint`；`hufu_board_summary({ compact: true })` 在摘要文本附带当前配置层与 `runner(host)`，并在结构体同步返回 `config_meta`。
+- **插件元数据完善**：完善 [plugin.json](./plugin.json) 的 `displayName`、`logo`、`author`、`repository` 与 `suggestedPrompts`。
+
+### 验证
+
+- `npm run typecheck`、`npm run build`、`npm test`（含真实 `REMOTE_PY` 含冒号 `dispatch_id` 的 `start/status/cancel` 全链路测试，以及 `gc.auto_delete: false` 下 `hufu_reconcile` 自愈缺失工作树与不误删在盘工作树测试）全部通过
+
+## [0.2.4] - 2026-11-29
+
+### 新增与改进
+
+- **内置零依赖通用 SSH 远端 Runner（`dist/ssh-runner.mjs`）**：[ssh-runner.ts](./src/ssh-runner.ts)、[types.ts](./src/types.ts) 与 [adapter.ts](./src/adapter.ts) 新增 `runner.ssh_hosts` 配置（仓内不可信 `.hufu/config.json` 自动剥离防注入），通过 `shell: false, windowsHide: true` 与超短 stdin 引导协议直连任意远端 Linux 算力机完成 `start` / `status` / `cancel` / `inspect` / `merge-base` / `is-ancestor` / `merge-local` / `gc` 全流程，彻底摆脱外部 Python Runner 依赖；配套新增本机与远端 SSH 双标杆配置模板（[user-config-local.example.json](./examples/user-config-local.example.json)、[user-config-remote-ssh.example.json](./examples/user-config-remote-ssh.example.json)）并升级 [hufu-setup](./skills/hufu-setup/SKILL.md) 四步初始化向导。
+- **单仓多规划并行隔离、交接诊断态与压缩水位校准**：[hooks.ts](./src/hooks.ts) 新增多窗口分槽 `.hufu/handoffs/<owner>.md`、`SessionStart` 多槽位索引与 `接棒 <owner>` 精确加载；修复 `ownerMatchesConv` 同时兼容对话 UUID 前缀与 `sha256` owner；`inspectHandoff()` 细化 `bad_header` / `other_window` / `worktree_skipped` / `over_budget` / `stale` / `due` 诊断与 `slots` 列表；新增 `hooks.handoff.allow_worktree` 与压缩后 `tx_bytes_since_compaction` 重置；[mcp-server.ts](./src/mcp-server.ts) 新增 `plan.campaign_id` 对 `.hufu/states/<campaign_id>.md` 的隔离快照。
+- **间接合入自动核销、人工收口工具、Worker 活性续命与 GC 自愈**：[mcp-server.ts](./src/mcp-server.ts) 新增 `hufu_reconcile` 与 `hufu_close_ticket` 参谋工具及巡检期 `isAncestor`/Squash 间接合入自动归档；[engine.ts](./src/engine.ts) 在编码提示注入定向单测约束，并在 `gcWorktree()` 对外部已删除的已合工作树自动自愈清理 `gc_queue` 与 `gc_blocked` 卡片；[local-runner.ts](./src/local-runner.ts) 与 [ssh-runner.ts](./src/ssh-runner.ts) 均实装「输出活跃自动续命宽限」防止长跑测试被超时误杀。
+- **看板 11 项实战交互升级**：[panel.ts](./src/ui/panel.ts)、[panel.css](./src/ui/panel.css) 与 [mcp-server.ts](./src/mcp-server.ts) 新增顶部「上次同步 `HH:MM:SS` + 立即对账刷新 `↻`」按钮、增量水位与可点击「前轮欠账」中文明细、通用发版态势条（`current_version → next_version` + `readiness` + `checklist`，未设即隐）、`≤200` 格 1:1 点阵及默认隐藏已合入/已终止开关、工作组头「仅统计此刻在飞执行器 + 全桶守恒计数」、1 句话人性化门禁 + 折叠 7 项 + 内联 MR 详情与改动文件预览、默认按批次分组+彩色徽章+自动隐藏空 Token 栏的战报页，以及高对比分档着色 7 日/4 维评分图。
+
+### 验证
+
+- `npm run typecheck`、`npm run build`、`npm test`（含 `child_process` Windows 无窗静态守卫、`ssh-runner`、`reconcile`/`close_ticket`/GC 自愈、多窗 HANDOFF 与 `liveness grace` 全量用例）全部通过
+- 运行时零依赖（`package.json` `dependencies` 为空），开源卫生扫描 0 命中
+
+## [0.2.3] - 2026-11-29
+
+### 修复与新增
+
+- **安全四层配置分层与彻底去私有化（阶段整改项）**：[types.ts](./src/types.ts) 重构 `loadConfigWithSig()` 并提供联合层签名热加载 `configSignature()`：`~/.hufu/config.json` 受信任用户层（支持 `profiles`、`workspace_bindings`、`trusted_workspaces`、`runner` 与 `telemetry`）→ 仓内 `.hufu/config.json`（默认剥离并审计记录不可信命令、`extra_instructions` 与静默 `auto_merge`/`auto_delete` 开关，防止陌生仓库 RCE 与越权）→ 未跟踪 `.hufu/config.local.json`（可选授权开关与 `profile` 覆盖）→ `HUFU_CONFIG`/`HUFU_*` 显式覆盖；彻底删除插件目录自动扫描外部额度脚本、`examples/config.example.json` 运行回退，以及源内所有私有执行器与模型别名默认值；同步修复 `hufu_set_campaign` 写回时仅写差量策略字段。
+- **Telemetry 感知调度大脑与异构 CLI 收口**：[engine.ts](./src/engine.ts) 将 `getTelemetry` 软门、`routing` 策略（`80%` 软红线避让、`burn_pressure` / 临期紧迫度排序、票据 `tags` 亲和、`coding_boost`/`review_boost` 重排、`roles`/`hosts` 过滤）收口至统一 `rankCandidates()` 管线，并将 `codex`/`gpt` 与历史别名统一归一化至 `'openai'`（支持 `review_mode: 'standard'`）；[adapter.ts](./src/adapter.ts) 支持 `runner.local_fallback` 混合调度、`detectTracker` 非 GitHub/GitLab 退回 `'local'`、独立 [env.ts](./src/env.ts) 环境变量防误杀隔离；[local-runner.ts](./src/local-runner.ts) 收紧精确预设匹配（防前缀误配写入权限）、修正 `{model}`/`--model` 传参位置、修复 `handleCancel` 终态回执与非阻塞超时查杀，并同步更新 [RUNNER-PROTOCOL.md](./docs/RUNNER-PROTOCOL.md) 与 Schema v5（`tickets.tags_json` + 主机维度 `worktreeBusy`）。
+- **Antigravity 多环境防纠偏统一适配与纯只读 MCP 收官（阶段整改项）**：抽出统一 [workspace.ts](./src/workspace.ts) 消除仓根/Monorepo 子目录/Linked Worktree/非 Git 目录路径分裂；[hooks.ts](./src/hooks.ts) 解耦无 `STATE.md` 场景的 `HANDOFF.md` 压缩重锚与 `warnPrompt`、按工作树分片 `session-health.json`（保留近 5 个会话记录）、Linked Worktree `Stop` 静默保护工作树洁净、新增 Worker/Subagent 入口硬短路，并实装 `接棒` / `resume handoff` 一键快照注入；[mcp-server.ts](./src/mcp-server.ts) 彻底移除遗留 4 个 `hufu_ui_*` 写接口兑现纯只读面板铁律（并拒绝 `review_mode: 'none'` 自动合入），新增 [hufu-setup](./skills/hufu-setup/SKILL.md) 引导技能与 [user-config.example.json](./examples/user-config.example.json)。
+- **总览全盘点阵进度条与 Swarm 风格可折叠工作组卡片**：[panel.ts](./src/ui/panel.ts) 与 [panel.css](./src/ui/panel.css) 将总览下方横向波次条重构为「顶部全盘状态点阵卡 + 纵向可折叠工作组卡片」——支持 `≤100` 条 1:1 交互点亮格（悬停看波次/任务/驱动 CLI，点击展开定位）与 `>100` 条百格归一；活跃工作组直接显示标题、驱动 CLI 分布与每条任务的执行器徽标，已收口批次自动折入底部归档栏，支持多波次长跑不变形。
+
+### 验证
+
+- `npm run typecheck` 通过（`tsc --noEmit`）
+- `npm run build` 通过（`dist/mcp-server.mjs`、`dist/hooks.mjs`、`dist/local-runner.mjs`、`dist/app.html`）
+- `npm test` 全部通过（含四层配置安全信任边界、零外部额度脚本隐式扫描、Telemetry 路由排序、`tags` 亲和、无 `STATE.md` / 子目录 / Worktree / Worker 防纠偏六场景矩阵、精确预设与凭证保留、`review_mode='none'` 禁自动合入与纯只读 MCP E2E）
+- 运行时零依赖（`package.json` `dependencies` 为空），开源卫生扫描 0 命中
+
+## [0.2.2] - 2026-11-29
+
+### 修复与新增
+
+- **真实压缩检测与官方 Hook 协议对齐（阶段整改项）**：[hooks.ts](./src/hooks.ts) 废弃尾窗 64KB 裸字符串 `<CONTEXT_SUMMARY>` 扫描与 `Stop` 顶层 `metadata.user_markdown` 短路返回，改为游标增量 JSONL 结构化解析（优先识别 `CHECKPOINT(SYSTEM)`、统计 `USER_INPUT` 用户轮次与 `PLANNER_RESPONSE` 实测 `context_tokens`，兼容通用 `compact_boundary` 与体积缩水兜底），并将 `2MB` / `compactions >= 4` 换窗提醒与双语接棒口令迁入次轮 `PreInvocation` 的官方 `injectSteps[].systemMessage.metadata.user_markdown`；`session-health.json` 改为按当前活跃会话投影，彻底消除跨会话计数永增。
+- **双层语义交接与安全边界闭环**：新增主会话语义交接层 `.hufu/HANDOFF.md`（硬上限 `3072 B`、5 段式并将「已定决策与已证伪死胡同」负向约束前置至第 2 段），`SessionStart` 仅注入无正文的纯元数据索引与双语接棒协议，`PreInvocation` 压缩重锚时对同窗口 `owner` 交接稿做 `lstatSync` 符号链接防御 + 路径校验 + 高置信凭据脱敏并包裹 `<hufu_handoff_snapshot>` 数据围栏注入；`Stop` 滚动检查点新增 `auto_init: false`（不侵入无关仓库）、压缩后未推进防毁锚保护与 Plan 模式未写入指数退避，同步在 [adapter.ts](./src/adapter.ts) `mergeLocal` 中精准排除 `.hufu/HANDOFF.md`。
+- **去私有化内置技能与双罗盘只读看板**：新增开源通用极薄内置技能 [hufu-handoff](./skills/hufu-handoff/SKILL.md) 与 [rules/AGENTS.md](./rules/AGENTS.md) 指引；[types.ts](./src/types.ts) 与 [config.example.json](./examples/config.example.json) 扩展 `hooks.handoff.*` 与 `compaction_warn_count`；[mcp-server.ts](./src/mcp-server.ts)、[panel.ts](./src/ui/panel.ts) 与 [panel.css](./src/ui/panel.css) 将总览护航卡升级为纯只读「主会话双罗盘护航」（并列展示 `STATE.md` 真实水位与 `HANDOFF.md` 鲜活度/更新时刻/距今轮次/体积/骨架完整度与内联可复制接棒口令，零业务正文暴露）。
+
+### 验证
+
+- `npm run typecheck` 通过（`tsc --noEmit`）
+- `npm run build` 通过（`dist/mcp-server.mjs`、`dist/hooks.mjs`、`dist/local-runner.mjs`、`dist/app.html`）
+- `npm test` 全部通过（54/54，含真实/超长 `CHECKPOINT` 流式增量解析、字面量抗误报、Plan 退避、双窗 hex `owner` 隔离、junction/symlink+TOCTOU/截断 PEM 脱敏、`mergeLocal -uall` 洁净门禁与看板只读 E2E）
+- 运行时零依赖（`package.json` `dependencies` 为空，`npm run loc` `src/` 合计 4609 行）；同步异家族只读代码审查（异家族独立复核模型多轮复核收口全部长行/安全/隔离边界）与双语安装清单同步（含 `skills/`）
+
+## [0.2.1] - 2026-11-29
+
+### 修复与升级
+
+- **Windows 静默子进程与零弹窗修复**：[mcp-server.ts](./src/mcp-server.ts) 为 `repoOriginHost()` 补全 `shell: false, windowsHide: true` 并对 `ctx.originHostMemo` 做会话级缓存，消除轮询路径同步 Git 调用带来的延迟与控制台闪烁；[store-engine.test.ts](./tests/store-engine.test.ts) 新增 `src/*.ts` 全部 `child_process` 调用的 `windowsHide: true` 静态防回归守卫。
+- **主会话防偏移护航与上下文压缩检测**：[hooks.ts](./src/hooks.ts) 新增仓外持久化 `session-health.json`（按会话 `conversationId` 独立追踪转录基线，支持转录体积骤降与 `<CONTEXT_SUMMARY>`/`"compact_boundary"` 增量检测、`Stop` 跨事件挂起 `pending_reanchor` 并于下次 `PreInvocation` 强制全量重锚 `STATE.md`，同时保持 `Stop > 2MB` 零读取快路径）；[mcp-server.ts](./src/mcp-server.ts) 在 `snapshot().guard` 与 `.hufu/STATE.md` 顶部摘要中暴露 `compactions`、`reanchors` 与跨波次未收口 `prior_debt`。
+- **实时动作探针与执行账本（Schema v4）**：[store.ts](./src/store.ts) 与 [types.ts](./src/types.ts) 无损升级至 Schema v4（`dispatches` 新增 `input_tokens`、`output_tokens`、`cache_read_tokens`、`duration_ms`、`live_activity`），提供 `liveBusyByExecutor()`；[local-runner.ts](./src/local-runner.ts)、[adapter.ts](./src/adapter.ts) 与 [engine.ts](./src/engine.ts) 实现 2 秒节流 `live.json` 动作采集（退出清理）、CLI 可选 JSON `usage` 提取（无上报不伪造 0）与调度耗时/Token 账本落库；`hufu_set_campaign` 支持写入 `plan.wave_slots` 波次约定插槽。
+- **Claude 编辑部暖纸 4 页签极简看板**：重写 [panel.css](./src/ui/panel.css) 与 [panel.ts](./src/ui/panel.ts) 为 Claude 暖纸色调（浅色 `#FAF9F5`/`#FFFFFF`，暖暗 `#191817`/`#22211F`）与离线 `Noto Serif SC`/`Noto Sans SC` 排印，去除全部玻璃模糊、渐变、跳动秒表与右侧覆盖抽屉，全部详情均原位向下展开；总览新增「主会话防偏移护航」盾与有状态波次视图，战报默认按票据归并「交付纪要」与按 `dispatch_id` 去重的 3 列执行账本，策略页实现窄屏防折行右对齐忙闲与明确中文重置时长（无遥测时优雅隐藏额度条）。
+
+### 验证
+
+- `npm run typecheck` 通过（`tsc --noEmit`）
+- `npm run build` 通过（`dist/mcp-server.mjs`、`dist/hooks.mjs`、`dist/local-runner.mjs`、`dist/app.html`）
+- `npm test` 全部通过（53/53，含 Schema v4、跨会话与偏移窗口压缩重锚、Windows 无窗静态守卫、实时探针与 `guard`/`busy_executors` E2E）
+- 运行时零依赖（`package.json` `DEPS=0`，`npm run loc` 总计 4159 行），开源卫生扫描 0 命中
+- 异家族只读独立复核（编码/复核执行器与异家族独立复核模型，两轮封顶）：Round-1 与 Round-2 检出的跨 `Stop`/`PreInvocation` 悬空 `pending_reanchor`、并发多会话基线隔离（并入按 `conversationId` 隔离的游标文件）、64KB 滑窗偏移追踪、回退路径工作树校验、数值字段 XSS 收敛与战报 `dispatch_id` 去重/保留未上报 `null` 等全部问题均已修复并通过 53/53 单测实证收口
+
+## [0.2.0] - 2026-11-29
+
+### 新增与通用化
+
+- **内置零依赖通用 Runner（`dist/local-runner.mjs`）**：[local-runner.ts](./src/local-runner.ts)、[adapter.ts](./src/adapter.ts) 与 [build.ts](./scripts/build.ts) 内置脱离式本地无头 Runner（仅限 `host: "local"`），原生预设 `claude`、`codex`、`gemini`，并支持在 `.hufu/config.json` 通过 `runner.executors` 自定义任意 CLI 命令/参数模板/提示词传参模式（`stdin`/`file`）与 `runner.families` 自定义家族归类；显式配置外部 Runner（如 Python 脚本）即使沿用旧省略池也继续 100% 向后兼容。
+- **配置默认通用化与能力发现去耦合**：[types.ts](./src/types.ts)、[engine.ts](./src/engine.ts) 与 [mcp-server.ts](./src/mcp-server.ts) 将默认配置切换为 `tracker.kind: "auto"`、`runner.command: "builtin"`、`coding_executors: ["claude", "codex"]`、`review_executors: ["codex", "claude", "gemini"]`、`workflow.review_mode: "single"` 与 `enabled_skills: []`；扩展通用模型家族映射（`claude`、`gemini`、`deepseek`、`qwen`、`opencode`、`gpt`），空白仓库 `detectCapabilities()` 动态扫描项目 `.agents/skills` 与显式启用技能而不再注入硬编码私有技能。
+- **面板品牌扩展、双语文档与跨平台 CI**：[panel.ts](./src/ui/panel.ts) 与 [panel.css](./src/ui/panel.css) 补充 `claude`、`gemini` SVG 图标及通用首字母降级徽标，远端链接文案兼容 GitHub/GitLab；新增中英双语 [README.md](./README.md) / [README.en.md](./README.en.md)、[Runner 与额度遥测协议文档](./docs/RUNNER-PROTOCOL.md)、通用 [config.example.json](./examples/config.example.json) 及覆盖 `ubuntu`/`macos`/`windows` Node 24 的 [CI 工作流](./.github/workflows/ci.yml)。
+- **额度遥测超时与冷重试优化**：[mcp-server.ts](./src/mcp-server.ts) 将遥测命令超时放宽至 `10000ms` 并将失败空缓存重试冷却缩短至 `15000ms`。
+
+### 验证
+
+- `npm run typecheck` 通过（`tsc --noEmit`）
+- `npm run build` 通过（`dist/mcp-server.mjs`、`dist/hooks.mjs`、`dist/local-runner.mjs`、`dist/app.html`）
+- `npm test` 全部通过（50/50，含内置 `local-runner` 全链路与边界单测；`npm run loc` 总计 4015 行，运行时零依赖 `DEPS=0`，开源卫生扫描 0 命中）
+- 异家族只读独立复核（编码/复核执行器与异家族独立复核模型，两轮封顶）：Round-1（10 项 P1）与 Round-2（5 项 P1：仅采信 stdout 尾行、先落 `started` 再派生、省略 `family` 按命令归一化、移除 `prompt_mode: "arg"`、保持 `unknown` 回执不降级与单 PID 停止）已全部修复并经 50/50 单测实证收口
+
+## [0.1.5] - 2026-11-28
+
+### 修复与新增
+
+- **【P0】纠偏复核官与编码返工评分逻辑**：[store.ts](./src/store.ts) 修复 `scorecardHistory()` 将复核官 `fail` 有效拦截误扣为低质量的严重失真（复核官 `pass` / `fail` / `ask` 均计为高质量并统计 `intercepts` / `passes`，仅 `error` / `void` 扣分）；编码模型单次打回仅扣 `low_rev`，不再在 `quality` 维度重复惩罚（仅 `error` / `void`、终态 `failed` / `stopped` 或同修订未真正过审且被打回 >= 2 次才扣 `quality`）；同一模型版本+思考档位若来自不同执行器（`executor`）则独立分桶统计。
+- **【P1】评分视图合并与旧历史折叠**：[types.ts](./src/types.ts)、[store.ts](./src/store.ts) 新增 `executor`、`legacy`、`intercepts`、`passes` 字段；[panel.ts](./src/ui/panel.ts) 评分页支持 `按版本`（同日存在版本化新记录时默认折叠 `历史未标版本 (N 条)`）与 `按执行器汇总`（跨版本加权聚合），独立复核卡片直接展示「有效拦截 / 放行」次数，策略页梯队分按 `executor` 精确对齐且支持 `gpt` 系列图标匹配。
+- **【P1】策略页置顶默认回退与额度自动发现**：[mcp-server.ts](./src/mcp-server.ts) 新增通用 `resolveTelemetryCmd()` 自动发现同目录或已安装插件中的外部额度脚本（零私有硬编码，异步非阻塞点亮「梯队」额度条）；[panel.ts](./src/ui/panel.ts) 未调用 `hufu_set_campaign(policy)` 时自动回退展示 `.hufu/config.json` 首选执行器并标注「来自配置默认」。
+- **【P0】已合入幽灵票自动收官与 `hufu_bind_mr` 放行已合 MR**：[mcp-server.ts](./src/mcp-server.ts) 与 [adapter.ts](./src/adapter.ts) 优先识别 `tr.state === 'merged'`，对已绑定或通过 `findMrByBranch()`（含 `--merged` 兜底）反查到的已合 MR 自动落库 `merged` 并入 `gc_queue`；`hufu_bind_mr` 放行绑定已合 MR 并同步收官；`cancel_uncertain` 卡按 15s 节流后台探活，仅在远端确证 `remote === 'dead'` 时自动解卡。
+- **【P1/P2】时间轴方向泳道、总览瘦身与窄屏直达详情**：[panel.ts](./src/ui/panel.ts) 与 [panel.css](./src/ui/panel.css) 为总览新增去重后顶部 3 指标（`待合入 / 推进中 / 已合入`）、未发版窗口单行胶囊降噪与默认仅展开当前活跃波次（其余波次折叠为「历史波次」）；将「今日方向泳道」重构为 `编码 → 复核 → 合入` 三段横向进度条卡片；`<= 560px` 窄侧栏取消两段跳，一步直达顶部带 `← 返回` 的原位内嵌详情页，宽屏保持右侧滑出抽屉（100% 纯只读）。
+
+### 验证
+
+- `npm run typecheck` 通过（`tsc --noEmit`）
+- `npm run build` 通过（`dist/mcp-server.mjs`、`dist/hooks.mjs`、`dist/app.html`）
+- `npm test` 全部通过（48/48，`npm run loc` 总计 3609 行，运行时零依赖 `DEPS=0`，开源卫生扫描 0 命中）
+- 异家族只读独立复核（异家族独立复核模型，两轮封顶）：Round-1 与方案 A 增量复核发现的评分/分桶/额度与已合 MR 同源 SHA / `cancel_uncertain` 防竞态边界已全部补齐并经单测验证收口
+
+## [0.1.4] - 2026-11-28
+
+### 新增
+
+- **「待合入」7 道门禁子状态与后补绑定 MR（`hufu_bind_mr`）**：在 [mcp-server.ts](./src/mcp-server.ts) 新增非阻塞 15s TTL 门禁探测计算 `merge_gate`（明确拆出 `排队自动合入`、`等待推送远端`、`CI 运行中`、`CI 失败待修`、`缺 MR 绑定（无法自动合）`、`基准分支已前进`、`人工门禁暂扣`）；新增 `hufu_bind_mr` 与 `findMrByBranch()` 按分支低频自动反查唯一 opened MR，并允许无原始 `mr_iid` 票据后补绑定后通过全部 7 道门禁自动合入。
+- **视觉成组、可展开阶段时间轴与内置 GitLab 详情抽屉**：在 [mcp-server.ts](./src/mcp-server.ts) 新增 `APP_ONLY` 接口 `hufu_ui_ticket_detail`（15s TTL 缓存聚合 `fetchMrDetail` 与 SQLite 证据链）及语义化 `stage`/`detail` 公告流；[panel.ts](./src/ui/panel.ts) 与 [panel.css](./src/ui/panel.css) 保持 100% 纯只读并支持总览 `按波次 / 按目标分支` 成组、`N 轮` 折叠卡、`model_version · thinking` 胶囊、时间轴 `时间流 / 今日方向泳道` 点击展开，以及右侧滑出内置详情抽屉。
+- **Schema v3 评分卡纠偏与送审/清理/解卡链路修复**：[store.ts](./src/store.ts) 无损升级至 Schema v3（`dispatches` 新增 `model_version`、`thinking`、`head_sha`），按 `model_version · thinking` 分组评分、按提交/时间窗精准归因消除 R1 审回连坐 R2 PASS，并将 `INFRA_TIMEOUT` / `INFRA_SLOTS_FULL` / `INFRA_MAX_TURNS` / `QUOTA_FREEZE` 从模型分中剥离单列；[adapter.ts](./src/adapter.ts) 与 外部编排脚本 同步按当前工作树分支统计 `stash` 且支持嵌套 `__pycache__`/`.venv` 白名单；[engine.ts](./src/engine.ts) 在送审 `review-prompt.md` 自动注入完整 `impl_done` 自测摘要；新增 `confirmed_dead_stop` 一步归档，且 `openCtx` 自动清理 0 字节残留 `.hufu/hufu.sqlite`。
+
+### 验证
+
+- `npm run typecheck` 通过（`tsc --noEmit`）
+- `npm run build` 通过（`dist/mcp-server.mjs`、`dist/hooks.mjs`、`dist/app.html`）
+- `npm test` 全部通过（47/47，`npm run loc` 总计 3374 行，运行时零依赖 `DEPS=0`，开源卫生扫描 0 命中）
+- 异家族只读独立复核（异家族独立复核模型，两轮封顶）：Round-1 发现的 5 项 P1 全量修复；Round-2 发现的 2 项并发边界 P1（依赖解锁重试与在飞兄弟停票防竞态）已补齐并发保护并通过单测，按两轮封顶规则收口
+
+## [0.1.3] - 2026-11-28
+
+### 新增
+
+- **`cancel_uncertain` 参谋侧核实解卡与 `review_cap` 裁决卡**：在 [mcp-server.ts](./src/mcp-server.ts) 放行 `hufu_answer_card` 对 `cancel_uncertain` 卡执行 `confirmed_dead` / `已确认停止` 解卡（其余非法决定与写锁冲突仍强拒，且未解除的 `cancel_uncertain` 阻止旁路旧卡覆盖）；[engine.ts](./src/engine.ts) 使用独立 `:cu` 卡 ID 避免与 `ask` 卡冲突、在连续 `maxReview` 轮复核仍存在阻塞缺陷时转入 `waiting_human` 发出 `retry_review / stop` 裁决卡（停票同步关闭非待确认悬空卡，在飞兄弟取消完成前拦截 `review_cap` 误裁），且审查提示词明确区分阻塞项与非阻塞建议。
+- **`.hufu/config.json` 内容签名原地策略热加载**：`snapshot()` 与 `syncInflight()` 基于配置文件内容签名原地刷新 `workflow`、`gc`、`budgets`、`hooks`、`telemetry` 与执行器池，改开或关闭 `workflow.auto_merge` / `gc.auto_delete` 无需重启 MCP 立即生效；`tracker.*` 与 `runner.command`/`args`/`target_host` 随进程锁定，且在合入与清理最终执行前二次核验实时磁盘授权与 `review_bound` 项目/平台绑定。
+- **`QUOTA_FREEZE` 冷却追踪、自动绕池与环境/上下文隔离**：[engine.ts](./src/engine.ts) 将限流窗口记入 `dispatches.retry_after_at` 与 `meta` `executor_freeze:<executor>`（上限 8 天且并发只保留最长冷却期），编码与审查遇全池冻结均有可恢复冷却审计，未启动兄弟派发本地取消不误触 `cancel_uncertain`，早先派发成功不会误清较新冻结；[adapter.ts](./src/adapter.ts) 剥离父 Agent 运行态环境变量并保留 `CODEX_HOME`，`kick()` 将外部追问（含伪造 `review_fail:` 前缀转义与旧库过滤）与脏树状态隔离写入 `context.json`（经 `DispatchRequest.context_path` 透传）。
+- **推进方向归并、上下文减负与纯只读看板清爽化**：[mcp-server.ts](./src/mcp-server.ts) 将同 MR 或同波次同分支的多次重试票归并为 `tracks` 方向条线并按去重方向统计 `waves`，新增 `hufu_board_summary({ compact: true })` 精简参谋摘要与 `.hufu/STATE.md` 战役目标防偏移摘要，并在 SQLite 查询侧过滤 `alive`/`claim_worktree`/`claim_merge`/`upsert`/`review_bound`/`reconcile_alive` 内部噪音；[panel.ts](./src/ui/panel.ts) 与 [panel.css](./src/ui/panel.css) 重整总览波次双层真进度条、按票去重告警与「历史轮次残留」标注、`推进方向` 分桶与折叠历史尝试、时间轴中文标签与相邻重复 `×N` 折叠，隐藏空态占位。
+
+### 验证
+
+- `npm run typecheck` 通过（`tsc --noEmit`）
+- `npm run build` 通过（`dist/mcp-server.mjs`、`dist/hooks.mjs`、`dist/app.html`）
+- `npm test` 全部通过（45/45，`npm run loc` 总计 3018 行，运行时零依赖 `DEPS=0`，开源卫生扫描 0 命中）
+- 异家族只读独立复核（异家族独立复核模型）：真实阻断缺陷全部清零，终轮余项为上游 CLI 原子性边界与 P2 记账，按两轮封顶规则由负责人拍板放行
+
+## [0.1.2] - 2026-11-28
+
+### 新增
+
+- **纯只读单列 4 页液态玻璃看板**：重构 [panel.ts](./src/ui/panel.ts) 与 [panel.css](./src/ui/panel.css) 为 100% 纯只读态势看板（总览 / 发版、时间轴、评分、策略），零输入表单与写操作按钮，仅通过 `hufu_ui_poll` 轮询与可选 HTTP(S) 只读票据外链；内置 5 个官方 MIT 矢量品牌图标、常驻 `.tab-pill` 液滴高光滑移及方向感知切页动效。
+- **战役计划、发版态势与会话置顶工具（`hufu_set_campaign`）**：在 [mcp-server.ts](./src/mcp-server.ts) 新增 `hufu_set_campaign`，支持参谋记录计划目标/文档/里程碑、生产发版 4 步态势（`campaign_plan` / `release_state`）及按会话隔离的临时置顶策略（`session_policy:<sessionId>`）。
+- **SQLite 近 7 日 + 当日实时 4 维模型评分**：在 [store.ts](./src/store.ts) 新增 `scorecardHistory(7)`，基于已结束调度与复核结果按 UTC 日历日聚合可靠度（35）、低返修（25）、复核质量（25）与效率（15）四维得分（无样本日如实归零、不补假分）。
+- **受可信配置授权的全自动合入与清理**：当本地可信配置开启 `workflow.auto_merge` / `gc.auto_delete` 且门禁全绿时，引擎在后台自动完成主干合入与工作树安全移除，异常按 `(ticket_id, revision, reason)` 去重记账并写回 `STATE.md` 提示主对话。
+- **可选插件化非阻塞额度透传**：在 [types.ts](./src/types.ts) 与 [mcp-server.ts](./src/mcp-server.ts) 新增通用 `telemetry.command` 配置及内存 TTL 缓存，`execFile`（`shell: false`）异步采集且不阻塞 `hufu_ui_poll`。
+
+### 变更与安全加固
+
+- 移除 `src/ ≤ 2,000` 行硬截断红线（[AGENTS.md](./AGENTS.md)、[scripts/loc.ts](./scripts/loc.ts)），保留精简克制规范与行数统计；[scripts/build.ts](./scripts/build.ts) 启用 `charset: 'utf8'` 输出单文件产物。
+- 禁止模型可见工具修改 `auto_merge` / `auto_delete`，配置加载严格校验字面 `=== true`，自动合入/清理每票重读可信配置并在加载出错时 fail-closed；自动合入前严格重验锁定 `review_mode`（包括 `none` 模式一致性）及对应异族 `pass` 回执。
+- 加固 `engine.ts` / `mcp-server.ts` 置顶执行器白名单与 `sessionId` 会话隔离；加固面板 `asSnap` 对象数组深层校验、`Object.hasOwn` 枚举约束与 HTTP(S) 外链协议校验。
+
+### 验证
+
+- `npm run typecheck` 通过（`tsc --noEmit`）
+- `npm run build` 通过（`dist/mcp-server.mjs`、`dist/hooks.mjs`、`dist/app.html`）
+- `npm test` 通过（`42/42` 测试全通过，含 4 项新增 0.1.2 单测与 E2E）
+- `npm run loc` 通过（`src/` 合计 `2,427` 行；运行时 `dependencies` 为 `0`）
+- 异家族只读独立复核（异家族独立复核模型）：全量审查与三轮闭环复检最终结论 `VERDICT: PASS`
+
+## [0.1.1] - 2026-11-28
+
+### 新增
+
+- **三档响应式监控看板与实时战报流**：在 [panel.ts](./src/ui/panel.ts) 与 [panel.css](./src/ui/panel.css) 中重构面板为监控台与人类拍板网关，支持 `<680px` 四页签、`680–1120px` 双栏与 `>1120px` 宽屏表格式 + 右侧抽屉三档响应式布局、可折叠 Wave 分组、筛选器、两步合入防抖确认及宿主能力按需显示。
+- **双入口挂载与实时配置热更新**：在 [mcp-server.ts](./src/mcp-server.ts) 为 `PANE_META` 增加 `aux_pane`（`虎符`）与 `global`（`虎符 · 看板`）双入口；新增只读技能探测 `detectCapabilities` 与仅限面板的 `hufu_ui_set_config`（支持切换 `review_mode`、`tracker.kind`、`auto_detect_skills` 与按需技能开关并热更新当前上下文）。
+- **无限波次与依赖 DAG 调度**：SQLite `schema_version` 平滑迁移至 `2`（为 `tickets` 增加 `wave`、`depends_on_json`、`skills_json`、`tips`），提交时事务内防自环/传递环与重复建票，上游全部 `merged` 后 `syncInflight` 自动记录 `dep_unlocked` 并放行下游派发。
+- **多 Tracker 与可配置非强迫式审查**：在 [adapter.ts](./src/adapter.ts) 与 [engine.ts](./src/engine.ts) 支持 `tracker.kind`（`auto | gitlab | github | local`）及基于解析后的远端主机判别、`mergeLocal` / `isAncestor` 本地安全合入与 CAS 原子删分支；支持 `review_mode`（`matt | single | dual | none`）及非作者异家族审查选拔、缺额 fail-closed 保护和按需锦囊提示注入。
+- **Antigravity 原生增量 Hook 与 2KB 实时简报**：升级 `STATE.md` 为带 `<!-- hufu:v=N -->` 游标与 `## Latest Bulletin` 的 `<= 60` 行 / `<= 2KB` 状态视图，配合 [hooks.json](./hooks.json) 与 [hooks.ts](./src/hooks.ts) 实现 `SessionStart`、基于版本/哈希游标的零多余 token `PreInvocation` 增量注入及 `> 2MB` 转录告警。
+
+### 修复
+
+- 排除虎符自身写入的 `.hufu/STATE.md` 免于阻塞本地 `mergeLocal` 主工作树洁净检查，并将 `worktreeBusy` 延伸至所有未结束的 `dispatches`。
+- 修复面板 `applyConfig` 重建 `HufuEngine` 时 `starting` 集合与异步 `kick` 脱钩的问题，同时锁定每轮 `review_bound` 执行器列表防审查中途切换模式降级。
+- 修复 `detectTracker` 按远端域名主机判别而非仓库路径误匹配、切换 Tracker 时正确回落至 `gh`/`glab` 默认 CLI、`reconcileOnBoot` 恢复已全 pass 的 `reviewing` 票、以及 `approveMergeLocal` 重验源树洁净与 `merge_base` 基线。
+- 加固 `mergeLocal` SHA 锁定与冲突自动 `--abort`、本地/远端 GC 的 `expected_sha` 校验、异常非零退出回执屏蔽、`PreInvocation` 目录 realpath 与同版本正文变化重注检查。
+
+### 验证
+
+- `npm run typecheck` 通过（`tsc --noEmit`）
+- `npm run build` 通过（`dist/mcp-server.mjs`、`dist/hooks.mjs`、`dist/app.html`）
+- `npm run loc` 通过（`src/` 合计 `1,938` 行，满足 `<= 2,000` 红线；运行时 `dependencies` 为 `0`）
+- `npm test` 通过（`38/38` 测试全部通过）
+
+## [0.1.0] - 2026-11-27
+
+### 新增
+
+- 初始发布 `hufu-AGY`（`0.1.0`）：提供基于 Node 24 内置 `node:sqlite` 与零运行时依赖的无头多 Agent 调度底座。
+- 实现隔离分支/工作树异步编排与双审门禁（编码、审查、`approveMerge` 多重强门禁、`gcWorktree` 8 谓词安全清理与符号链接隔离）。
+- 实现 MCP Server（6 个参谋工具与 `APP_ONLY` 人类拍板工具严格权限隔离）、`ui://hufu/panel` 单文件监控面板与 `SessionStart` / `Stop` Hook 集成。

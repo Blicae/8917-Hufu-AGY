@@ -1,0 +1,61 @@
+{
+  "schema_version": 1,
+  "active_profile": "local-default",
+  "trusted_workspaces": [],
+  "workspace_bindings": [
+    { "match_remote": "git\\.example\\.internal", "profile": "remote-ssh" }
+  ],
+  "profiles": {
+    "local-default": {
+      "runner": {
+        "command": "builtin",
+        "target_host": "local",
+        "hosts": ["local"],
+        "coding_executors": ["claude", "codex"],
+        "review_executors": ["codex", "claude", "gemini"],
+        "executors": {
+          "aider-ds": {
+            "command": "aider",
+            "args": ["--yes", "--message-file", "{prompt_file}"],
+            "prompt_mode": "file",
+            "family": "deepseek",
+            "roles": ["impl"],
+            "tags": ["backend"]
+          }
+        }
+      },
+      "routing": {
+        "strategy": "telemetry_aware",
+        "soft_cap_pct": 80,
+        "urgent_weight_exp": 1.25,
+        "on_all_capped": "freeze",
+        "stale_policy": "ignore"
+      }
+    },
+    "remote-ssh": {
+      "runner": {
+        "command": "builtin",
+        "target_host": "gpu-box",
+        "hosts": ["local", "gpu-box"],
+        "local_fallback": true,
+        "coding_executors": ["codex", "claude"],
+        "review_executors": ["claude", "gemini", "codex"],
+        "ssh_hosts": {
+          "gpu-box": {
+            "ssh_host": "my-compute-host",
+            "repo_dir": "/home/user/workspace/my-repo",
+            "runs_dir": "~/.hufu/runs",
+            "thinking": "high",
+            "timeout_ms": 1200000
+          }
+        }
+      },
+      "telemetry": {
+        "command": "python3",
+        "args": ["/abs/path/to/my_quota_probe.py", "status"],
+        "ttl_ms": 60000,
+        "mode": "gate"
+      }
+    }
+  }
+}

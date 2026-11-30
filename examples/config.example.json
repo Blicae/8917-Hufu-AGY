@@ -1,0 +1,45 @@
+{
+  "schema_version": 1,
+  "tracker": {
+    "kind": "auto",
+    "project": "",
+    "target_branch": "main"
+  },
+  "runner": {
+    "coding_executors": ["claude", "codex"],
+    "review_executors": ["codex", "claude", "gemini"]
+  },
+  "workflow": {
+    "review_mode": "single",
+    "auto_detect_skills": true,
+    "enabled_skills": []
+  },
+  "routing": {
+    "strategy": "telemetry_aware",
+    "soft_cap_pct": 80,
+    "urgent_weight_exp": 1.25,
+    "on_all_capped": "freeze",
+    "stale_policy": "ignore"
+  },
+  "budgets": {
+    "max_start_fails": 3,
+    "max_review_fails": 2,
+    "max_hops": 8
+  },
+  "hooks": {
+    "state_md_max_bytes": 2048,
+    "transcript_warn_bytes": 2097152,
+    "compaction_warn_count": 4,
+    "handoff": {
+      "enabled": true,
+      "auto_init": false,
+      "delta_bytes": 409600,
+      "min_turns": 4,
+      "context_token_threshold": 360000,
+      "stale_hours": 72
+    }
+  },
+  "gc": {
+    "extra_allowed_ignored_dirs": []
+  }
+}
