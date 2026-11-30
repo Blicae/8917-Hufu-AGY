@@ -3262,3 +3262,144 @@ test('receipt ingest waits until the worker is gone and keeps a dead done receip
     try { fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); } catch {}
   }
 });
+
+test('liveness_unknown + recycled-PID ingest, generic stop + cancel_uncertain stop retention, and review_stuck retry_review', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'hufu-w2b-liveness-'));
+  const repo = path.join(root, 'repo');
+  fs.mkdirSync(repo, { recursive: true });
+  git(repo, ['init', '-b', 'main']);
+  git(repo, ['config', 'user.email', 'live@example.com']);
+  git(repo, ['config', 'user.name', 'live']);
+  fs.writeFileSync(path.join(repo, 'README.md'), 'liveness\n');
+  git(repo, ['add', 'README.md']);
+  git(repo, ['commit', '-m', 'init']);
+  const baseSha = git(repo, ['rev-parse', 'HEAD']);
+  git(repo, ['checkout', '-b', 'feat/unmerged']);
+  fs.writeFileSync(path.join(repo, 'feat.txt'), 'feat\n');
+  git(repo, ['add', 'feat.txt']);
+  git(repo, ['commit', '-m', 'feat']);
+  const headSha = git(repo, ['rev-parse', 'HEAD']);
+  git(repo, ['checkout', 'main']);
+  const revWt = path.join(root, 'wt-rev-stuck');
+  git(repo, ['worktree', 'add', '-b', 'feat/rev-stuck', revWt, headSha]);
+  const runnerScript = path.join(root, 'stub-runner.mjs');
+  const revStartsFile = path.join(root, 'rev-starts.json');
+  fs.writeFileSync(revStartsFile, '[]');
+  fs.writeFileSync(runnerScript, `
+import fs from 'node:fs';
+const op = process.argv[2];
+const reqIdx = process.argv.indexOf('--request');
+const req = reqIdx >= 0 ? JSON.parse(fs.readFileSync(process.argv[reqIdx + 1], 'utf8')) : {};
+if (op === 'start') {
+  const arr = JSON.parse(fs.readFileSync(${JSON.stringify(revStartsFile)}, 'utf8'));
+  arr.push({ dispatch_id: req.dispatch_id, role: req.role, executor: req.executor });
+  fs.writeFileSync(${JSON.stringify(revStartsFile)}, JSON.stringify(arr));
+  fs.writeFileSync(req.receipt_path, JSON.stringify({ schema_version: 1, dispatch_id: req.dispatch_id, remote: 'alive', kind: 'started' }));
+  process.stdout.write(JSON.stringify({ schema_version: 1, dispatch_id: req.dispatch_id, remote: 'alive', kind: 'started' }));
+} else if (op === 'status') {
+  if (req.dispatch_id === 'D-UNK-STATUS') {
+    process.stdout.write(JSON.stringify({ schema_version: 1, dispatch_id: req.dispatch_id, remote: 'unknown', summary: 'probe unavailable' }));
+  } else if (req.dispatch_id === 'D-REUSE-DEAD' || req.dispatch_id === 'D-CU-GONE') {
+    process.stdout.write(JSON.stringify({ schema_version: 1, dispatch_id: req.dispatch_id, remote: 'dead', kind: 'error', summary: req.dispatch_id === 'D-REUSE-DEAD' ? 'pid reused: command mark mismatch' : 'exited' }));
+  } else {
+    process.stdout.write(JSON.stringify({ schema_version: 1, dispatch_id: req.dispatch_id, remote: 'alive', kind: 'started' }));
+  }
+} else if (op === 'cancel') {
+  process.stdout.write(JSON.stringify({ schema_version: 1, dispatch_id: req.dispatch_id, remote: 'dead' }));
+} else {
+  process.stdout.write('{}');
+}
+`);
+  fs.mkdirSync(path.join(repo, '.hufu'), { recursive: true });
+  fs.writeFileSync(path.join(repo, '.hufu', 'config.json'), JSON.stringify({
+    schema_version: 1,
+    tracker: { kind: 'local', target_branch: 'main' },
+    runner: { target_host: 'local', coding_executors: ['codex'], review_executors: ['claude'] },
+    workflow: { auto_merge: false },
+  }));
+  const dbPath = path.join(root, 'hufu.sqlite');
+  const userCfgPath = path.join(root, 'user-config.json');
+  fs.writeFileSync(userCfgPath, JSON.stringify({ schema_version: 1, runner: { command: process.execPath, args: [runnerScript], admission: { enabled: false } }, workflow: { auto_merge: false } }));
+
+  const reuseDir = path.join(root, 'reuse-run');
+  fs.mkdirSync(reuseDir);
+  fs.writeFileSync(path.join(reuseDir, 'worker.pid'), String(process.pid));
+  const reuseRcpt = path.join(reuseDir, 'receipt.json');
+  fs.writeFileSync(reuseRcpt, JSON.stringify({ schema_version: 1, dispatch_id: 'D-REUSE-DEAD', remote: 'alive', kind: 'started' }));
+  const unkRcpt = path.join(root, 'unk-status.json');
+  fs.writeFileSync(unkRcpt, JSON.stringify({ schema_version: 1, dispatch_id: 'D-UNK-STATUS', remote: 'alive', kind: 'started' }));
+
+  const seed = new HufuStore(dbPath);
+  const now = seed.now();
+  const mk = (id: string, branch: string, state: 'running' | 'waiting_human' | 'cancel_uncertain', extra: Partial<Parameters<HufuStore['putTicket']>[0]> = {}) => seed.putTicket({
+    id, title: id, state, revision: 1, host: 'local', worktree: repo, branch, target_branch: 'main',
+    base_sha: baseSha, head_sha: headSha, reviewed_sha: null, author_family: 'grok',
+    mr_iid: null, mr_url: null, start_fails: 0, review_fails: 0, hops: 1,
+    pending_input_json: '[]', updated_at: now, ...extra,
+  });
+  mk('T-UNK-POLL', 'feat/unk-poll', 'running');
+  seed.insertDispatch({ dispatch_id: 'D-UNK-STATUS', ticket_id: 'T-UNK-POLL', revision: 1, role: 'impl', executor: 'codex', family: 'openai', host: 'local', state: 'inflight', remote_handle: null, exit_code: null, error_code: null, retry_after_at: null, receipt_path: unkRcpt, created_at: now, finished_at: null });
+
+  mk('T-REUSE-POLL', 'feat/reuse-poll', 'running');
+  seed.insertDispatch({ dispatch_id: 'D-REUSE-POLL', ticket_id: 'T-REUSE-POLL', revision: 1, role: 'impl', executor: 'codex', family: 'openai', host: 'local', state: 'inflight', remote_handle: null, exit_code: null, error_code: null, retry_after_at: null, receipt_path: reuseRcpt, created_at: now, finished_at: null });
+  // Update dispatch_id in T-REUSE-POLL row to match stub script
+  seed.db.prepare(`UPDATE dispatches SET dispatch_id='D-REUSE-DEAD' WHERE ticket_id='T-REUSE-POLL'`).run();
+
+  mk('T-ASK-STOP', 'feat/ask-stop', 'waiting_human');
+  seed.putCard({ id: 'card:T-ASK-STOP:1', ticket_id: 'T-ASK-STOP', expected_revision: 1, kind: 'ask', title: 'ask', body: 'stop me', options_json: JSON.stringify(['continue', 'stop']), decision: null, decided_at: null });
+
+  mk('T-STOP-CU', 'feat/stop-cu', 'cancel_uncertain');
+  seed.putCard({ id: 'card:T-STOP-CU:ask', ticket_id: 'T-STOP-CU', expected_revision: 1, kind: 'ask', title: 'ask', body: 'stopped earlier', options_json: JSON.stringify(['stop']), decision: 'stop', decided_at: now });
+  seed.putCard({ id: 'card:T-STOP-CU:cu', ticket_id: 'T-STOP-CU', expected_revision: 1, kind: 'cancel_uncertain', title: 'cu', body: 'D-CU-GONE', options_json: JSON.stringify(['confirmed_dead', 'confirmed_dead_stop']), decision: null, decided_at: null });
+  seed.insertDispatch({ dispatch_id: 'D-CU-GONE', ticket_id: 'T-STOP-CU', revision: 1, role: 'impl', executor: 'codex', family: 'openai', host: 'local', state: 'error', remote_handle: null, exit_code: null, error_code: null, retry_after_at: null, receipt_path: path.join(root, 'cu-gone.json'), created_at: now, finished_at: now });
+
+  mk('T-REV-STUCK', 'feat/rev-stuck', 'waiting_human', { worktree: revWt });
+  seed.putCard({ id: 'card:T-REV-STUCK:review_stuck:1', ticket_id: 'T-REV-STUCK', expected_revision: 1, kind: 'ask', title: 'review stuck', body: 'timeout', options_json: JSON.stringify(['retry_review', 'stop']), decision: null, decided_at: null });
+  seed.db.close();
+
+  const client = new McpClient(path.join(process.cwd(), 'dist', 'mcp-server.mjs'), {
+    ...process.env,
+    HUFU_CWD: repo,
+    HUFU_DB_PATH: dbPath,
+    HUFU_USER_CONFIG: userCfgPath,
+    HUFU_APP_HTML: path.join(process.cwd(), 'dist', 'app.html'),
+    HUFU_SKIP_BOOT_RECONCILE: '1',
+  });
+  const detailOf = async (uiToken: string, id: string) => (await client.request('tools/call', { name: 'hufu_ui_ticket_detail', arguments: { _ui_token: uiToken, ticket_id: id } })).result.structuredContent as { ticket: { state: string; revision: number }; events: Array<{ event_type: string }> };
+  try {
+    await client.request('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'live', version: '1.0' } });
+    const html = (await client.request('resources/read', { uri: 'ui://hufu/panel' })).result.contents[0].text as string;
+    const uiToken = html.match(/__HUFU_UI_TOKEN__="([0-9a-f]+)"/)![1]!;
+
+    await client.request('tools/call', { name: 'hufu_ui_poll', arguments: { _ui_token: uiToken, force: true } });
+    const unkDet = await detailOf(uiToken, 'T-UNK-POLL');
+    assert.equal(unkDet.ticket.state, 'running');
+    assert.equal(unkDet.events.some((e) => e.event_type === 'liveness_unknown'), true);
+
+    const reuseDet = await detailOf(uiToken, 'T-REUSE-POLL');
+    assert.equal(reuseDet.ticket.state, 'queued');
+    assert.equal(reuseDet.events.some((e) => e.event_type === 'start_fail'), true);
+
+    const stopRes = await client.request('tools/call', { name: 'hufu_answer_card', arguments: { card_id: 'card:T-ASK-STOP:1', decision: 'stop' } });
+    assert.equal(stopRes.result.isError ?? false, false, JSON.stringify(stopRes.result));
+    assert.equal((await detailOf(uiToken, 'T-ASK-STOP')).ticket.state, 'stopped');
+
+    // D-CU-GONE is dead -> syncInflight cuAutoConfirm converges card:T-STOP-CU:cu while retaining prior stop -> stopped
+    assert.equal((await detailOf(uiToken, 'T-STOP-CU')).ticket.state, 'stopped');
+
+    const revRes = await client.request('tools/call', { name: 'hufu_answer_card', arguments: { card_id: 'card:T-REV-STUCK:review_stuck:1', decision: 'retry_review' } });
+    assert.equal(revRes.result.isError ?? false, false, JSON.stringify(revRes.result));
+    const revDet = await detailOf(uiToken, 'T-REV-STUCK');
+    assert.equal(revDet.ticket.revision, 2);
+    assert.equal(revDet.events.some((e) => e.event_type === 'retry_review'), true);
+
+    await client.request('tools/call', { name: 'hufu_ui_poll', arguments: { _ui_token: uiToken, force: true } });
+    const started = JSON.parse(fs.readFileSync(revStartsFile, 'utf8')) as Array<{ role: string; executor: string }>;
+    assert.equal(started.some((s) => s.role === 'review'), true);
+    assert.equal(started.some((s) => s.role === 'impl'), false);
+  } finally {
+    await client.close();
+    await new Promise((r) => setTimeout(r, 150));
+    try { fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); } catch {}
+  }
+});

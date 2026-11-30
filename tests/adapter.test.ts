@@ -322,15 +322,17 @@ test('adapter generic card stop clears inflight and does not fall back to queued
   locked.store.db.close();
 });
 
-test('windows builtin codex review args bypass the read-only sandbox and keep ephemeral', async () => {
+test('windows builtin codex review args drop read-only sandbox while preserving explicit review_args', async () => {
   const winArgs: string[] = codexReviewArgs('win32');
   assert.equal(winArgs.some((arg) => arg === '--ephemeral'), true);
   assert.equal(winArgs.some((arg) => arg === '--sandbox'), false);
+  assert.equal(winArgs.some((arg) => arg === '--dangerously-bypass-approvals-and-sandbox'), false);
   assert.deepEqual(winArgs, [...CODEX_REVIEW_ARGS_WINDOWS]);
   assert.deepEqual(codexReviewArgs('linux'), [...CODEX_REVIEW_ARGS_POSIX]);
   const injected = withDefaultCodexReview(undefined, 'win32');
   assert.deepEqual(injected?.codex?.review_args, [...CODEX_REVIEW_ARGS_WINDOWS]);
-  assert.equal(withDefaultCodexReview({ codex: { command: 'codex', review_args: ['exec', '--ephemeral', '-'] } }, 'win32')?.codex?.review_args?.some((arg) => arg === 'read-only'), false);
+  assert.deepEqual(withDefaultCodexReview({ codex: { command: 'codex', args: ['exec'] } }, 'win32')?.codex?.review_args, [...CODEX_REVIEW_ARGS_WINDOWS]);
+  assert.deepEqual(withDefaultCodexReview({ codex: { command: 'codex', review_args: [...CODEX_REVIEW_ARGS_POSIX] } }, 'win32')?.codex?.review_args, [...CODEX_REVIEW_ARGS_POSIX]);
   assert.deepEqual(withDefaultCodexReview({ codex: { command: 'codex', review_args: ['exec', '--ephemeral', '-'] } }, 'win32')?.codex?.review_args, ['exec', '--ephemeral', '-']);
   assert.equal(withDefaultCodexReview(undefined, 'linux'), undefined);
 
@@ -340,6 +342,7 @@ test('windows builtin codex review args bypass the read-only sandbox and keep ep
   assert.equal(winDoc.codex.command, 'codex');
   assert.equal(winDoc.codex.review_args.some((arg) => arg === '--ephemeral'), true);
   assert.equal(winDoc.codex.review_args.some((arg) => arg === 'read-only'), false);
+  assert.equal(winDoc.codex.review_args.some((arg) => arg === '--dangerously-bypass-approvals-and-sandbox'), false);
   assert.deepEqual(winDoc.codex.review_args, [...CODEX_REVIEW_ARGS_WINDOWS]);
   assert.equal(winDoc.codex.prompt_mode, 'stdin');
   assert.equal(winDoc.codex.args.some((arg) => arg === '--ephemeral'), true);
@@ -356,14 +359,14 @@ test('windows builtin codex review args bypass the read-only sandbox and keep ep
   const customDoc = JSON.parse(String(custom.envs[0]?.HUFU_RUNNER_EXECUTORS_JSON)) as { codex: { review_args: string[] } };
   assert.deepEqual(customDoc.codex.review_args, ['exec', '--sandbox', 'workspace-write', '--ephemeral', '-']);
 
-  const replaced = markAdapter({
-    command: 'builtin', platform: 'win32', id: 'd-repl',
+  const explicitPosix = markAdapter({
+    command: 'builtin', platform: 'win32', id: 'd-posix',
     executors: { codex: { command: 'codex', args: ['keep-impl'], review_args: [...CODEX_REVIEW_ARGS_POSIX], family: 'openai', prompt_mode: 'stdin' } },
   });
-  await replaced.ad.status(replaced.id, 'local', replaced.receipt);
-  const replacedDoc = JSON.parse(String(replaced.envs[0]?.HUFU_RUNNER_EXECUTORS_JSON)) as { codex: { review_args: string[]; args: string[] } };
-  assert.deepEqual(replacedDoc.codex.review_args, [...CODEX_REVIEW_ARGS_WINDOWS]);
-  assert.deepEqual(replacedDoc.codex.args, ['keep-impl']);
+  await explicitPosix.ad.status(explicitPosix.id, 'local', explicitPosix.receipt);
+  const explicitPosixDoc = JSON.parse(String(explicitPosix.envs[0]?.HUFU_RUNNER_EXECUTORS_JSON)) as { codex: { review_args: string[]; args: string[] } };
+  assert.deepEqual(explicitPosixDoc.codex.review_args, [...CODEX_REVIEW_ARGS_POSIX]);
+  assert.deepEqual(explicitPosixDoc.codex.args, ['keep-impl']);
 
   const remote = markAdapter({
     command: 'builtin', platform: 'win32', id: 'd-remote',
@@ -376,4 +379,20 @@ test('windows builtin codex review args bypass the read-only sandbox and keep ep
   const remoteBare = markAdapter({ command: 'builtin', platform: 'win32', id: 'd-remote-bare' });
   await remoteBare.ad.status(remoteBare.id, 'gpu-box', remoteBare.receipt);
   assert.equal(remoteBare.envs[0]?.HUFU_RUNNER_EXECUTORS_JSON, undefined);
+});
+
+test('judgeMarkedLiveness returns unknown when worker PID is recycled while child may still be alive', () => {
+  const marks = ['hufu-dispatch:d-1', '/tmp/d-1/state.json'];
+  assert.equal(judgeMarkedLiveness(marks, [
+    { role: 'worker', alive: true, command: 'node other-process.js' },
+    { role: 'child', alive: true, command: 'codex exec --ephemeral -' },
+  ]), 'unknown');
+  assert.equal(judgeMarkedLiveness(marks, [
+    { role: 'worker', alive: true, command: 'node other-process.js' },
+    { role: 'child', alive: 'unknown', command: null },
+  ]), 'unknown');
+  assert.equal(judgeMarkedLiveness(marks, [
+    { role: 'worker', alive: true, command: 'node other-process.js' },
+    { role: 'child', alive: false, command: null },
+  ]), 'dead');
 });

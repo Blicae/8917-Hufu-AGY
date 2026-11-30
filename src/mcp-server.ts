@@ -990,16 +990,18 @@ function decideCardAction(store: HufuStore, cardId: string, decision: string, ve
   const cuStop = CANCEL_STOP.has(decision);
   if (meta?.kind === 'cancel_uncertain' && !CANCEL_OK.has(decision) && !cuStop) return { ok: false, err: 'cancel_uncertain requires confirmed_dead or confirmed_dead_stop after verifying remote exited' };
   const isRevCap = Boolean(meta && /^card:.+:review_cap:\d+$/.test(cardId));
+  const isRevStuck = Boolean(meta && /^card:.+:review_stuck:\d+$/.test(cardId));
   if (isRevCap && decision !== 'approve_override' && decision !== 'retry_review' && decision !== 'stop') return { ok: false, err: 'review_cap card requires approve_override, retry_review, or stop' };
+  if (isRevStuck && decision !== 'retry_review' && decision !== 'stop') return { ok: false, err: 'review_stuck card requires retry_review or stop' };
   const curTicket = meta ? store.getTicket(meta.ticket_id) : undefined;
   if (curTicket?.state === 'cancel_uncertain' && meta?.kind !== 'cancel_uncertain') return { ok: false, err: 'ticket locked in cancel_uncertain; decide cancel_uncertain card first' };
   if (meta?.kind === 'cancel_uncertain') {
     const inFly = (store.db.prepare(`SELECT COUNT(*) c FROM dispatches WHERE ticket_id=? AND finished_at IS NULL`).get(meta.ticket_id) as { c: number | bigint }).c;
     if (Number(inFly) > 0) return { ok: false, err: 'sibling cancel in progress; retry shortly' };
   }
-  if (isRevCap && meta) {
-    if (decision === 'retry_review' && curTicket && curTicket.hops >= Math.max(1, maxHops)) return { ok: false, err: 'max_hops budget exhausted; choose approve_override or stop' };
-    if (decision === 'approve_override' && curTicket && (!isSha40(curTicket.head_sha) || (verifiedOverrideHead && curTicket.head_sha !== verifiedOverrideHead) || store.lastPayload(curTicket.id, 'review_bound')?.head_sha !== curTicket.head_sha)) {
+  if ((isRevCap || isRevStuck) && meta) {
+    if (isRevCap && decision === 'retry_review' && curTicket && curTicket.hops >= Math.max(1, maxHops)) return { ok: false, err: 'max_hops budget exhausted; choose approve_override or stop' };
+    if (isRevCap && decision === 'approve_override' && curTicket && (!isSha40(curTicket.head_sha) || (verifiedOverrideHead && curTicket.head_sha !== verifiedOverrideHead) || store.lastPayload(curTicket.id, 'review_bound')?.head_sha !== curTicket.head_sha)) {
       return { ok: false, err: 'cannot approve_override: missing valid review_bound head_sha' };
     }
     const revFly = (store.db.prepare(`SELECT COUNT(*) c FROM dispatches WHERE ticket_id=? AND role='review' AND finished_at IS NULL`).get(meta.ticket_id) as { c: number | bigint }).c;
@@ -1029,11 +1031,28 @@ function decideCardAction(store: HufuStore, cardId: string, decision: string, ve
       store.saveTicket(t);
       return;
     }
-      if (meta?.kind === 'cancel_uncertain') {
+    if (isRevStuck) {
+      const revFly = (store.db.prepare(`SELECT COUNT(*) c FROM dispatches WHERE ticket_id=? AND role='review' AND finished_at IS NULL`).get(t.id) as { c: number | bigint }).c;
+      if (Number(revFly) > 0 || t.state !== 'waiting_human') return false;
+      t.revision += 1;
+      if (decision === 'stop') {
+        t.state = 'stopped';
+        store.saveTicket(t);
+        store.audit(t.id, 'stop', 'card_stop', null, { card_id: cardId });
+        return;
+      }
+      t.state = 'queued';
+      store.saveTicket(t);
+      store.audit(t.id, 'retry_review', cardId);
+      return;
+    }
+    if (meta?.kind === 'cancel_uncertain') {
       const inFly = (store.db.prepare(`SELECT COUNT(*) c FROM dispatches WHERE ticket_id=? AND finished_at IS NULL`).get(t.id) as { c: number | bigint }).c;
       if (t.state !== 'cancel_uncertain' || Number(inFly) > 0) return false;
       const openCu = (store.db.prepare(`SELECT COUNT(*) c FROM cards WHERE ticket_id=? AND kind='cancel_uncertain' AND decision IS NULL AND id!=?`).get(t.id, cardId) as { c: number | bigint }).c;
-      const priorStop = store.db.prepare(`SELECT 1 FROM cards WHERE ticket_id=? AND kind='cancel_uncertain' AND decision IN ('confirmed_dead_stop','确认停止并归档') AND id!=? LIMIT 1`).get(t.id, cardId);
+      const priorStop = store.db.prepare(
+        `SELECT 1 FROM cards WHERE ticket_id=? AND id!=? AND ((kind='cancel_uncertain' AND decision IN ('confirmed_dead_stop','确认停止并归档')) OR (expected_revision=? AND decision IN ('stop','停止'))) LIMIT 1`,
+      ).get(t.id, cardId, t.revision);
       if (cuStop || priorStop) {
         if (Number(openCu) === 0) {
           t.revision += 1; t.state = 'stopped';
@@ -1281,24 +1300,31 @@ async function syncInflight(c: Ctx): Promise<void> {
     for (const d of c.store.inflight()) {
       if (c.engine.starting.has(d.dispatch_id)) { lastProbe.set(d.dispatch_id, Date.now()); continue; }
       let handled = false;
+      let sawDiskTerminal = false;
       if (d.receipt_path && fs.existsSync(d.receipt_path)) {
         try {
           const raw: unknown = JSON.parse(fs.readFileSync(d.receipt_path, 'utf8'));
           const row = raw && typeof raw === 'object' ? raw as { schema_version?: unknown } : null;
           const obs = row?.schema_version === 1 ? toObs(d.dispatch_id, raw, 'unknown') : undefined;
-          if (obs && consumableTerminal(obs) && workerConfirmedGone(d.receipt_path)) {
-            await c.engine.ingest(obs); changed = true; handled = true;
+          if (obs && consumableTerminal(obs)) {
+            if (workerConfirmedGone(d.receipt_path)) {
+              await c.engine.ingest(obs); changed = true; handled = true;
+            } else {
+              sawDiskTerminal = true;
+            }
           }
         } catch {}
       }
       if (!handled && d.host === 'local' && d.receipt_path) refreshLocalLive(c, d);
-      if (!handled && Date.now() - (lastProbe.get(d.dispatch_id) ?? 0) > 6000) {
+      if (!handled && (sawDiskTerminal || Date.now() - (lastProbe.get(d.dispatch_id) ?? 0) > 6000)) {
         lastProbe.set(d.dispatch_id, Date.now());
         const obs = await c.adapter.status(d.dispatch_id, d.host, d.receipt_path).catch(() => null);
         if (obs && obs.schema_version === 1 && obs.dispatch_id === d.dispatch_id) {
           if (obs.remote === 'alive') {
             if (obs.activity && obs.activity !== d.live_activity) c.store.updateDispatchActivity(d.dispatch_id, obs.activity);
-          } else if (consumableTerminal(obs) && workerConfirmedGone(d.receipt_path)) {
+          } else if (obs.remote === 'unknown') {
+            c.engine.noteLivenessUnknown(d, obs);
+          } else if (consumableTerminal(obs) && (workerConfirmedGone(d.receipt_path) || obs.summary?.startsWith('pid reused:'))) {
             await c.engine.ingest(obs); changed = true;
           }
         }
@@ -1345,7 +1371,8 @@ async function syncInflight(c: Ctx): Promise<void> {
       const qfRole = ev === 'quota_freeze' ? c.store.lastPayload(t.id, 'quota_freeze')?.role : undefined;
       const isRevFreeze = ev === 'quota_freeze' && t.hops > 0 && pend.length === 0 && (qfRole === 'review' || (!qfRole && lastDisp?.role === 'review'));
       const kp = getKickPending(c, t.id);
-      if (t.hops > 0 && pend.length === 0 && (ev === 'impl_done' || (isRevFreeze && quotaCanRetryNow(c, t, true)))) {
+      const isRevStuckRetry = ev === 'decide_card' && /^card:.+:review_stuck:\d+$/.test(String(c.store.lastPayload(t.id, 'decide_card')?.id ?? ''));
+      if (t.hops > 0 && pend.length === 0 && (ev === 'impl_done' || isRevStuckRetry || (isRevFreeze && quotaCanRetryNow(c, t, true)))) {
         const left = hostBudgetLeft(t.host, 'review');
         if (left <= 0) continue;
         const needRev = c.engine.workflow.review_mode === 'dual' ? 2 : 1;
@@ -1989,6 +2016,15 @@ async function main(): Promise<void> {
         maybeReloadConfig(c);
         const cardId = String(args.card_id ?? '');
         const decision = String(args.decision ?? '');
+        const meta = c.store.db.prepare('SELECT kind FROM cards WHERE id=?').get(cardId) as { kind: string } | undefined;
+        const isGenericStop = meta && !/^card:.+:(?:review_cap|review_stuck):\d+$/.test(cardId)
+          && (meta.kind === 'ask' || meta.kind === 'error' || meta.kind === 'gc_blocked')
+          && (decision === 'stop' || decision === '停止');
+        if (isGenericStop) {
+          const res = await c.engine.answerCard(cardId, decision);
+          mutated = res.ok;
+          return res.ok ? okRes({ decided: true }) : errRes(res.err!);
+        }
         const aliveErr = await verifyCancelDead(c, cardId, decision);
         if (aliveErr) return errRes(aliveErr);
         const ov = await verifyApproveOverride(c, cardId, decision);

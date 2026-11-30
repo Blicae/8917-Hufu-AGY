@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -47,7 +47,7 @@ test('builtin local-runner completes full local impl -> review -> merge -> gc li
     const { repo, wt, baseSha } = setupRepo(root);
     const mockCli = path.join(root, 'mock-cli.mjs');
     fs.writeFileSync(mockCli, `
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import fs from 'node:fs';
 const role = process.argv[2];
 const prompt = fs.readFileSync(0, 'utf8');
@@ -2037,6 +2037,35 @@ console.log('TAIL_MARKER_LAST_LINE');
     assert.equal(hugeLog.includes('TAIL_MARKER_LAST_LINE'), true);
   } finally {
     if (prevUserCfg === undefined) delete process.env.HUFU_USER_CONFIG; else process.env.HUFU_USER_CONFIG = prevUserCfg;
+    try { fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); } catch {}
+  }
+});
+
+test('local-runner cancel ignores recycled worker PID without killing unrelated live process', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'hufu-lr-cancel-reuse-'));
+  const unrelated = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore', windowsHide: true, shell: false });
+  try {
+    assert.ok(unrelated.pid && unrelated.pid > 0);
+    const runDir = path.join(root, 'd-reuse');
+    fs.mkdirSync(runDir, { recursive: true });
+    const receiptPath = path.join(runDir, 'receipt.json');
+    const statePath = path.join(runDir, 'state.json');
+    const reqPath = path.join(runDir, 'cancel-req.json');
+    fs.writeFileSync(statePath, JSON.stringify({
+      req: { dispatch_id: 'd-reuse', role: 'impl', executor: 'claude', host: 'local', worktree: root, prompt_path: path.join(root, 'p.md'), receipt_path: receiptPath },
+      spec: { command: 'node', args: [] },
+      started_at: new Date().toISOString(),
+    }));
+    fs.writeFileSync(receiptPath, JSON.stringify({ schema_version: 1, dispatch_id: 'd-reuse', remote: 'alive', kind: 'started' }));
+    fs.writeFileSync(path.join(runDir, 'worker.pid'), String(unrelated.pid));
+    fs.writeFileSync(reqPath, JSON.stringify({ dispatch_id: 'd-reuse', receipt_path: receiptPath }));
+    const out = execFileSync(process.execPath, [path.join(process.cwd(), 'dist', 'local-runner.mjs'), 'cancel', '--request', reqPath], { encoding: 'utf8', shell: false, windowsHide: true });
+    const parsed = JSON.parse(out.trim()) as { remote: string };
+    assert.equal(parsed.remote, 'dead');
+    assert.equal(unrelated.exitCode, null);
+    process.kill(unrelated.pid, 0);
+  } finally {
+    try { if (unrelated.pid && unrelated.exitCode === null) unrelated.kill('SIGKILL'); } catch {}
     try { fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); } catch {}
   }
 });

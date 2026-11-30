@@ -19,9 +19,9 @@ export interface AdapterDeps {
   readProcessCommand?: (pid: number) => string | null;
   probePid?: (pid: number) => boolean | 'unknown';
 }
-/** POSIX 保持只读沙箱。Windows 的 `--sandbox read-only` 会撞 ACL Error 5，改走 ephemeral + bypass。 */
+/** Windows 默认不强加 `--sandbox read-only`（会撞 ACL Error 5），也不默改用户显式配置为无沙箱。 */
 export const CODEX_REVIEW_ARGS_POSIX = ['exec', '--sandbox', 'read-only', '--ephemeral', '-'] as const;
-export const CODEX_REVIEW_ARGS_WINDOWS = ['exec', '--dangerously-bypass-approvals-and-sandbox', '--ephemeral', '-'] as const;
+export const CODEX_REVIEW_ARGS_WINDOWS = ['exec', '--ephemeral', '-'] as const;
 const CODEX_PRESET_BASE: ExecutorSpec = {
   command: 'codex', args: ['exec', '--dangerously-bypass-approvals-and-sandbox', '--ephemeral', '-'],
   review_diff_mode: 'inline', family: 'openai', prompt_mode: 'stdin',
@@ -30,17 +30,13 @@ export function codexReviewArgs(platform: string = process.platform): string[] {
   const args: readonly string[] = platform === 'win32' ? CODEX_REVIEW_ARGS_WINDOWS : CODEX_REVIEW_ARGS_POSIX;
   return [...args];
 }
-function sameStringList(a?: readonly string[], b?: readonly string[]): boolean {
-  if (!a || !b || a.length !== b.length) return false;
-  return a.every((x, i) => x === b[i]);
-}
-/** 仅在 Windows 上改默认 Codex 审查参数。调用方显式写了别的 review_args 时保持不动。 */
+/** 仅在 Windows 上缺省补齐默认 Codex 审查参数；用户显式配置的 review_args 原样保留。 */
 export function withDefaultCodexReview(executors: Record<string, ExecutorSpec> | undefined, platform: string = process.platform): Record<string, ExecutorSpec> | undefined {
   if (platform !== 'win32') return executors;
   const review_args = codexReviewArgs('win32');
   const current = executors?.codex;
   if (!current) return { ...(executors ?? {}), codex: { ...CODEX_PRESET_BASE, review_args } };
-  if (sameStringList(current.review_args, CODEX_REVIEW_ARGS_POSIX)) return { ...executors, codex: { ...current, review_args } };
+  if (!current.review_args?.length) return { ...executors, codex: { ...current, review_args } };
   return executors;
 }
 export interface PidMarkProbe { role: 'worker' | 'child'; alive: boolean | 'unknown'; command: string | null }
@@ -50,18 +46,20 @@ export function dispatchCommandMark(dispatchId: string): string {
 export function commandMarksFor(dispatchId: string, receiptPath: string): string[] {
   return [dispatchCommandMark(dispatchId), path.join(path.dirname(receiptPath), 'state.json')];
 }
-/** 命令行含标记才算活着。Worker 活着但标记对不上是 PID 复用，判死。读不到命令行则 unknown，禁止早关。 */
+/** 命令行含标记才算活着。Worker 复用而 child 仍可能存活时保守判 unknown，避免误判已死。 */
 export function judgeMarkedLiveness(marks: readonly string[], probes: readonly PidMarkProbe[]): 'alive' | 'dead' | 'unknown' {
   const norm = (s: string) => s.replace(/\\/g, '/').toLowerCase();
   const needles = marks.map((m) => norm(m)).filter(Boolean);
   const hasMark = (command: string) => { const hay = norm(command); return needles.some((m) => hay.includes(m)); };
-  let matched = false, reuse = false;
+  let matched = false, reuse = false, childMaybeAlive = false;
   for (const p of probes) {
+    if (p.role === 'child' && p.alive !== false) childMaybeAlive = true;
     if (p.alive !== true || p.command == null) continue;
     if (hasMark(p.command)) matched = true;
     else if (p.role === 'worker') reuse = true;
   }
   if (matched) return 'alive';
+  if (reuse && childMaybeAlive) return 'unknown';
   if (reuse) return 'dead';
   return 'unknown';
 }
@@ -77,12 +75,12 @@ function defaultReadProcessCommand(pid: number): string | null {
     if (process.platform === 'win32') {
       const run = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', `(Get-CimInstance Win32_Process -Filter "ProcessId=${Number(pid)}").CommandLine`], { shell: false, windowsHide: true, encoding: 'utf8', timeout: 4000 });
       if (run.error || run.status !== 0) return null;
-      return (run.stdout || '').replace(/\r/g, '').trim();
+      return (run.stdout || '').replace(/\r/g, '').trim() || null;
     }
-    if (fs.existsSync(`/proc/${pid}/cmdline`)) return fs.readFileSync(`/proc/${pid}/cmdline`).toString('utf8').replace(/\0/g, ' ').trim();
+    if (fs.existsSync(`/proc/${pid}/cmdline`)) return fs.readFileSync(`/proc/${pid}/cmdline`).toString('utf8').replace(/\0/g, ' ').trim() || null;
     const run = spawnSync('ps', ['-p', String(pid), '-o', 'command='], { shell: false, windowsHide: true, encoding: 'utf8', timeout: 4000 });
     if (run.error || run.status !== 0) return null;
-    return (run.stdout || '').trim();
+    return (run.stdout || '').trim() || null;
   } catch { return null; }
 }
 const shaOf = (v: unknown): Sha40 | null => (isSha40(v) ? v : null), parseJson = (t: string): any => { try { return JSON.parse(t); } catch { return undefined; } };
@@ -310,18 +308,24 @@ export class LocalRunnerAdapter implements RunnerAdapter {
   private guardAliveCommandMark(id: string, receipt: string | undefined, obs: DispatchObservation): DispatchObservation {
     if (obs.remote !== 'alive' || !receipt) return obs;
     const runDir = path.dirname(receipt);
-    const probes: PidMarkProbe[] = [];
-    const push = (role: 'worker' | 'child', pid: number | null) => {
-      if (pid == null) return;
+    const tracked: Array<{ role: 'worker' | 'child'; pid: number }> = [];
+    for (const [role, name] of [['worker', 'worker.pid'], ['child', 'child.pid']] as const) {
+      const pid = readPidFile(path.join(runDir, name));
+      if (pid != null) tracked.push({ role, pid });
+    }
+    if (!tracked.length) return obs;
+    const probes: PidMarkProbe[] = tracked.map(({ role, pid }) => {
       const alive = this.probePid(pid);
-      probes.push({ role, alive, command: alive === true ? this.readProcessCommand(pid) : null });
-    };
-    push('worker', readPidFile(path.join(runDir, 'worker.pid')));
-    push('child', readPidFile(path.join(runDir, 'child.pid')));
-    if (!probes.length) return obs;
+      return { role, alive, command: alive === true ? this.readProcessCommand(pid) : null };
+    });
     const judged = judgeMarkedLiveness(commandMarksFor(id, receipt), probes);
     if (judged === 'alive') return obs;
     if (judged === 'dead') return { schema_version: 1, dispatch_id: id, remote: 'dead', kind: 'error', summary: 'pid reused: command mark mismatch' };
+    // readProcessCommand（Windows 下启动 PowerShell 需数百毫秒）期间进程可能已正常退出，复核 PID 是否已全数消失并回读终态回执
+    if (tracked.every(({ pid }) => this.probePid(pid) === false)) {
+      const settled = readObs(id, receipt, 'unknown');
+      if (settled?.remote === 'dead') return { ...settled, ...(obs.activity && !settled.activity ? { activity: obs.activity } : {}) };
+    }
     return { schema_version: 1, dispatch_id: id, remote: 'unknown', summary: obs.summary ?? 'command mark unverified; keep inflight' };
   }
   async cancel(id: string, host: string, receiptPath?: string): Promise<{ remote: 'dead' | 'unknown' }> {

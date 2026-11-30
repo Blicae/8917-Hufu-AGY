@@ -6,10 +6,10 @@ import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
-import { configSignature, DEFAULT_ALLOWED_IGNORED_DIRS, loadConfig, loadConfigWithSig, type CardRecord, type DispatchObservation, type DispatchRecord, type RunnerAdapter, type TicketRecord, type WorkflowConfig, type WorktreeInspection } from '../src/types.ts';
+import { configSignature, DEFAULT_ALLOWED_IGNORED_DIRS, loadConfig, loadConfigWithSig, type CardRecord, type DispatchObservation, type DispatchRecord, type HufuConfig, type RunnerAdapter, type TicketRecord, type WorkflowConfig, type WorktreeInspection } from '../src/types.ts';
 import { HufuEngine, executorFreezeKey, familyOf, reviewExecutors } from '../src/engine.ts';
 import { HufuStore, resolveDbPath } from '../src/store.ts';
-import { buildWorkerEnv, codexReviewArgs, commandMarksFor, dispatchCommandMark, judgeMarkedLiveness, toObs, withDefaultCodexReview, CODEX_REVIEW_ARGS_POSIX, CODEX_REVIEW_ARGS_WINDOWS } from '../src/adapter.ts';
+import { buildWorkerEnv, codexReviewArgs, commandMarksFor, dispatchCommandMark, judgeMarkedLiveness, LocalRunnerAdapter, toObs, withDefaultCodexReview, CODEX_REVIEW_ARGS_POSIX, CODEX_REVIEW_ARGS_WINDOWS, type RunnerExec } from '../src/adapter.ts';
 import { isSelfPluginDir } from '../src/workspace.ts';
 
 process.env.HUFU_USER_CONFIG = path.join(os.tmpdir(), 'hufu-test-nonexistent-user-config.json');
@@ -2751,10 +2751,10 @@ test('generic card stop reaches a terminal state and clears inflight marks', asy
   locked.store.db.close();
 });
 
-test('windows codex review preset keeps ephemeral and drops the read-only sandbox', () => {
+test('windows codex review preset keeps ephemeral and preserves explicit review_args', () => {
   const win: string[] = codexReviewArgs('win32');
   assert.equal(win.some((arg) => arg === '--ephemeral'), true);
-  assert.equal(win.some((arg) => arg === '--dangerously-bypass-approvals-and-sandbox'), true);
+  assert.equal(win.some((arg) => arg === '--dangerously-bypass-approvals-and-sandbox'), false);
   assert.equal(win.some((arg) => arg === '--sandbox'), false);
   assert.equal(win.some((arg) => arg === 'read-only'), false);
   assert.deepEqual(win, [...CODEX_REVIEW_ARGS_WINDOWS]);
@@ -2770,12 +2770,47 @@ test('windows codex review preset keeps ephemeral and drops the read-only sandbo
   const mixed = withDefaultCodexReview({ claude: { command: 'claude', args: ['-p'] } }, 'win32');
   assert.equal(mixed?.claude?.command, 'claude');
   assert.deepEqual(mixed?.codex?.review_args, [...CODEX_REVIEW_ARGS_WINDOWS]);
-  const replaced = withDefaultCodexReview({ codex: { command: 'codex', args: ['keep-impl'], review_args: [...CODEX_REVIEW_ARGS_POSIX], family: 'openai', prompt_mode: 'stdin' } }, 'win32');
-  assert.deepEqual(replaced?.codex?.review_args, [...CODEX_REVIEW_ARGS_WINDOWS]);
-  assert.deepEqual(replaced?.codex?.args, ['keep-impl']);
+  const fillMissing = withDefaultCodexReview({ codex: { command: 'codex', args: ['keep-impl'], family: 'openai', prompt_mode: 'stdin' } }, 'win32');
+  assert.deepEqual(fillMissing?.codex?.review_args, [...CODEX_REVIEW_ARGS_WINDOWS]);
+  assert.deepEqual(fillMissing?.codex?.args, ['keep-impl']);
+  const explicitPosix = withDefaultCodexReview({ codex: { command: 'codex', args: ['keep-impl'], review_args: [...CODEX_REVIEW_ARGS_POSIX], family: 'openai', prompt_mode: 'stdin' } }, 'win32');
+  assert.deepEqual(explicitPosix?.codex?.review_args, [...CODEX_REVIEW_ARGS_POSIX]);
   const custom = withDefaultCodexReview({ codex: { command: 'codex', args: ['exec'], review_args: ['exec', '--ephemeral', '-'] } }, 'win32');
   assert.deepEqual(custom?.codex?.review_args, ['exec', '--ephemeral', '-']);
   assert.equal(withDefaultCodexReview(undefined, 'linux'), undefined);
   const posix = { codex: { command: 'codex', args: ['exec'], review_args: [...CODEX_REVIEW_ARGS_POSIX] } };
   assert.equal(withDefaultCodexReview(posix, 'darwin'), posix);
+});
+
+test('reconcileOnBoot keeps dispatch inflight when worker PID is recycled while child stays alive', async () => {
+  const dir = tmp();
+  try {
+    const receipt = path.join(dir, 'receipt.json');
+    fs.writeFileSync(path.join(dir, 'worker.pid'), String(process.pid), 'utf8');
+    fs.writeFileSync(path.join(dir, 'child.pid'), String(process.pid), 'utf8');
+    const stubExec: RunnerExec = async () => ({ code: 0, stdout: JSON.stringify({ schema_version: 1, dispatch_id: 'd-rec-unk', remote: 'alive', kind: 'started' }), stderr: '' });
+    fs.mkdirSync(path.join(dir, '.hufu'), { recursive: true });
+    fs.writeFileSync(path.join(dir, '.hufu', 'config.json'), JSON.stringify({ schema_version: 1, tracker: { kind: 'local', target_branch: 'main' }, runner: { command: 'builtin' }, workflow: { auto_merge: false } }));
+    const cfg: HufuConfig = loadConfig(dir);
+    const livenessAdapter = new LocalRunnerAdapter(cfg, {
+      exec: stubExec,
+      repoDir: dir,
+      probePid: () => true,
+      readProcessCommand: () => 'node unrelated-process.js',
+    });
+    const { store, engine } = boot(dir, adapter({ status: (id, host, rcpt) => livenessAdapter.status(id, host, rcpt) }));
+    const t = ticket({ id: 't-unk', title: 'unk', branch: 'hufu/t-unk', state: 'running', head_sha: HEAD, base_sha: BASE, worktree: dir });
+    store.putTicket(t);
+    const d = engine.blank(t, 'impl', 'coder-a', 'minimax');
+    d.dispatch_id = 'd-rec-unk';
+    d.receipt_path = receipt;
+    store.insertDispatch(d);
+    await engine.reconcileOnBoot();
+    assert.equal(store.hasInflight('t-unk'), true);
+    assert.equal(store.dispatch('d-rec-unk')!.finished_at, null);
+    assert.equal(store.why('t-unk').some((e) => e.event_type === 'liveness_unknown'), true);
+    store.db.close();
+  } finally {
+    try { fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); } catch {}
+  }
 });

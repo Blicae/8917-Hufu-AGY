@@ -1,4 +1,4 @@
-import { execFileSync, spawn } from 'node:child_process';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -14,7 +14,7 @@ type StateFile = { req: DispatchRequest; spec: ExecutorSpec; started_at: string 
 
 const PRESETS: Record<string, ExecutorSpec> = {
   claude: { command: 'claude', args: ['-p', '--output-format', 'text', '--dangerously-skip-permissions'], review_args: ['-p', '--output-format', 'text', '--permission-mode', 'plan'], family: 'claude', prompt_mode: 'stdin' },
-  codex: { command: 'codex', args: ['exec', '--dangerously-bypass-approvals-and-sandbox', '--ephemeral', '-'], review_args: ['exec', '--sandbox', 'read-only', '--ephemeral', '-'], review_diff_mode: 'inline', family: 'openai', prompt_mode: 'stdin' },
+  codex: { command: 'codex', args: ['exec', '--dangerously-bypass-approvals-and-sandbox', '--ephemeral', '-'], review_args: process.platform === 'win32' ? ['exec', '--ephemeral', '-'] : ['exec', '--sandbox', 'read-only', '--ephemeral', '-'], review_diff_mode: 'inline', family: 'openai', prompt_mode: 'stdin' },
   gemini: { command: 'gemini', args: ['--yolo'], review_args: [], review_diff_mode: 'inline', family: 'gemini', prompt_mode: 'stdin' },
   grok: { command: 'grok', args: ['--prompt-file', '{prompt_file}', '--cwd', '{worktree}', '--no-memory', '--no-subagents', '--disable-web-search', '--always-approve'], review_args: ['--prompt-file', '{prompt_file}', '--cwd', '{worktree}', '--no-memory', '--no-subagents', '--disable-web-search', '--tools', 'Read,Grep,Glob', '--disallowed-tools', 'Write', '--always-approve'], family: 'grok', prompt_mode: 'file' },
   pi: { command: 'pi', args: ['-p', '--no-session', '--no-mcp', '--no-skills', '--no-approve', '@{prompt_file}'], review_args: ['-p', '--no-session', '--no-mcp', '--no-skills', '--no-approve', '--tools', 'read,grep,find,ls', '@{prompt_file}'], family: 'pi', prompt_mode: 'file' },
@@ -32,6 +32,30 @@ const capTail = (cur: string, add: string, limit = MAX_MEM) => {
 
 function readPidFile(file: string): number | null {
   try { const n = Number(fs.readFileSync(file, 'utf8').trim()); return Number.isInteger(n) && n > 0 ? n : null; } catch { return null; }
+}
+
+function dispatchMark(id: string): string {
+  return `hufu-dispatch:${id.replace(/[^A-Za-z0-9._-]/g, '_')}`;
+}
+
+function readProcessCommand(pid: number): string | null {
+  try {
+    if (process.platform === 'win32') {
+      const run = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', `(Get-CimInstance Win32_Process -Filter "ProcessId=${Number(pid)}").CommandLine`], { shell: false, windowsHide: true, encoding: 'utf8', timeout: 4000 });
+      if (run.error || run.status !== 0) return null;
+      return (run.stdout || '').replace(/\r/g, '').trim() || null;
+    }
+    if (fs.existsSync(`/proc/${pid}/cmdline`)) return fs.readFileSync(`/proc/${pid}/cmdline`).toString('utf8').replace(/\0/g, ' ').trim() || null;
+    const run = spawnSync('ps', ['-p', String(pid), '-o', 'command='], { shell: false, windowsHide: true, encoding: 'utf8', timeout: 4000 });
+    if (run.error || run.status !== 0) return null;
+    return (run.stdout || '').trim() || null;
+  } catch { return null; }
+}
+
+function hasDispatchMark(command: string, marks: readonly string[]): boolean {
+  const norm = (s: string) => s.replace(/\\/g, '/').toLowerCase();
+  const hay = norm(command);
+  return marks.map((m) => norm(m)).filter(Boolean).some((m) => hay.includes(m));
 }
 
 function isAlive(pid: number | null | undefined, group = false): boolean {
@@ -440,7 +464,7 @@ function handleStart(reqFile: string): number {
   writeJsonAtomic(req.receipt_path, started);
   const workerEnv: NodeJS.ProcessEnv = { ...process.env };
   if (spec.env && Object.keys(spec.env).length) workerEnv.HUFU_SPEC_ENV_JSON = JSON.stringify(spec.env);
-  const worker = spawn(process.execPath, [fileURLToPath(import.meta.url), 'worker', '--state', statePath], { detached: true, stdio: 'ignore', windowsHide: true, shell: false, env: workerEnv });
+  const worker = spawn(process.execPath, [fileURLToPath(import.meta.url), 'worker', '--state', statePath, '--mark', dispatchMark(req.dispatch_id)], { detached: true, stdio: 'ignore', windowsHide: true, shell: false, env: workerEnv });
   if (worker.pid) fs.writeFileSync(path.join(runDir, 'worker.pid'), String(worker.pid), 'utf8');
   worker.unref();
   process.stdout.write(JSON.stringify(started));
@@ -485,11 +509,27 @@ function handleCancel(reqFile: string): number {
   const workerPid = runDir ? readPidFile(path.join(runDir, 'worker.pid')) : null;
   const childPid = runDir ? readPidFile(path.join(runDir, 'child.pid')) : null;
   if (runDir) writeJsonAtomic(path.join(runDir, 'cancel.flag'), { cancelled_at: new Date().toISOString() });
-  killPid(childPid, true);
-  killPid(workerPid, true);
-  const childPidAfter = runDir ? readPidFile(path.join(runDir, 'child.pid')) : null;
-  if (childPidAfter && childPidAfter !== childPid) killPid(childPidAfter, true);
-  const remote: 'dead' | 'unknown' = (!isAlive(childPid, true) && !isAlive(childPidAfter, true) && !isAlive(workerPid, true)) ? 'dead' : 'unknown';
+  const marks = [dispatchMark(id), path.join(runDir, 'state.json')];
+  let remote: 'dead' | 'unknown' = 'dead';
+  if (isAlive(workerPid)) {
+    const cmd = readProcessCommand(workerPid!);
+    if (cmd === null) {
+      remote = 'unknown';
+    } else if (!hasDispatchMark(cmd, marks)) {
+      remote = isAlive(childPid, true) ? 'unknown' : 'dead';
+    } else {
+      killPid(childPid, true);
+      killPid(workerPid, true);
+      const childPidAfter = runDir ? readPidFile(path.join(runDir, 'child.pid')) : null;
+      if (childPidAfter && childPidAfter !== childPid) killPid(childPidAfter, true);
+      remote = (!isAlive(childPid, true) && !isAlive(childPidAfter, true) && !isAlive(workerPid, true)) ? 'dead' : 'unknown';
+    }
+  } else {
+    killPid(childPid, true);
+    const childPidAfter = runDir ? readPidFile(path.join(runDir, 'child.pid')) : null;
+    if (childPidAfter && childPidAfter !== childPid) killPid(childPidAfter, true);
+    remote = (!isAlive(childPid, true) && !isAlive(childPidAfter, true)) ? 'dead' : 'unknown';
+  }
   if (remote === 'dead' && rPath && !receipt?.remote?.match(/^(?:dead|unknown)$/)) {
     writeJsonAtomic(rPath, { schema_version: 1, dispatch_id: id, remote: 'dead', kind: 'error', summary: 'cancelled' } satisfies DispatchObservation);
   }
