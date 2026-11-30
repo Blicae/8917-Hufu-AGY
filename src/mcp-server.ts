@@ -6,10 +6,10 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { buildRemoteRunnerEnv } from './env.ts';
 import { evaluateAdmission, probeLocalHost, Recent429Tracker } from './admission.ts';
-import { assertSha40, configSignature, isSha40, listUserWorkspaceHints, loadConfig, loadConfigWithSig, normalizeFamilyName, resolveExecutorFamily, type BulletinEntry, type CapabilityItem, type DispatchObservation, type HostHealthSnapshot, type HufuConfig, type MergeGateCheck, type MergeGateView, type ModelScoreDay, type MrDetail, type RunnerAdapter, type SessionGuardSnapshot, type SessionPolicy, type Sha40, type TelemetryPool, type TelemetrySnapshot, type TicketRecord, type TrackerSnapshot, type WaveSummary, type WorkspaceSummary } from './types.ts';
+import { assertSha40, configSignature, isSha40, listUserWorkspaceHints, loadConfig, loadConfigWithSig, normalizeFamilyName, resolveExecutorFamily, type BulletinEntry, type CapabilityItem, type HostHealthSnapshot, type HufuConfig, type MergeGateCheck, type MergeGateView, type ModelScoreDay, type MrDetail, type RunnerAdapter, type SessionGuardSnapshot, type SessionPolicy, type Sha40, type TelemetryPool, type TelemetrySnapshot, type TicketRecord, type TrackerSnapshot, type WaveSummary, type WorkspaceSummary } from './types.ts';
 import { HufuStore, resolveDbPath } from './store.ts';
 import { HufuEngine, executorFreezeKey } from './engine.ts';
-import { createAdapter } from './adapter.ts';
+import { createAdapter, toObs } from './adapter.ts';
 import { inspectHandoff, readSessionHealth, redactSecrets } from './hooks.ts';
 import { isInsideReal, isSelfPluginDir, normFsPath, pathHash, resolveWorkspace } from './workspace.ts';
 
@@ -30,7 +30,7 @@ function bundledVersion(): string {
 const SERVER_VERSION = bundledVersion();
 
 const UI_URI = 'ui://hufu/panel', UI_MIME = 'text/html;profile=mcp-app', S_OPT = { type: 'string' }, N_OPT = { type: 'number' }, B_OPT = { type: 'boolean' }, S_ARR = { type: 'array', items: S_OPT }, NULL_OBJ = { anyOf: [{ type: 'object' }, { type: 'null' }] };
-const APP_ONLY = new Set(['hufu_ui_poll', 'hufu_ui_ticket_detail']);
+const APP_ONLY = new Set(['hufu_ui_poll', 'hufu_ui_ticket_detail', 'hufu_ui_doc_preview']);
 const PANE_META = { ui: { resourceUri: UI_URI }, 'com.google.antigravity/ui': { entrypoints: [{ type: 'aux_pane', title: '虎符' }, { type: 'global', title: '虎符 · 看板' }] } }, APP_META = { ui: { visibility: ['app'] } };
 const FLYING = new Set(['queued', 'launching', 'running', 'reviewing', 'merging', 'waiting_human', 'cancel_uncertain']), DONE = new Set(['merged', 'stopped', 'failed']);
 const PROTO = new Set(['2024-11-05', '2025-03-26', '2025-06-18', '2025-11-25']), CANCEL_OK = new Set(['confirmed_dead', '已确认停止']), CANCEL_STOP = new Set(['confirmed_dead_stop', '确认停止并归档']);
@@ -51,9 +51,10 @@ const TOOLS = [
   { name: 'hufu_set_campaign', description: '记录战役计划（含波次插槽 wave_slots）、发版态势与本会话置顶策略，并可选更新工作流技能', inputSchema: { type: 'object', properties: { cwd: S_OPT, plan: NULL_OBJ, release: NULL_OBJ, policy: NULL_OBJ, enabled_skills: S_ARR } } },
   { name: 'hufu_ui_poll', description: '面板只读轮询', inputSchema: { type: 'object', properties: { force: B_OPT, workspace: S_OPT } }, _meta: APP_META },
   { name: 'hufu_ui_ticket_detail', description: '面板只读读取票据与 MR/CI 详情', inputSchema: { type: 'object', required: ['ticket_id'], properties: { ticket_id: S_OPT, workspace: S_OPT } }, _meta: APP_META },
+  { name: 'hufu_ui_doc_preview', description: '面板只读预览当前工作区的 STATE.md 或 HANDOFF 交接文档（脱敏纯文本，不提供写入）', inputSchema: { type: 'object', required: ['doc'], properties: { doc: S_OPT, owner: S_OPT, workspace: S_OPT } }, _meta: APP_META },
 ];
 type HostHealthEntry = { snap: HostHealthSnapshot | null; at: number; pending?: boolean };
-type Ctx = { cwd: string; cfg: HufuConfig; cfgPath: string; cfgSig: string; project: string; maxBytes: number; targetBranch: string; targetHost: string; uiToken: string; sessionId: string; store: HufuStore; adapter: RunnerAdapter; engine: HufuEngine; ops: number; stale: boolean; stateVersion: number; trackers429: Map<string, Recent429Tracker>; waveTimers: Set<ReturnType<typeof setTimeout>>; hostHealthMap: Map<string, HostHealthEntry>; submitTail?: Promise<void>; syncing?: boolean; syncQueued?: boolean; syncPromise?: Promise<void> | null; originHostMemo?: string; originUrlMemo?: string; telemetryCache?: TelemetrySnapshot | null; telemetryAt?: number; telemetryPending?: boolean; probeIdentity?: string; probeCache?: Map<string, { snap: TrackerSnapshot; at: number }>; probePending?: Set<string>; detailCache?: Map<string, { detail: MrDetail | null; at: number }>; mrLookupAt?: Map<string, number>; cuProbeAt?: Map<string, number>; indirectProbeAt?: Map<string, number>; gcHealAt?: Map<string, number>; scorecardCache?: { sig: string; days: ModelScoreDay[] } };
+type Ctx = { cwd: string; cfg: HufuConfig; cfgPath: string; cfgSig: string; project: string; maxBytes: number; targetBranch: string; targetHost: string; uiToken: string; sessionId: string; store: HufuStore; adapter: RunnerAdapter; engine: HufuEngine; ops: number; stale: boolean; stateVersion: number; trackers429: Map<string, Recent429Tracker>; waveTimers: Set<ReturnType<typeof setTimeout>>; hostHealthMap: Map<string, HostHealthEntry>; submitTail?: Promise<void>; syncing?: boolean; syncQueued?: boolean; syncPromise?: Promise<void> | null; originHostMemo?: string; originUrlMemo?: string; telemetryCache?: TelemetrySnapshot | null; telemetryAt?: number; telemetryPending?: boolean; probeIdentity?: string; probeCache?: Map<string, { snap: TrackerSnapshot; at: number }>; probePending?: Set<string>; detailCache?: Map<string, { detail: MrDetail | null; at: number }>; mrLookupAt?: Map<string, number>; cuProbeAt?: Map<string, number>; indirectProbeAt?: Map<string, number>; gcHealAt?: Map<string, number>; scorecardCache?: { sig: string; days: ModelScoreDay[]; byHost: Record<string, ModelScoreDay[]> } };
 function withSubmitLock<T>(c: Ctx, fn: (owner: string, lockAtMs: number) => Promise<T>): Promise<T> {
   const prev = c.submitTail ?? Promise.resolve();
   const run = prev.then(async () => {
@@ -400,12 +401,22 @@ function probeCached(c: Ctx, iid: number): TrackerSnapshot | null {
   }
   return hit?.snap ?? null;
 }
-function cachedScorecard(c: Ctx): ModelScoreDay[] {
-  const sig = c.store.scorecardSig();
-  if (c.scorecardCache?.sig === sig) return c.scorecardCache.days;
-  const days = c.store.scorecardHistory(7);
-  c.scorecardCache = { sig, days };
-  return days;
+function remoteScoreHosts(tickets: TicketRecord[], inflightHosts: string[]): string[] {
+  const hosts = new Set<string>();
+  for (const t of tickets) if (t.host && t.host !== 'local') hosts.add(t.host);
+  for (const h of inflightHosts) if (h && h !== 'local') hosts.add(h);
+  return [...hosts].sort().slice(0, 8);
+}
+function cachedScoreBundle(c: Ctx, hosts: string[]): { days: ModelScoreDay[]; byHost: Record<string, ModelScoreDay[]> } {
+  const sig = `${c.store.scorecardSig()}|${hosts.join(',')}`;
+  const hit = c.scorecardCache;
+  if (hit?.sig === sig) return { days: hit.days, byHost: hit.byHost };
+  const now = new Date();
+  const days = c.store.scorecardHistory(7, now);
+  const byHost: Record<string, ModelScoreDay[]> = { all: days, local: c.store.scorecardHistory(7, now, { host: 'local' }) };
+  for (const h of hosts) byHost[h] = c.store.scorecardHistory(7, now, { host: h });
+  c.scorecardCache = { sig, days, byHost };
+  return { days, byHost };
 }
 const isAutoMergeActive = (cfg: HufuConfig): boolean => cfg.workflow?.auto_merge === true && cfg.workflow?.review_mode !== 'none';
 function computeMergeGate(c: Ctx, t: TicketRecord, tr: TrackerSnapshot | null = t.mr_iid != null ? probeCached(c, t.mr_iid) : null): MergeGateView {
@@ -461,7 +472,7 @@ function computeGuard(c: Ctx, tickets: TicketRecord[]): SessionGuardSnapshot {
     state: t.state,
     ...(t.state === 'ready_to_merge' ? { substate: computeMergeGate(c, t).substate } : {}),
   }));
-  return {
+  const guard: SessionGuardSnapshot = {
     compactions: health.compactions,
     reanchors: health.reanchors,
     transcript_bytes: health.transcript_bytes,
@@ -475,7 +486,11 @@ function computeGuard(c: Ctx, tickets: TicketRecord[]): SessionGuardSnapshot {
     context_tokens: health.context_tokens ?? null,
     compaction_warn_count: c.cfg.hooks.compaction_warn_count ?? 4,
     handoff,
+    observed_compact_tokens: health.observed_compact_tokens ?? null,
+    compact_threshold_source: health.compact_threshold_source ?? 'default',
+    context_level: health.context_level ?? 'ok',
   };
+  return Object.assign(guard, { context_ceiling: health.context_ceiling ?? 512000 });
 }
 const HEALTH_TTL_MS = 5000, HEALTH_MAX_AGE_MS = 15000;
 function admissionCfgFor(c: Ctx, host: string) {
@@ -767,8 +782,10 @@ function snapshot(c: Ctx, workspaces: WorkspaceSummary[] = []) {
     if (pool) executor_pools[id] = pool;
   }
   const bulletins = bulletinOf(c, tickets);
+  const bulletinCounts = c.store.bulletinCounts(NOISE_LIST);
   const busyExecutors = Object.fromEntries(Object.entries(c.store.liveBusyByExecutor()).map(([k, v]) => [k, { ...v, activity: v.activity ? redactSecrets(v.activity).text : null }]));
-  return { workspace_id: pathHash(c.cwd), workspaces, state_version: c.stateVersion, synced_at: new Date().toISOString(), server_version: SERVER_VERSION, repo: path.basename(c.cwd) || c.project || 'hufu', target_branch: c.targetBranch, tracker_kind: c.cfg.tracker.kind, workflow: c.cfg.workflow, routing: c.cfg.routing, config_meta: c.cfg.config_meta, capabilities: detectCapabilities(c.cwd, c.cfg), bulletin: bulletins, cards, ready, flying, gc_queue, done, waves, tracks, plan: c.store.getMetaJson('campaign_plan'), release: c.store.getMetaJson('release_state'), policy: c.store.getMetaJson(`session_policy:${c.sessionId}`), executors: { coding: c.cfg.runner.coding_executors, review: c.engine.reviewPool, pools: executor_pools }, busy_executors: busyExecutors, host_health: liveHostSnapshot(c, c.targetHost || 'local'), guard: computeGuard(c, tickets), scorecard: cachedScorecard(c), telemetry: c.telemetryCache ?? null, auto_merge: isAutoMergeActive(c.cfg), gc_auto_delete: Boolean(c.cfg.gc.auto_delete) };
+  const scored = cachedScoreBundle(c, remoteScoreHosts(tickets, c.store.inflight().map((d) => d.host)));
+  return { workspace_id: pathHash(c.cwd), workspaces, state_version: c.stateVersion, synced_at: new Date().toISOString(), server_version: SERVER_VERSION, repo: path.basename(c.cwd) || c.project || 'hufu', target_branch: c.targetBranch, tracker_kind: c.cfg.tracker.kind, workflow: c.cfg.workflow, routing: c.cfg.routing, config_meta: c.cfg.config_meta, capabilities: detectCapabilities(c.cwd, c.cfg), bulletin: bulletins, bulletin_total: bulletinCounts.total, bulletin_today: bulletinCounts.today, cards, ready, flying, gc_queue, done, waves, tracks, plan: c.store.getMetaJson('campaign_plan'), release: c.store.getMetaJson('release_state'), policy: c.store.getMetaJson(`session_policy:${c.sessionId}`), executors: { coding: c.cfg.runner.coding_executors, review: c.engine.reviewPool, pools: executor_pools }, busy_executors: busyExecutors, host_health: liveHostSnapshot(c, c.targetHost || 'local'), guard: computeGuard(c, tickets), scorecard: scored.days, scorecard_by_host: scored.byHost, telemetry: c.telemetryCache ?? null, auto_merge: isAutoMergeActive(c.cfg), gc_auto_delete: Boolean(c.cfg.gc.auto_delete) };
 }
 function refuseOutside(c: Ctx, p: string, allowMissing = false): void {
   let st: fs.Stats;
@@ -833,6 +850,46 @@ function writeStateMd(c: Ctx): void {
     }
   } catch (e) { process.stderr.write(`[hufu] STATE.md write err: ${(e as Error).message}\n`); }
   finally { for (const tmp of tmps) { try { fs.rmSync(tmp, { force: true }); } catch { /* already renamed */ } } }
+}
+const PREVIEW_MAX = 16384;
+const PREVIEW_OWNER = /^[0-9a-f]{6,24}$/i;
+function docPreviewRel(doc: unknown, ownerRaw: unknown): string {
+  if (doc === 'state') {
+    if (ownerRaw !== undefined && ownerRaw !== null && String(ownerRaw).trim() !== '') throw new Error('invalid_owner');
+    return '.hufu/STATE.md';
+  }
+  if (doc !== 'handoff') throw new Error('invalid_doc');
+  if (typeof ownerRaw === 'string' && ownerRaw.trim()) {
+    const owner = ownerRaw.trim();
+    if (!PREVIEW_OWNER.test(owner)) throw new Error('invalid_owner');
+    return `.hufu/handoffs/${owner.toLowerCase()}.md`;
+  }
+  return '.hufu/HANDOFF.md';
+}
+function readDocPreview(root: string, rel: string): { text: string; rel: string; truncated: boolean; bytes: number } {
+  const file = path.resolve(root, ...rel.split('/'));
+  const dir = path.dirname(file);
+  if (!isInsideReal(root, dir)) throw new Error('unsafe_path');
+  let dst: fs.Stats;
+  try { dst = fs.lstatSync(dir); }
+  catch (e) { throw (e as NodeJS.ErrnoException).code === 'ENOENT' ? new Error('missing_doc') : new Error('unsafe_path'); }
+  if (dst.isSymbolicLink() || !dst.isDirectory() || !isInsideReal(root, dir)) throw new Error('unsafe_path');
+  let st: fs.Stats;
+  try { st = fs.lstatSync(file); }
+  catch (e) { throw (e as NodeJS.ErrnoException).code === 'ENOENT' ? new Error('missing_doc') : new Error('unsafe_path'); }
+  if (st.isSymbolicLink() || !st.isFile() || !isInsideReal(root, file)) throw new Error('unsafe_path');
+  const fd = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0));
+  try {
+    const dst2 = fs.lstatSync(dir);
+    if (dst2.isSymbolicLink() || !dst2.isDirectory() || !isInsideReal(root, dir)) throw new Error('unsafe_path');
+    if ((dst.ino !== 0 && dst2.ino !== dst.ino) || (dst.dev !== 0 && dst2.dev !== dst.dev)) throw new Error('unsafe_path');
+    const fst = fs.fstatSync(fd);
+    if (fst.isSymbolicLink() || !fst.isFile() || !isInsideReal(root, file)) throw new Error('unsafe_path');
+    if ((st.ino !== 0 && fst.ino !== st.ino) || (st.dev !== 0 && fst.dev !== st.dev)) throw new Error('unsafe_path');
+    const buf = Buffer.allocUnsafe(Math.min(fst.size, PREVIEW_MAX));
+    const n = buf.length ? fs.readSync(fd, buf, 0, buf.length, 0) : 0;
+    return { text: redactSecrets(buf.subarray(0, n).toString('utf8')).text, rel, truncated: fst.size > PREVIEW_MAX, bytes: fst.size };
+  } finally { fs.closeSync(fd); }
 }
 const okRes = (data: unknown, text?: string) => ({ content: [{ type: 'text', text: text ?? JSON.stringify(data) }], structuredContent: data });
 const errRes = (msg: string) => ({ isError: true, content: [{ type: 'text', text: msg }] });
@@ -1199,8 +1256,13 @@ async function syncInflight(c: Ctx): Promise<void> {
       let handled = false;
       if (d.receipt_path && fs.existsSync(d.receipt_path)) {
         try {
-          const obj = JSON.parse(fs.readFileSync(d.receipt_path, 'utf8')) as Record<string, any>;
-          if (obj.schema_version === 1 && obj.dispatch_id === d.dispatch_id && (obj.remote === 'dead' || obj.remote === 'unknown') && (obj.kind !== 'started' || isSha40(obj.review?.head_sha))) { await c.engine.ingest(obj as DispatchObservation); changed = true; handled = true; }
+          const raw: unknown = JSON.parse(fs.readFileSync(d.receipt_path, 'utf8'));
+          const row = raw && typeof raw === 'object' ? raw as { schema_version?: unknown; remote?: unknown } : null;
+          const obs = row?.schema_version === 1 ? toObs(d.dispatch_id, raw, 'unknown') : undefined;
+          const explicitTerminal = row?.remote === 'dead' || row?.remote === 'unknown';
+          if (obs && explicitTerminal && obs.remote !== 'alive' && (obs.kind !== 'started' || isSha40(obs.review?.head_sha))) {
+            await c.engine.ingest(obs); changed = true; handled = true;
+          }
         } catch {}
       }
       if (!handled && d.host === 'local' && d.receipt_path) refreshLocalLive(c, d);
@@ -1546,7 +1608,8 @@ async function main(): Promise<void> {
           s.waves.length ? `波次=${s.waves.map((w) => { const eff = Math.max(0, w.total - (w.stopped ?? 0)); return eff === 0 ? `W${w.wave}:无有效项` : `W${w.wave}:${w.merged}/${eff}`; }).join(' ')}` : '',
           s.cards.length ? `待处理卡=${s.cards.slice(0, 5).map((x) => `${x.id}(${x.ticket_id}:${x.kind})`).join('; ')}` : '',
         ].filter(Boolean).join('\n');
-        const body = args.compact === true ? { workspace_id: s.workspace_id, state_version: s.state_version, repo: s.repo, target_branch: s.target_branch, ...(safeCfgMeta ? { config_meta: safeCfgMeta } : {}), plan: s.plan, release: s.release, waves: s.waves, tracks: s.tracks, cards: s.cards, ready: s.ready, gc_queue: s.gc_queue, guard: s.guard, auto_merge: s.auto_merge, gc_auto_delete: s.gc_auto_delete } : s;
+        const { bulletin_total: _bulletinTotal, bulletin_today: _bulletinToday, scorecard_by_host: _scorecardByHost, ...boardSnap } = s;
+        const body = args.compact === true ? { workspace_id: s.workspace_id, state_version: s.state_version, repo: s.repo, target_branch: s.target_branch, ...(safeCfgMeta ? { config_meta: safeCfgMeta } : {}), plan: s.plan, release: s.release, waves: s.waves, tracks: s.tracks, cards: s.cards, ready: s.ready, gc_queue: s.gc_queue, guard: s.guard, auto_merge: s.auto_merge, gc_auto_delete: s.gc_auto_delete } : boardSnap;
         return okRes(body, brief);
       }
       if (name === 'hufu_ui_poll') {
@@ -1581,6 +1644,11 @@ async function main(): Promise<void> {
         const events = redactEvents(c.store.why(id).slice(-40));
         const tr = t.mr_iid != null ? probeCached(c, t.mr_iid) : null;
         return okRes({ ticket: t, merge_gate: t.state === 'ready_to_merge' ? computeMergeGate(c, t, tr) : null, dispatches, events, mr_detail });
+      }
+      if (name === 'hufu_ui_doc_preview') {
+        const rel = docPreviewRel(args.doc, args.owner);
+        const preview = readDocPreview(c.cwd, rel);
+        return okRes(preview, preview.text);
       }
       if (name === 'hufu_bind_mr') {
         const res = await bindMr(c, String(args.ticket_id ?? ''), Number(args.mr_iid), args.mr_url ? String(args.mr_url) : undefined);

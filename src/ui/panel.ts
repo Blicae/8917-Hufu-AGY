@@ -8,7 +8,7 @@ const PANEL_VERSION = typeof __HUFU_VERSION__ === 'string' && __HUFU_VERSION__ ?
 
 type Brand = 'claude' | 'gemini' | 'grok' | 'codex' | 'kimi' | 'glm' | 'minimax';
 type Level = 'info' | 'warn' | 'ok' | 'err';
-type Guard = Partial<SessionGuardSnapshot>;
+type Guard = Partial<SessionGuardSnapshot> & { context_ceiling?: number | null };
 type Ev = { event_type?: string; summary?: string };
 type Ticket = {
   id?: string; title?: string; state?: string; wave?: number; host?: string | null; executor?: string | null; model_version?: string | null; thinking?: string | null;
@@ -23,6 +23,7 @@ type Snap = {
   cards?: Card[]; ready?: Ticket[]; flying?: Ticket[]; gc_queue?: Gc[]; done?: Ticket[]; waves?: WaveSummary[]; tracks?: TrackSummary[]; plan?: Plan | null; release?: Release | null;
   policy?: Policy | null; executors?: { coding?: string[]; review?: string[]; pools?: Record<string, string> }; busy_executors?: Record<string, BusyExec>; host_health?: HostHealthSnapshot | null; guard?: Guard | null; scorecard?: Day[]; telemetry?: Telemetry | null;
   auto_merge?: boolean; gc_auto_delete?: boolean;
+  bulletin_total?: number; bulletin_today?: number; scorecard_by_host?: Record<string, Day[]>;
 };
 type ToolBody = { isError?: boolean; structuredContent?: unknown; content?: Array<{ type: string; text?: string }> };
 type Row = {
@@ -42,6 +43,49 @@ const LOGOS: Record<Brand, string> = {
 };
 
 const ST: Record<string, string> = { queued: '排队中', launching: '启动中', running: '编码中', reviewing: '复核中', merging: '合入中', waiting_human: '待裁决', cancel_uncertain: '待确认', ready_to_merge: '待合入', merged: '已合入', stopped: '已取消', failed: '异常' };
+const ST_EN: Record<string, string> = { queued: 'Queued', launching: 'Starting', running: 'Coding', reviewing: 'Review', merging: 'Merging', waiting_human: 'Needs you', cancel_uncertain: 'Unconfirmed', ready_to_merge: 'Ready', merged: 'Merged', stopped: 'Stopped', failed: 'Failed' };
+type Lang = 'zh' | 'en';
+const DICT: Record<Lang, Record<string, string>> = {
+  zh: {
+    navOverview: '总览', navFeed: '战报', navScore: '评分', navPolicy: '策略', refresh: '立即对账刷新',
+    todayPush: '今日推进', parallel: '并行中', readyMerge: '待合入', compacts: '对话压缩', repoFallback: '当前仓库',
+    emptyTickets: '当前尚无工单。', noActive: '当前无活跃或今日合入任务；已过本地自然日 0 点，已自动折叠', histTail: '项历史记录，勾选上方开关可查看。',
+    feedFold: '已过本地自然日 0 点，已自动折叠', feedFoldTail: '条历史流水，勾选「显示历史」可查看。', feedEmpty: '暂无符合条件的流水记录。',
+    digestEmpty: '当前筛选下暂无交付纪要。', waterfall: '任务瀑布流', digest: '交付纪要', stream: '全量流水',
+    showHist: '显示历史已合入 / 已取消', activeToday: '活跃与今日任务', allTasks: '全部任务（含历史）',
+    scoreEmpty: '这一天还没有模型样本。', scoreLeadEmpty: '暂无最近 7 日模型实绩样本，派发任务完成后自动聚合成绩。',
+    hostAll: '全部', hostLocal: '本机', byVersion: '按版本', byExec: '按执行器汇总', fromConfig: '来自配置默认',
+    close: '关闭', docLoading: '读取中…', docFail: '预览失败', docTrunc: '（已截断至 16KB）',
+    ctx: '上下文', compactWord: '压缩', times: '次', guardTitle: '主会话防偏移护航',
+    filterAll: '全部', filterWarn: '卡点与异常', filterActive: '进行中', filterDone: '已合入',
+    policyEmpty: '尚未配置执行器。', whoCodes: '谁来写代码', whoReviews: '谁来独立把关', policyTitle: '自动运行与防偏移约定',
+    feedSub: '条流水', cum: '累计',
+  },
+  en: {
+    navOverview: 'Overview', navFeed: 'Feed', navScore: 'Scores', navPolicy: 'Policy', refresh: 'Refresh now',
+    todayPush: 'Moved today', parallel: 'In flight', readyMerge: 'Ready', compacts: 'Compactions', repoFallback: 'This repo',
+    emptyTickets: 'No tickets yet.', noActive: 'Nothing active today. Past local midnight, folded', histTail: 'older rows. Use the switch above to show them.',
+    feedFold: 'Past local midnight, folded', feedFoldTail: 'older events. Turn on history to show them.', feedEmpty: 'No events match.',
+    digestEmpty: 'No delivery notes for this filter.', waterfall: 'Delivery stream', digest: 'Digest', stream: 'Full stream',
+    showHist: 'Show merged / stopped history', activeToday: 'Active and today', allTasks: 'All tasks (with history)',
+    scoreEmpty: 'No model samples this day.', scoreLeadEmpty: 'No model samples in the last 7 days. Scores appear after dispatches finish.',
+    hostAll: 'All', hostLocal: 'Local', byVersion: 'By version', byExec: 'By executor', fromConfig: 'Config default',
+    close: 'Close', docLoading: 'Loading…', docFail: 'Preview failed', docTrunc: '(truncated at 16KB)',
+    ctx: 'Context', compactWord: 'compactions', times: '', guardTitle: 'Session guard',
+    filterAll: 'All', filterWarn: 'Blockers', filterActive: 'Active', filterDone: 'Merged',
+    policyEmpty: 'No executors configured.', whoCodes: 'Who writes', whoReviews: 'Who reviews', policyTitle: 'Autopilot and guardrails',
+    feedSub: 'events', cum: 'total',
+  },
+};
+let lang: Lang = (() => {
+  try {
+    const saved = window.localStorage.getItem('hufu.lang');
+    if (saved === 'zh' || saved === 'en') return saved;
+  } catch { /* private mode */ }
+  return (navigator.language || 'zh').toLowerCase().startsWith('zh') ? 'zh' : 'en';
+})();
+const t = (k: string): string => DICT[lang][k] ?? DICT.zh[k] ?? k;
+const stLabel = (state?: string | null): string => (state ? ((lang === 'en' ? ST_EN[state] : ST[state]) ?? state) : '');
 const TRACK: Record<TrackerKind, string> = { auto: '自动自适应', gitlab: 'GitLab (glab)', github: 'GitHub (gh)', local: '纯本地 Git' };
 const MODE: Record<ReviewMode, string> = { standard: '标准双轴异族复核', matt: '标准双轴异族复核', single: '单路异族复核', dual: '双路并行复核', none: '跳过复核' };
 const PCT: Record<string, number> = { queued: 10, launching: 22, running: 48, reviewing: 72, merging: 88, waiting_human: 60, cancel_uncertain: 60, ready_to_merge: 92, merged: 100, stopped: 100, failed: 100 };
@@ -74,6 +118,11 @@ const clamp = (n: number): number => Math.max(0, Math.min(100, n));
 const num0 = (v: unknown, fallback = 0): number => (typeof v === 'number' && Number.isFinite(v) ? Math.max(0, Math.floor(v)) : fallback);
 const num = (n: number): string => { const r = Math.round(n * 10) / 10; return Number.isInteger(r) ? String(r) : r.toFixed(1); };
 const fmtK = (n: number): string => (n >= 1000 ? `${(n / 1000).toFixed(1)}k` : String(n));
+const fmtTok = (n: number): string => {
+  if (!Number.isFinite(n) || n < 1000) return String(Math.max(0, Math.round(n || 0)));
+  const k = Math.round((n / 1000) * 10) / 10;
+  return Number.isInteger(k) ? `${k}k` : `${k.toFixed(1)}k`;
+};
 const fmtBytes = (b: number): string => (b >= 1048576 ? `${(b / 1048576).toFixed(1)} MB` : `${(b / 1024).toFixed(1)} KB`);
 
 function dur(sec?: number | null): string {
@@ -89,24 +138,23 @@ function durMs(ms?: number | null): string {
 function clock(ts: string): string {
   const ms = Date.parse(ts);
   if (!Number.isFinite(ms)) return '--:--';
-  const d = new Date(ms + BJT_OFFSET_MS);
-  return `${String(d.getUTCHours()).padStart(2, '0')}:${String(d.getUTCMinutes()).padStart(2, '0')}`;
+  const d = new Date(ms);
+  return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
 }
 function clockSec(ts?: string | null): string {
   const ms = ts ? Date.parse(ts) : Date.now();
   if (!Number.isFinite(ms)) return '--:--:--';
-  const d = new Date(ms + BJT_OFFSET_MS);
-  return `${String(d.getUTCHours()).padStart(2, '0')}:${String(d.getUTCMinutes()).padStart(2, '0')}:${String(d.getUTCSeconds()).padStart(2, '0')}`;
+  const d = new Date(ms);
+  return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}:${String(d.getSeconds()).padStart(2, '0')}`;
 }
-const BJT_OFFSET_MS = 8 * 3600 * 1000;
-function bjtTodayStartMs(nowMs = Date.now()): number {
-  const shifted = nowMs + BJT_OFFSET_MS;
-  return shifted - (shifted % 86_400_000) - BJT_OFFSET_MS;
+function localTodayStartMs(nowMs = Date.now()): number {
+  const d = new Date(nowMs);
+  return new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
 }
 function isArchivedRow(r: Row, nowMs = Date.now()): boolean {
   if (r.state === 'merged' || r.state === 'stopped') {
     const ts = r.updatedAt ? Date.parse(r.updatedAt) : NaN;
-    return !Number.isFinite(ts) || ts < bjtTodayStartMs(nowMs);
+    return !Number.isFinite(ts) || ts < localTodayStartMs(nowMs);
   }
   return false;
 }
@@ -194,7 +242,12 @@ function tracksOf(s: Snap, rows: Row[]): TrackView[] {
   }
   return out;
 }
-const daysOf = (s: Snap): Day[] => Array.isArray(s.scorecard) ? s.scorecard : [];
+const daysOf = (s: Snap): Day[] => {
+  const bag = s.scorecard_by_host;
+  if (bag && scoreHost !== 'all' && Array.isArray(bag[scoreHost])) return bag[scoreHost]!;
+  if (bag && Array.isArray(bag.all)) return bag.all;
+  return Array.isArray(s.scorecard) ? s.scorecard : [];
+};
 function liveDay(s: Snap): Day | undefined { const ds = daysOf(s); return ds.find((d) => d.live) ?? ds[ds.length - 1]; }
 function selectedDay(s: Snap): Day | undefined { const ds = daysOf(s); return scoreKey ? (ds.find((d) => d.key === scoreKey) ?? liveDay(s)) : liveDay(s); }
 function dayDelta(s: Snap, day: Day): number | null {
@@ -218,12 +271,35 @@ const execPill = (exec: string, mv?: string | null, th?: string | null): string 
   return th ? `${base} · ${th}` : base;
 };
 function bulletinMax(s: Snap): number { return (s.bulletin ?? []).reduce((m, b) => Math.max(m, b.seq), 0); }
+function bulletinTotalOf(s: Snap): number {
+  return typeof s.bulletin_total === 'number' && Number.isFinite(s.bulletin_total) ? Math.max(0, Math.floor(s.bulletin_total)) : (s.bulletin ?? []).length;
+}
+function bulletinTodayOf(s: Snap): number {
+  if (typeof s.bulletin_today === 'number' && Number.isFinite(s.bulletin_today)) return Math.max(0, Math.floor(s.bulletin_today));
+  const start = localTodayStartMs();
+  return (s.bulletin ?? []).filter((b) => { const ms = Date.parse(b.ts); return Number.isFinite(ms) && ms >= start; }).length;
+}
+function contextBand(guard: Guard, comp: number, ctxTok: number | null): { level: 'ok' | 'warn' | 'critical'; ceiling: number; pct: number } {
+  const ceiling = num0(guard.context_ceiling, 0) || num0(guard.observed_compact_tokens, 0) || 512000;
+  const ratio = ctxTok && ceiling > 0 ? ctxTok / ceiling : 0;
+  const limit = num0(guard.compaction_warn_count, 6);
+  const fallback: 'ok' | 'warn' | 'critical' = ratio >= 0.90 || comp >= limit ? 'critical' : ratio >= 0.70 ? 'warn' : 'ok';
+  const level = guard.context_level === 'ok' || guard.context_level === 'warn' || guard.context_level === 'critical' ? guard.context_level : fallback;
+  return { level, ceiling, pct: ctxTok && ceiling > 0 ? Math.min(100, Math.round(ratio * 100)) : 0 };
+}
+function waterLine(ctxTok: number | null, ceiling: number, pct: number, comp: number): string {
+  const ctx = ctxTok ? `${fmtTok(ctxTok)} / ~${fmtTok(ceiling)} (${pct}%)` : `— / ~${fmtTok(ceiling)}`;
+  return lang === 'en' ? `${t('ctx')} ${ctx} · ${comp} ${t('compactWord')}` : `${t('ctx')} ${ctx} · ${t('compactWord')} ${comp} ${t('times')}`;
+}
 
 let canLink = false, connected = false, pending = false, again = false, refreshing = false, tab = 0;
 let debtOpen = false, briefOpen = false, showRel = false, showDone = false, hostPopOpen = false, wsPopOpen = false;
 let isGlobalSurface = false, lockedByConversation = false, selectedWorkspace: string | null = null;
-let boardView: 'stream' | 'digest' = 'stream', boardFilter: 'all' | 'active' | 'warn' | 'done' = 'all', boardTicket: string | null = null, boardLimit = 40;
-let scoreMode: 'version' | 'executor' = 'version', showLegacy = false, scoreKey: string | null = null, rawCfgOpen = false;
+let boardView: 'stream' | 'digest' = 'digest', boardFilter: 'all' | 'active' | 'warn' | 'done' = 'all', boardTicket: string | null = null, boardLimit = 40;
+let scoreMode: 'version' | 'executor' = 'version', showLegacy = false, scoreKey: string | null = null, scoreHost = 'all', rawCfgOpen = false;
+let guardPinned: boolean | null = null;
+let docSeq = 0;
+let docPreview: { title: string; text: string; err?: string } | null = null;
 const openTasks = new Set<string>(), openGates = new Set<string>(), openMrFiles = new Set<string>(), openMs = new Set<string>(), openStream = new Set<number>(), openDims = new Set<string>();
 const detailCache = new Map<string, { data?: DetailBody | null; loading?: boolean; err?: string }>();
 let seenSeq = 0, booted = false, lastViewHtml = '', lastSyncIso = '', timer: ReturnType<typeof setTimeout> | undefined, last: Snap = {};
@@ -257,16 +333,16 @@ type HostPaint = { theme?: 'light' | 'dark'; styles?: { variables?: Parameters<t
 const brandLogoHtml = typeof __HUFU_LOGO_URI__ === 'string' && __HUFU_LOGO_URI__
   ? `<img class="brand-logo" src="${__HUFU_LOGO_URI__}" alt="虎符" width="26" height="26">`
   : '';
-board.innerHTML = `<div class="hufu"><header class="hdr"><div class="brand">${brandLogoHtml}<h1>虎符</h1><span class="ver-pill" id="ver-pill">v${esc(PANEL_VERSION)}</span><span class="repo" id="repo"></span></div><div class="hdr-right"><button type="button" class="host-pill" id="host-pill" data-act="host-health" hidden></button><span class="hdr-meta" id="hdr-meta">连接中</span><span class="sync-live" id="sync-live" hidden></span><span class="sync-ts" id="sync-ts"></span><button type="button" class="refresh-btn" id="refresh-btn" data-act="refresh" title="立即对账刷新" aria-label="刷新">↻</button><button type="button" class="theme-btn" id="theme-btn" data-act="theme" title="切换主题：跟随宿主/系统 / 暖白 / 暖暗"></button></div></header>
+board.innerHTML = `<div class="hufu"><header class="hdr"><div class="brand">${brandLogoHtml}<h1>虎符</h1><span class="ver-pill" id="ver-pill">v${esc(PANEL_VERSION)}</span><span class="repo" id="repo"></span></div><div class="hdr-right"><button type="button" class="host-pill" id="host-pill" data-act="host-health" hidden></button><span class="hdr-meta" id="hdr-meta">连接中</span><span class="sync-live" id="sync-live" hidden></span><span class="sync-ts" id="sync-ts"></span><button type="button" class="refresh-btn" id="refresh-btn" data-act="refresh" title="立即对账刷新" aria-label="刷新">↻</button><button type="button" class="lang-btn" id="lang-btn" data-act="lang" title="中文 / English">中</button><button type="button" class="theme-btn" id="theme-btn" data-act="theme" title="切换主题：跟随宿主/系统 / 暖白 / 暖暗"></button></div></header>
 <div class="host-pop" id="ws-pop" hidden></div>
 <div class="host-pop" id="host-pop" hidden></div>
 <div class="conn-banner hidden" id="conn-banner"></div>
 <p class="link-note" id="link-note"></p>
-<nav class="tabs-bar" id="tabs" role="tablist"><button type="button" class="tab on" data-tab="0" role="tab" aria-selected="true">总览</button><button type="button" class="tab" data-tab="1" role="tab" aria-selected="false">战报 <span id="tl-badge" class="tab-badge"></span><span id="tl-dot" class="tab-dot hidden"></span></button><button type="button" class="tab" data-tab="2" role="tab" aria-selected="false">评分 <span id="sc-num" class="tab-badge"></span></button><button type="button" class="tab" data-tab="3" role="tab" aria-selected="false">策略</button></nav>
+<nav class="tabs-bar" id="tabs" role="tablist"><button type="button" class="tab on" data-tab="0" role="tab" aria-selected="true"><span class="tab-label">总览</span></button><button type="button" class="tab" data-tab="1" role="tab" aria-selected="false"><span class="tab-label">战报</span> <span id="tl-badge" class="tab-badge"></span><span id="tl-dot" class="tab-dot hidden"></span></button><button type="button" class="tab" data-tab="2" role="tab" aria-selected="false"><span class="tab-label">评分</span> <span id="sc-num" class="tab-badge"></span></button><button type="button" class="tab" data-tab="3" role="tab" aria-selected="false"><span class="tab-label">策略</span></button></nav>
 <main class="body" id="view" role="tabpanel"></main></div>`;
 
 const need = (id: string): HTMLElement => { const n = document.getElementById(id); if (!n) throw new Error(`missing #${id}`); return n; };
-const repoEl = need('repo'), verEl = need('ver-pill'), hostPillEl = need('host-pill'), hostPopEl = need('host-pop'), wsPopEl = need('ws-pop'), metaEl = need('hdr-meta'), liveEl = need('sync-live'), syncEl = need('sync-ts'), connEl = need('conn-banner'), refreshEl = need('refresh-btn'), themeEl = need('theme-btn'), linkEl = need('link-note'), tabsEl = need('tabs'), viewEl = need('view'), tlBadgeEl = need('tl-badge'), dotEl = need('tl-dot'), scEl = need('sc-num');
+const repoEl = need('repo'), verEl = need('ver-pill'), hostPillEl = need('host-pill'), hostPopEl = need('host-pop'), wsPopEl = need('ws-pop'), metaEl = need('hdr-meta'), liveEl = need('sync-live'), syncEl = need('sync-ts'), connEl = need('conn-banner'), refreshEl = need('refresh-btn'), langBtn = need('lang-btn'), themeEl = need('theme-btn'), linkEl = need('link-note'), tabsEl = need('tabs'), viewEl = need('view'), tlBadgeEl = need('tl-badge'), dotEl = need('tl-dot'), scEl = need('sc-num');
 const applyTheme = (): void => {
   const eff = resolvedTheme();
   document.documentElement.setAttribute('data-theme', eff);
@@ -284,6 +360,18 @@ const applyCtx = (ctx?: HostPaint | null): void => {
 mediaDark?.addEventListener?.('change', () => { if (themePref === 'auto' && !hostTheme) applyTheme(); });
 applyTheme();
 const tabBtns = (): HTMLButtonElement[] => [...tabsEl.querySelectorAll<HTMLButtonElement>(':scope > .tab')];
+const applyLang = (): void => {
+  const labels = [t('navOverview'), t('navFeed'), t('navScore'), t('navPolicy')];
+  tabBtns().forEach((b, i) => {
+    const label = b.querySelector('.tab-label');
+    if (label) label.textContent = labels[i] ?? '';
+  });
+  langBtn.textContent = lang === 'zh' ? '中' : 'EN';
+  langBtn.setAttribute('aria-pressed', lang === 'en' ? 'true' : 'false');
+  refreshEl.title = t('refresh');
+  refreshEl.setAttribute('aria-label', t('refresh'));
+};
+applyLang();
 
 function syncChrome(rows: Row[]): void {
   const repo = [last.repo || '当前仓库', last.target_branch].filter(Boolean).join(' · ');
@@ -486,7 +574,7 @@ function taskDetailHTML(r: Row): string {
   const disps = det?.dispatches ?? [];
   const latest = disps[0];
   const liveAct = r.liveActivity || det?.ticket?.live_activity || latest?.live_activity;
-  const actionLine = liveAct ? `当前动作：${clean(liveAct)}` : r.events ? `最近状态：${clean(r.events)}` : (ST[r.state] ?? r.state);
+  const actionLine = liveAct ? `当前动作：${clean(liveAct)}` : r.events ? `最近状态：${clean(r.events)}` : stLabel(r.state);
   const gate = r.state === 'ready_to_merge' ? (det?.merge_gate ?? r.gate ?? null) : null;
   const url = safeHttpUrl(det?.mr_detail?.web_url ?? det?.ticket?.mr_url ?? r.mr);
   const extBtn = canLink && url ? `<button type="button" class="text-link" data-act="link" data-url="${esc(url)}">${url.includes('/pull/') ? 'GitHub ↗' : '外部打开 ↗'}</button>` : '';
@@ -582,7 +670,7 @@ function matrixProgressHTML(scopeRows: Row[], label: string, archivedN = 0): str
   let cellsHtml = '';
   if (total > 0 && total <= 200) {
     const sorted = [...scopeRows].sort((a, b) => (tileOrder(a.state) - tileOrder(b.state)) || ((Date.parse(b.updatedAt || '') || 0) - (Date.parse(a.updatedAt || '') || 0)) || a.id.localeCompare(b.id));
-    cellsHtml = sorted.map((r) => `<button type="button" class="mx-cell ${tileClass(r.state)}" data-act="focus-task" data-id="${esc(r.id)}" title="${esc(`${r.id} · ${rawTitle(r.title)} · ${r.executor || '未分配'} · ${ST[r.state] ?? r.state}`)}"></button>`).join('');
+    cellsHtml = sorted.map((r) => `<button type="button" class="mx-cell ${tileClass(r.state)}" data-act="focus-task" data-id="${esc(r.id)}" title="${esc(`${r.id} · ${rawTitle(r.title)} · ${r.executor || '未分配'} · ${stLabel(r.state)}`)}"></button>`).join('');
   } else if (total > 200) {
     const alloc = buckets.map((b, i) => {
       const raw = (b.n * 100) / total;
@@ -611,13 +699,14 @@ function overviewHTML(s: Snap, rows: Row[]): string {
   const tracks = tracksOf(s, rows);
   const allRepRows = tracks.map((tr) => tr.rep);
   const guard = s.guard ?? {}, ho = guard.handoff ?? null;
-  const comp = num0(guard.compactions), warnComp = num0(guard.compaction_warn_count, 4), reanch = num0(guard.reanchors), priorDebt = num0(guard.prior_debt);
+  const comp = num0(guard.compactions), reanch = num0(guard.reanchors), priorDebt = num0(guard.prior_debt);
   const debtItems = Array.isArray(guard.prior_debt_items) ? guard.prior_debt_items : [];
   const debtIds = Array.isArray(guard.prior_debt_ids) ? guard.prior_debt_ids.map(String) : [];
-  const txBytes = num0(guard.tx_bytes_since_compaction ?? guard.transcript_bytes), warnBytes = num0(guard.warn_bytes, 2097152), stateBytes = num0(guard.state_md_bytes);
+  const stateBytes = num0(guard.state_md_bytes);
   const ctxTok = typeof guard.context_tokens === 'number' && guard.context_tokens > 0 ? guard.context_tokens : null;
-  const ctxPct = ctxTok ? Math.min(100, Math.round((100 * ctxTok) / 360000)) : (warnBytes > 0 ? Math.min(100, Math.round((100 * txBytes) / warnBytes)) : 0);
-  const highRisk = priorDebt > 0 || comp >= warnComp || ctxPct >= 55;
+  const band = contextBand(guard, comp, ctxTok);
+  const highRisk = priorDebt > 0 || band.level === 'critical';
+  const guardOpen = guardPinned === null ? band.level === 'critical' : guardPinned;
 
   const activeTracks = tracks.filter((x) => ACTIVE.has(x.rep.state)).length;
   const readyTracks = tracks.filter((x) => x.rep.state === 'ready_to_merge').length;
@@ -634,7 +723,7 @@ function overviewHTML(s: Snap, rows: Row[]): string {
   }
 
   const debtDetailBody = debtItems.length
-    ? debtItems.map((it) => `<button type="button" class="debt-item-btn" data-act="focus-task" data-id="${esc(it.id)}"><span>${esc(it.id)} · ${clean(rawTitle(it.title || it.id))}</span><span class="debt-st">${esc(it.substate || ST[it.state] || it.state)} ↗</span></button>`).join('')
+    ? debtItems.map((it) => `<button type="button" class="debt-item-btn" data-act="focus-task" data-id="${esc(it.id)}"><span>${esc(it.id)} · ${clean(rawTitle(it.title || it.id))}</span><span class="debt-st">${esc(it.substate || stLabel(it.state))} ↗</span></button>`).join('')
     : `未收口票号：<b>${esc(debtIds.join('、'))}</b>`;
   const debtHtml = priorDebt > 0
     ? `<div><button type="button" class="debt-btn" data-act="debt" aria-expanded="${debtOpen ? 'true' : 'false'}"><span class="guard-k">前轮欠账校验</span><span class="guard-v warn">前轮尚余 ${priorDebt} 项 · ${debtOpen ? '收起' : '展开查看'}</span></button><div class="acc ${debtOpen ? 'open' : ''}"><div class="acc-in"><div class="debt-detail">${debtDetailBody}</div></div></div></div>`
@@ -658,9 +747,8 @@ function overviewHTML(s: Snap, rows: Row[]): string {
           ? `${hoTurnsTxt} · 增量 ${esc(fmtBytes(hoSinceB))} / ${esc(fmtBytes(hoDelta))} · 骨架 ${num0(ho.sections_ok)}/5 段${ho.redacted ? ' · 含已脱敏凭据' : ''}${slotsNote}`
           : '仓库无任何交接快照，建议运行 hufu-handoff 建档';
   const hoRight = ho?.exists ? `${fmtAgo(ho.age_sec)} · ${esc(fmtBytes(hoBytes))}/${esc(fmtBytes(hoMax))}` : hm.label;
-  const waterTxt = ctxTok
-    ? `上下文 ${fmtK(ctxTok)} / 360k · 已压缩 ${comp} 次`
-    : `本轮增量水位 ${ctxPct}% · 已压缩 ${comp} 次`;
+  const waterTxt = waterLine(ctxTok, band.ceiling, band.pct, comp);
+  const hoOwner = ho?.owner && /^[0-9a-f]{6,24}$/i.test(ho.owner) ? ho.owner.toLowerCase() : '';
   const tagShort = adoptOwner || (ho?.active_conv ? String(ho.active_conv).slice(0, 8) : '');
   const resumeCmd = tagShort ? `接棒 ${tagShort}` : '接棒';
   const reassureBody = ho?.exists
@@ -669,7 +757,8 @@ function overviewHTML(s: Snap, rows: Row[]): string {
       ? `<span>状态已落盘 <code>.hufu/STATE.md</code>（${esc(fmtBytes(stateBytes))}），可用其他窗口交接槽位：<code>${esc(resumeCmd)}</code></span>`
       : `<span>状态已落盘 <code>.hufu/STATE.md</code>（${esc(fmtBytes(stateBytes))}）<br>随时新开窗口无缝接棒，后台任务不断线。</span>`;
 
-  const guardCard = `<article class="paper-card"><div class="guard-hd"><h2>主会话防偏移护航</h2><div class="guard-tags"><span class="guard-tag">STATE · ${esc(fmtBytes(stateBytes))}</span><span class="compass-pill ${hm.cls}">HANDOFF · ${esc(hm.label)}</span></div></div><div class="guard-list"><div class="guard-row"><span class="guard-k">状态罗盘 · 水位</span><span class="guard-v ${highRisk ? 'warn' : ''}">${esc(waterTxt)}${ctxPct >= 55 || comp >= warnComp ? ' · 建议换新窗' : ''}</span></div><div class="guard-row"><div><div class="guard-k">防偏移自动锚定</div><div class="guard-sub">压缩或版本变化时自动钉回目标与未清事项</div></div><span class="guard-v ok">已重锚 ${reanch} 次</span></div>${debtHtml}<div class="guard-row"><div><div class="guard-k">语义罗盘 · 交接快照 <span class="compass-pill ${hm.cls}">${esc(hm.label)}</span></div><div class="guard-sub">${hoSub}</div></div><span class="guard-v ${hm.cls === 'err' ? 'err' : hm.cls === 'warn' ? 'warn' : ''}">${hoRight}</span></div>${ho?.exists ? `<div class="ho-prog"><span style="width:${hoFill}%"></span></div>` : ''}</div><div class="state-reassure"><span class="dot ${highRisk || hm.cls === 'warn' ? 'warn' : hm.cls === 'err' ? 'err' : 'accent'}"></span>${reassureBody}</div></article>`;
+  const guardCard = `<article class="paper-card"><div class="guard-hd"><h2>${esc(t('guardTitle'))}</h2><div class="guard-tags"><button type="button" class="doc-pill" data-act="doc" data-doc="state">STATE.md</button><button type="button" class="doc-pill" data-act="doc" data-doc="handoff"${hoOwner ? ` data-owner="${esc(hoOwner)}"` : ''}>HANDOFF.md</button></div></div><div class="guard-list"><div class="guard-row"><span class="guard-k">状态罗盘 · 水位</span><span class="guard-v ${band.level === 'critical' ? 'err' : band.level === 'warn' ? 'warn' : ''}">${esc(waterTxt)}${band.level === 'critical' ? (lang === 'en' ? ' · new window' : ' · 建议换新窗') : ''}</span></div><div class="guard-row"><div><div class="guard-k">防偏移自动锚定</div><div class="guard-sub">压缩或版本变化时自动钉回目标与未清事项</div></div><span class="guard-v ok">已重锚 ${reanch} 次</span></div>${debtHtml}<div class="guard-row"><div><div class="guard-k">语义罗盘 · 交接快照 <span class="compass-pill ${hm.cls}">${esc(hm.label)}</span></div><div class="guard-sub">${hoSub}</div></div><span class="guard-v ${hm.cls === 'err' ? 'err' : hm.cls === 'warn' ? 'warn' : ''}">${hoRight}</span></div>${ho?.exists ? `<div class="ho-prog"><span style="width:${hoFill}%"></span></div>` : ''}<div class="guard-sub">STATE · ${esc(fmtBytes(stateBytes))}</div></div><div class="state-reassure"><span class="dot ${highRisk || hm.cls === 'warn' ? 'warn' : hm.cls === 'err' ? 'err' : 'accent'}"></span>${reassureBody}</div></article>`;
+  const guardShell = `<div class="health-bar lvl-${band.level}"><button type="button" class="health-main" data-act="guard-toggle" aria-expanded="${guardOpen ? 'true' : 'false'}"><span class="dot ${band.level === 'critical' ? 'err' : band.level === 'warn' ? 'warn' : 'ok'}"></span><span class="health-txt">${esc(waterTxt)}</span><span class="health-caret">${guardOpen ? '▴' : '▸'}</span></button><button type="button" class="doc-pill" data-act="doc" data-doc="state">STATE.md</button><button type="button" class="doc-pill" data-act="doc" data-doc="handoff"${hoOwner ? ` data-owner="${esc(hoOwner)}"` : ''}>HANDOFF.md</button></div><div class="acc ${guardOpen ? 'open' : ''}"><div class="acc-in">${guardOpen ? guardCard : ''}</div></div>`;
 
   const decisionCard = cards.length ? (() => {
     const first = cards[0]!, opts = parseCardOptions(first);
@@ -727,18 +816,20 @@ function overviewHTML(s: Snap, rows: Row[]): string {
     const validTs = Boolean(r.updatedAt && Number.isFinite(Date.parse(r.updatedAt)));
     const lagHint = ageSec != null && (r.state === 'failed' || ((r.state === 'ready_to_merge' || HOLD.has(r.state)) && ageSec >= 7200)) ? ` (${fmtAgo(ageSec)})` : '';
     const timeHint = validTs ? ` · ${clock(r.updatedAt!)}${lagHint}` : (lagHint ? ` · ${lagHint.slice(2, -1)}` : '');
-    const stTxt = `${r.state === 'ready_to_merge' && r.gate ? r.gate.substate : (ST[r.state] ?? r.state)}${timeHint}`;
+    const stTxt = `${r.state === 'ready_to_merge' && r.gate ? r.gate.substate : stLabel(r.state)}${timeHint}`;
     return `<div class="task-row" data-task-id="${esc(r.id)}"><button type="button" class="task-btn" data-act="detail" data-id="${esc(r.id)}" aria-expanded="${open ? 'true' : 'false'}"><span class="task-main"><code class="tk-id">${esc(r.id)}</code><span class="task-name">${clean(rawTitle(r.title))}</span></span><span class="task-status">${cliTag}<span>${esc(stTxt)}</span><span class="dot ${dotClsFor(r.state)}"></span></span></button><div class="acc ${open ? 'open' : ''}"><div class="acc-in">${open ? taskDetailHTML(r) : ''}</div></div></div>`;
-  }).join('') || `<p class="empty">${archivedN > 0 ? `当前无活跃或今日合入任务；过北京时间 0 点已自动折叠 ${archivedN} 项历史记录，勾选上方开关可查看。` : '当前尚无工单。'}</p>`;
+  }).join('') || `<p class="empty">${archivedN > 0 ? `${esc(t('noActive'))} ${archivedN} ${esc(t('histTail'))}` : esc(t('emptyTickets'))}</p>`;
 
-  const hiddenHint = !showDone && archivedN > 0 && visibleRows.length > 0 ? ` · 过0点已自动折叠 ${archivedN} 项历史` : '';
-  const subBar = `<div class="grp-subbar"><span>${esc(TRACK[s.tracker_kind ?? 'auto'] ?? '自动')} · ${esc(MODE[s.workflow?.review_mode ?? 'single'] ?? '单审')}${hiddenHint}</span><button type="button" class="text-link" data-act="jump-feed">看实时流水 ↗</button></div>`;
-  const queueCard = `<article class="grp-card"><div class="grp-hd"><span class="grp-hd-l"><span class="dot ${listDot}"></span><span class="grp-title">${showDone ? '全部任务（含历史）' : '活跃与今日任务'}</span>${cliChips ? `<span class="grp-clis">${cliChips}</span>` : ''}</span><span class="grp-hd-r"><span class="grp-stat">${esc(statText)}</span></span></div><div class="grp-body">${subBar}${rowsHtml}</div></article>`;
-  const bodyWaves = allRepRows.length ? `${matrixHtml}${queueCard}` : '<p class="empty">当前尚无工单。</p>';
+  const hiddenHint = !showDone && archivedN > 0 && visibleRows.length > 0 ? ` · ${t('feedFold')} ${archivedN}` : '';
+  const subBar = `<div class="grp-subbar"><span>${esc(TRACK[s.tracker_kind ?? 'auto'] ?? '自动')} · ${esc(MODE[s.workflow?.review_mode ?? 'single'] ?? '单审')}${esc(hiddenHint)}</span><button type="button" class="text-link" data-act="jump-feed">看实时流水 ↗</button></div>`;
+  const queueCard = `<article class="grp-card"><div class="grp-hd"><span class="grp-hd-l"><span class="dot ${listDot}"></span><span class="grp-title">${esc(showDone ? t('allTasks') : t('activeToday'))}</span>${cliChips ? `<span class="grp-clis">${cliChips}</span>` : ''}</span><span class="grp-hd-r"><span class="grp-stat">${esc(statText)}</span></span></div><div class="grp-body">${subBar}${rowsHtml}</div></article>`;
+  const bodyWaves = allRepRows.length ? `${matrixHtml}${queueCard}` : `<p class="empty">${esc(t('emptyTickets'))}</p>`;
+  const todayN = bulletinTodayOf(s), totalN = bulletinTotalOf(s);
 
-  return `<p class="editorial-lead">${lead}</p>
-<div class="nums-row"><div class="num-item"><span class="num-val accent">${activeTracks}</span><span class="num-lbl">并行中</span></div><div class="num-item"><span class="num-val">${readyTracks}</span><span class="num-lbl">待合入</span></div><div class="num-item"><span class="num-val">${(s.bulletin ?? []).length}</span><span class="num-lbl">累计进展</span></div><div class="num-item"><span class="num-val ${comp >= 4 ? 'warn' : ''}">${comp} 次</span><span class="num-lbl">对话压缩</span></div></div>
-${guardCard}${decisionCard}${releaseHTML(s.release)}
+  return `<div class="ov-id"><b>${esc(s.repo || t('repoFallback'))}</b>${s.target_branch ? `<span class="ov-branch">${esc(s.target_branch)}</span>` : ''}</div>
+<p class="editorial-lead">${lead}</p>
+<div class="nums-row"><div class="num-item"><span class="num-val accent">${activeTracks}</span><span class="num-lbl">${esc(t('parallel'))}</span></div><div class="num-item"><span class="num-val">${readyTracks}</span><span class="num-lbl">${esc(t('readyMerge'))}</span></div><div class="num-item" title="${esc(`${t('cum')} ${totalN}`)}"><span class="num-val">${todayN}</span><span class="num-lbl">${esc(t('todayPush'))}</span></div><div class="num-item"><span class="num-val ${band.level === 'critical' ? 'err' : band.level === 'warn' ? 'warn' : ''}">${comp} ${esc(t('times'))}</span><span class="num-lbl">${esc(t('compacts'))}</span></div></div>
+${guardShell}${decisionCard}${releaseHTML(s.release)}
 <section class="waves-sec">${bodyWaves}</section>`;
 }
 
@@ -758,22 +849,22 @@ function sumBulletinUsage(list: Bulletin[]): { inT: number | null; outT: number 
 }
 
 function statePillMeta(state?: string | null, label?: string | null, level?: Level): { text: string; cls: 'ok' | 'warn' | 'err' | 'accent' | 'muted' } {
-  if (state === 'merged') return { text: '已合入', cls: 'ok' };
-  if (state === 'ready_to_merge' || state === 'merging') return { text: ST[state] ?? '待合入', cls: 'accent' };
-  if (state === 'stopped') return { text: '已取消', cls: 'muted' };
-  if (state === 'failed') return { text: '异常', cls: 'err' };
-  if (state && HOLD.has(state)) return { text: ST[state] ?? '待裁决', cls: 'warn' };
-  if (state && ACTIVE.has(state)) return { text: ST[state] ?? '进行中', cls: 'accent' };
-  if (level === 'err') return { text: label || '异常', cls: 'err' };
-  if (level === 'warn') return { text: label || '卡点', cls: 'warn' };
-  if (level === 'ok') return { text: label || '进展', cls: 'accent' };
-  return { text: label || '进展', cls: 'muted' };
+  if (state === 'merged') return { text: stLabel('merged'), cls: 'ok' };
+  if (state === 'ready_to_merge' || state === 'merging') return { text: stLabel(state), cls: 'accent' };
+  if (state === 'stopped') return { text: stLabel('stopped'), cls: 'muted' };
+  if (state === 'failed') return { text: stLabel('failed'), cls: 'err' };
+  if (state && HOLD.has(state)) return { text: stLabel(state), cls: 'warn' };
+  if (state && ACTIVE.has(state)) return { text: stLabel(state), cls: 'accent' };
+  if (level === 'err') return { text: label || stLabel('failed'), cls: 'err' };
+  if (level === 'warn') return { text: label || (lang === 'en' ? 'Blocked' : '卡点'), cls: 'warn' };
+  if (level === 'ok') return { text: label || (lang === 'en' ? 'Update' : '进展'), cls: 'accent' };
+  return { text: label || (lang === 'en' ? 'Update' : '进展'), cls: 'muted' };
 }
 
 function boardHTML(s: Snap, rows: Row[]): string {
   const allB = [...(s.bulletin ?? [])].sort((a, b) => b.seq - a.seq);
   const rowById = new Map(rows.map((r) => [r.id, r]));
-  const nowMs = Date.now(), todayMs = bjtTodayStartMs(nowMs);
+  const nowMs = Date.now(), todayMs = localTodayStartMs(nowMs);
   const archivedTicketIds = new Set(rows.filter((r) => isArchivedRow(r, nowMs)).map((r) => r.id));
   const isArchivedBulletin = (b: Bulletin, r?: Row): boolean => {
     if (r) return archivedTicketIds.has(r.id);
@@ -784,13 +875,13 @@ function boardHTML(s: Snap, rows: Row[]): string {
   const visibleB = showDone ? allB : allB.filter((b) => !isArchivedBulletin(b, rowById.get(b.ticket_id)));
 
   const totalUsage = sumBulletinUsage(allB);
-  const subParts = [`活跃 ${visibleB.length} / 累计 ${allB.length} 条流水`, totalUsage.inT !== null || totalUsage.outT !== null ? `已上报外模 ${fmtK(totalUsage.totalKnown)} tok` : ''].filter(Boolean).join(' · ');
+  const subParts = [`${visibleB.length} / ${t('cum')} ${bulletinTotalOf(s)} ${t('feedSub')}`, totalUsage.inT !== null || totalUsage.outT !== null ? `已上报外模 ${fmtK(totalUsage.totalKnown)} tok` : ''].filter(Boolean).join(' · ');
 
   const doneToggleBtn = !boardTicket && (hiddenFeedCount > 0 || showDone)
-    ? `<button type="button" class="done-toggle ${showDone ? 'on' : ''}" data-act="toggle-done" aria-pressed="${showDone ? 'true' : 'false'}"><span class="chk-box">${showDone ? '✓' : ''}</span><span>显示历史已合入 / 已取消 (${hiddenFeedCount})</span></button>`
+    ? `<button type="button" class="done-toggle ${showDone ? 'on' : ''}" data-act="toggle-done" aria-pressed="${showDone ? 'true' : 'false'}"><span class="chk-box">${showDone ? '✓' : ''}</span><span>${esc(t('showHist'))} (${hiddenFeedCount})</span></button>`
     : '';
-  const switchBar = `<div class="filter-bar"><div class="seg-tabs" role="group" aria-label="战报视图"><button type="button" class="seg-tab ${boardView === 'stream' ? 'on' : ''}" data-act="bview" data-mode="stream">全量流水 (${visibleB.length})</button><button type="button" class="seg-tab ${boardView === 'digest' ? 'on' : ''}" data-act="bview" data-mode="digest">交付纪要</button></div>${boardTicket ? `<button type="button" class="wv-txt on" data-act="clear-tk">仅看 ${esc(boardTicket)} ×</button>` : doneToggleBtn}</div>`;
-  const stateFilterBar = `<div class="filter-bar"><div class="seg-tabs"><button type="button" class="seg-tab ${boardFilter === 'all' ? 'on' : ''}" data-act="bfilter" data-mode="all">全部</button><button type="button" class="seg-tab ${boardFilter === 'warn' ? 'on' : ''}" data-act="bfilter" data-mode="warn">卡点与异常</button><button type="button" class="seg-tab ${boardFilter === 'active' ? 'on' : ''}" data-act="bfilter" data-mode="active">进行中</button><button type="button" class="seg-tab ${boardFilter === 'done' ? 'on' : ''}" data-act="bfilter" data-mode="done">已合入</button></div></div>`;
+  const switchBar = `<div class="filter-bar"><div class="seg-tabs" role="group" aria-label="战报视图"><button type="button" class="seg-tab ${boardView === 'stream' ? 'on' : ''}" data-act="bview" data-mode="stream">${esc(t('stream'))} (${visibleB.length})</button><button type="button" class="seg-tab ${boardView === 'digest' ? 'on' : ''}" data-act="bview" data-mode="digest">${esc(t('digest'))}</button></div>${boardTicket ? `<button type="button" class="wv-txt on" data-act="clear-tk">仅看 ${esc(boardTicket)} ×</button>` : doneToggleBtn}</div>`;
+  const stateFilterBar = `<div class="filter-bar"><div class="seg-tabs"><button type="button" class="seg-tab ${boardFilter === 'all' ? 'on' : ''}" data-act="bfilter" data-mode="all">${esc(t('filterAll'))}</button><button type="button" class="seg-tab ${boardFilter === 'warn' ? 'on' : ''}" data-act="bfilter" data-mode="warn">${esc(t('filterWarn'))}</button><button type="button" class="seg-tab ${boardFilter === 'active' ? 'on' : ''}" data-act="bfilter" data-mode="active">${esc(t('filterActive'))}</button><button type="button" class="seg-tab ${boardFilter === 'done' ? 'on' : ''}" data-act="bfilter" data-mode="done">${esc(t('filterDone'))}</button></div></div>`;
 
   const matchFilter = (b: Bulletin, r?: Row): boolean => {
     if (boardTicket && b.ticket_id !== boardTicket) return false;
@@ -823,8 +914,8 @@ function boardHTML(s: Snap, rows: Row[]): string {
     };
     const entries = [...byTk.entries()];
     const shown = entries.slice(0, boardLimit);
-    const contentHtml = `<div class="milestone-list">${shown.map(renderMsCard).join('') || '<p class="empty">当前筛选下暂无交付纪要。</p>'}</div>` + (entries.length > boardLimit ? `<button type="button" class="more-btn" data-act="bmore">加载更多 (${entries.length - boardLimit})</button>` : '');
-    return `<div><h2 class="sec-title">任务瀑布流</h2><div class="board-sub" style="margin-top:4px">${esc(subParts || '暂无交付记录')}</div></div>${switchBar}${stateFilterBar}${contentHtml}`;
+    const contentHtml = `<div class="milestone-list">${shown.map(renderMsCard).join('') || `<p class="empty">${esc(t('digestEmpty'))}</p>`}</div>` + (entries.length > boardLimit ? `<button type="button" class="more-btn" data-act="bmore">加载更多 (${entries.length - boardLimit})</button>` : '');
+    return `<div><h2 class="sec-title">${esc(t('waterfall'))}</h2><div class="board-sub" style="margin-top:4px">${esc(subParts || '暂无交付记录')}</div></div>${switchBar}${stateFilterBar}${contentHtml}`;
   }
 
   const filtered = visibleB.filter((b) => matchFilter(b, rowById.get(b.ticket_id)));
@@ -839,10 +930,10 @@ function boardHTML(s: Snap, rows: Row[]): string {
     return `<article class="diary-item"><div class="diary-eyebrow"><span class="st-pill ${sp.cls}">${esc(b.label || sp.text)}</span><span>#${seq} · ${esc(clock(b.ts))} · <code class="tk-id">${esc(b.ticket_id)}</code> · ${esc(hostTxt(b.host))}</span></div><div class="diary-headline">${clean(rawTitle(b.title || b.ticket_id))}</div><div class="diary-summary">${clean(b.text)}</div><div class="diary-foot"><button type="button" data-act="tl" data-seq="${seq}">${open ? '收起账本' : `${esc(brief)} · 展开账本`}</button><button type="button" data-act="ftk" data-id="${esc(b.ticket_id)}">${boardTicket === b.ticket_id ? '显示全部' : `仅看 ${esc(b.ticket_id)}`}</button></div><div class="acc ${open ? 'open' : ''}"><div class="acc-in">${open ? ledger : ''}</div></div></article>`;
   }).join('');
   const moreHtml = filtered.length > boardLimit ? `<button type="button" class="more-btn" data-act="bmore">加载更多 (${filtered.length - boardLimit})</button>` : '';
-  return `<div><h2 class="sec-title">任务瀑布流 · ${visibleB.length} 条</h2><div class="board-sub" style="margin-top:4px">${esc(subParts || '暂无流水')}</div></div>${switchBar}${stateFilterBar}<div class="diary-list">${listHtml || `<p class="empty">${!showDone && hiddenFeedCount > 0 ? `过北京时间 0 点已自动折叠 ${hiddenFeedCount} 条历史流水，勾选「显示历史」可查看。` : '暂无符合条件的流水记录。'}</p>`}</div>${moreHtml}`;
+  return `<div><h2 class="sec-title">${esc(t('waterfall'))} · ${visibleB.length}</h2><div class="board-sub" style="margin-top:4px">${esc(subParts || '暂无流水')}</div></div>${switchBar}${stateFilterBar}<div class="diary-list">${listHtml || `<p class="empty">${!showDone && hiddenFeedCount > 0 ? `${esc(t('feedFold'))} ${hiddenFeedCount} ${esc(t('feedFoldTail'))}` : esc(t('feedEmpty'))}</p>`}</div>${moreHtml}`;
 }
 
-function mergeExecModels(models: Model[]): Model[] {
+function mergeExecModels(models: Model[], prevScoreByExec?: Map<string, number>): Model[] {
   const byExec = new Map<string, Model[]>();
   for (const m of models) { const k = m.executor || m.id; const list = byExec.get(k) ?? []; list.push(m); byExec.set(k, list); }
   const out: Model[] = [], r1 = (v: number) => Math.round(v * 10) / 10;
@@ -855,9 +946,32 @@ function mergeExecModels(models: Model[]): Model[] {
     const inf = { timeout: 0, slots: 0, turns: 0, quota: 0 };
     for (const x of list) if (x.infra_breakdown) { inf.timeout += x.infra_breakdown.timeout; inf.slots += x.infra_breakdown.slots; inf.turns += x.infra_breakdown.turns; inf.quota += x.infra_breakdown.quota; }
     const vers = [...new Set(list.filter((x) => !x.legacy).map((x) => x.id))];
-    out.push({ id: vers.length === 1 ? `${id} (${vers[0]})` : id, executor: id, legacy: false, role, score: wAvg((x) => x.score), delta: wAvg((x) => x.delta), rel: wAvg((x) => x.rel), low_rev: wAvg((x) => x.low_rev), quality: wAvg((x) => x.quality), eff: wAvg((x) => x.eff), runs, rework, intercepts, passes, avg_dur_s: wAvg((x) => x.avg_dur_s), first_pass_rate: runs ? r1(100 * (runs - rework) / runs) : 0, final_pass_rate: wAvg((x) => x.final_pass_rate ?? 0), infra_fails, infra_rate: r1(100 * infra_fails / Math.max(1, runs + infra_fails)), infra_breakdown: inf });
+    const score = wAvg((x) => x.score);
+    const prev = prevScoreByExec?.get(id);
+    const moved = list.filter((x) => x.runs > 0 && x.delta !== 0);
+    const movedRuns = moved.reduce((s, x) => s + x.runs, 0);
+    const delta = prev != null && runs > 0
+      ? r1(score - prev)
+      : movedRuns > 0 ? r1(moved.reduce((s, x) => s + x.delta * x.runs, 0) / movedRuns) : 0;
+    out.push({ id: vers.length === 1 ? `${id} (${vers[0]})` : id, executor: id, legacy: false, role, score, delta, rel: wAvg((x) => x.rel), low_rev: wAvg((x) => x.low_rev), quality: wAvg((x) => x.quality), eff: wAvg((x) => x.eff), runs, rework, intercepts, passes, avg_dur_s: wAvg((x) => x.avg_dur_s), first_pass_rate: runs ? r1(100 * (runs - rework) / runs) : 0, final_pass_rate: wAvg((x) => x.final_pass_rate ?? 0), infra_fails, infra_rate: r1(100 * infra_fails / Math.max(1, runs + infra_fails)), infra_breakdown: inf });
   }
   return out.sort((a, b) => b.score - a.score || a.id.localeCompare(b.id));
+}
+function prevExecScoreMap(s: Snap, day: Day | undefined): Map<string, number> | undefined {
+  if (!day) return undefined;
+  const ds = daysOf(s);
+  const i = ds.findIndex((d) => d.key === day.key);
+  for (let j = i - 1; j >= 0; j -= 1) {
+    const prev = ds[j];
+    if (!prev || prev.runs <= 0) continue;
+    const map = new Map<string, number>();
+    for (const m of mergeExecModels(prev.models ?? [])) if (m.runs > 0) map.set(m.executor || m.id, m.score);
+    return map;
+  }
+  return undefined;
+}
+function topOf(rows: Model[]): number {
+  return rows.reduce((m, x) => (num0(x.runs) > 0 && typeof x.score === 'number' && Number.isFinite(x.score) ? Math.max(m, x.score) : m), 0);
 }
 
 function modelRowHTML(m: Model, topScore: number, badge = ''): string {
@@ -886,20 +1000,30 @@ function scoreHTML(s: Snap): string {
   const dRuns = day ? num0(day.runs) : 0;
   const lead = day && rawModels.length
     ? `${day.live ? '今日' : String(day.label ?? '')}综合评分 ${dRuns > 0 ? num(day.avg) : '—'}，样本 ${dRuns} 次，一次通过率 ${num(day.first_pass)}%。`
-    : '暂无最近 7 日模型实绩样本，派发任务完成后自动聚合成绩。';
+    : t('scoreLeadEmpty');
   const bars = ds.map((d) => {
     const on = day?.key === d.key, rCnt = num0(d.runs), h = rCnt > 0 ? Math.max(14, Math.round(clamp(d.avg))) : 8;
     const tierCls = rCnt <= 0 ? 'empty' : d.avg >= 90 ? 'tier-ok' : d.avg >= 75 ? 'tier-warn' : 'tier-err';
     return `<button type="button" class="day-btn ${on ? 'on' : ''} ${d.live ? 'live' : ''}" data-act="day" data-key="${d.live ? 'live' : esc(d.key)}"><span class="day-val ${tierCls}">${rCnt > 0 ? num(d.avg) : '—'}</span><span class="day-col"><span class="day-fill ${tierCls}" style="height:${h}%"></span></span><span class="day-lbl">${d.live ? '今日' : esc(d.label)}</span></button>`;
   }).join('');
   const delta = day ? dayDelta(s, day) : null;
-  const topScore = rawModels.reduce((m, x) => Math.max(m, typeof x.score === 'number' && Number.isFinite(x.score) ? x.score : 0), 0);
-  let listHtml = '<p class="empty">这一天还没有模型样本。</p>';
+  const hosts = s.scorecard_by_host
+    ? [{ key: 'all', label: t('hostAll') }, { key: 'local', label: t('hostLocal') }, ...Object.keys(s.scorecard_by_host).filter((k) => k !== 'all' && k !== 'local').map((k) => ({ key: k, label: k }))]
+    : [];
+  const activeHost = hosts.some((h) => h.key === scoreHost) ? scoreHost : 'all';
+  const hostBar = hosts.length
+    ? `<div class="filter-bar"><div class="seg-tabs" role="group" aria-label="主机">${hosts.map((h) => `<button type="button" class="seg-tab ${activeHost === h.key ? 'on' : ''}" data-act="shost" data-host="${esc(h.key)}">${esc(h.label)}</button>`).join('')}</div></div>`
+    : '';
+  let listHtml = `<p class="empty">${esc(t('scoreEmpty'))}</p>`;
   if (day && rawModels.length) {
     if (scoreMode === 'executor') {
-      listHtml = mergeExecModels(rawModels).map((m) => modelRowHTML(m, topScore)).join('');
+      const merged = mergeExecModels(rawModels, prevExecScoreMap(s, day));
+      const topScore = topOf(merged);
+      listHtml = merged.map((m) => modelRowHTML(m, topScore)).join('');
     } else {
       const ver = rawModels.filter((m) => !m.legacy), leg = rawModels.filter((m) => m.legacy);
+      const shown = ver.length ? (showLegacy ? [...ver, ...leg] : ver) : rawModels;
+      const topScore = topOf(shown);
       if (ver.length && leg.length) {
         listHtml = ver.map((m) => modelRowHTML(m, topScore)).join('')
           + `<button type="button" class="merged-toggle" data-act="legacy"><span>历史未标版本 (${leg.length} 条)</span><span>${showLegacy ? '收起' : '展开'}</span></button>`
@@ -911,7 +1035,7 @@ function scoreHTML(s: Snap): string {
   }
   return `<p class="editorial-lead">${esc(lead)}</p>
 <div><div class="bench-top"><div style="font-size:12.5px;color:var(--muted)">${day ? `${day.live ? '今日实时' : esc(day.label)} · 样本 ${dRuns} 次 · 一次通过 ${num(day.first_pass)}%` : '7 日趋势'}</div><span class="bench-avg">${day && dRuns > 0 ? num(day.avg) : '—'}${delta != null && delta !== 0 ? `<small style="font:12px var(--sans);margin-left:6px;color:${delta > 0 ? 'var(--ok)' : 'var(--err)'}">${delta > 0 ? `+${num(delta)}` : num(delta)}</small>` : ''}</span></div><div class="day-strip">${bars}</div></div>
-<div class="filter-bar"><div class="seg-tabs" role="group" aria-label="评分分组"><button type="button" class="seg-tab ${scoreMode === 'version' ? 'on' : ''}" data-act="smode" data-mode="version">按版本</button><button type="button" class="seg-tab ${scoreMode === 'executor' ? 'on' : ''}" data-act="smode" data-mode="executor">按执行器汇总</button></div><span style="font-size:12px;color:var(--subtle)">复核拦截计正绩</span></div>
+${hostBar}<div class="filter-bar"><div class="seg-tabs" role="group" aria-label="评分分组"><button type="button" class="seg-tab ${scoreMode === 'version' ? 'on' : ''}" data-act="smode" data-mode="version">${esc(t('byVersion'))}</button><button type="button" class="seg-tab ${scoreMode === 'executor' ? 'on' : ''}" data-act="smode" data-mode="executor">${esc(t('byExec'))}</button></div><span style="font-size:12px;color:var(--subtle)">复核拦截计正绩</span></div>
 <div class="score-list">${listHtml}</div>`;
 }
 
@@ -928,7 +1052,7 @@ function policyHTML(s: Snap): string {
     });
   };
   const renderRows = (list: ReturnType<typeof sortPool>, fallbackTag: string) => {
-    if (!list.length) return '<p class="empty">尚未配置执行器。</p>';
+    if (!list.length) return `<p class="empty">${esc(t('policyEmpty'))}</p>`;
     return list.map((r, i) => {
       const live = busyMap[r.id];
       const tag = r.pin ? '本会话置顶' : (r.defaultFirst ? '来自配置默认' : fallbackTag);
@@ -951,17 +1075,20 @@ function policyHTML(s: Snap): string {
   const srcLine = cm?.sources?.length ? `来源：${cm.sources.join(' → ')}` : '';
   const ignLine = cm?.ignored_untrusted?.length ? `已屏蔽不可信仓库字段：${cm.ignored_untrusted.join(', ')}` : '';
 
-  return `<article class="paper-card"><div class="pol-hd"><h3>谁来写代码</h3><span class="pol-hint">${esc(telHint)}</span></div><div class="pol-rule">优先使用本会话置顶或配置首选；接有额度遥测且超过 ${capPct}% 时自动切给下一位。</div><div class="route-list">${renderRows(sortPool(codingList, p.coding_pin), '顺位候补')}</div></article>
-<article class="paper-card"><div class="pol-hd"><h3>谁来独立把关</h3><span class="pol-hint">严禁同族自审</span></div><div class="pol-rule">写代码与做复核必须来自不同模型家族，任意一路打回即触发重修。</div><div class="route-list">${renderRows(sortPool(reviewList, p.review_pin), '异族复核')}</div></article>
-<article class="paper-card"><div class="pol-hd"><h3>自动运行与防偏移约定</h3></div><div class="spec-list"><div class="spec-row"><span class="spec-k">代码仓</span><span class="spec-v">${esc(trackerTxt)}</span></div><div class="spec-row"><span class="spec-k">复核策略</span><span class="spec-v">${esc(MODE[s.workflow?.review_mode ?? 'single'] ?? '单审')}</span></div><div class="spec-row"><span class="spec-k">自动合入</span><span class="spec-v">${s.auto_merge ? '已开启 · 异族复核与检查全绿后自动合入主干' : '关闭 · 等待人工确认合入'}</span></div><div class="spec-row"><span class="spec-k">自动清理</span><span class="spec-v">${s.gc_auto_delete ? '已开启 · 合入后安全回收隔离工作树' : '关闭 · 手动确认清理工作树'}</span></div><div class="spec-row"><span class="spec-k">防偏移护航</span><span class="spec-v">每次上下文压缩自动重锚总目标与前轮未收口欠账，状态持久化于 .hufu/STATE.md</span></div><div class="spec-row"><span class="spec-k">换窗接棒</span><span class="spec-v">转录达到阈值或多次压缩时提醒新开对话窗口，新窗口秒级无缝续接</span></div></div><button type="button" class="dim-toggle" data-act="rawcfg">${rawCfgOpen ? '收起原始配置与能力详情 ▴' : '查看原始配置与能力详情 ▸'}</button><div class="acc ${rawCfgOpen ? 'open' : ''}"><div class="acc-in"><div class="raw-cfg"><div>auto_merge=${String(Boolean(s.auto_merge))} · gc.auto_delete=${String(Boolean(s.gc_auto_delete))} · review_mode=${esc(s.workflow?.review_mode ?? 'single')} · tracker=${esc(s.tracker_kind ?? 'auto')}${profLine ? ` · ${esc(profLine)}` : ''}</div>${srcLine ? `<div>${esc(srcLine)}</div>` : ''}${ignLine ? `<div>${esc(ignLine)}</div>` : ''}${capsLine ? `<div>已启用能力：${esc(capsLine)}</div>` : ''}${tips ? `<div>战役锦囊：${clean(tips)}</div>` : ''}${p.note ? `<div>策略备注：${clean(p.note)}</div>` : ''}</div></div></div></article>`;
+  return `<article class="paper-card"><div class="pol-hd"><h3>${esc(t('whoCodes'))}</h3><span class="pol-hint">${esc(telHint)}</span></div><div class="pol-rule">优先使用本会话置顶或配置首选；接有额度遥测且超过 ${capPct}% 时自动切给下一位。</div><div class="route-list">${renderRows(sortPool(codingList, p.coding_pin), '顺位候补')}</div></article>
+<article class="paper-card"><div class="pol-hd"><h3>${esc(t('whoReviews'))}</h3><span class="pol-hint">严禁同族自审</span></div><div class="pol-rule">写代码与做复核必须来自不同模型家族，任意一路打回即触发重修。</div><div class="route-list">${renderRows(sortPool(reviewList, p.review_pin), '异族复核')}</div></article>
+<article class="paper-card"><div class="pol-hd"><h3>${esc(t('policyTitle'))}</h3></div><div class="spec-list"><div class="spec-row"><span class="spec-k">代码仓</span><span class="spec-v">${esc(trackerTxt)}</span></div><div class="spec-row"><span class="spec-k">复核策略</span><span class="spec-v">${esc(MODE[s.workflow?.review_mode ?? 'single'] ?? '单审')}</span></div><div class="spec-row"><span class="spec-k">自动合入</span><span class="spec-v">${s.auto_merge ? '已开启 · 异族复核与检查全绿后自动合入主干' : '关闭 · 等待人工确认合入'}</span></div><div class="spec-row"><span class="spec-k">自动清理</span><span class="spec-v">${s.gc_auto_delete ? '已开启 · 合入后安全回收隔离工作树' : '关闭 · 手动确认清理工作树'}</span></div><div class="spec-row"><span class="spec-k">防偏移护航</span><span class="spec-v">每次上下文压缩自动重锚总目标与前轮未收口欠账，状态持久化于 .hufu/STATE.md</span></div><div class="spec-row"><span class="spec-k">换窗接棒</span><span class="spec-v">转录达到阈值或多次压缩时提醒新开对话窗口，新窗口秒级无缝续接</span></div></div><button type="button" class="dim-toggle" data-act="rawcfg">${rawCfgOpen ? '收起原始配置与能力详情 ▴' : '查看原始配置与能力详情 ▸'}</button><div class="acc ${rawCfgOpen ? 'open' : ''}"><div class="acc-in"><div class="raw-cfg"><div>auto_merge=${String(Boolean(s.auto_merge))} · gc.auto_delete=${String(Boolean(s.gc_auto_delete))} · review_mode=${esc(s.workflow?.review_mode ?? 'single')} · tracker=${esc(s.tracker_kind ?? 'auto')}${profLine ? ` · ${esc(profLine)}` : ''}</div>${srcLine ? `<div>${esc(srcLine)}</div>` : ''}${ignLine ? `<div>${esc(ignLine)}</div>` : ''}${capsLine ? `<div>已启用能力：${esc(capsLine)}</div>` : ''}${tips ? `<div>战役锦囊：${clean(tips)}</div>` : ''}${p.note ? `<div>策略备注：${clean(p.note)}</div>` : ''}</div></div></div></article>`;
 }
 
+function docPreviewHTML(): string {
+  if (!docPreview) return '';
+  const note = docPreview.err ? `<p class="doc-err">${esc(docPreview.err)}</p>` : '';
+  return `<div class="doc-pop" role="dialog" aria-label="${esc(docPreview.title)}"><div class="doc-pop-hd"><b>${esc(docPreview.title)}</b><button type="button" data-act="doc-close">${esc(t('close'))}</button></div>${note}<pre class="doc-pre">${esc(docPreview.text)}</pre></div>`;
+}
 function viewHTML(): string {
   const rows = rowsOf(last);
-  if (tab === 1) return boardHTML(last, rows);
-  if (tab === 2) return scoreHTML(last);
-  if (tab === 3) return policyHTML(last);
-  return overviewHTML(last, rows);
+  const body = tab === 1 ? boardHTML(last, rows) : tab === 2 ? scoreHTML(last) : tab === 3 ? policyHTML(last) : overviewHTML(last, rows);
+  return body + docPreviewHTML();
 }
 
 function captureFocus(): (() => void) | null {
@@ -1005,6 +1132,31 @@ async function loadDetail(id: string): Promise<void> {
     else detailCache.set(id, { loading: false, data: (res.structuredContent ?? null) as DetailBody | null });
   } catch {
     detailCache.set(id, { loading: false, err: '加载失败' });
+  }
+  render();
+}
+
+async function openDoc(doc: string, owner?: string): Promise<void> {
+  if (doc !== 'state' && doc !== 'handoff') return;
+  const seq = ++docSeq;
+  const title = doc === 'state' ? 'STATE.md' : 'HANDOFF.md';
+  docPreview = { title, text: t('docLoading') };
+  render();
+  try {
+    const args: Record<string, string> = { _ui_token: uiToken(), doc };
+    if (doc === 'handoff' && owner && /^[0-9a-f]{6,24}$/i.test(owner)) args.owner = owner.toLowerCase();
+    if (selectedWorkspace) args.workspace = selectedWorkspace;
+    const res = await app.callServerTool({ name: 'hufu_ui_doc_preview', arguments: args }) as ToolBody;
+    if (seq !== docSeq) return;
+    if (res.isError) docPreview = { title, text: '', err: res.content?.[0]?.text || t('docFail') };
+    else {
+      const sc = res.structuredContent && typeof res.structuredContent === 'object' ? res.structuredContent as { text?: string; truncated?: boolean } : {};
+      const text = typeof sc.text === 'string' ? sc.text : (res.content?.[0]?.text ?? '');
+      docPreview = { title, text: sc.truncated ? `${text}\n${t('docTrunc')}` : text };
+    }
+  } catch {
+    if (seq !== docSeq) return;
+    docPreview = { title, text: '', err: t('docFail') };
   }
   render();
 }
@@ -1126,6 +1278,23 @@ board.addEventListener('click', (ev: MouseEvent): void => {
     applyTheme();
     return;
   }
+  if (act === 'lang') {
+    lang = lang === 'zh' ? 'en' : 'zh';
+    try { window.localStorage.setItem('hufu.lang', lang); } catch {}
+    applyLang();
+    render();
+    return;
+  }
+  if (act === 'guard-toggle') {
+    const guard = last.guard ?? {};
+    const ctxTok = typeof guard.context_tokens === 'number' && guard.context_tokens > 0 ? guard.context_tokens : null;
+    const openNow = guardPinned === null ? contextBand(guard, num0(guard.compactions), ctxTok).level === 'critical' : guardPinned;
+    guardPinned = !openNow;
+    render();
+    return;
+  }
+  if (act === 'doc') { void openDoc(btn.dataset.doc ?? '', btn.dataset.owner); return; }
+  if (act === 'doc-close') { docPreview = null; docSeq += 1; render(); return; }
   if (act === 'refresh' || act === 'reconnect') { void poll(true); return; }
   if (act === 'host-health') { hostPopOpen = !hostPopOpen; wsPopOpen = false; syncChrome(rowsOf(last)); return; }
   if (act === 'ws-toggle') { wsPopOpen = !wsPopOpen; hostPopOpen = false; syncChrome(rowsOf(last)); return; }
@@ -1184,6 +1353,7 @@ board.addEventListener('click', (ev: MouseEvent): void => {
   if (act === 'tl') { const seq = Number(btn.dataset.seq); if (openStream.has(seq)) openStream.delete(seq); else openStream.add(seq); render(); return; }
   if (act === 'day') { scoreKey = !btn.dataset.key || btn.dataset.key === 'live' ? null : btn.dataset.key; render(); return; }
   if (act === 'smode') { scoreMode = btn.dataset.mode === 'executor' ? 'executor' : 'version'; render(); return; }
+  if (act === 'shost') { scoreHost = btn.dataset.host || 'all'; scoreKey = null; render(); return; }
   if (act === 'sdim') { const id = btn.dataset.id ?? ''; if (openDims.has(id)) openDims.delete(id); else openDims.add(id); render(); return; }
 });
 
