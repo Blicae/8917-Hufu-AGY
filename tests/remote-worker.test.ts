@@ -1,0 +1,323 @@
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+import { redactInlineDiff, redactSecrets } from '../src/env.ts';
+import { parseVerdict } from '../src/runner-io.ts';
+import {
+  buildInlinePrompt,
+  buildLaunch,
+  defaultSshExec,
+  finalizeRawResult,
+  loadRemoteWorkerSource,
+  quotaFromStderrTail,
+  runSshOp,
+} from '../src/ssh-runner.ts';
+import { extractCliUsage } from '../src/token-ledger.ts';
+
+const root = process.cwd();
+const srcPy = path.join(root, 'src', 'remote-worker.py');
+const distPy = path.join(root, 'dist', 'remote-worker.py');
+
+function findPython(): string {
+  const pyBin = (['python3', 'python'] as const).find((bin) => {
+    try {
+      execFileSync(bin, ['--version'], { stdio: 'ignore', shell: false, windowsHide: true });
+      return true;
+    } catch {
+      return false;
+    }
+  });
+  assert.ok(pyBin, 'python3/python required for remote-worker verification');
+  return pyBin;
+}
+
+function git(cwd: string, args: string[]): string {
+  return execFileSync('git', args, { cwd, encoding: 'utf8', shell: false, windowsHide: true }).trim();
+}
+
+test('dist/remote-worker.py is the packaged dumb executor', () => {
+  assert.equal(fs.existsSync(distPy), true, 'run npm run build so dist/remote-worker.py exists');
+  const src = fs.readFileSync(srcPy, 'utf8');
+  const dist = fs.readFileSync(distPy, 'utf8');
+  assert.equal(dist, src);
+  assert.equal(loadRemoteWorkerSource(), src);
+  for (const banned of ['PRESETS', 'INLINE_KV_RE', 'VERDICT:', 'input_tokens', 'QUOTA_RE', 'ghpat-']) {
+    assert.equal(src.includes(banned), false, banned);
+  }
+  assert.match(src, /def run_worker/);
+  assert.match(src, /def handle_host_probe/);
+  assert.match(src, /def handle_resolve_ref/);
+  const runner = fs.readFileSync(path.join(root, 'src', 'ssh-runner.ts'), 'utf8');
+  assert.match(runner, /shell:\s*false/);
+  assert.match(runner, /windowsHide:\s*true/);
+  assert.equal(runner.includes('shell: true'), false);
+  assert.match(runner, /BatchMode=yes/);
+  assert.match(runner, /StrictHostKeyChecking=yes/);
+  assert.match(runner, /path\.join\(here, 'remote-worker\.py'\)/);
+  assert.match(runner, /path\.join\(here, '\.\.', 'dist', 'remote-worker\.py'\)/);
+  assert.match(runner, /path\.join\(here, '\.\.', 'src', 'remote-worker\.py'\)/);
+});
+
+test('start sends the dumb worker and keeps the BatchMode spawn contract', async () => {
+  const calls: Array<{ bin: string; args: string[]; stdinText?: string }> = [];
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'hufu-rw-mock-'));
+  try {
+    const promptPath = path.join(tmp, 'prompt.md');
+    fs.writeFileSync(promptPath, 'implement feature safely');
+    const started = await runSshOp('start', {
+      dispatch_id: 'd1',
+      host: 'gpu-box',
+      worktree: '/srv/wt',
+      branch: 'feat/x',
+      prompt_path: promptPath,
+      receipt_path: path.join(tmp, 'receipt.json'),
+      executor: 'codex',
+      role: 'impl',
+    }, {
+      sshHosts: { 'gpu-box': { ssh_host: 'compute.example.internal', runs_dir: tmp } },
+    }, async (bin, args, opts) => {
+      calls.push({ bin, args, stdinText: opts.stdinText });
+      return { code: 0, stdout: JSON.stringify({ schema_version: 1, dispatch_id: 'd1', remote: 'alive', kind: 'started' }), stderr: '' };
+    });
+    assert.equal(started.code, 0);
+    assert.equal((started.out as { remote: string }).remote, 'alive');
+    const call = calls[0];
+    assert.ok(call);
+    assert.equal(call.bin, 'ssh');
+    assert.ok(call.args.includes('BatchMode=yes'));
+    assert.ok(call.args.includes('StrictHostKeyChecking=yes'));
+    assert.match(call.args.at(-1) ?? '', /python3 -u -c /);
+    assert.ok(call.args.join(' ').length < 512);
+    const payload = JSON.parse(call.stdinText ?? '{}') as { script?: string; launch?: { argv?: string[] }; finalize_js?: string };
+    assert.equal(payload.script, fs.readFileSync(distPy, 'utf8'));
+    assert.match(payload.script ?? '', /def run_worker/);
+    assert.equal((payload.script ?? '').includes('INLINE_KV_RE'), false);
+    assert.match(payload.finalize_js ?? '', /--finalize-raw/);
+    assert.equal(payload.launch?.argv?.[0], 'codex');
+    assert.ok(payload.launch?.argv?.includes('--dangerously-bypass-approvals-and-sandbox'));
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('TS single source redacts, classifies 429, parses verdicts, and extracts tokens', () => {
+  const secret = 'supersecretvalue';
+  const combined = `${'H'.repeat(400)}API_KEY=${secret}\n${'Z'.repeat(1182)}`;
+  const done = finalizeRawResult({
+    hufu_raw_result: true,
+    dispatch_id: 'd-secret',
+    stdout: combined,
+    stderr: '',
+    combined,
+    exit_code: 0,
+    role: 'impl',
+    executor: 'claude',
+    family: 'claude',
+  });
+  assert.equal(done.kind, 'done');
+  assert.equal(Object.hasOwn(done, 'usage'), false);
+  assert.equal(String(done.summary).includes(secret), false);
+  assert.match(String(done.summary), /REDACTED/);
+  assert.ok((done.summary ?? '').length <= 1200);
+  const pat = `ghp_${'a'.repeat(20)}`;
+  assert.equal(redactSecrets(`token ${pat}`).text.includes(pat), false);
+  assert.match(redactSecrets(`token ${pat}`).text, /\[REDACTED_SECRET\]/);
+  assert.equal(redactInlineDiff(`+API_KEY=${secret}`).includes(secret), false);
+
+  const noise = [
+    'not ok 1 - assertion output mentions HTTP 429',
+    '# Subtest: rate limit',
+    'diff --git a/src/app.ts b/src/app.ts',
+    '+ too many requests',
+    'AssertionError: quota exceeded while comparing output',
+    "  error: 'HTTP 429'",
+    '  actual: 429',
+    'code discussion: rate limit is not a CLI error header',
+    'Error: tests failed',
+  ].join('\n');
+  assert.equal(quotaFromStderrTail(noise), false);
+  assert.equal(quotaFromStderrTail(`HTTP 429 Too Many Requests\n${'x'.repeat(3000)}`), false);
+  assert.equal(quotaFromStderrTail('not ok 1 - fixture mentions HTTP 429\nHTTP 429 Too Many Requests'), true);
+  assert.equal(quotaFromStderrTail('{"type":"error","error":{"message":"429 rate limit"}}'), true);
+
+  const quota = finalizeRawResult({
+    dispatch_id: 'd-quota',
+    stdout: '',
+    stderr: 'HTTP 429 Too Many Requests',
+    combined: 'HTTP 429 Too Many Requests',
+    exit_code: 1,
+  });
+  assert.equal(quota.error_code, 'QUOTA_FREEZE');
+  assert.equal(quota.retry_after_sec, 120);
+  const buried = finalizeRawResult({
+    dispatch_id: 'd-buried',
+    stderr: `HTTP 429 Too Many Requests\n${'x'.repeat(3000)}`,
+    combined: 'buried',
+    exit_code: 1,
+  });
+  assert.equal(buried.error_code, undefined);
+  const ok429 = finalizeRawResult({
+    dispatch_id: 'd-ok',
+    stdout: 'completed despite log text',
+    stderr: 'HTTP 429 Too Many Requests',
+    combined: 'completed despite log text\nHTTP 429 Too Many Requests',
+    exit_code: 0,
+  });
+  assert.equal(ok429.kind, 'done');
+  assert.equal(ok429.error_code, undefined);
+
+  const head = 'a'.repeat(40);
+  const ask = finalizeRawResult({
+    dispatch_id: 'd-ask',
+    role: 'review',
+    stdout: 'need a human\nVERDICT: ASK',
+    stderr: '',
+    combined: 'need a human\nVERDICT: ASK',
+    exit_code: 0,
+    head_sha: head,
+    want_head: head,
+    family: 'openai',
+    run_dir: path.join(root, 'runs', 'd-ask'),
+  });
+  assert.equal(ask.review?.verdict, 'ask');
+  assert.equal(ask.review?.verdict_invalid, false);
+  assert.deepEqual(parseVerdict('need a human\nVERDICT: ASK'), { verdict: 'ask', verdict_invalid: false });
+  const bad = finalizeRawResult({
+    dispatch_id: 'd-bad',
+    role: 'review',
+    stdout: 'ambiguous output without a verdict header',
+    stderr: '',
+    combined: 'ambiguous output without a verdict header',
+    exit_code: 0,
+    head_sha: head,
+    family: 'gemini',
+    run_dir: path.join(root, 'runs', 'd-bad'),
+  });
+  assert.equal(bad.review?.verdict, 'ask');
+  assert.equal(bad.review?.verdict_invalid, true);
+  assert.equal(parseVerdict('ambiguous output without a verdict header').verdict_invalid, true);
+
+  const usageText = JSON.stringify({
+    type: 'result',
+    result: 'from claude',
+    usage: { input_tokens: 15, output_tokens: 8, cache_read_input_tokens: 2 },
+  });
+  const withUsage = finalizeRawResult({
+    dispatch_id: 'd-usage',
+    stdout: usageText,
+    stderr: '',
+    combined: usageText,
+    exit_code: 0,
+    executor: 'claude',
+    family: 'claude',
+  });
+  assert.equal(withUsage.usage?.input_tokens, 15);
+  assert.equal(withUsage.usage?.output_tokens, 8);
+  assert.equal(withUsage.usage?.cache_read_tokens, 2);
+  assert.equal(extractCliUsage('meta ok').usage, null);
+  const plain = finalizeRawResult({
+    dispatch_id: 'd-plain',
+    stdout: 'meta ok',
+    stderr: '',
+    combined: 'meta ok',
+    exit_code: 0,
+    model_version: '',
+    thinking: '',
+  });
+  assert.equal(Object.hasOwn(plain, 'usage'), false);
+  assert.equal(Object.hasOwn(plain, 'model_version'), false);
+  assert.equal(Object.hasOwn(plain, 'thinking'), false);
+
+  const launch = buildLaunch(
+    { role: 'impl', dispatch_id: 'd', worktree: '/w' },
+    { command: 'mock', args: ['argv', '--', '--model=literal-prompt'], model: 'configured-m', prompt_mode: 'stdin', family: 'openai' },
+    'host-tier',
+    'openai',
+  );
+  assert.deepEqual(launch.argv, ['mock', 'argv', '--model', 'configured-m', '--', '--model=literal-prompt']);
+  assert.equal(launch.model_version, 'configured-m');
+  assert.equal(Object.hasOwn(launch, 'thinking'), false);
+  const noThink = buildLaunch(
+    { role: 'impl' },
+    { command: 'mock', args: ['argv'], prompt_mode: 'stdin', family: 'claude' },
+    'host-tier',
+    'claude',
+  );
+  assert.equal(Object.hasOwn(noThink, 'thinking'), false);
+  const hostThink = buildLaunch(
+    { role: 'impl' },
+    { command: 'mock', args: ['argv', '--thinking', '{thinking}'], prompt_mode: 'stdin', family: 'claude' },
+    'host-tier',
+    'claude',
+  );
+  assert.deepEqual(hostThink.argv, ['mock', 'argv', '--thinking', 'host-tier']);
+  assert.equal(hostThink.thinking, 'host-tier');
+
+  const prompt = buildInlinePrompt(`token=${secret}\n# Review`, '1 file', `+API_KEY=${secret}\n`, 'abc..def', 1024);
+  assert.match(prompt, /## Inline Diff/);
+  assert.equal(prompt.includes(secret), false);
+  assert.match(prompt, /\[REDACTED\]/);
+});
+
+test('host-probe and resolve-ref run through the dumb worker', async () => {
+  const py = findPython();
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'hufu-rw-ops-'));
+  const repo = path.join(tmp, 'repo');
+  const runs = path.join(tmp, 'runs');
+  fs.mkdirSync(repo, { recursive: true });
+  try {
+    git(repo, ['init', '-b', 'main']);
+    git(repo, ['config', 'user.email', 'runner@example.com']);
+    git(repo, ['config', 'user.name', 'runner']);
+    fs.writeFileSync(path.join(repo, 'README.md'), 'init\n');
+    git(repo, ['add', 'README.md']);
+    git(repo, ['commit', '-m', 'init']);
+    const base = git(repo, ['rev-parse', 'HEAD']);
+    git(repo, ['branch', 'feat/中文', base]);
+    const envCfg = {
+      sshHosts: {
+        'gpu-box': { ssh_host: 'compute.example.internal', runs_dir: runs, repo_dir: repo },
+      },
+    };
+    const localPyExec = async (_bin: string, args: string[], opts: { stdinText?: string; timeoutMs?: number }) => {
+      const remoteCmd = args.at(-1) ?? '';
+      const matched = remoteCmd.match(/-c\s+"([^"]+)"/);
+      assert.ok(matched?.[1], 'expected inline -c bootstrap');
+      return defaultSshExec(py, ['-u', '-c', matched[1]], opts);
+    };
+    const probe = await runSshOp('host-probe', { host: 'gpu-box' }, envCfg, localPyExec);
+    assert.equal(probe.code, 0);
+    const health = probe.out as {
+      host: string;
+      cpu_cores: number;
+      disk_avail_gib: number;
+      disk_used_pct: number;
+      load1: number | null;
+      mem_total_gib: number;
+      sampled_at: string;
+    };
+    assert.equal(health.host, 'gpu-box');
+    assert.ok(health.cpu_cores >= 1);
+    assert.ok(health.disk_avail_gib > 0);
+    assert.ok(health.disk_used_pct >= 0 && health.disk_used_pct <= 100);
+    assert.equal(typeof health.mem_total_gib, 'number');
+    assert.match(health.sampled_at, /^\d{4}-\d{2}-\d{2}T/);
+    if (process.platform !== 'linux') assert.equal(health.load1, null);
+
+    const head = await runSshOp('resolve-ref', { host: 'gpu-box', worktree: repo, ref: 'HEAD' }, envCfg, localPyExec);
+    assert.equal((head.out as { sha: string }).sha, base);
+    const branch = await runSshOp('resolve-ref', { host: 'gpu-box', worktree: repo, ref: 'feat/中文' }, envCfg, localPyExec);
+    assert.equal((branch.out as { sha: string }).sha, base);
+    const bad = await runSshOp('resolve-ref', { host: 'gpu-box', worktree: repo, ref: 'feat/../x' }, envCfg, localPyExec);
+    assert.equal((bad.out as { sha: string | null }).sha, null);
+    const missing = await runSshOp('resolve-ref', { host: 'gpu-box', worktree: repo, ref: 'HEAD' }, {
+      sshHosts: { 'gpu-box': { ssh_host: 'compute.example.internal', runs_dir: runs } },
+    }, localPyExec);
+    assert.equal((missing.out as { sha: string | null }).sha, null);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});

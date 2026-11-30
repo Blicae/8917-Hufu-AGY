@@ -92,4 +92,6 @@ await buildNodeEntry('src/mcp-server.ts', 'dist/mcp-server.mjs');
 await buildNodeEntry('src/hooks.ts', 'dist/hooks.mjs');
 await buildNodeEntry('src/local-runner.ts', 'dist/local-runner.mjs');
 await buildNodeEntry('src/ssh-runner.ts', 'dist/ssh-runner.mjs');
+fs.copyFileSync(path.join(root, 'src', 'remote-worker.py'), path.join(distDir, 'remote-worker.py'));
+console.log('[build] copied dist/remote-worker.py');
 await buildPanelHtml();

@@ -11,7 +11,7 @@ function sha256(filePath: string): string {
   return crypto.createHash('sha256').update(fs.readFileSync(filePath)).digest('hex');
 }
 
-test('install-plugin copies all 12 verified files, supports --check, and blocks self-overwrite', () => {
+test('install-plugin copies all verified files, supports --check, and blocks self-overwrite', () => {
   const root = process.cwd();
   const script = path.join(root, 'scripts', 'install-plugin.ts');
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hufu-install-test-'));
@@ -22,7 +22,8 @@ test('install-plugin copies all 12 verified files, supports --check, and blocks 
       encoding: 'utf8',
       windowsHide: true,
     });
-    assert.match(installOut, /12\/12 files verified/);
+    const n = String(PLUGIN_FILES.length);
+    assert.match(installOut, new RegExp(`${n}/${n} files verified`));
 
     for (const rel of PLUGIN_FILES) {
       const src = path.join(root, rel);
@@ -36,7 +37,7 @@ test('install-plugin copies all 12 verified files, supports --check, and blocks 
       encoding: 'utf8',
       windowsHide: true,
     });
-    assert.match(checkOut, /check .*\(12\/12 files verified\)/);
+    assert.match(checkOut, new RegExp(`check .*\\(${n}/${n} files verified\\)`));
 
     assert.throws(
       () => execFileSync(process.execPath, [script, '--dest', root], { cwd: root, encoding: 'utf8', windowsHide: true, stdio: 'pipe' }),
