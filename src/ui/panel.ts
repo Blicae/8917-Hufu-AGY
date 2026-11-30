@@ -478,6 +478,8 @@ function accept(snap: Snap): void {
   if (prevWs && snap.workspace_id && prevWs !== snap.workspace_id) {
     detailCache.clear(); openTasks.clear(); openGates.clear(); openMrFiles.clear(); openMs.clear(); openStream.clear(); openDims.clear();
     boardTicket = null; scoreKey = null; hostPopOpen = false; seenSeq = bulletinMax(snap);
+    docPreview = null;
+    docSeq += 1;
   }
   if (first) { seenSeq = bulletinMax(snap); booted = true; }
 }
@@ -748,7 +750,8 @@ function overviewHTML(s: Snap, rows: Row[]): string {
           : '仓库无任何交接快照，建议运行 hufu-handoff 建档';
   const hoRight = ho?.exists ? `${fmtAgo(ho.age_sec)} · ${esc(fmtBytes(hoBytes))}/${esc(fmtBytes(hoMax))}` : hm.label;
   const waterTxt = waterLine(ctxTok, band.ceiling, band.pct, comp);
-  const hoOwner = ho?.owner && /^[0-9a-f]{6,24}$/i.test(ho.owner) ? ho.owner.toLowerCase() : '';
+  const hoFile = String(ho?.file_path ?? '').replace(/\\/g, '/');
+  const hoOwner = ho?.owner && /^[0-9a-f]{6,24}$/i.test(ho.owner) && hoFile.startsWith('.hufu/handoffs/') ? ho.owner.toLowerCase() : '';
   const tagShort = adoptOwner || (ho?.active_conv ? String(ho.active_conv).slice(0, 8) : '');
   const resumeCmd = tagShort ? `接棒 ${tagShort}` : '接棒';
   const reassureBody = ho?.exists
@@ -961,14 +964,16 @@ function prevExecScoreMap(s: Snap, day: Day | undefined): Map<string, number> | 
   if (!day) return undefined;
   const ds = daysOf(s);
   const i = ds.findIndex((d) => d.key === day.key);
+  const map = new Map<string, number>();
   for (let j = i - 1; j >= 0; j -= 1) {
     const prev = ds[j];
     if (!prev || prev.runs <= 0) continue;
-    const map = new Map<string, number>();
-    for (const m of mergeExecModels(prev.models ?? [])) if (m.runs > 0) map.set(m.executor || m.id, m.score);
-    return map;
+    for (const m of mergeExecModels(prev.models ?? [])) {
+      const id = m.executor || m.id;
+      if (m.runs > 0 && !map.has(id)) map.set(id, m.score);
+    }
   }
-  return undefined;
+  return map.size ? map : undefined;
 }
 function topOf(rows: Model[]): number {
   return rows.reduce((m, x) => (num0(x.runs) > 0 && typeof x.score === 'number' && Number.isFinite(x.score) ? Math.max(m, x.score) : m), 0);
@@ -1139,6 +1144,7 @@ async function loadDetail(id: string): Promise<void> {
 async function openDoc(doc: string, owner?: string): Promise<void> {
   if (doc !== 'state' && doc !== 'handoff') return;
   const seq = ++docSeq;
+  const wsAt = selectedWorkspace;
   const title = doc === 'state' ? 'STATE.md' : 'HANDOFF.md';
   docPreview = { title, text: t('docLoading') };
   render();
@@ -1147,7 +1153,7 @@ async function openDoc(doc: string, owner?: string): Promise<void> {
     if (doc === 'handoff' && owner && /^[0-9a-f]{6,24}$/i.test(owner)) args.owner = owner.toLowerCase();
     if (selectedWorkspace) args.workspace = selectedWorkspace;
     const res = await app.callServerTool({ name: 'hufu_ui_doc_preview', arguments: args }) as ToolBody;
-    if (seq !== docSeq) return;
+    if (seq !== docSeq || wsAt !== selectedWorkspace) return;
     if (res.isError) docPreview = { title, text: '', err: res.content?.[0]?.text || t('docFail') };
     else {
       const sc = res.structuredContent && typeof res.structuredContent === 'object' ? res.structuredContent as { text?: string; truncated?: boolean } : {};
@@ -1155,7 +1161,7 @@ async function openDoc(doc: string, owner?: string): Promise<void> {
       docPreview = { title, text: sc.truncated ? `${text}\n${t('docTrunc')}` : text };
     }
   } catch {
-    if (seq !== docSeq) return;
+    if (seq !== docSeq || wsAt !== selectedWorkspace) return;
     docPreview = { title, text: '', err: t('docFail') };
   }
   render();
@@ -1301,8 +1307,11 @@ board.addEventListener('click', (ev: MouseEvent): void => {
   if (act === 'ws-pick') {
     const id = btn.dataset.ws ?? '';
     wsPopOpen = false;
-    if (id) { selectedWorkspace = id; void poll(true); }
-    else syncChrome(rowsOf(last));
+    if (id) {
+      if (id !== selectedWorkspace) { docPreview = null; docSeq += 1; }
+      selectedWorkspace = id;
+      void poll(true);
+    } else syncChrome(rowsOf(last));
     return;
   }
   if (act === 'link') { const url = btn.dataset.url; if (canLink && url) void openMr(url); return; }

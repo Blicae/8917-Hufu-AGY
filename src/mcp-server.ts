@@ -402,10 +402,16 @@ function probeCached(c: Ctx, iid: number): TrackerSnapshot | null {
   return hit?.snap ?? null;
 }
 function remoteScoreHosts(tickets: TicketRecord[], inflightHosts: string[]): string[] {
-  const hosts = new Set<string>();
-  for (const t of tickets) if (t.host && t.host !== 'local') hosts.add(t.host);
-  for (const h of inflightHosts) if (h && h !== 'local') hosts.add(h);
-  return [...hosts].sort().slice(0, 8);
+  const hot = new Set<string>();
+  const rest = new Set<string>();
+  const take = (host: string | null | undefined, active: boolean) => {
+    if (!host || host === 'local') return;
+    if (active) { hot.add(host); rest.delete(host); }
+    else if (!hot.has(host)) rest.add(host);
+  };
+  for (const t of tickets) take(t.host, FLYING.has(t.state) || t.state === 'ready_to_merge');
+  for (const h of inflightHosts) take(h, true);
+  return [...[...hot].sort(), ...[...rest].sort()].slice(0, 8);
 }
 function cachedScoreBundle(c: Ctx, hosts: string[]): { days: ModelScoreDay[]; byHost: Record<string, ModelScoreDay[]> } {
   const sig = `${c.store.scorecardSig()}|${hosts.join(',')}`;
@@ -1237,6 +1243,27 @@ function pruneRuntimeMaps(c: Ctx): void {
   if (c.gcHealAt) for (const id of [...c.gcHealAt.keys()]) if (!gcIds.has(id)) c.gcHealAt.delete(id);
 }
 const lastProbe = new Map<string, number>();
+function readPidFile(file: string): number | null {
+  try {
+    const n = Number(fs.readFileSync(file, 'utf8').trim());
+    return Number.isInteger(n) && n > 0 ? n : null;
+  } catch { return null; }
+}
+function pidAlive(pid: number | null): boolean {
+  if (!pid) return false;
+  try { process.kill(pid, 0); return true; } catch (e) { return (e as NodeJS.ErrnoException).code === 'EPERM'; }
+}
+/** 回执目录里没有仍存活的 worker.pid / child.pid 才算 worker 已结束。缺文件视为不存活；没有回执路径则无法确认。 */
+function workerConfirmedGone(receiptPath: string | null | undefined): boolean {
+  if (!receiptPath) return false;
+  const dir = path.dirname(receiptPath);
+  return !pidAlive(readPidFile(path.join(dir, 'worker.pid'))) && !pidAlive(readPidFile(path.join(dir, 'child.pid')));
+}
+function consumableTerminal(obs: { remote?: string; kind?: string; review?: { head_sha?: string } } | undefined): boolean {
+  if (!obs || obs.remote !== 'dead') return false;
+  if (obs.kind === 'done' || obs.kind === 'error' || obs.kind === 'ask') return true;
+  return obs.kind === 'started' && isSha40(obs.review?.head_sha);
+}
 async function syncInflight(c: Ctx): Promise<void> {
   if (c.stale) return;
   if (c.syncing) {
@@ -1254,24 +1281,28 @@ async function syncInflight(c: Ctx): Promise<void> {
     for (const d of c.store.inflight()) {
       if (c.engine.starting.has(d.dispatch_id)) { lastProbe.set(d.dispatch_id, Date.now()); continue; }
       let handled = false;
+      let sawReceipt = false;
       if (d.receipt_path && fs.existsSync(d.receipt_path)) {
+        sawReceipt = true;
         try {
           const raw: unknown = JSON.parse(fs.readFileSync(d.receipt_path, 'utf8'));
-          const row = raw && typeof raw === 'object' ? raw as { schema_version?: unknown; remote?: unknown } : null;
+          const row = raw && typeof raw === 'object' ? raw as { schema_version?: unknown } : null;
           const obs = row?.schema_version === 1 ? toObs(d.dispatch_id, raw, 'unknown') : undefined;
-          const explicitTerminal = row?.remote === 'dead' || row?.remote === 'unknown';
-          if (obs && explicitTerminal && obs.remote !== 'alive' && (obs.kind !== 'started' || isSha40(obs.review?.head_sha))) {
+          if (obs && consumableTerminal(obs) && workerConfirmedGone(d.receipt_path)) {
             await c.engine.ingest(obs); changed = true; handled = true;
           }
         } catch {}
       }
       if (!handled && d.host === 'local' && d.receipt_path) refreshLocalLive(c, d);
-      if (!handled && Date.now() - (lastProbe.get(d.dispatch_id) ?? 0) > 6000) {
+      if (!handled && !sawReceipt && Date.now() - (lastProbe.get(d.dispatch_id) ?? 0) > 6000) {
         lastProbe.set(d.dispatch_id, Date.now());
         const obs = await c.adapter.status(d.dispatch_id, d.host, d.receipt_path).catch(() => null);
         if (obs && obs.schema_version === 1 && obs.dispatch_id === d.dispatch_id) {
-          if (obs.remote !== 'alive') { await c.engine.ingest(obs); changed = true; }
-          else if (obs.activity && obs.activity !== d.live_activity) { c.store.updateDispatchActivity(d.dispatch_id, obs.activity); }
+          if (obs.remote === 'alive') {
+            if (obs.activity && obs.activity !== d.live_activity) c.store.updateDispatchActivity(d.dispatch_id, obs.activity);
+          } else if (consumableTerminal(obs) && workerConfirmedGone(d.receipt_path)) {
+            await c.engine.ingest(obs); changed = true;
+          }
         }
       }
     }
@@ -1556,7 +1587,17 @@ async function main(): Promise<void> {
     }
     let bound: Ctx | undefined;
     try {
-      if (args.cwd !== undefined && typeof args.cwd === 'string') {
+      if (name === 'hufu_ui_doc_preview') {
+        const wsRaw = typeof args.workspace === 'string' ? args.workspace.trim() : '';
+        if (wsRaw) {
+          if (!idToRoot.has(wsRaw)) discoverKnownRoots();
+          const wsRoot = idToRoot.get(wsRaw);
+          const norm = wsRoot ? normFsPath(wsRoot) : '';
+          const opened = norm ? ctxPool.get(norm) : undefined;
+          if (!opened || opened.stale || (pinnedRoot && norm !== normFsPath(pinnedRoot))) return errRes('unknown_workspace');
+          bound = opened;
+        }
+      } else if (args.cwd !== undefined && typeof args.cwd === 'string') {
         const raw = args.cwd.trim(), dir = raw ? resolveRepoDir(raw) : null;
         if (!dir) return errRes('invalid_cwd: path does not exist or is a plugin dir');
         if (pinnedRoot && normFsPath(dir) !== normFsPath(pinnedRoot)) return errRes('cwd_conflict: workspace already bound to a different repo');

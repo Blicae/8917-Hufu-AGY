@@ -7,6 +7,7 @@ import { pathToFileURL } from 'node:url';
 import test from 'node:test';
 import { HufuStore, resolveDbPath } from '../src/store.ts';
 import { loadConfig } from '../src/types.ts';
+import { pathHash } from '../src/workspace.ts';
 
 function pkgVersion(): string {
   return (JSON.parse(fs.readFileSync(path.join(process.cwd(), 'package.json'), 'utf8')) as { version: string }).version;
@@ -3009,6 +3010,9 @@ test('doc preview whitelist, bulletin counts past 200, and adaptive guard fields
   assert.match(panelSrc, /class="doc-pre">\$\{esc\(docPreview\.text\)\}/);
   assert.match(panelSrc, /x\.delta !== 0/);
   assert.match(panelSrc, /prevExecScoreMap/);
+  assert.match(panelSrc, /!map\.has\(id\)/);
+  assert.match(panelSrc, /hoFile\.startsWith\('\.hufu\/handoffs\/'\)/);
+  assert.match(panelSrc, /prevWs !== snap\.workspace_id\) \{[\s\S]*?docPreview = null/);
 
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'hufu-t3-doc-'));
   const repo = path.join(root, 'repo');
@@ -3137,6 +3141,124 @@ test('doc preview whitelist, bulletin counts past 200, and adaptive guard fields
     await client.close();
     await new Promise((r) => setTimeout(r, 150));
     try { fs.unlinkSync(path.join(repo, '.hufu')); } catch {}
+    try { fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); } catch {}
+  }
+});
+
+test('doc preview stays inside an already open workspace and ignores cwd', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'hufu-t3-wsdoc-'));
+  const pluginDir = path.join(root, 'plugin');
+  const repoB = path.join(root, 'repo-b');
+  const poison = path.join(root, 'poison');
+  fs.mkdirSync(pluginDir);
+  fs.writeFileSync(path.join(pluginDir, 'plugin.json'), '{"name":"hufu-agy"}');
+  fs.mkdirSync(repoB, { recursive: true });
+  fs.mkdirSync(path.join(poison, '.hufu'), { recursive: true });
+  fs.writeFileSync(path.join(poison, '.hufu', 'STATE.md'), 'POISON_MARKER\n');
+  git(repoB, ['init', '-b', 'main']);
+  git(repoB, ['config', 'user.email', 'wsdoc@example.com']);
+  git(repoB, ['config', 'user.name', 'wsdoc']);
+  fs.writeFileSync(path.join(repoB, 'README.md'), 'b\n');
+  git(repoB, ['add', 'README.md']);
+  git(repoB, ['commit', '-m', 'init']);
+  fs.mkdirSync(path.join(repoB, '.hufu'), { recursive: true });
+  fs.writeFileSync(path.join(repoB, '.hufu', 'config.json'), JSON.stringify({ schema_version: 1, tracker: { kind: 'local', target_branch: 'main' } }));
+  const userCfgPath = path.join(root, 'user-config.json');
+  fs.writeFileSync(userCfgPath, JSON.stringify({ schema_version: 1, trusted_workspaces: [repoB], runner: { command: 'builtin' } }));
+  const env: NodeJS.ProcessEnv = { ...process.env, HUFU_USER_CONFIG: userCfgPath, HUFU_APP_HTML: path.join(process.cwd(), 'dist', 'app.html') };
+  delete env.HUFU_CWD;
+  delete env.HUFU_DB_PATH;
+  delete env.HUFU_SKIP_BOOT_RECONCILE;
+  const client = new McpClient(path.join(process.cwd(), 'dist', 'mcp-server.mjs'), env, { cwd: pluginDir });
+  const textOf = (res: { result?: { content?: Array<{ text?: string }>; isError?: boolean } }): string => res.result?.content?.[0]?.text ?? '';
+  try {
+    await client.request('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'wsdoc', version: '1.0' } });
+    const html = (await client.request('resources/read', { uri: 'ui://hufu/panel' })).result.contents[0].text as string;
+    const uiToken = html.match(/__HUFU_UI_TOKEN__="([0-9a-f]+)"/)![1]!;
+    const unknown = await client.request('tools/call', { name: 'hufu_ui_doc_preview', arguments: { _ui_token: uiToken, doc: 'state', workspace: pathHash(repoB) } });
+    assert.equal(unknown.result.isError, true);
+    assert.match(textOf(unknown), /unknown_workspace/);
+    assert.equal(fs.existsSync(path.join(repoB, '.hufu', 'STATE.md')), false);
+    const viaCwd = await client.request('tools/call', { name: 'hufu_ui_doc_preview', arguments: { _ui_token: uiToken, doc: 'state', cwd: poison, workspace: 'not-a-workspace' } });
+    assert.equal(viaCwd.result.isError, true);
+    assert.equal(textOf(viaCwd).includes('POISON_MARKER'), false);
+    assert.equal(fs.existsSync(path.join(repoB, '.hufu', 'STATE.md')), false);
+    assert.equal(fs.readFileSync(path.join(poison, '.hufu', 'STATE.md'), 'utf8'), 'POISON_MARKER\n');
+  } finally {
+    await client.close();
+    await new Promise((r) => setTimeout(r, 150));
+    try { fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); } catch {}
+  }
+});
+
+test('receipt ingest waits until the worker is gone and keeps a dead done receipt', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'hufu-t3-receipt-'));
+  const repo = path.join(root, 'repo');
+  fs.mkdirSync(repo, { recursive: true });
+  git(repo, ['init', '-b', 'main']);
+  git(repo, ['config', 'user.email', 'rcpt@example.com']);
+  git(repo, ['config', 'user.name', 'rcpt']);
+  fs.writeFileSync(path.join(repo, 'README.md'), 'rcpt\n');
+  git(repo, ['add', 'README.md']);
+  git(repo, ['commit', '-m', 'init']);
+  const baseSha = git(repo, ['rev-parse', 'HEAD']);
+  fs.mkdirSync(path.join(repo, '.hufu'), { recursive: true });
+  fs.writeFileSync(path.join(repo, '.hufu', 'config.json'), JSON.stringify({
+    schema_version: 1,
+    tracker: { kind: 'local', target_branch: 'main' },
+    runner: { command: 'builtin', target_host: 'local', coding_executors: ['codex'], review_executors: ['claude'] },
+    workflow: { auto_merge: false },
+  }));
+  const dbPath = path.join(root, 'hufu.sqlite');
+  const userCfgPath = path.join(root, 'user-config.json');
+  fs.writeFileSync(userCfgPath, JSON.stringify({ schema_version: 1, runner: { command: 'builtin' }, workflow: { auto_merge: false } }));
+  const unk = path.join(root, 'unk-receipt.json');
+  const bare = path.join(root, 'nokind-receipt.json');
+  const liveDir = path.join(root, 'live-run');
+  const doneFile = path.join(root, 'done-receipt.json');
+  fs.mkdirSync(liveDir);
+  fs.writeFileSync(unk, JSON.stringify({ schema_version: 1, dispatch_id: 'D-UNK-1', remote: 'unknown', kind: 'error', summary: 'lost start' }));
+  fs.writeFileSync(bare, JSON.stringify({ schema_version: 1, dispatch_id: 'D-NOKIND-1', remote: 'dead' }));
+  fs.writeFileSync(path.join(liveDir, 'receipt.json'), JSON.stringify({ schema_version: 1, dispatch_id: 'D-LIVE-1', remote: 'dead', kind: 'done', exit_code: 0, summary: 'still running' }));
+  fs.writeFileSync(path.join(liveDir, 'worker.pid'), String(process.pid));
+  fs.writeFileSync(doneFile, JSON.stringify({ schema_version: 1, dispatch_id: 'D-DONE-1', remote: 'dead', kind: 'done', exit_code: 0, summary: 'coded' }));
+  const seed = new HufuStore(dbPath);
+  const now = seed.now();
+  const ticket = (id: string, branch: string) => seed.putTicket({ id, title: id, state: 'launching', revision: 1, host: 'local', worktree: repo, branch, target_branch: 'main', base_sha: baseSha, head_sha: null, reviewed_sha: null, author_family: 'grok', mr_iid: null, mr_url: null, start_fails: 0, review_fails: 0, hops: 0, pending_input_json: '[]', updated_at: now });
+  ticket('T-UNK', 'feat/unk');
+  ticket('T-NOKIND', 'feat/nokind');
+  ticket('T-LIVE', 'feat/live');
+  ticket('T-DONE', 'feat/done');
+  seed.insertDispatch({ dispatch_id: 'D-UNK-1', ticket_id: 'T-UNK', revision: 1, role: 'impl', executor: 'grok-rev', family: 'grok', host: 'local', state: 'inflight', remote_handle: null, exit_code: null, error_code: null, retry_after_at: null, receipt_path: unk, created_at: now, finished_at: null });
+  seed.insertDispatch({ dispatch_id: 'D-NOKIND-1', ticket_id: 'T-NOKIND', revision: 1, role: 'impl', executor: 'grok-rev', family: 'grok', host: 'local', state: 'inflight', remote_handle: null, exit_code: null, error_code: null, retry_after_at: null, receipt_path: bare, created_at: now, finished_at: null });
+  seed.insertDispatch({ dispatch_id: 'D-LIVE-1', ticket_id: 'T-LIVE', revision: 1, role: 'impl', executor: 'grok-rev', family: 'grok', host: 'local', state: 'inflight', remote_handle: null, exit_code: null, error_code: null, retry_after_at: null, receipt_path: path.join(liveDir, 'receipt.json'), created_at: now, finished_at: null });
+  seed.insertDispatch({ dispatch_id: 'D-DONE-1', ticket_id: 'T-DONE', revision: 1, role: 'impl', executor: 'grok-rev', family: 'grok', host: 'local', state: 'inflight', remote_handle: null, exit_code: null, error_code: null, retry_after_at: null, receipt_path: doneFile, created_at: now, finished_at: null });
+  seed.db.close();
+  const client = new McpClient(path.join(process.cwd(), 'dist', 'mcp-server.mjs'), {
+    ...process.env,
+    HUFU_CWD: repo,
+    HUFU_DB_PATH: dbPath,
+    HUFU_USER_CONFIG: userCfgPath,
+    HUFU_APP_HTML: path.join(process.cwd(), 'dist', 'app.html'),
+    HUFU_SKIP_BOOT_RECONCILE: '1',
+  });
+  const eventsOf = async (id: string) => ((await client.request('tools/call', { name: 'hufu_why', arguments: { ticket_id: id } })).result.structuredContent.events ?? []) as Array<{ event_type: string }>;
+  try {
+    await client.request('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'rcpt', version: '1.0' } });
+    const html = (await client.request('resources/read', { uri: 'ui://hufu/panel' })).result.contents[0].text as string;
+    const uiToken = html.match(/__HUFU_UI_TOKEN__="([0-9a-f]+)"/)![1]!;
+    await client.request('tools/call', { name: 'hufu_ui_poll', arguments: { _ui_token: uiToken, force: true } });
+    const unkEv = await eventsOf('T-UNK');
+    const bareEv = await eventsOf('T-NOKIND');
+    const liveEv = await eventsOf('T-LIVE');
+    const doneEv = await eventsOf('T-DONE');
+    assert.equal(unkEv.some((e) => e.event_type === 'impl_done'), false);
+    assert.equal(bareEv.some((e) => e.event_type === 'impl_done'), false);
+    assert.equal(liveEv.some((e) => e.event_type === 'impl_done'), false);
+    assert.equal(doneEv.some((e) => e.event_type === 'impl_done'), true);
+  } finally {
+    await client.close();
+    await new Promise((r) => setTimeout(r, 150));
     try { fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); } catch {}
   }
 });

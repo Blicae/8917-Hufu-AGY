@@ -908,3 +908,70 @@ test('adaptive compact watermark: clear stale tokens, median of last 8, three le
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('shrink clears stale context tokens, rearms the 90% reminder, and workspace_bindings set the ceiling', () => {
+  const dir = tempDir();
+  const prevUser = process.env.HUFU_USER_CONFIG;
+  const prevOp = process.env.HUFU_CONFIG;
+  const prevProfile = process.env.HUFU_PROFILE;
+  process.env.HUFU_USER_CONFIG = path.join(dir, 'absent-user.json');
+  delete process.env.HUFU_CONFIG;
+  delete process.env.HUFU_PROFILE;
+  const row = (obj: Record<string, unknown>) => `${JSON.stringify(obj)}\n`;
+  const tx = path.join(dir, 'shrink.jsonl');
+  const conv = 'conv-shrink';
+  const cfgDir = path.join(dir, 'bound');
+  try {
+    fs.mkdirSync(path.join(dir, '.git'), { recursive: true });
+    fs.mkdirSync(path.join(dir, '.hufu'), { recursive: true });
+    fs.writeFileSync(tx, row({ type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'p'.repeat(9000) }) + row({ type: 'PLANNER_RESPONSE', input_tokens: 1000, cache_read_tokens: 469000 }), 'utf8');
+    assert.ok(fs.statSync(tx).size > 8192);
+    assert.match(runHook('PreInvocation', dir, tx, conv), /新开一个窗口/);
+    assert.equal(readSessionHealth(dir).context_tokens, 470000);
+    assert.equal(readSessionHealth(dir).context_level, 'critical');
+
+    const before = fs.statSync(tx).size;
+    fs.writeFileSync(tx, row({ type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'short' }), 'utf8');
+    assert.ok(fs.statSync(tx).size < before * 0.75);
+    runHook('PreInvocation', dir, tx, conv);
+    const cleared = readSessionHealth(dir);
+    assert.equal(cleared.context_tokens, undefined);
+    assert.equal(cleared.compactions, 1);
+    assert.notEqual(cleared.context_level, 'critical');
+
+    fs.appendFileSync(tx, row({ type: 'PLANNER_RESPONSE', input_tokens: 1000, cache_read_tokens: 459800 }));
+    assert.match(runHook('PreInvocation', dir, tx, conv), /新开一个窗口/);
+    assert.equal(readSessionHealth(dir).context_tokens, 460800);
+    assert.equal(readSessionHealth(dir).context_level, 'critical');
+    assert.equal(readSessionHealth(dir).context_ceiling, 512000);
+
+    fs.mkdirSync(path.join(cfgDir, '.git'), { recursive: true });
+    fs.mkdirSync(path.join(cfgDir, '.hufu'), { recursive: true });
+    const userCfg = path.join(dir, 'user-bind.json');
+    fs.writeFileSync(userCfg, JSON.stringify({
+      active_profile: 'other',
+      profiles: {
+        other: { hooks: { handoff: { context_token_threshold: 900000 } } },
+        tight: { hooks: { handoff: { context_token_threshold: 200000 } } },
+      },
+      workspace_bindings: [{ match_path: cfgDir, profile: 'tight' }],
+    }), 'utf8');
+    process.env.HUFU_USER_CONFIG = userCfg;
+    const cfgTx = path.join(dir, 'bound.jsonl');
+    fs.writeFileSync(cfgTx, row({ type: 'PLANNER_RESPONSE', input_tokens: 1000, cache_read_tokens: 181000 }), 'utf8');
+    const bound = runHook('PreInvocation', cfgDir, cfgTx, 'conv-bound');
+    const health = readSessionHealth(cfgDir);
+    assert.equal(health.compact_threshold_source, 'config');
+    assert.equal(health.context_ceiling, 200000);
+    assert.equal(health.context_level, 'critical');
+    assert.equal(health.context_tokens, 182000);
+    assert.match(bound, /新开一个窗口/);
+  } finally {
+    if (prevUser === undefined) delete process.env.HUFU_USER_CONFIG; else process.env.HUFU_USER_CONFIG = prevUser;
+    if (prevOp === undefined) delete process.env.HUFU_CONFIG; else process.env.HUFU_CONFIG = prevOp;
+    if (prevProfile === undefined) delete process.env.HUFU_PROFILE; else process.env.HUFU_PROFILE = prevProfile;
+    cleanupCursor(dir, conv);
+    cleanupCursor(cfgDir, 'conv-bound');
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

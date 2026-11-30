@@ -1,10 +1,11 @@
+import { spawnSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { redactSecrets } from './env.ts';
 import { loadConfig, type HandoffCompass, type HandoffConfig, type HandoffDiagnostic, type HandoffSlotSummary, type HufuConfig } from './types.ts';
-import { isInsideReal, isSelfPluginDir, resolveWorkspace } from './workspace.ts';
+import { isInsideReal, isSelfPluginDir, normFsPath, resolveWorkspace } from './workspace.ts';
 
 const MAX = 2048, HANDOFF_MAX = 4096, WARN = 2 * 1024 * 1024, MAX_SCAN_TAIL = 262144, MAX_SCAN_DELTA = 4 * 1024 * 1024;
 const NOTE = '\n…[已截断：STATE.md 超过 2KB]', H_NOTE = '\n…[已截断：HANDOFF.md 超过上限]';
@@ -107,17 +108,60 @@ function thresholdOf(doc: Record<string, unknown> | null): number | undefined {
   return Math.max(32000, Math.floor(n));
 }
 
+function matchPathPrefix(rootNorm: string, pat: string): boolean {
+  const p = normFsPath(pat);
+  return rootNorm === p || rootNorm.startsWith(`${p}${path.sep}`);
+}
+
+function originUrlOf(gitCommonDir: string | null): string {
+  if (!gitCommonDir) return '';
+  try {
+    const cfgPath = path.join(gitCommonDir, 'config');
+    if (!fs.existsSync(cfgPath)) return '';
+    const block = fs.readFileSync(cfgPath, 'utf8').match(/\[remote "origin"\][\s\S]*?(?=\r?\n\[|$)/);
+    return block?.[0].match(/^\s*url\s*=\s*(.+)$/m)?.[1]?.trim() ?? '';
+  } catch { return ''; }
+}
+
+/** 与 loadConfig 一致：非 Git 视为未跟踪；Git 下仅未跟踪的 config.local.json 生效。无 .git 时不启动 git。 */
+function localConfigUsable(root: string, isGit: boolean): boolean {
+  if (!isGit || !fs.existsSync(path.join(root, '.git'))) return true;
+  try {
+    const res = spawnSync('git', ['-C', root, 'ls-files', '-z', '--', '.hufu/config.local.json'], { encoding: 'utf8', shell: false, windowsHide: true });
+    if (res.error || res.status !== 0) return false;
+    return res.stdout.trim().length === 0;
+  } catch { return false; }
+}
+
+function boundProfileName(user: Record<string, unknown> | null, rootNorm: string, remoteUrl: string): string {
+  const bindings = user?.workspace_bindings;
+  if (!Array.isArray(bindings)) return '';
+  for (const item of bindings) {
+    const row = asRec(item);
+    const profile = typeof row?.profile === 'string' ? row.profile.trim() : '';
+    if (!profile) continue;
+    if (typeof row?.match_path === 'string' && row.match_path.trim() && matchPathPrefix(rootNorm, row.match_path)) return profile;
+    if (typeof row?.match_remote === 'string' && row.match_remote.trim() && remoteUrl) {
+      try { if (new RegExp(row.match_remote, 'i').test(remoteUrl)) return profile; } catch { /* 坏正则跳过，与 loadConfig 相同 */ }
+    }
+  }
+  return '';
+}
+
 function explicitCompactThreshold(cwd: string): number | null {
   try {
-    const root = resolveWorkspace(cwd).worktreeRoot;
+    const ws = resolveWorkspace(cwd);
+    const root = ws.worktreeRoot;
     const userFile = process.env.HUFU_USER_CONFIG || path.join(os.homedir(), '.hufu', 'config.json');
     const repoFile = path.join(root, '.hufu', 'config.json');
     const localFile = path.join(root, '.hufu', 'config.local.json');
     const opFile = process.env.HUFU_CONFIG || '';
+    const sameAsUser = (file: string) => path.resolve(file) === path.resolve(userFile);
     const user = readJsonObj(userFile);
-    const local = path.resolve(localFile) !== path.resolve(userFile) ? readJsonObj(localFile) : null;
+    const local = !sameAsUser(localFile) && fs.existsSync(localFile) && localConfigUsable(root, ws.isGit) ? readJsonObj(localFile) : null;
     const profName = process.env.HUFU_PROFILE?.trim()
       || (typeof local?.profile === 'string' ? local.profile.trim() : '')
+      || boundProfileName(user, normFsPath(root), originUrlOf(ws.gitCommonDir))
       || (typeof user?.active_profile === 'string' ? user.active_profile.trim() : '')
       || '';
     const prof = profName ? asRec(asRec(user?.profiles)?.[profName]) : null;
@@ -128,9 +172,9 @@ function explicitCompactThreshold(cwd: string): number | null {
     };
     take(user);
     take(prof);
-    if (path.resolve(repoFile) !== path.resolve(userFile)) take(readJsonObj(repoFile));
+    if (!sameAsUser(repoFile)) take(readJsonObj(repoFile));
     take(local);
-    if (opFile && path.resolve(opFile) !== path.resolve(userFile)) take(readJsonObj(opFile));
+    if (opFile && !sameAsUser(opFile)) take(readJsonObj(opFile));
     return found ?? null;
   } catch { return null; }
 }
@@ -813,13 +857,14 @@ export function runHook(event: string, cwd: string, transcriptPath?: string, con
       cur.compact_samples = [...(Array.isArray(cur.compact_samples) ? cur.compact_samples : []), ...tx.preCompactSamples]
         .map((n) => finiteToken(n)).filter((n): n is number => n !== null).slice(-8);
     }
-    if (tx.resetContext) cur.context_tokens = tx.contextTokens;
+    if (tx.resetContext || tx.shrunk) cur.context_tokens = tx.contextTokens;
     else if (tx.contextTokens !== null) cur.context_tokens = tx.contextTokens;
     if (compacted) {
       cur.compactions = (cur.compactions ?? 0) + Math.max(1, tx.checkpoints);
       cur.pending_reanchor = true;
       cur.last_checkpoint_turn = cur.user_turns ?? 0;
       cur.last_compaction_tx_bytes = tx.shrunk ? 0 : tx.bytes;
+      cur.warned_ratio = false;
       if (cur.compactions >= cfg.compaction_warn_count) cur.pending_warn = true;
     }
     if (tx.bytes > cfg.transcript_warn_bytes && !cur.warned_tx) cur.pending_warn = true;
