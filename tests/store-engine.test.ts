@@ -2621,7 +2621,9 @@ test('finishStuckReview cancels the same-round sibling and writes one decision c
   assert.ok(card);
   assert.equal(card.kind, 'ask');
   assert.equal(card.title, '审查异常，请裁决');
-  assert.equal(card.body, 'review_timeout');
+  assert.match(card.body, /review_timeout/);
+  assert.match(card.body, /head_sha:/);
+  assert.match(card.body, /可用动作：retry_review/);
   assert.deepEqual(JSON.parse(card.options_json ?? '[]'), ['retry_review', 'stop']);
   await engine.finishStuckReview(stuck.dispatch_id, 'review_timeout');
   assert.equal(store.listOpenCards().filter((c) => c.id === 'card:stk:review_stuck:2').length, 1);
@@ -2673,7 +2675,8 @@ test('finishStuckReview cancels the same-round sibling and writes one decision c
   assert.equal(race.store.hasInflight('gap'), false);
   const gapCard = race.store.listOpenCards().find((c) => c.id === 'card:gap:review_stuck:2');
   assert.ok(gapCard);
-  assert.equal(gapCard.body, 'review_timeout');
+  assert.match(gapCard.body, /review_timeout/);
+  assert.match(gapCard.body, /head_sha:/);
   assert.deepEqual(JSON.parse(gapCard.options_json ?? '[]'), ['retry_review', 'stop']);
   race.store.db.close();
 

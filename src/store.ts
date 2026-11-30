@@ -2,12 +2,16 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync, type SQLInputValue } from 'node:sqlite';
-import type { AuditRecord, CardRecord, DispatchRecord, ExecutorLiveStatus, GcRecord, GcState, ModelScoreDay, ModelScoreItem, TicketRecord } from './types.ts';
+import { redactInlineDiff, redactSecrets } from './env.ts';
+import { normalizeTicketSpec, type AuditRecord, type CardRecord, type DispatchRecord, type ExecutorLiveStatus, type GcRecord, type GcState, type ModelScoreDay, type ModelScoreItem, type TicketRecord } from './types.ts';
 import { isSelfPluginDir, nearestReal, normWtKey, pathHash, resolveWorkspace } from './workspace.ts';
 
 const PROTECTED_STATES = ['launching', 'running', 'reviewing', 'merging', 'waiting_human', 'cancel_uncertain'] as const;
 const PROTECTED_SQL = `(${PROTECTED_STATES.map((s) => `'${s}'`).join(',')})`;
 const asP = (row: object) => row as Record<string, SQLInputValue>;
+/** 校验参数会随票据详情整行返回，落库前先脱敏。已脱敏文本再次处理保持不变。 */
+const redactStoredText = (s: string): string => redactInlineDiff(redactSecrets(s).text);
+const redactStoredCommands = (cmds: string[][]): string[][] => cmds.map((argv) => argv.map((a) => redactStoredText(a)));
 const SHA_RE = /^[0-9a-f]{40}$/;
 const isHead = (v: unknown): v is string => typeof v === 'string' && SHA_RE.test(v);
 /** 分钟，加到 UTC 上得到本地墙钟。UTC+8 为 480，与 JS getTimezoneOffset 符号相反。 */
@@ -63,31 +67,41 @@ export class HufuStore {
       }
       this.db.exec(`CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 INSERT OR IGNORE INTO meta(key,value) VALUES ('schema_version','5');
-CREATE TABLE IF NOT EXISTS tickets (id TEXT PRIMARY KEY, title TEXT NOT NULL, state TEXT NOT NULL, revision INTEGER NOT NULL, host TEXT NOT NULL, worktree TEXT NOT NULL, branch TEXT NOT NULL, target_branch TEXT NOT NULL, base_sha TEXT NOT NULL, head_sha TEXT, reviewed_sha TEXT, author_family TEXT, mr_iid INTEGER, mr_url TEXT, start_fails INTEGER NOT NULL, review_fails INTEGER NOT NULL, hops INTEGER NOT NULL, pending_input_json TEXT NOT NULL, updated_at TEXT NOT NULL, wave INTEGER NOT NULL DEFAULT 1, depends_on_json TEXT NOT NULL DEFAULT '[]', skills_json TEXT NOT NULL DEFAULT '[]', tags_json TEXT NOT NULL DEFAULT '[]', tips TEXT);
+CREATE TABLE IF NOT EXISTS tickets (id TEXT PRIMARY KEY, title TEXT NOT NULL, state TEXT NOT NULL, revision INTEGER NOT NULL, host TEXT NOT NULL, worktree TEXT NOT NULL, branch TEXT NOT NULL, target_branch TEXT NOT NULL, base_sha TEXT NOT NULL, head_sha TEXT, reviewed_sha TEXT, author_family TEXT, mr_iid INTEGER, mr_url TEXT, start_fails INTEGER NOT NULL, review_fails INTEGER NOT NULL, hops INTEGER NOT NULL, pending_input_json TEXT NOT NULL, updated_at TEXT NOT NULL, wave INTEGER NOT NULL DEFAULT 1, depends_on_json TEXT NOT NULL DEFAULT '[]', skills_json TEXT NOT NULL DEFAULT '[]', tags_json TEXT NOT NULL DEFAULT '[]', tips TEXT, allowed_files TEXT, verify_commands TEXT, review_group TEXT);
 CREATE TABLE IF NOT EXISTS dispatches (dispatch_id TEXT PRIMARY KEY, ticket_id TEXT NOT NULL, revision INTEGER NOT NULL, role TEXT NOT NULL, executor TEXT NOT NULL, family TEXT NOT NULL, host TEXT NOT NULL, state TEXT NOT NULL, remote_handle TEXT, exit_code INTEGER, error_code TEXT, retry_after_at TEXT, receipt_path TEXT NOT NULL, created_at TEXT NOT NULL, finished_at TEXT, model_version TEXT, thinking TEXT, head_sha TEXT, input_tokens INTEGER, output_tokens INTEGER, cache_read_tokens INTEGER, duration_ms INTEGER, live_activity TEXT, run_id TEXT, parent_dispatch_id TEXT, target_dispatch_id TEXT);
 CREATE TABLE IF NOT EXISTS cards (id TEXT PRIMARY KEY, ticket_id TEXT NOT NULL, expected_revision INTEGER NOT NULL, kind TEXT NOT NULL, title TEXT NOT NULL, body TEXT NOT NULL, options_json TEXT, decision TEXT, decided_at TEXT);
 CREATE TABLE IF NOT EXISTS gc_queue (ticket_id TEXT PRIMARY KEY, host TEXT NOT NULL, worktree TEXT NOT NULL, branch TEXT NOT NULL, state TEXT NOT NULL, reason TEXT, attempts INTEGER NOT NULL, updated_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS audit_log (seq INTEGER PRIMARY KEY AUTOINCREMENT, ticket_id TEXT NOT NULL, dispatch_id TEXT, event_type TEXT NOT NULL, summary TEXT NOT NULL, payload_json TEXT NOT NULL, created_at TEXT NOT NULL);`);
       const cols = new Set((this.db.prepare(`PRAGMA table_info(tickets)`).all() as Array<{ name: string }>).map((c) => c.name));
-      if (!cols.has('wave')) this.db.exec(`ALTER TABLE tickets ADD COLUMN wave INTEGER NOT NULL DEFAULT 1`);
-      if (!cols.has('depends_on_json')) this.db.exec(`ALTER TABLE tickets ADD COLUMN depends_on_json TEXT NOT NULL DEFAULT '[]'`);
-      if (!cols.has('skills_json')) this.db.exec(`ALTER TABLE tickets ADD COLUMN skills_json TEXT NOT NULL DEFAULT '[]'`);
-      if (!cols.has('tags_json')) this.db.exec(`ALTER TABLE tickets ADD COLUMN tags_json TEXT NOT NULL DEFAULT '[]'`);
-      if (!cols.has('tips')) this.db.exec(`ALTER TABLE tickets ADD COLUMN tips TEXT`);
+      this.ensureColumn('tickets', cols, 'wave', 'INTEGER NOT NULL DEFAULT 1');
+      this.ensureColumn('tickets', cols, 'depends_on_json', `TEXT NOT NULL DEFAULT '[]'`);
+      this.ensureColumn('tickets', cols, 'skills_json', `TEXT NOT NULL DEFAULT '[]'`);
+      this.ensureColumn('tickets', cols, 'tags_json', `TEXT NOT NULL DEFAULT '[]'`);
+      this.ensureColumn('tickets', cols, 'tips', 'TEXT');
+      this.ensureColumn('tickets', cols, 'allowed_files', 'TEXT');
+      this.ensureColumn('tickets', cols, 'verify_commands', 'TEXT');
+      this.ensureColumn('tickets', cols, 'review_group', 'TEXT');
       const dCols = new Set((this.db.prepare(`PRAGMA table_info(dispatches)`).all() as Array<{ name: string }>).map((c) => c.name));
-      if (!dCols.has('model_version')) this.db.exec(`ALTER TABLE dispatches ADD COLUMN model_version TEXT`);
-      if (!dCols.has('thinking')) this.db.exec(`ALTER TABLE dispatches ADD COLUMN thinking TEXT`);
-      if (!dCols.has('head_sha')) this.db.exec(`ALTER TABLE dispatches ADD COLUMN head_sha TEXT`);
-      if (!dCols.has('input_tokens')) this.db.exec(`ALTER TABLE dispatches ADD COLUMN input_tokens INTEGER`);
-      if (!dCols.has('output_tokens')) this.db.exec(`ALTER TABLE dispatches ADD COLUMN output_tokens INTEGER`);
-      if (!dCols.has('cache_read_tokens')) this.db.exec(`ALTER TABLE dispatches ADD COLUMN cache_read_tokens INTEGER`);
-      if (!dCols.has('duration_ms')) this.db.exec(`ALTER TABLE dispatches ADD COLUMN duration_ms INTEGER`);
-      if (!dCols.has('live_activity')) this.db.exec(`ALTER TABLE dispatches ADD COLUMN live_activity TEXT`);
-      if (!dCols.has('run_id')) this.db.exec(`ALTER TABLE dispatches ADD COLUMN run_id TEXT`);
-      if (!dCols.has('parent_dispatch_id')) this.db.exec(`ALTER TABLE dispatches ADD COLUMN parent_dispatch_id TEXT`);
-      if (!dCols.has('target_dispatch_id')) this.db.exec(`ALTER TABLE dispatches ADD COLUMN target_dispatch_id TEXT`);
+      this.ensureColumn('dispatches', dCols, 'model_version', 'TEXT');
+      this.ensureColumn('dispatches', dCols, 'thinking', 'TEXT');
+      this.ensureColumn('dispatches', dCols, 'head_sha', 'TEXT');
+      this.ensureColumn('dispatches', dCols, 'input_tokens', 'INTEGER');
+      this.ensureColumn('dispatches', dCols, 'output_tokens', 'INTEGER');
+      this.ensureColumn('dispatches', dCols, 'cache_read_tokens', 'INTEGER');
+      this.ensureColumn('dispatches', dCols, 'duration_ms', 'INTEGER');
+      this.ensureColumn('dispatches', dCols, 'live_activity', 'TEXT');
+      this.ensureColumn('dispatches', dCols, 'run_id', 'TEXT');
+      this.ensureColumn('dispatches', dCols, 'parent_dispatch_id', 'TEXT');
+      this.ensureColumn('dispatches', dCols, 'target_dispatch_id', 'TEXT');
       this.db.prepare(`UPDATE meta SET value='5' WHERE key='schema_version'`).run();
     });
+  }
+  /** 旧库缺列时补列。decl 只来自本文件字面量，不接受外部字符串。不改 schema_version。 */
+  private ensureColumn(table: string, cols: Set<string>, name: string, decl: string): void {
+    if (cols.has(name)) return;
+    if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(table) || !/^[A-Za-z_][A-Za-z0-9_]*$/.test(name)) throw new Error(`bad column ${table}.${name}`);
+    this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${name} ${decl}`);
+    cols.add(name);
   }
   tx<T>(fn: () => T): T {
     if (this.inTx) return fn();
@@ -101,17 +115,33 @@ CREATE TABLE IF NOT EXISTS audit_log (seq INTEGER PRIMARY KEY AUTOINCREMENT, tic
     this.db.prepare(`INSERT INTO audit_log(ticket_id,dispatch_id,event_type,summary,payload_json,created_at) VALUES(?,?,?,?,?,?)`)
       .run(ticketId, dispatchId, event, summary, JSON.stringify(payload), this.now());
   }
-  getTicket(id: string): TicketRecord | undefined { return this.db.prepare(`SELECT * FROM tickets WHERE id=?`).get(id) as TicketRecord | undefined; }
-  listTickets(): TicketRecord[] { return this.db.prepare(`SELECT * FROM tickets ORDER BY updated_at DESC`).all() as unknown as TicketRecord[]; }
+  private hydrateTicket(row: Record<string, unknown> | undefined): TicketRecord | undefined {
+    if (!row) return undefined;
+    const spec = normalizeTicketSpec(row);
+    const commands = redactStoredCommands(spec.verify_commands);
+    const out = { ...row } as unknown as TicketRecord;
+    if (spec.allowed_files.length) out.allowed_files = spec.allowed_files;
+    else delete out.allowed_files;
+    if (commands.length) out.verify_commands = commands;
+    else delete out.verify_commands;
+    out.review_group = spec.review_group;
+    return out;
+  }
+  getTicket(id: string): TicketRecord | undefined { return this.hydrateTicket(this.db.prepare(`SELECT * FROM tickets WHERE id=?`).get(id) as Record<string, unknown> | undefined); }
+  listTickets(): TicketRecord[] { return (this.db.prepare(`SELECT * FROM tickets ORDER BY updated_at DESC`).all() as unknown as Array<Record<string, unknown>>).map((r) => this.hydrateTicket(r)!); }
   listOpenCards(): CardRecord[] { return this.db.prepare(`SELECT * FROM cards WHERE decision IS NULL`).all() as unknown as CardRecord[]; }
   listGc(): GcRecord[] { return this.db.prepare(`SELECT * FROM gc_queue WHERE state!='done' ORDER BY updated_at DESC`).all() as unknown as GcRecord[]; }
   saveTicket(t: TicketRecord): void {
-    const row: TicketRecord = { wave: t.wave ?? 1, depends_on_json: t.depends_on_json ?? '[]', skills_json: t.skills_json ?? '[]', tags_json: t.tags_json ?? '[]', tips: t.tips ?? null, ...t, updated_at: this.now() };
-    this.db.prepare(`INSERT INTO tickets(id,title,state,revision,host,worktree,branch,target_branch,base_sha,head_sha,reviewed_sha,author_family,mr_iid,mr_url,start_fails,review_fails,hops,pending_input_json,updated_at,wave,depends_on_json,skills_json,tags_json,tips)
-      VALUES(@id,@title,@state,@revision,@host,@worktree,@branch,@target_branch,@base_sha,@head_sha,@reviewed_sha,@author_family,@mr_iid,@mr_url,@start_fails,@review_fails,@hops,@pending_input_json,@updated_at,@wave,@depends_on_json,@skills_json,@tags_json,@tips)
-      ON CONFLICT(id) DO UPDATE SET title=excluded.title,state=excluded.state,revision=excluded.revision,host=excluded.host,worktree=excluded.worktree,branch=excluded.branch,target_branch=excluded.target_branch,base_sha=excluded.base_sha,head_sha=excluded.head_sha,reviewed_sha=excluded.reviewed_sha,author_family=excluded.author_family,mr_iid=excluded.mr_iid,mr_url=excluded.mr_url,start_fails=excluded.start_fails,review_fails=excluded.review_fails,hops=excluded.hops,pending_input_json=excluded.pending_input_json,updated_at=excluded.updated_at,wave=excluded.wave,depends_on_json=excluded.depends_on_json,skills_json=excluded.skills_json,tags_json=excluded.tags_json,tips=excluded.tips`).run(asP(row));
+    const spec = normalizeTicketSpec(t);
+    const commands = redactStoredCommands(spec.verify_commands);
+    const row = { wave: t.wave ?? 1, depends_on_json: t.depends_on_json ?? '[]', skills_json: t.skills_json ?? '[]', tags_json: t.tags_json ?? '[]', tips: t.tips ?? null, ...t, allowed_files: spec.allowed_files.length ? JSON.stringify(spec.allowed_files) : null, verify_commands: commands.length ? JSON.stringify(commands) : null, review_group: spec.review_group, updated_at: this.now() };
+    this.db.prepare(`INSERT INTO tickets(id,title,state,revision,host,worktree,branch,target_branch,base_sha,head_sha,reviewed_sha,author_family,mr_iid,mr_url,start_fails,review_fails,hops,pending_input_json,updated_at,wave,depends_on_json,skills_json,tags_json,tips,allowed_files,verify_commands,review_group)
+      VALUES(@id,@title,@state,@revision,@host,@worktree,@branch,@target_branch,@base_sha,@head_sha,@reviewed_sha,@author_family,@mr_iid,@mr_url,@start_fails,@review_fails,@hops,@pending_input_json,@updated_at,@wave,@depends_on_json,@skills_json,@tags_json,@tips,@allowed_files,@verify_commands,@review_group)
+      ON CONFLICT(id) DO UPDATE SET title=excluded.title,state=excluded.state,revision=excluded.revision,host=excluded.host,worktree=excluded.worktree,branch=excluded.branch,target_branch=excluded.target_branch,base_sha=excluded.base_sha,head_sha=excluded.head_sha,reviewed_sha=excluded.reviewed_sha,author_family=excluded.author_family,mr_iid=excluded.mr_iid,mr_url=excluded.mr_url,start_fails=excluded.start_fails,review_fails=excluded.review_fails,hops=excluded.hops,pending_input_json=excluded.pending_input_json,updated_at=excluded.updated_at,wave=excluded.wave,depends_on_json=excluded.depends_on_json,skills_json=excluded.skills_json,tags_json=excluded.tags_json,tips=excluded.tips,allowed_files=excluded.allowed_files,verify_commands=excluded.verify_commands,review_group=excluded.review_group`).run(asP(row));
   }
   putTicket(t: TicketRecord): TicketRecord { return this.tx(() => { this.saveTicket(t); this.audit(t.id, 'upsert', t.state); return t; }); }
+  /** 与 putTicket 相同的 upsert，返回读回后的规范化票据。 */
+  upsertTicket(t: TicketRecord): TicketRecord { this.putTicket(t); return this.getTicket(t.id) ?? t; }
   submitTicket(t: TicketRecord, deps: string[]): { ok: true; ticket: TicketRecord } | { ok: false; reason: 'duplicate_ticket' | 'dep_cycle' } {
     return this.tx(() => {
       if (deps.includes(t.id) || this.hasDepCycle(t.id, deps)) return { ok: false, reason: 'dep_cycle' };

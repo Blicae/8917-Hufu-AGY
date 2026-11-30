@@ -1,10 +1,11 @@
+import { spawnSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { toObs } from './adapter.ts';
-import { redactInlineDiff, redactSecrets } from './env.ts';
+import { buildWorkerEnv, redactInlineDiff, redactSecrets } from './env.ts';
 import { HufuStore } from './store.ts';
-import { DEFAULT_ALLOWED_IGNORED_DIRS, isSha40, normalizeFamilyName, resolveExecutorFamily, type CardRecord, type DispatchObservation, type DispatchRecord, type ExecutorSpec, type GcRecord, type RemoveWorktreeResult, type RoutingConfig, type RunnerAdapter, type SessionPolicy, type Sha40, type SshHostSpec, type TelemetryPool, type TelemetrySnapshot, type TicketRecord, type TrackerKind, type WorkflowConfig, type WorktreeInspection } from './types.ts';
+import { DEFAULT_ALLOWED_IGNORED_DIRS, fileMatchesAllowed, isSha40, normalizeFamilyName, normalizeRepoPath, resolveExecutorFamily, type CardRecord, type DispatchObservation, type DispatchRecord, type ExecutorSpec, type GcRecord, type RemoveWorktreeResult, type ReviewSeverity, type ReviewSeverityInfo, type RoutingConfig, type RunnerAdapter, type SessionPolicy, type Sha40, type SshHostSpec, type TelemetryPool, type TelemetrySnapshot, type TicketRecord, type TrackerKind, type WorkflowConfig, type WorktreeInspection } from './types.ts';
 import { normWtKey } from './workspace.ts';
 
 export function executorFreezeKey(executor: string, host?: string): string {
@@ -47,6 +48,20 @@ const pay = (base: Record<string, unknown>, note?: string): Record<string, unkno
   const summary = clipNote(note);
   return summary ? { ...base, summary } : base;
 };
+const SEV_RANK: Record<Exclude<ReviewSeverity, 'none'>, number> = { P0: 5, BLOCK: 4, P1: 3, P2: 2, SUGGEST: 1 };
+/** 从审查摘要提取最高严重级。[P0]/[P1]/[BLOCK] 算阻塞，[P2]/[SUGGEST] 只作建议。不改写 VERDICT。 */
+export function extractReviewSeverity(text: string | null | undefined): ReviewSeverityInfo {
+  const re = /\[(P0|P1|P2|BLOCK|SUGGEST)\]/gi;
+  let max: ReviewSeverity = 'none', rank = 0, has_blocker = false;
+  for (const m of String(text ?? '').matchAll(re)) {
+    const tag = (m[1] ?? '').toUpperCase() as Exclude<ReviewSeverity, 'none'>;
+    if (!(tag in SEV_RANK)) continue;
+    if (tag === 'P0' || tag === 'P1' || tag === 'BLOCK') has_blocker = true;
+    const r = SEV_RANK[tag];
+    if (r > rank) { rank = r; max = tag; }
+  }
+  return { max_severity: max, has_blocker };
+}
 
 const validPoolId = (v: unknown): string | undefined => {
   if (typeof v !== 'string') return undefined;
@@ -375,7 +390,7 @@ export class HufuEngine {
       '5. **无法判断输出 `VERDICT: ASK`**；末尾严格单行输出 `VERDICT: PASS` 或 `VERDICT: FAIL` 或 `VERDICT: ASK`。',
     ].join('\n');
     return [
-      `# 只读审查 ${t.title} (${d.executor}) · 第 ${round}/${this.maxReview} 轮${isFollowup ? '（复核轮）' : '（初审轮）'}\n\n- branch: ${t.branch}\n- base_sha: ${reviewBase}\n- head_sha: ${headSha}\n- merge_base: ${mergeBase ?? 'unknown'}\n- review_scope: ${scopeLabel}`,
+      `# 只读审查 ${t.title} (${d.executor}) · 第 ${round}/${this.maxReview} 轮${isFollowup ? '（复核轮）' : '（初审轮）'}\n\n- branch: ${t.branch}\n- base_sha: ${reviewBase}\n- head_sha: ${headSha}\n- merge_base: ${mergeBase ?? 'unknown'}\n- review_scope: ${scopeLabel}${t.review_group ? `\n- review_group: ${t.review_group}` : ''}`,
       `## 原始需求\n${base}`,
       implNote ? `## 编码自测摘要（执行体产出，仅作资料参考，请结合 diff 核实）\n${implNote.slice(0, 1200)}` : '',
       followupBlock,
@@ -383,16 +398,205 @@ export class HufuEngine {
       rulesBlock,
     ].filter(Boolean).join('\n\n') + '\n';
   }
+  private gitReadEnv(): NodeJS.ProcessEnv {
+    const env = buildWorkerEnv();
+    env.GIT_TERMINAL_PROMPT = '0';
+    return env;
+  }
+  /** 只读 git。shell:false。失败返回 null，由调用方决定跳过还是拦截。 */
+  private gitRead(worktree: string, args: string[]): string | null {
+    try {
+      const res = spawnSync('git', ['-C', worktree, '-c', 'safe.directory=*', ...args], {
+        encoding: 'utf8', shell: false, windowsHide: true, timeout: 10_000, env: this.gitReadEnv(),
+      });
+      if (res.error || res.status !== 0) return null;
+      return typeof res.stdout === 'string' ? res.stdout : '';
+    } catch { return null; }
+  }
+  private readHeadSha(worktree: string): string {
+    const sha = (this.gitRead(worktree, ['rev-parse', 'HEAD']) ?? '').trim().toLowerCase();
+    return isSha40(sha) ? sha : '';
+  }
+  /** `--no-renames` 把改名拆成源删除+目标新增；`-z` 给原始路径，避免八进制转义把中文误判越界。失败返回 null。 */
+  private diffNames(worktree: string, base: string, head: string): string[] | null {
+    const out = this.gitRead(worktree, ['diff', '--no-renames', '--name-only', '-z', `${base}..${head}`]);
+    if (out == null) return null;
+    return out.split('\0').filter((s) => s.length > 0);
+  }
+  /** null 表示不必拦截。`unread` 表示真实本地仓库读失败，不得当成范围内。 */
+  private scopeHit(t: TicketRecord, headHint?: string | null): { outside: string[]; allowed: string[]; base: string; head: string } | { unread: true; base: string; head: string } | null {
+    const allowed = t.allowed_files ?? [];
+    if (!allowed.length || t.host !== 'local' || !t.worktree || !fs.existsSync(t.worktree)) return null;
+    if (!fs.existsSync(path.join(t.worktree, '.git'))) return null;
+    const base = typeof t.base_sha === 'string' ? t.base_sha.trim().toLowerCase() : '';
+    if (!isSha40(base)) return null;
+    const hinted = typeof headHint === 'string' ? headHint.trim().toLowerCase() : '';
+    const stored = isSha40(t.head_sha) ? t.head_sha : '';
+    let head = isSha40(hinted) ? hinted : stored;
+    if (!head) {
+      head = this.readHeadSha(t.worktree);
+      if (!head) return { unread: true, base, head: '' };
+    }
+    if (head === base) return null;
+    const files = this.diffNames(t.worktree, base, head);
+    if (!files) return { unread: true, base, head };
+    const outside: string[] = [];
+    for (const f of files) {
+      if (fileMatchesAllowed(f, allowed)) continue;
+      outside.push(normalizeRepoPath(f) ?? f);
+    }
+    outside.sort();
+    return outside.length ? { outside, allowed, base, head } : null;
+  }
+  private pendingLines(raw: string | null | undefined): string[] {
+    try {
+      const v = JSON.parse(raw || '[]') as unknown;
+      return Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string') : [];
+    } catch { return []; }
+  }
+  private noteScopeViolation(id: string, rev: number, hit: { outside: string[]; allowed: string[]; base: string; head: string }): void {
+    const shown = hit.outside.slice(0, 20);
+    const more = hit.outside.length > shown.length ? ` 等 ${hit.outside.length} 个文件` : '';
+    const line = redactAuditText(`scope_violation: 改动超出 allowed_files。越界: ${shown.join(', ')}${more}。允许: ${hit.allowed.join(', ')}。请把改动收回允许路径并重新提交后再进入审查。`);
+    this.store.tx(() => {
+      const cur = this.store.getTicket(id);
+      if (!cur || cur.revision !== rev) return;
+      if (cur.state !== 'queued' && cur.state !== 'launching' && cur.state !== 'running') return;
+      const arr = this.pendingLines(cur.pending_input_json).filter((x) => !x.startsWith('scope_violation:'));
+      arr.push(line);
+      cur.pending_input_json = JSON.stringify(arr);
+      cur.state = 'queued';
+      this.store.saveTicket(cur);
+      this.audit(id, 'scope_violation', String(hit.outside.length), null, { outside: hit.outside.slice(0, 100), allowed_files: hit.allowed, base_sha: hit.base, head_sha: hit.head });
+    });
+  }
+  /** 读失败不写 pending，避免被当成打回实现。状态保持 queued，下一轮仍走审查前核验。同一 base/head 只记一条。 */
+  private noteScopeUnread(id: string, rev: number, base: string, head: string): void {
+    this.store.tx(() => {
+      const cur = this.store.getTicket(id);
+      if (!cur || cur.revision !== rev) return;
+      if (cur.state !== 'queued' && cur.state !== 'launching' && cur.state !== 'running') return;
+      const prev = this.store.db.prepare(`SELECT payload_json FROM audit_log WHERE ticket_id=? AND event_type='scope_unread' ORDER BY seq DESC LIMIT 1`).get(id) as { payload_json: string } | undefined;
+      if (prev) {
+        try {
+          const p = JSON.parse(prev.payload_json) as { base_sha?: string; head_sha?: string };
+          if (p.base_sha === base && p.head_sha === head) return;
+        } catch { /* 坏记录则再记一条 */ }
+      }
+      this.audit(id, 'scope_unread', 'diff_read_failed', null, { base_sha: base, head_sha: head });
+    });
+  }
+  /** impl_done 之后：本地真实 git 工作树才核对 allowed_files。越界则留在 queued，不增加 review_fails。读失败同样留在 queued 待核验。 */
+  private guardScopeAfterImpl(id: string, headHint?: string | null): void {
+    const t = this.store.getTicket(id);
+    if (!t || (t.state !== 'queued' && t.state !== 'launching' && t.state !== 'running')) return;
+    const hit = this.scopeHit(t, headHint);
+    if (!hit) return;
+    if ('unread' in hit) { this.noteScopeUnread(id, t.revision, hit.base, hit.head); return; }
+    this.noteScopeViolation(id, t.revision, hit);
+  }
+  /** 事务内确认票据仍可进审。通过后调用方才能在事务外启动 git 或校验进程。 */
+  private claimQueued(id: string, rev: number): TicketRecord | null {
+    return this.store.tx(() => {
+      const cur = this.store.getTicket(id);
+      if (!cur || cur.revision !== rev || cur.state !== 'queued' || this.store.isWorktreeProtected(cur.worktree, cur.host)) return null;
+      return cur;
+    });
+  }
+  private blockOnScope(t: TicketRecord, rev: number, headHint?: string | null): 'scope_violation' | 'scope_unread' | 'stale_or_busy' | null {
+    const live = this.claimQueued(t.id, rev);
+    if (!live) return 'stale_or_busy';
+    const hit = this.scopeHit(live, headHint);
+    if (!hit) return null;
+    if ('unread' in hit) { this.noteScopeUnread(t.id, rev, hit.base, hit.head); return 'scope_unread'; }
+    this.noteScopeViolation(t.id, rev, hit);
+    return 'scope_violation';
+  }
+  private runOneVerify(t: TicketRecord, argv: string[]): { ok: true } | { ok: false; argv: string[]; output: string } {
+    const bin = argv[0];
+    if (!bin) return { ok: false, argv, output: 'empty argv' };
+    let res: ReturnType<typeof spawnSync>;
+    try {
+      res = spawnSync(bin, argv.slice(1), { cwd: t.worktree, encoding: 'utf8', shell: false, windowsHide: true, timeout: 60_000, env: this.gitReadEnv() });
+    } catch (e) { return { ok: false, argv, output: (e as Error).message }; }
+    if (res.error || res.status !== 0) {
+      const out = (v: unknown) => typeof v === 'string' ? v : '';
+      return { ok: false, argv, output: [`exit ${res.status ?? 'null'}`, out(res.stdout), out(res.stderr), res.error?.message ?? ''].filter(Boolean).join('\n') };
+    }
+    return { ok: true };
+  }
+  private noteVerifyFailed(id: string, rev: number, argv: string[], output: string): boolean {
+    const clipped = [...redactAuditText(output.slice(0, 32_000)).replace(/\s+/g, ' ').trim()].slice(0, 800).join('');
+    const line = redactAuditText(`verify_failed: ${JSON.stringify(argv)} :: ${clipped}`);
+    return this.store.tx(() => {
+      const cur = this.store.getTicket(id);
+      if (!cur || cur.revision !== rev || cur.state !== 'queued' || this.store.isWorktreeProtected(cur.worktree, cur.host)) return false;
+      const arr = this.pendingLines(cur.pending_input_json).filter((x) => !x.startsWith('verify_failed:'));
+      arr.push(line);
+      cur.pending_input_json = JSON.stringify(arr);
+      cur.state = 'queued';
+      this.store.saveTicket(cur);
+      const safeCmd = argv.map((a) => redactAuditText(a));
+      this.audit(id, 'verify_failed', safeCmd[0] ?? 'verify', null, pay({ command: safeCmd }, clipped));
+      return true;
+    });
+  }
+  /** 每条命令启动前重新取得进审资格，进程本身放在事务外。停票或工作树被占用则不再启动。 */
+  private blockOnVerify(t: TicketRecord, rev: number): 'verify_failed' | 'stale_or_busy' | null {
+    const cmds = t.verify_commands ?? [];
+    if (!cmds.length || t.host !== 'local' || !t.worktree || !fs.existsSync(t.worktree)) return null;
+    for (let i = 0; i < cmds.length; i++) {
+      const live = this.claimQueued(t.id, rev);
+      if (!live || live.host !== 'local' || !live.worktree || !fs.existsSync(live.worktree)) return 'stale_or_busy';
+      const argv = live.verify_commands?.[i] ?? cmds[i];
+      if (!argv) continue;
+      const hit = this.runOneVerify(live, argv);
+      if (hit.ok) continue;
+      return this.noteVerifyFailed(t.id, rev, hit.argv, hit.output) ? 'verify_failed' : 'stale_or_busy';
+    }
+    return null;
+  }
+  private lastReviewExcerpt(ticketId: string): string {
+    const row = this.store.db.prepare(`SELECT payload_json, summary FROM audit_log WHERE ticket_id=? AND event_type='review_verdict' ORDER BY seq DESC LIMIT 1`).get(ticketId) as { payload_json: string; summary: string } | undefined;
+    if (!row) return '';
+    let text = '';
+    try {
+      const p = JSON.parse(row.payload_json) as { full_summary?: unknown; summary?: unknown };
+      text = typeof p.full_summary === 'string' && p.full_summary.trim() ? p.full_summary : (typeof p.summary === 'string' ? p.summary : '');
+    } catch { text = ''; }
+    if (!text) text = row.summary;
+    const t = redactAuditText(text).replace(/\s+/g, ' ').trim();
+    return t ? [...t].slice(0, 400).join('') : '';
+  }
+  private takeoverCardBody(t: TicketRecord, lead: string, actions: string): string {
+    const head = isSha40(t.head_sha) ? t.head_sha : 'unknown';
+    const excerpt = this.lastReviewExcerpt(t.id);
+    return [
+      redactAuditText(lead).trim(),
+      `head_sha: ${head}`,
+      `branch: ${t.branch}`,
+      `worktree: ${t.worktree}`,
+      t.review_group ? `review_group: ${t.review_group}` : '',
+      excerpt ? `最近审查摘要：${excerpt}` : '最近审查摘要：（无）',
+      `可用动作：${actions}`,
+    ].filter(Boolean).join('\n');
+  }
   /** 进审前验净树、工作树锁与 HEAD !== base_sha，然后派发异家族审查。 */
   async beginReviews(id: string, maxParallel?: number, maxHostInFlight?: number | null): Promise<{ ok: boolean; reason?: string; executors?: string[] }> {
-    const t = this.store.getTicket(id);
-    if (!t || t.state !== 'queued') return { ok: false, reason: t ? 'invalid_state' : 'missing' };
-    if (this.store.isWorktreeProtected(t.worktree, t.host)) return { ok: false, reason: 'worktree_busy' };
-    const rev = t.revision, insp = await this.adapter.inspectWorktree(t.host, t.worktree);
+    const first = this.store.getTicket(id);
+    if (!first || first.state !== 'queued') return { ok: false, reason: first ? 'invalid_state' : 'missing' };
+    if (this.store.isWorktreeProtected(first.worktree, first.host)) return { ok: false, reason: 'worktree_busy' };
+    const rev = first.revision, insp = await this.adapter.inspectWorktree(first.host, first.worktree);
+    const t = this.claimQueued(id, rev);
+    if (!t) return { ok: false, reason: 'stale_or_busy' };
     if (!insp.clean || !insp.head_sha || insp.head_sha === t.base_sha) {
       this.store.tx(() => { const cur = this.store.getTicket(id)!; if (cur.revision === rev && cur.state === 'queued') { cur.state = 'waiting_human'; this.store.saveTicket(cur); this.audit(id, 'gate_reject', 'clean_commit'); } });
       return { ok: false, reason: 'clean_commit' };
     }
+    const scopeReason = this.blockOnScope(t, rev, insp.head_sha);
+    if (scopeReason) return { ok: false, reason: scopeReason };
+    const verifyReason = this.blockOnVerify(t, rev);
+    if (verifyReason) return { ok: false, reason: verifyReason };
     const prevFail = this.lastFailedReview(id);
     if (prevFail?.head && insp.head_sha === prevFail.head) {
       this.store.tx(() => {
@@ -776,7 +980,8 @@ export class HufuEngine {
       }
       if (dirty) { cur.state = 'queued'; this.store.saveTicket(cur); this.audit(id, 'review_void', executor, row.dispatch_id, { head }); return true; }
       const fullRevNote = verdict === 'fail' && note ? redactAuditText(note).replace(/\s+/g, ' ').trim().slice(0, 1000) : '';
-      this.audit(id, 'review_verdict', `${executor}:${verdict}`, row.dispatch_id, pay({ head, family: this.fam(executor, cur.host), verdict_invalid: verdictInvalid === true, ...(fullRevNote ? { full_summary: fullRevNote } : {}) }, note));
+      const sev = extractReviewSeverity(note);
+      this.audit(id, 'review_verdict', `${executor}:${verdict}`, row.dispatch_id, pay({ head, family: this.fam(executor, cur.host), verdict_invalid: verdictInvalid === true, max_severity: sev.max_severity, has_blocker: sev.has_blocker, ...(fullRevNote ? { full_summary: fullRevNote } : {}) }, note));
       if (verdict === 'fail') {
         const arr = JSON.parse(cur.pending_input_json || '[]') as string[];
         arr.push(`review_fail:${executor}:${(note ?? head.slice(0, 8)).slice(0, 200)}`);
@@ -787,7 +992,8 @@ export class HufuEngine {
           const hist = this.store.why(id).filter((e) => e.event_type === 'review_verdict' && e.summary.includes(':fail')).slice(-3).map((e) => {
             try { const s = (JSON.parse(e.payload_json) as { summary?: string }).summary; return `- ${e.summary}${s ? `：${s}` : ''}`; } catch { return `- ${e.summary}`; }
           });
-          const capBody = `${hist.join('\n') || `${executor} 连续 ${cur.review_fails} 轮复核未通过。`}\n\n已达 ${this.maxReview} 轮复核上限，不再自动复审：approve_override 拍板放行；retry_review 仅追加 1 轮返修复核；stop 终止。`;
+          const capLead = `${hist.join('\n') || `${executor} 连续 ${cur.review_fails} 轮复核未通过。`}\n\n已达 ${this.maxReview} 轮复核上限，不再自动复审。`;
+          const capBody = this.takeoverCardBody(cur, capLead, 'approve_override 拍板放行；retry_review 仅追加 1 轮返修复核；stop 终止。');
           this.store.putCard({ id: `card:${id}:review_cap:${rev}`, ticket_id: id, expected_revision: rev, kind: 'ask', title: '连续复核未通过，请裁决', body: capBody, options_json: JSON.stringify(['approve_override', 'retry_review', 'stop']), decision: null, decided_at: null });
         } else {
           cur.state = 'queued';
@@ -929,6 +1135,7 @@ export class HufuEngine {
     }
     if (d0.role === 'review') { await this.finishStuckReview(d0.dispatch_id, obs.error_code ?? 'review_error', obs); return; }
     let quotaExecutor: string | undefined;
+    const scopeAfter: { id?: string; head: string | null } = { head: null };
     this.store.tx(() => {
       const d = this.store.dispatch(obs.dispatch_id), t = d ? this.store.getTicket(d.ticket_id) : undefined;
       if (!d || d.finished_at || !t) return;
@@ -958,12 +1165,17 @@ export class HufuEngine {
         if (!fr?.since || (typeof fr.since === 'string' && Date.parse(fr.since) < Date.parse(d.created_at))) {
           this.store.db.prepare(`DELETE FROM meta WHERE key=?`).run(fk);
         }
-        if (!stale) { t.hops += 1; t.pending_input_json = '[]'; t.state = 'queued'; } else if (t.state === 'launching' || t.state === 'running') t.state = 'queued';
+        if (!stale) {
+          t.hops += 1; t.pending_input_json = '[]'; t.state = 'queued';
+          scopeAfter.id = t.id;
+          scopeAfter.head = isSha40(obs.head_sha) ? obs.head_sha : (isSha40(t.head_sha) ? t.head_sha : null);
+        } else if (t.state === 'launching' || t.state === 'running') t.state = 'queued';
         const fullSum = typeof obs.summary === 'string' ? redactAuditText(obs.summary).replace(/\s+/g, ' ').trim().slice(0, 1500) : '';
         this.store.saveTicket(t); this.audit(t.id, 'impl_done', String(t.hops), d.dispatch_id, pay({ ...(obs.head_sha ? { head_sha: obs.head_sha } : {}), ...(fullSum ? { full_summary: fullSum } : {}) }, obs.summary));
       }
     });
     if (quotaExecutor) this.onQuota429?.(quotaExecutor, d0.host);
+    if (scopeAfter.id) this.guardScopeAfterImpl(scopeAfter.id, scopeAfter.head);
   }
   private freezeUntil(retryAfterSec?: number): string {
     const rawSec = Number(retryAfterSec);
@@ -986,8 +1198,9 @@ export class HufuEngine {
   private putReviewStuckCard(t: TicketRecord, err: string, dispatchId: string, rev = t.revision): void {
     const cardId = this.reviewStuckCardId(t.id, rev);
     if (this.store.db.prepare(`SELECT 1 FROM cards WHERE id=?`).get(cardId)) return;
+    const body = this.takeoverCardBody(t, `审查异常：${err}`, 'retry_review 重试审查；stop 终止。');
     this.store.putCard({
-      id: cardId, ticket_id: t.id, expected_revision: rev, kind: 'ask', title: '审查异常，请裁决', body: err,
+      id: cardId, ticket_id: t.id, expected_revision: rev, kind: 'ask', title: '审查异常，请裁决', body,
       options_json: JSON.stringify(['retry_review', 'stop']), decision: null, decided_at: null,
     });
     this.audit(t.id, 'review_error', err, dispatchId);
