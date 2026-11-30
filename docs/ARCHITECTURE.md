@@ -14,8 +14,8 @@ flowchart LR
   adapter --> ssh[ssh-runner]
   ssh --> worker[remote-worker.py]
   worker --> fin[finalizeRawResult]
-  hooks[hooks.mjs] --> store
-  watch[hooks.mjs watch] --> store
+  hooks[hooks.mjs] --> state[".hufu/STATE.md"]
+  watch["hooks.mjs watch"] --> store
 ```
 
 ## MCP 控制面与只读面板
@@ -46,7 +46,7 @@ flowchart LR
 
 `runner.command` 为 `builtin` 且主机是 `local` 时，适配器执行 `dist/local-runner.mjs`。预设是 `claude`、`codex`、`gemini`、`grok`、`pi`。子进程一律 `shell: false`、`windowsHide: true`。Windows 上的 npm `.cmd` 垫片解析成 `node <entry>`，不经过 `cmd.exe`。Verdict、429 与 Token 在 TypeScript 里收口。
 
-目标主机落在 `runner.ssh_hosts` 时，适配器执行 `dist/ssh-runner.mjs`。SSH 参数固定带 `BatchMode=yes`、`StrictHostKeyChecking=yes`，同样 `shell: false`、`windowsHide: true`。启动载荷走 stdin 上的一段 JSON。`ssh_host`（缺省则用别名）若以 `-` 开头或含 CR/LF/NUL，runner 拒绝连接。
+目标主机落在 `runner.ssh_hosts` 时，适配器执行 `dist/ssh-runner.mjs`。SSH 参数固定带 `BatchMode=yes`、`StrictHostKeyChecking=yes`，同样 `shell: false`、`windowsHide: true`。启动载荷走 stdin 上的一段 JSON。`ssh_host`（缺省则用别名）若以 `-` 开头或含 CR/LF/NUL，runner 拒绝连接。`repo_dir` 作为 `git -C` 的一个参数交给哑执行器，路径中间的空格保留。
 
 `src/remote-worker.py` 是哑执行器：按控制面给的 argv 拉起 CLI，采集 stdout、stderr、退出码和 `HEAD`，并执行 `host-probe`、`resolve-ref`、`ensure-worktree`、merge、gc 这些 git 操作。它不解释 Verdict，不算 Token，不把 `env` 写进 `state.json`。原始结果写成 `hufu_raw_result: true`。
 
@@ -62,4 +62,4 @@ flowchart LR
 
 `loadConfigWithSig()` 按四层合并：`~/.hufu/config.json`（或 `HUFU_USER_CONFIG`）、仓库 `.hufu/config.json`、未跟踪的 `.hufu/config.local.json`、`HUFU_CONFIG`。未列入 `trusted_workspaces` 的仓库层会被剥掉可执行命令、`ssh_hosts`、`auto_merge` 与 `gc.auto_delete`。字段表见 [RUNNER-PROTOCOL.md](./RUNNER-PROTOCOL.md)。
 
-`npm run doctor`（`scripts/doctor.ts`）读的就是这一层结果，并检查 Node 24、`node:sqlite`、`git`、本机执行器 PATH、SSH 字面量与插件目录一致性。诊断不调用 `ssh`。
+`npm run doctor`（`scripts/doctor.ts`）读的就是这一层结果，并检查 Node 24、`node:sqlite`、`git`、本机编码池与引擎实际审查池、SSH 字面量与必填字段，以及插件目录一致性。审查池取非空的 `workflow.review_executors`，否则取 `runner.review_executors`。本机命令按 local-runner 的 `shell: false` 规则判断：Windows 上普通 `.cmd`/`.bat` 会 `EINVAL`，只有 `.exe` 和能解开成 `node <entry>` 的 npm `.cmd` 垫片算可达。SSH 目标拒绝前导 `-`、空白和控制字符；`repo_dir` 允许空格，仍拒绝控制字符。JSON 解析失败时诊断只保留文件名、`SyntaxError` 和位置，不回显原文。诊断不调用 `ssh`。

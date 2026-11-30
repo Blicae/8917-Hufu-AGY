@@ -11,10 +11,13 @@ import {
   commandForExecutor,
   createDoctorExec,
   formatDoctorReport,
+  inspectRepoDir,
   inspectSshTarget,
   main,
   parseDoctorArgs,
   pathLookupCommand,
+  redactConfigWarning,
+  resolveLocalLaunch,
   runDoctor,
   type DoctorExec,
   type DoctorReport,
@@ -112,6 +115,19 @@ describe('doctor', { concurrency: false }, () => {
     assert.equal(inspectSshTarget('bad host').ok, false);
     assert.equal(inspectSshTarget('bad\nhost').ok, false);
     assert.equal(inspectSshTarget('bad\0host').ok, false);
+    assert.equal(inspectRepoDir('/srv/team repo').ok, true);
+    assert.equal(inspectRepoDir('/srv/team\nrepo').ok, false);
+    assert.equal(inspectRepoDir('').ok, false);
+  });
+
+  test('redactConfigWarning drops JSON source snippets and keeps a parse location', () => {
+    const leaked = 'parse_error:user.json:Unexpected token \'s\', ..."token": sk-live-SECRET"... is not valid JSON';
+    const out = redactConfigWarning(leaked);
+    assert.equal(out, 'parse_error:user.json:SyntaxError');
+    assert.equal(out.includes('sk-live-SECRET'), false);
+    const located = 'parse_error:config.json:Expected property name or \'}\' in JSON at position 2 (line 1 column 3)';
+    assert.equal(redactConfigWarning(located), 'parse_error:config.json:SyntaxError at position 2 (line 1 column 3)');
+    assert.equal(redactConfigWarning('schema_version:2'), 'schema_version:2');
   });
 
   test('spawn helper forces shell false and windowsHide', () => {
@@ -276,7 +292,8 @@ describe('doctor', { concurrency: false }, () => {
       });
       assert.equal(report.ok, true);
       assert.equal(check(report, 'config').status, 'warn');
-      assert.match(check(report, 'config').detail ?? '', /parse_error/);
+      assert.match(check(report, 'config').detail ?? '', /parse_error:config\.json:SyntaxError at position 2 \(line 1 column 3\)/);
+      assert.equal((check(report, 'config').detail ?? '').includes('not json'), false);
       assertNoSsh(calls);
     } finally {
       fs.rmSync(cwd, { recursive: true, force: true });
@@ -368,6 +385,248 @@ describe('doctor', { concurrency: false }, () => {
       const usage = runCli(['--cwd'], env);
       assert.equal(usage.status, 2);
       assert.match(usage.stderr, /Missing path argument after --cwd/);
+    } finally {
+      fs.rmSync(cwd, { recursive: true, force: true });
+    }
+  });
+
+  test('Windows launch rules reject a plain cmd and accept an npm shim or exe', () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'hufu-doctor-win-'));
+    const home = path.join(root, 'home');
+    const earlier = path.join(root, 'earlier');
+    const later = path.join(root, 'later');
+    const shimDir = path.join(root, 'shim');
+    fs.mkdirSync(path.join(shimDir, 'node_modules', 'demo-cli'), { recursive: true });
+    fs.mkdirSync(path.join(home, '.local', 'bin'), { recursive: true });
+    fs.mkdirSync(earlier, { recursive: true });
+    fs.mkdirSync(later, { recursive: true });
+    const entry = path.join(shimDir, 'node_modules', 'demo-cli', 'cli.mjs');
+    fs.writeFileSync(entry, 'console.log("ok")\n');
+    const shim = path.join(shimDir, 'demo-shim.cmd');
+    fs.writeFileSync(shim, '@ECHO off\r\n"%_prog%" "%dp0%\\node_modules\\demo-cli\\cli.mjs" %*\r\n');
+    const plain = path.join(root, 'plain.cmd');
+    fs.writeFileSync(plain, '@echo off\r\n');
+    const plainOnPath = path.join(earlier, 'tool.cmd');
+    fs.writeFileSync(plainOnPath, '@echo off\r\n');
+    const exe = path.join(later, 'tool.exe');
+    fs.writeFileSync(exe, '');
+    fs.writeFileSync(path.join(shimDir, 'shimmed.cmd'), '@ECHO off\r\n"%_prog%" "%dp0%\\node_modules\\demo-cli\\cli.mjs" %*\r\n');
+    fs.writeFileSync(path.join(home, '.local', 'bin', 'claude.exe'), '');
+    const pathEnv = `${earlier}${path.delimiter}${later}${path.delimiter}${shimDir}`;
+    try {
+      const plainHit = resolveLocalLaunch(plain, 'win32', pathEnv, home);
+      assert.equal(plainHit.spawnable, false);
+      assert.equal(plainHit.einval, true);
+      assert.match(plainHit.note, /EINVAL/);
+      assert.match(plainHit.note, /plain\.cmd/);
+
+      const shimHit = resolveLocalLaunch(shim, 'win32', pathEnv, home);
+      assert.equal(shimHit.spawnable, true);
+      assert.equal(shimHit.einval, false);
+      assert.equal(shimHit.note.includes(process.execPath), true);
+      assert.equal(shimHit.note.includes(entry), true);
+
+      const exeWins = resolveLocalLaunch('tool', 'win32', pathEnv, home);
+      assert.equal(exeWins.spawnable, true);
+      assert.equal(exeWins.note, exe);
+
+      const pathShim = resolveLocalLaunch('shimmed', 'win32', pathEnv, home);
+      assert.equal(pathShim.spawnable, true);
+      assert.match(pathShim.note, /cli\.mjs/);
+
+      const bareCmd = resolveLocalLaunch('tool.cmd', 'win32', pathEnv, home);
+      assert.equal(bareCmd.spawnable, false);
+      assert.equal(bareCmd.einval, true);
+      assert.match(bareCmd.note, /tool\.cmd/);
+
+      const claude = resolveLocalLaunch('claude', 'win32', path.join(root, 'empty-path'), home);
+      assert.equal(claude.spawnable, true);
+      assert.match(claude.note, /claude\.exe/);
+
+      const relativeShim = path.join('rel', 'demo-shim.cmd');
+      const relativeAbs = path.join(root, relativeShim);
+      fs.mkdirSync(path.dirname(relativeAbs), { recursive: true });
+      fs.writeFileSync(relativeAbs, fs.readFileSync(shim));
+      const cwd = process.cwd();
+      process.chdir(root);
+      try {
+        const relative = resolveLocalLaunch(relativeShim, 'win32', pathEnv, home);
+        assert.equal(relative.spawnable, false);
+        assert.equal(relative.einval, true);
+      } finally {
+        process.chdir(cwd);
+      }
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test('doctor warns on a plain Windows cmd and does not treat where.exe as proof', () => {
+    const cwd = makeRepo('hufu-doctor-cmd-');
+    const home = path.join(cwd, 'home');
+    fs.mkdirSync(home, { recursive: true });
+    const plain = path.join(cwd, 'bin', 'plain.cmd');
+    const shimDir = path.join(cwd, 'shim');
+    fs.mkdirSync(path.join(shimDir, 'node_modules', 'demo-cli'), { recursive: true });
+    fs.mkdirSync(path.dirname(plain), { recursive: true });
+    const entry = path.join(shimDir, 'node_modules', 'demo-cli', 'cli.mjs');
+    fs.writeFileSync(entry, 'console.log("ok")\n');
+    const shim = path.join(shimDir, 'demo-shim.cmd');
+    fs.writeFileSync(shim, '@ECHO off\r\n"%_prog%" "%dp0%\\node_modules\\demo-cli\\cli.mjs" %*\r\n');
+    fs.writeFileSync(plain, '@echo off\r\n');
+    const userFile = path.join(cwd, 'user.json');
+    writeJson(userFile, {
+      schema_version: 1,
+      runner: {
+        coding_executors: ['plain-cmd'],
+        review_executors: ['win-shim'],
+        executors: {
+          'plain-cmd': { command: plain },
+          'win-shim': { command: shim },
+        },
+      },
+    });
+    const { exec, calls } = recordingExec(new Set(['plain.cmd', 'demo-shim.cmd', 'plain-cmd', 'win-shim']));
+    try {
+      const report = runDoctor({
+        cwd,
+        offline: true,
+        pluginDir: path.join(cwd, 'no-plugin'),
+        exec,
+        homeDir: home,
+        env: isolatedEnv({ HUFU_USER_CONFIG: userFile, PATH: path.join(cwd, 'empty-path') }),
+      }, 'win32');
+      assert.equal(report.ok, true);
+      assert.equal(check(report, 'executors').status, 'warn');
+      assert.match(check(report, 'executors').summary, /not spawnable/);
+      assert.match(check(report, 'executors').detail ?? '', /plain-cmd:.*EINVAL/);
+      assert.match(check(report, 'executors').detail ?? '', /win-shim:.*cli\.mjs/);
+      assert.equal(calls.some((call) => call.cmd === 'where.exe' || call.cmd === 'which'), false);
+      assert.equal(calls.some((call) => call.cmd === plain || call.cmd === shim), false);
+      assertNoSsh(calls);
+    } finally {
+      fs.rmSync(cwd, { recursive: true, force: true });
+    }
+  });
+
+  test('review reachability follows workflow.review_executors, not the runner list', () => {
+    const cwd = makeRepo('hufu-doctor-pool-');
+    const userFile = path.join(cwd, 'user.json');
+    const bin = path.join(cwd, 'bin', 'impl-tool');
+    fs.mkdirSync(path.dirname(bin), { recursive: true });
+    fs.writeFileSync(bin, '');
+    writeJson(userFile, {
+      schema_version: 1,
+      runner: {
+        coding_executors: ['impl'],
+        review_executors: ['stale-review'],
+        executors: {
+          impl: { command: bin },
+          'stale-review': { command: 'hufu-doctor-stale-review' },
+          'live-review': { command: 'hufu-doctor-live-review' },
+        },
+      },
+      workflow: { review_executors: ['live-review'] },
+    });
+    const { exec, calls } = recordingExec(new Set(['hufu-doctor-live-review']));
+    try {
+      const report = runDoctor({
+        cwd,
+        offline: true,
+        pluginDir: path.join(cwd, 'no-plugin'),
+        exec,
+        env: isolatedEnv({ HUFU_USER_CONFIG: userFile }),
+      }, 'linux');
+      assert.equal(report.ok, true);
+      assert.equal(check(report, 'executors').status, 'ok');
+      assert.match(check(report, 'executors').detail ?? '', /review pool: workflow\.review_executors \(live-review\)/);
+      assert.match(check(report, 'executors').detail ?? '', /live-review:/);
+      assert.doesNotMatch(check(report, 'executors').detail ?? '', /stale-review/);
+      assert.ok(calls.some((call) => call.cmd === 'which' && call.args[0] === 'hufu-doctor-live-review'));
+      assert.equal(calls.some((call) => call.args[0] === 'hufu-doctor-stale-review'), false);
+      assertNoSsh(calls);
+    } finally {
+      fs.rmSync(cwd, { recursive: true, force: true });
+    }
+  });
+
+  test('repo_dir may contain spaces and a control character still fails closed', () => {
+    const cwd = makeRepo('hufu-doctor-repodir-');
+    const userFile = path.join(cwd, 'user.json');
+    writeJson(userFile, {
+      schema_version: 1,
+      runner: {
+        ssh_hosts: {
+          spaced: { ssh_host: 'compute.example', repo_dir: '/srv/team repo' },
+          broken: { ssh_host: 'other.example', repo_dir: '/srv/team\nrepo' },
+        },
+      },
+    });
+    const { exec, calls } = recordingExec();
+    try {
+      const mixed = runDoctor({
+        cwd,
+        offline: true,
+        pluginDir: path.join(cwd, 'no-plugin'),
+        exec,
+        env: isolatedEnv({ HUFU_USER_CONFIG: userFile }),
+      });
+      assert.equal(mixed.ok, false);
+      assert.equal(check(mixed, 'ssh').status, 'fail');
+      assert.match(check(mixed, 'ssh').detail ?? '', /spaced: target syntax ok/);
+      assert.match(check(mixed, 'ssh').detail ?? '', /broken: unsafe repo_dir \(control character\)/);
+      assert.doesNotMatch(check(mixed, 'ssh').detail ?? '', /spaced: unsafe repo_dir/);
+      assertNoSsh(calls);
+
+      writeJson(userFile, {
+        schema_version: 1,
+        runner: { ssh_hosts: { box: { ssh_host: 'compute.example', repo_dir: '/srv/team repo' } } },
+      });
+      const spaces = runDoctor({
+        cwd,
+        offline: true,
+        pluginDir: path.join(cwd, 'no-plugin'),
+        exec,
+        env: isolatedEnv({ HUFU_USER_CONFIG: userFile }),
+      });
+      assert.equal(spaces.ok, true);
+      assert.equal(check(spaces, 'ssh').status, 'ok');
+      assert.match(check(spaces, 'ssh').detail ?? '', /box: target syntax ok/);
+      assert.doesNotMatch(check(spaces, 'ssh').detail ?? '', /whitespace/);
+      assertNoSsh(calls);
+    } finally {
+      fs.rmSync(cwd, { recursive: true, force: true });
+    }
+  });
+
+  test('a JSON parse snippet with a secret is not printed', () => {
+    const cwd = makeRepo('hufu-doctor-secret-');
+    const userFile = path.join(cwd, 'user.json');
+    const secret = 'sk-live-DOCTORSECRET';
+    fs.writeFileSync(userFile, `{\n  "token": ${secret}\n}\n`);
+    const { exec, calls } = recordingExec();
+    try {
+      const report = runDoctor({
+        cwd,
+        offline: true,
+        pluginDir: path.join(cwd, 'no-plugin'),
+        exec,
+        env: isolatedEnv({ HUFU_USER_CONFIG: userFile }),
+      });
+      const blob = `${JSON.stringify(report)}\n${formatDoctorReport(report)}`;
+      assert.equal(report.ok, true);
+      assert.equal(check(report, 'config').status, 'warn');
+      assert.match(check(report, 'config').detail ?? '', /parse_error:user\.json:SyntaxError/);
+      assert.equal(blob.includes(secret), false);
+      assert.equal(blob.includes('DOCTORSECRET'), false);
+      assertNoSsh(calls);
+
+      const cli = runCli(['--json', '--offline', '--cwd', cwd], childEnv({ HUFU_USER_CONFIG: userFile, HUFU_PLUGIN_DIR: path.join(cwd, 'no-plugin') }));
+      assert.equal(cli.status, 0, cli.stderr);
+      assert.equal(cli.stdout.includes(secret), false);
+      assert.equal(cli.stderr.includes(secret), false);
+      const parsed = JSON.parse(cli.stdout) as DoctorReport;
+      assert.match(check(parsed, 'config').detail ?? '', /parse_error:user\.json:SyntaxError/);
     } finally {
       fs.rmSync(cwd, { recursive: true, force: true });
     }
