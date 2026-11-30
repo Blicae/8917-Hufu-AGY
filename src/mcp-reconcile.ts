@@ -1,14 +1,15 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { executorFreezeKey } from './engine.ts';
+import { fileURLToPath } from 'node:url';
+import { executorFreezeKey, type ReviewSiblingHint } from './engine.ts';
 import { toObs } from './adapter.ts';
 import { redactSecrets } from './hooks.ts';
 import type { HufuStore } from './store.ts';
-import { assertSha40, isSha40, type SessionPolicy, type TicketRecord, type TrackerSnapshot } from './types.ts';
+import { assertSha40, fileMatchesAllowed, isSha40, normalizeRepoPath, normalizeReviewGroup, normalizeTicketSpec, type SessionPolicy, type TicketRecord, type TicketSpec, type TrackerSnapshot } from './types.ts';
 import { isInsideReal, isSelfPluginDir, normFsPath, resolveWorkspace } from './workspace.ts';
 import { decideCardAction } from './mcp-cards.ts';
-import { type Ctx, DONE, admissionCfgFor, admissionFor, autoMergeEvidenceOk, clearKickPending, depsOf, ensureFreshHostHealth, enter, errRes, getKickPending, leave, liveAuthorizedConfig, maybeReloadConfig, okRes, oneLine, probeCached, probeIdentityOf, refreshHostHealth, repoOriginHost, sameTarget, setKickPending, setKickPendingDirect, strArr, writeStateMd } from './mcp-snapshot.ts';
+import { type Ctx, DONE, admissionCfgFor, admissionFor, autoMergeEvidenceOk, clearKickPending, depsOf, ensureFreshHostHealth, enter, errRes, getKickPending, leave, liveAuthorizedConfig, maybeReloadConfig, okRes, oneLine, presentTicket, probeCached, probeIdentityOf, refreshHostHealth, repoOriginHost, sameTarget, setKickPending, setKickPendingDirect, strArr, writeStateMd } from './mcp-snapshot.ts';
 
 function withSubmitLock<T>(c: Ctx, fn: (owner: string, lockAtMs: number) => Promise<T>): Promise<T> {
   const prev = c.submitTail ?? Promise.resolve();
@@ -52,7 +53,182 @@ function uniqueSlug(id: string): string {
 }
 const BAD_BRANCH_RE = /(?:^\.|\/\.|\.\.|[\x00-\x20\x7f~^:?*\\\[@]|\/$|\/\/|\.lock(?:\/|$)|^@\{)/;
 const resolveRefDirFor = (c: Ctx, host: string): string => host === 'local' ? c.cwd : (c.cfg.runner.ssh_hosts?.[host]?.repo_dir || '');
-async function prepareTicketInput(c: Ctx, item: Record<string, any>, fallback: { wave?: number; host?: string; targetBranch?: string; explicitTarget?: boolean; waveBaseSha?: string; waveBaseFromHead?: boolean; idx?: number }) {
+function watchCommand(cwd: string): string {
+  const beside = path.resolve(path.dirname(fileURLToPath(import.meta.url)), 'hooks.mjs');
+  const hooksPath = fs.existsSync(beside) ? beside : path.resolve(cwd, 'dist', 'hooks.mjs');
+  const quote = (p: string) => `"${path.resolve(p).replace(/"/g, '\\"')}"`;
+  return `node ${quote(hooksPath)} watch --cwd ${quote(cwd)} --interval 3000 --timeout 1800`;
+}
+function explainAllowed(v: unknown): string | null {
+  if (v == null) return null;
+  if (!Array.isArray(v)) return 'invalid_allowed_files: expected string[]';
+  if (v.length > 200) return 'invalid_allowed_files: too many paths';
+  for (const item of v) {
+    if (typeof item !== 'string' || !item.trim()) return 'invalid_allowed_files: expected repo-relative paths';
+    if (!normalizeRepoPath(item)) return 'invalid_allowed_files: path must stay inside the repo';
+  }
+  return null;
+}
+function explainVerify(v: unknown): string | null {
+  if (v == null) return null;
+  if (typeof v === 'string' || !Array.isArray(v)) return 'invalid_verify_commands: expected argv arrays, not a shell command';
+  if (v.length > 8) return 'invalid_verify_commands: at most 8 commands';
+  for (const cmd of v) {
+    if (!Array.isArray(cmd) || cmd.length === 0 || cmd.length > 32 || !cmd.every((x) => typeof x === 'string' && x.length > 0 && x.length <= 4000 && x.trim().length > 0 && !/[\0\r\n]/.test(x))) {
+      return 'invalid_verify_commands: each command must be a non-empty string[] argv';
+    }
+  }
+  return null;
+}
+function explainGroup(v: unknown): string | null {
+  if (v == null) return null;
+  if (typeof v !== 'string') return 'invalid_review_group';
+  if (!v.trim()) return null;
+  if (!normalizeReviewGroup(v)) return 'invalid_review_group';
+  return null;
+}
+function parseSubmitSpec(item: { allowed_files?: unknown; verify_commands?: unknown; review_group?: unknown }): { err: string } | TicketSpec {
+  const allowedErr = explainAllowed(item.allowed_files);
+  if (allowedErr) return { err: allowedErr };
+  const verifyErr = explainVerify(item.verify_commands);
+  if (verifyErr) return { err: verifyErr };
+  const groupErr = explainGroup(item.review_group);
+  if (groupErr) return { err: groupErr };
+  const spec = normalizeTicketSpec(item);
+  if (Array.isArray(item.verify_commands) && spec.verify_commands.length !== item.verify_commands.length) return { err: 'invalid_verify_commands: each command must be a non-empty string[] argv' };
+  return spec;
+}
+function pendingOf(t: TicketRecord): string[] {
+  try {
+    const v = JSON.parse(t.pending_input_json || '[]') as unknown;
+    return Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string') : [];
+  } catch { return []; }
+}
+function depBlocked(c: Ctx, t: TicketRecord): boolean {
+  return depsOf(t).some((id) => c.store.getTicket(id)?.state !== 'merged');
+}
+function quotaFreezeActive(c: Ctx, p: TicketRecord): boolean {
+  if (c.store.lastEvent(p.id) !== 'quota_freeze') return false;
+  const until = c.store.lastPayload(p.id, 'quota_freeze')?.until;
+  const ms = typeof until === 'string' ? Date.parse(until) : typeof until === 'number' ? until : NaN;
+  return Number.isFinite(ms) && ms > Date.now();
+}
+/** 与 syncInflight 的实现派发条件对齐：只把即将或正在编码的同组票当成阻塞。仅 upsert、未 kick 的排队票没有派发意图。 */
+function implDispatchArmed(c: Ctx, p: TicketRecord): boolean {
+  if (getKickPending(c, p.id)) return true;
+  const pend = pendingOf(p);
+  const ev = c.store.lastEvent(p.id);
+  if (ev === 'append' || ev === 'retry_in_place' || ev === 'review_verdict' || ev === 'review_void' || ev === 'decide_card') return true;
+  if (ev === 'start_fail') return p.start_fails < c.engine.maxStart;
+  if (ev === 'quota_freeze') {
+    const role = c.store.lastPayload(p.id, 'quota_freeze')?.role;
+    const lastDisp = c.store.db.prepare(`SELECT role FROM dispatches WHERE ticket_id=? ORDER BY rowid DESC LIMIT 1`).get(p.id) as { role: string } | undefined;
+    const reviewFreeze = p.hops > 0 && pend.length === 0 && (role === 'review' || (!role && lastDisp?.role === 'review'));
+    return !reviewFreeze && !quotaFreezeActive(c, p);
+  }
+  if (p.hops > 0 && pend.length > 0) return true;
+  if (p.hops === 0 && depsOf(p).length) {
+    const depEv = (c.store.db.prepare(`SELECT event_type FROM audit_log WHERE ticket_id=? AND event_type IN ('dep_wait','dep_unlocked','impl_done','start_fail','quota_freeze') ORDER BY seq DESC LIMIT 1`).get(p.id) as { event_type: string } | undefined)?.event_type;
+    if (depEv === 'dep_wait' || depEv === 'dep_unlocked') return true;
+  }
+  return false;
+}
+/** 同组仍在编码：launching/running 且尚未 impl_done，或 queued 且真有派发意图。失败、停止、待人、取消未定、额度冻结、依赖阻塞、以及只登记未 kick 的票不等。 */
+function peerStillCoding(c: Ctx, self: TicketRecord, open: Set<string>): boolean {
+  const group = self.review_group?.trim();
+  if (!group) return false;
+  for (const p of c.store.listTickets()) {
+    if (p.id === self.id || p.review_group !== group) continue;
+    const pend = pendingOf(p);
+    if (p.hops > 0 && pend.length === 0) continue;
+    if (p.state === 'launching' || p.state === 'running') return true;
+    if (p.state !== 'queued' || open.has(p.id) || depBlocked(c, p) || quotaFreezeActive(c, p)) continue;
+    if (implDispatchArmed(c, p)) return true;
+  }
+  return false;
+}
+function shaOrNull(v: unknown): string | null {
+  if (typeof v !== 'string') return null;
+  const s = v.trim().toLowerCase();
+  return isSha40(s) ? s : null;
+}
+/** 票据 head_sha 要到进审才写入。编码回执和 impl 派发上的 SHA 只给同组提示，不回写本票。 */
+function siblingHeadSha(c: Ctx, p: TicketRecord): string | null {
+  const own = shaOrNull(p.head_sha);
+  if (own) return own;
+  const row = c.store.db.prepare(`SELECT head_sha, receipt_path FROM dispatches WHERE ticket_id=? AND role='impl' AND state='done' ORDER BY rowid DESC LIMIT 1`).get(p.id) as { head_sha: string | null; receipt_path: string } | undefined;
+  const dispatched = shaOrNull(row?.head_sha);
+  if (dispatched) return dispatched;
+  const audited = shaOrNull(c.store.lastPayload(p.id, 'impl_done')?.head_sha);
+  if (audited) return audited;
+  if (!row?.receipt_path) return null;
+  try {
+    const raw = JSON.parse(fs.readFileSync(row.receipt_path, 'utf8')) as { head_sha?: unknown };
+    return shaOrNull(raw.head_sha);
+  } catch { return null; }
+}
+function reviewSiblingHints(c: Ctx, self: TicketRecord): ReviewSiblingHint[] {
+  const group = self.review_group?.trim();
+  if (!group) return [];
+  const out: ReviewSiblingHint[] = [];
+  for (const p of c.store.listTickets()) {
+    if (p.id === self.id || p.review_group !== group) continue;
+    const pend = pendingOf(p);
+    const ready = p.state === 'queued' && p.hops > 0 && pend.length === 0;
+    if (!ready && p.state !== 'reviewing' && p.state !== 'ready_to_merge') continue;
+    out.push({ ticket_id: p.id, branch: p.branch, head_sha: siblingHeadSha(c, p) });
+    if (out.length >= 12) break;
+  }
+  return out;
+}
+function reachesDep(start: string, goal: string, graph: Map<string, string[]>): boolean {
+  const seen = new Set<string>();
+  const stack = [...(graph.get(start) ?? [])];
+  while (stack.length) {
+    const n = stack.pop()!;
+    if (n === goal) return true;
+    if (seen.has(n)) continue;
+    seen.add(n);
+    for (const d of graph.get(n) ?? []) if (!seen.has(d)) stack.push(d);
+  }
+  return false;
+}
+function overlapLabels(a: string[], b: string[]): string[] {
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const x of a) {
+    for (const y of b) {
+      if (!(fileMatchesAllowed(x, [y]) || fileMatchesAllowed(y, [x]))) continue;
+      const nx = normalizeRepoPath(x) ?? x;
+      const ny = normalizeRepoPath(y) ?? y;
+      const label = nx === ny ? nx : `${nx} ~ ${ny}`;
+      if (seen.has(label)) continue;
+      seen.add(label);
+      out.push(label);
+    }
+  }
+  return out;
+}
+/** 波次内互不依赖（含经由已有票据的传递依赖）且双方都声明了 allowed_files 时，路径前缀重叠则整波拒绝。 */
+function allowedFilesCollisionError(store: HufuStore, items: Array<{ record: TicketRecord; deps: string[] }>): string {
+  const graph = new Map<string, string[]>();
+  for (const t of store.listTickets()) graph.set(t.id, depsOf(t));
+  for (const it of items) graph.set(it.record.id, it.deps);
+  const parts: string[] = [];
+  for (let i = 0; i < items.length; i += 1) {
+    for (let j = i + 1; j < items.length; j += 1) {
+      const a = items[i]!.record, b = items[j]!.record;
+      const af = a.allowed_files ?? [], bf = b.allowed_files ?? [];
+      if (!af.length || !bf.length) continue;
+      if (reachesDep(a.id, b.id, graph) || reachesDep(b.id, a.id, graph)) continue;
+      const labels = overlapLabels(af, bf);
+      if (labels.length) parts.push(`${a.id} x ${b.id} [${labels.join(', ')}]`);
+    }
+  }
+  return parts.length ? `allowed_files_collision: ${parts.join('; ')}` : '';
+}
+type PreparedTicket = { record: TicketRecord; deps: string[]; autoWorktree: boolean; executor?: string; prompt: string | null };
+async function prepareTicketInput(c: Ctx, item: Record<string, any>, fallback: { wave?: number; host?: string; targetBranch?: string; explicitTarget?: boolean; waveBaseSha?: string; waveBaseFromHead?: boolean; idx?: number }): Promise<{ err: string } | PreparedTicket> {
   if (item.id !== undefined && (typeof item.id !== 'string' || !item.id.trim() || /[\r\n]/.test(item.id))) return { err: 'invalid_id' } as const;
   const id = String(item.id ? item.id.trim() : `T-${Date.now()}${fallback.idx != null ? `-${fallback.idx + 1}` : ''}`);
   const title = typeof item.title === 'string' && item.title.trim() ? item.title.trim() : '';
@@ -66,6 +242,8 @@ async function prepareTicketInput(c: Ctx, item: Record<string, any>, fallback: {
   if (!skills) return { err: 'invalid_skills' } as const;
   if (!tags) return { err: 'invalid_tags' } as const;
   if (item.tips != null && typeof item.tips !== 'string') return { err: 'invalid_tips' } as const;
+  const spec = parseSubmitSpec(item);
+  if ('err' in spec) return { err: spec.err } as const;
   if (item.mr_iid != null && !c.project) return { err: 'missing_project: configure tracker.project in .hufu/config.json' } as const;
   const reqHost = String(item.host || fallback.host || c.targetHost || 'local');
   if (c.cfg.runner.hosts?.length && !c.cfg.runner.hosts.includes(reqHost)) return { err: `disallowed_host: ${reqHost} not in runner.hosts` } as const;
@@ -122,6 +300,9 @@ async function prepareTicketInput(c: Ctx, item: Record<string, any>, fallback: {
     start_fails: 0, review_fails: 0, hops: 0, pending_input_json: '[]', updated_at: c.store.now(),
     wave, depends_on_json: JSON.stringify(deps), skills_json: JSON.stringify(skills), tags_json: JSON.stringify(tags),
     tips: item.tips != null ? String(item.tips) : null,
+    ...(spec.allowed_files.length ? { allowed_files: spec.allowed_files } : {}),
+    ...(spec.verify_commands.length ? { verify_commands: spec.verify_commands } : {}),
+    review_group: spec.review_group,
   };
   return { record, deps, autoWorktree, executor: item.executor ? String(item.executor) : undefined, prompt: item.prompt != null ? String(item.prompt) : null } as const;
 }
@@ -452,7 +633,7 @@ export async function syncInflight(c: Ctx): Promise<void> {
       if (t.state === 'reviewing' && !open.has(t.id) && !c.store.hasInflight(t.id) && !c.store.worktreeBusy(t.worktree, t.host, t.id)) {
         const left = hostBudgetLeft(t.host, 'review');
         if (left > 0) {
-          const cr = await c.engine.continueReviewRound(t.id, left, maxConc);
+          const cr = await c.engine.continueReviewRound(t.id, left, maxConc, t.review_group ? reviewSiblingHints(c, t) : undefined);
           if (cr.startedCount > 0) { markStartedHost(t.host, cr.startedCount); changed = true; }
         }
         continue;
@@ -472,7 +653,12 @@ export async function syncInflight(c: Ctx): Promise<void> {
         const needRev = c.engine.workflow.review_mode === 'dual' ? 2 : 1;
         const hostInFlight = c.store.inflight().filter((d) => d.host === t.host).length;
         if (needRev > 1 && left < needRev && hostInFlight > 0 && (maxConc == null || maxConc >= needRev)) continue;
-        const br = await c.engine.beginReviews(t.id, Math.min(needRev, left), maxConc);
+        if (t.review_group && peerStillCoding(c, t, open)) {
+          if (skipAuditDedup(c, t.id, t.revision, 'review_group_wait', t.review_group)) changed = true;
+          continue;
+        }
+        const siblings = t.review_group ? reviewSiblingHints(c, t) : undefined;
+        const br = await c.engine.beginReviews(t.id, Math.min(needRev, left), maxConc, siblings);
         if (br.ok && br.executors?.length) markStartedHost(t.host, br.executors.length);
         if (br.ok || br.reason === 'clean_commit' || br.reason === 'all_reviewers_frozen') changed = true;
       } else if (ev === 'append' || ev === 'retry_in_place' || kp != null || ev === 'review_verdict' || ev === 'review_void' || ev === 'decide_card' || (ev === 'start_fail' && t.start_fails < c.engine.maxStart) || (ev === 'quota_freeze' && !isRevFreeze && quotaCanRetryNow(c, t, false)) || (t.hops > 0 && pend.length > 0 && (ev !== 'quota_freeze' || quotaCanRetryNow(c, t, false)))) {
@@ -579,7 +765,7 @@ export async function runSubmitTicket(c: Ctx, args: Record<string, any>, flag: {
   if (isSelfPluginDir(c.cwd) && !process.env.HUFU_CWD) return errRes('unbound_workspace: pass local repo cwd or configure HUFU_CWD');
   return await withSubmitLock(c, async (lockOwner, lockAtMs) => {
     const prep = await prepareTicketInput(c, args, {});
-    if ('err' in prep && prep.err) return errRes(prep.err);
+    if ('err' in prep) return errRes(prep.err);
     const { record, deps, autoWorktree, executor, prompt } = prep;
     const preCheck = c.store.tx(() => {
       if (deps.length && c.store.hasDepCycle(record.id, deps)) return 'dep_cycle: circular dependency';
@@ -624,8 +810,9 @@ export async function runSubmitTicket(c: Ctx, args: Record<string, any>, flag: {
     } catch (e) { await rollbackPreSubmit(c, createdWt, lockOwner); return errRes((e as Error).message); }
     if (subErr) { await rollbackPreSubmit(c, createdWt, lockOwner); return errRes(subErr); }
     flag.mutated = true;
+    const watch_cmd = watchCommand(c.cwd);
     const blocked_by = deps.filter((dep) => c.store.getTicket(dep)?.state !== 'merged');
-    if (args.kick === true && blocked_by.length) { c.store.audit(record.id, 'dep_wait', blocked_by.join(',')); return okRes({ ticket: c.store.getTicket(record.id), kicked: { ok: false, reason: 'blocked_by_deps' }, blocked_by }); }
+    if (args.kick === true && blocked_by.length) { c.store.audit(record.id, 'dep_wait', blocked_by.join(',')); return okRes({ ticket: presentTicket(c.store.getTicket(record.id)), kicked: { ok: false, reason: 'blocked_by_deps' }, blocked_by, watch_cmd }); }
     let kicked: { ok: boolean; reason?: string; dispatch_id?: string } | null = null;
     if (args.kick === true) {
       setKickPending(c, record.id, executor);
@@ -642,7 +829,7 @@ export async function runSubmitTicket(c: Ctx, args: Record<string, any>, flag: {
         kicked = { ok: false, reason: `admission_${adm.zone}:${adm.reason}` };
       }
     }
-    return okRes({ ticket: c.store.getTicket(record.id), kicked, blocked_by });
+    return okRes({ ticket: presentTicket(c.store.getTicket(record.id)), kicked, blocked_by, watch_cmd });
   });
 }
 
@@ -694,7 +881,7 @@ export async function runSubmitWave(c: Ctx, args: Record<string, any>, flag: { m
       const rawItem = args.tickets[i];
       if (!rawItem || typeof rawItem !== 'object' || Array.isArray(rawItem)) return errRes(`invalid_ticket_item:${i}`);
       const prep = await prepareTicketInput(c, rawItem as Record<string, any>, { wave: waveDefault, host: waveHost, targetBranch: waveTarget, explicitTarget: explicitWaveTarget, waveBaseSha, waveBaseFromHead, idx: i });
-      if ('err' in prep && prep.err) return errRes(prep.err);
+      if ('err' in prep) return errRes(prep.err);
       const brKey = `${prep.record.host}\0${prep.record.branch}`;
       if (batchIds.has(prep.record.id) || c.store.getTicket(prep.record.id)) return errRes(`duplicate_ticket: ${prep.record.id}`);
       if (batchWts.some((w) => w.host === prep.record.host && sameWorktree(w.host, w.worktree, prep.record.worktree)) || (prep.autoWorktree ? batchBranches.has(brKey) : batchAutoBranches.has(brKey))) return errRes(`duplicate_branch: ${prep.record.branch}`);
@@ -704,6 +891,8 @@ export async function runSubmitWave(c: Ctx, args: Record<string, any>, flag: { m
       batchWts.push({ host: prep.record.host, worktree: prep.record.worktree });
       prepped.push(prep);
     }
+    const collision = allowedFilesCollisionError(c.store, prepped);
+    if (collision) return errRes(collision);
     const cycleErr = c.store.tx(() => {
       const active = c.store.listTickets().filter((x) => !DONE.has(x.state));
       for (const it of prepped) {
@@ -833,11 +1022,12 @@ export async function runSubmitWave(c: Ctx, args: Record<string, any>, flag: { m
       }
     }
     return okRes({
-      tickets: prepped.map((p) => c.store.getTicket(p.record.id)),
+      tickets: prepped.map((p) => presentTicket(c.store.getTicket(p.record.id))),
       kicked,
       queued_for_pace: queuedForPace,
       blocked: blockedIds,
       admission: admissionFor(c, 'impl', waveHost),
+      watch_cmd: watchCommand(c.cwd),
     });
   });
 }
@@ -858,7 +1048,7 @@ export function runCloseTicket(c: Ctx, args: Record<string, any>, flag: { mutate
   });
   if ('err' in txRes && txRes.err) return errRes(txRes.err);
   flag.mutated = true;
-  return okRes({ ticket: txRes.ticket });
+  return okRes({ ticket: presentTicket(txRes.ticket) });
 }
 
 export async function runReconcile(c: Ctx, args: Record<string, any>, flag: { mutated: boolean }) {

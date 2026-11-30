@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { buildRemoteRunnerEnv, redactTicketForView } from './env.ts';
+import { buildRemoteRunnerEnv, redactInlineDiff, redactTicketForView } from './env.ts';
 import { evaluateAdmission, probeLocalHost, Recent429Tracker } from './admission.ts';
 import { configSignature, isSha40, loadConfigWithSig, normalizeFamilyName, resolveExecutorFamily, type BulletinEntry, type CapabilityItem, type HostHealthSnapshot, type HufuConfig, type MergeGateCheck, type MergeGateView, type ModelScoreDay, type MrDetail, type RunnerAdapter, type SessionGuardSnapshot, type SessionPolicy, type TelemetryPool, type TelemetrySnapshot, type TicketRecord, type TrackerSnapshot, type WaveSummary, type WorkspaceSummary } from './types.ts';
 import { HufuStore, resolveDbPath } from './store.ts';
@@ -580,11 +580,11 @@ export function snapshot(c: Ctx, workspaces: WorkspaceSummary[] = []) {
   const row = (t: TicketRecord, extra: Record<string, unknown>): Record<string, any> => {
     const d = c.store.db.prepare(`SELECT role, created_at, live_activity FROM dispatches WHERE ticket_id=? ORDER BY rowid DESC LIMIT 1`).get(t.id) as { role: string; created_at: string; live_activity: string | null } | undefined;
     const depends_on = depsOf(t), started_at = d?.created_at ?? null, impl = lastImpl(t);
-    const liveAct = d?.live_activity ? redactSecrets(d.live_activity).text : null;
+    const liveAct = d?.live_activity ? redactViewText(d.live_activity) : null;
     return { id: t.id, title: t.title, state: t.state, branch: t.branch, target_branch: t.target_branch, host: t.host, executor: impl?.executor ?? t.author_family, model_version: impl?.model_version ?? null, thinking: impl?.thinking ?? null, role: d?.role ?? null, live_activity: liveAct, started_at, updated_at: t.updated_at, elapsed_s: started_at ? Math.max(0, Math.floor((Date.now() - Date.parse(started_at)) / 1000)) : null, wave: t.wave ?? 1, depends_on, blocked_by: depends_on.filter((id) => known.get(id) !== 'merged'), mr_iid: t.mr_iid, mr_url: t.mr_url, tracker_kind: c.cfg.tracker.kind, progress_pct: PCT[t.state] ?? 0, ...extra };
   };
   const ready = tickets.filter((t) => t.state === 'ready_to_merge').map((t) => row(t, { revision: t.revision, reviewed_sha: t.reviewed_sha, reviewers: revs(t).filter((r) => r.state === 'pass').map((r) => r.executor), merge_gate: computeMergeGate(c, t) }));
-  const flying = tickets.filter((t) => FLYING.has(t.state)).map((t) => row(t, { hops: t.hops, reviewers: revs(t), events: c.store.why(t.id).slice(-4).map((e) => ({ event_type: e.event_type, summary: redactSecrets(e.summary).text })) }));
+  const flying = tickets.filter((t) => FLYING.has(t.state)).map((t) => row(t, { hops: t.hops, reviewers: revs(t), events: c.store.why(t.id).slice(-4).map((e) => ({ event_type: e.event_type, summary: redactViewText(e.summary) })) }));
   const done = tickets.filter((t) => DONE.has(t.state)).sort((a, b) => b.updated_at.localeCompare(a.updated_at)).slice(0, 200).map((t) => row(t, { updated_at: t.updated_at, gc: gcMap.get(t.id) ?? null }));
   const executor_pools: Record<string, string> = {};
   for (const id of [...c.cfg.runner.coding_executors, ...c.engine.reviewPool]) {
@@ -593,7 +593,7 @@ export function snapshot(c: Ctx, workspaces: WorkspaceSummary[] = []) {
   }
   const bulletins = bulletinOf(c, tickets);
   const bulletinCounts = c.store.bulletinCounts(NOISE_LIST);
-  const busyExecutors = Object.fromEntries(Object.entries(c.store.liveBusyByExecutor()).map(([k, v]) => [k, { ...v, activity: v.activity ? redactSecrets(v.activity).text : null }]));
+  const busyExecutors = Object.fromEntries(Object.entries(c.store.liveBusyByExecutor()).map(([k, v]) => [k, { ...v, activity: v.activity ? redactViewText(v.activity) : null }]));
   const scored = cachedScoreBundle(c, remoteScoreHosts(tickets, c.store.inflight().map((d) => d.host)));
   return { workspace_id: pathHash(c.cwd), workspaces, state_version: c.stateVersion, synced_at: new Date().toISOString(), server_version: SERVER_VERSION, repo: path.basename(c.cwd) || c.project || 'hufu', target_branch: c.targetBranch, tracker_kind: c.cfg.tracker.kind, workflow: c.cfg.workflow, routing: c.cfg.routing, config_meta: c.cfg.config_meta, capabilities: detectCapabilities(c.cwd, c.cfg), bulletin: bulletins, bulletin_total: bulletinCounts.total, bulletin_today: bulletinCounts.today, cards, ready, flying, gc_queue, done, waves, tracks, plan: c.store.getMetaJson('campaign_plan'), release: c.store.getMetaJson('release_state'), policy: c.store.getMetaJson(`session_policy:${c.sessionId}`), executors: { coding: c.cfg.runner.coding_executors, review: c.engine.reviewPool, pools: executor_pools }, busy_executors: busyExecutors, host_health: liveHostSnapshot(c, c.targetHost || 'local'), guard: computeGuard(c, tickets), scorecard: scored.days, scorecard_by_host: scored.byHost, telemetry: c.telemetryCache ?? null, auto_merge: isAutoMergeActive(c.cfg), gc_auto_delete: Boolean(c.cfg.gc.auto_delete) };
 }
@@ -703,19 +703,57 @@ export function readDocPreview(root: string, rel: string): { text: string; rel: 
 }
 export const okRes = (data: unknown, text?: string) => ({ content: [{ type: 'text', text: text ?? JSON.stringify(data) }], structuredContent: data });
 export const errRes = (msg: string) => ({ isError: true, content: [{ type: 'text', text: msg }] });
+/** 展示用脱敏：先挡键值口令，再挡独立令牌。不写回存储。 */
+function redactViewText(v: string): string {
+  return redactSecrets(redactInlineDiff(v)).text;
+}
+/** 回包里的票据副本。verify_commands 只在展示层打码，库内 argv 保持原样。 */
+export function presentTicket<T extends { verify_commands?: string[][] }>(ticket: T | null | undefined): T | null | undefined {
+  return ticket ? redactTicketForView(ticket) : ticket;
+}
 const redactJsonText = (raw: string): string => {
   try {
     const walk = (v: unknown): unknown => typeof v === 'string'
-      ? redactSecrets(v).text
+      ? redactViewText(v)
       : Array.isArray(v)
         ? v.map(walk)
         : v && typeof v === 'object'
           ? Object.fromEntries(Object.entries(v as Record<string, unknown>).map(([k, val]) => [k, walk(val)]))
           : v;
     return JSON.stringify(walk(JSON.parse(raw)));
-  } catch { return redactSecrets(raw).text; }
+  } catch { return redactViewText(raw); }
 };
-export const redactEvents = (rows: ReturnType<HufuStore['why']>) => rows.map((e) => ({ ...e, summary: redactSecrets(e.summary).text, payload_json: redactJsonText(e.payload_json) }));
+export const redactEvents = (rows: ReturnType<HufuStore['why']>) => rows.map((e) => ({ ...e, summary: redactViewText(e.summary), payload_json: redactJsonText(e.payload_json) }));
+
+const WHY_LABEL: Record<string, string> = {
+  upsert: '提交', dep_wait: '等待依赖', dep_unlocked: '依赖已满足', impl_done: '编码完成', review_bound: '进入审查',
+  review_verdict: '审查结论', review_void: '审查作废', review_group_wait: '等待同组编码', ready: '待合并',
+  scope_violation: '越界', verify_failed: '校验失败', quota_freeze: '额度冻结', start_fail: '启动失败',
+  append: '追加需求', gate_reject: '门禁拒绝', reconcile_merge: '已核销合入', reconcile_indirect_merge: '间接合入',
+  manual_close: '手动收口', decide_card: '卡片裁决', retry_in_place: '原地重试', stop: '停止',
+};
+/** 审计链的短时间线。已脱敏、只保留最近若干条，并限制总长度。 */
+export function formatWhy(events: Array<{ event_type?: string; summary?: string; created_at?: string }>, ticket?: { id?: string; state?: string; title?: string } | null): string {
+  const clip = (v: unknown, n: number) => oneLine(redactViewText(typeof v === 'string' ? v : ''), n);
+  const id = clip(ticket?.id, 80);
+  const state = clip(ticket?.state, 40);
+  const title = clip(ticket?.title, 60);
+  const head = [id, state ? `[${state}]` : '', title ? `「${title}」` : ''].filter(Boolean).join(' ');
+  const recent = events.slice(-10);
+  if (!recent.length) return head ? `${head}：尚无审计事件` : '尚无审计事件';
+  const bits = recent.map((e) => {
+    const type = clip(e.event_type, 40) || 'event';
+    const label = WHY_LABEL[type] ?? type;
+    const when = typeof e.created_at === 'string' ? (e.created_at.match(/T(\d{2}:\d{2}:\d{2})/)?.[1] ?? '') : '';
+    const sum = clip(e.summary, 72);
+    const body = sum && sum !== type ? `${label}(${type}): ${sum}` : `${label}(${type})`;
+    return when ? `${when} ${body}` : body;
+  });
+  const omitted = events.length > recent.length ? `（仅最近 ${recent.length} 条）` : '';
+  const text = `${head ? `${head}\n` : ''}${bits.join(' → ')}${omitted}`;
+  const chars = [...text];
+  return chars.length <= 800 ? text : `${chars.slice(0, 799).join('')}…`;
+}
 
 function remoteHostname(url: string): string {
   if (url.includes('://')) { try { return new URL(url).hostname.toLowerCase(); } catch { return ''; } }

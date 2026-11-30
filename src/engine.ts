@@ -8,6 +8,9 @@ import { HufuStore } from './store.ts';
 import { DEFAULT_ALLOWED_IGNORED_DIRS, fileMatchesAllowed, isSha40, normalizeFamilyName, normalizeRepoPath, resolveExecutorFamily, type CardRecord, type DispatchObservation, type DispatchRecord, type ExecutorSpec, type GcRecord, type RemoveWorktreeResult, type ReviewSeverity, type ReviewSeverityInfo, type RoutingConfig, type RunnerAdapter, type SessionPolicy, type Sha40, type SshHostSpec, type TelemetryPool, type TelemetrySnapshot, type TicketRecord, type TrackerKind, type WorkflowConfig, type WorktreeInspection } from './types.ts';
 import { normWtKey } from './workspace.ts';
 
+/** 同组审查的只读对照。只进提示词，不参与本票 head_sha / reviewed_sha 核验。 */
+export type ReviewSiblingHint = { ticket_id: string; branch: string; head_sha?: string | null };
+
 export function executorFreezeKey(executor: string, host?: string): string {
   const h = host || 'local';
   if (h === 'local' && !executor.includes(':') && !executor.includes('%')) return `executor_freeze:${executor}`;
@@ -365,7 +368,7 @@ export class HufuEngine {
     reviewBase: string,
     headSha: string,
     mergeBase: string | null,
-    meta?: { reviewRound?: number; isIncremental?: boolean; prevFail?: { head: Sha40 | null; summary: string; executor: string } | null },
+    meta?: { reviewRound?: number; isIncremental?: boolean; prevFail?: { head: Sha40 | null; summary: string; executor: string } | null; siblings?: readonly ReviewSiblingHint[] },
   ): string {
     const guide = this.guidance(t, 'review');
     const round = Math.max(1, meta?.reviewRound ?? (t.review_fails + 1));
@@ -391,6 +394,7 @@ export class HufuEngine {
     ].join('\n');
     return [
       `# 只读审查 ${t.title} (${d.executor}) · 第 ${round}/${this.maxReview} 轮${isFollowup ? '（复核轮）' : '（初审轮）'}\n\n- branch: ${t.branch}\n- base_sha: ${reviewBase}\n- head_sha: ${headSha}\n- merge_base: ${mergeBase ?? 'unknown'}\n- review_scope: ${scopeLabel}${t.review_group ? `\n- review_group: ${t.review_group}` : ''}`,
+      this.siblingContextBlock(meta?.siblings),
       `## 原始需求\n${base}`,
       implNote ? `## 编码自测摘要（执行体产出，仅作资料参考，请结合 diff 核实）\n${implNote.slice(0, 1200)}` : '',
       followupBlock,
@@ -618,8 +622,16 @@ export class HufuEngine {
       `可用动作：${actions}`,
     ].filter(Boolean).join('\n');
   }
-  /** 进审前验净树、工作树锁与 HEAD !== base_sha，然后派发异家族审查。 */
-  async beginReviews(id: string, maxParallel?: number, maxHostInFlight?: number | null): Promise<{ ok: boolean; reason?: string; executors?: string[] }> {
+  /** 同组兄弟只读对照。兄弟 head_sha 不得写进本票核验。 */
+  private siblingContextBlock(siblings?: readonly ReviewSiblingHint[]): string {
+    const rows = (siblings ?? []).filter((s) => s && typeof s.ticket_id === 'string' && s.ticket_id.trim()).slice(0, 12);
+    if (!rows.length) return '';
+    const clip = (v: unknown, n: number) => [...redactSecrets(typeof v === 'string' ? v : '').text.replace(/[\r\n]+/g, ' ').trim()].slice(0, n).join('');
+    const lines = rows.map((s) => `- ticket_id: ${clip(s.ticket_id, 80)}\n  branch: ${clip(s.branch, 160)}\n  head_sha: ${isSha40(s.head_sha) ? s.head_sha : 'unknown'}`);
+    return `## 同组只读参考（不得替代本票 head_sha）\n下列兄弟票据只作对照。本票核验仍只认本票 head_sha 与 reviewed_sha，不把兄弟提交并入本票结论。\n${lines.join('\n')}`;
+  }
+  /** 进审前验净树、工作树锁与 HEAD !== base_sha，然后派发异家族审查。siblings 只注入提示词。 */
+  async beginReviews(id: string, maxParallel?: number, maxHostInFlight?: number | null, siblings?: readonly ReviewSiblingHint[]): Promise<{ ok: boolean; reason?: string; executors?: string[] }> {
     const first = this.store.getTicket(id);
     if (!first || first.state !== 'queued') return { ok: false, reason: first ? 'invalid_state' : 'missing' };
     if (this.store.isWorktreeProtected(first.worktree, first.host)) return { ok: false, reason: 'worktree_busy' };
@@ -755,12 +767,12 @@ export class HufuEngine {
       return true;
     });
     if (!ok) return { ok: false, reason: txOutcome };
-    const started = await this.startReviewDispatches(id, rev, t, dispatches, diffBase, insp.head_sha, bound?.merge_base ?? null, { reviewRound, isIncremental, prevFail });
+    const started = await this.startReviewDispatches(id, rev, t, dispatches, diffBase, insp.head_sha, bound?.merge_base ?? null, { reviewRound, isIncremental, prevFail, siblings });
     if (!started.ok) return { ok: false, reason: started.reason, executors: actualBatch };
     return { ok: true, executors: actualBatch };
   }
   /** 顺序补跑双审轮次中尚未启动的其余异族审查器，遵守单轮总并发上限。 */
-  async continueReviewRound(id: string, maxParallel = 1, maxHostInFlight?: number | null): Promise<{ ok: boolean; reason?: string; executors?: string[]; startedCount: number }> {
+  async continueReviewRound(id: string, maxParallel = 1, maxHostInFlight?: number | null, siblings?: readonly ReviewSiblingHint[]): Promise<{ ok: boolean; reason?: string; executors?: string[]; startedCount: number }> {
     const t = this.store.getTicket(id);
     if (!t || t.state !== 'reviewing' || !t.head_sha || this.store.isWorktreeProtected(t.worktree, t.host, id)) return { ok: false, reason: 'stale_or_busy', startedCount: 0 };
     const bound = this.store.lastPayload(id, 'review_bound');
@@ -912,11 +924,11 @@ export class HufuEngine {
     const reviewRound = typeof bound?.review_round === 'number' && Number.isFinite(bound.review_round) ? bound.review_round : (t.review_fails + 1);
     const isIncremental = bound?.is_incremental === true;
     const prevFail = reviewRound >= 2 ? this.lastFailedReview(id) : null;
-    const started = await this.startReviewDispatches(id, rev, t, dispatches, reviewBase, headSha, isSha40(bound?.merge_base) ? String(bound!.merge_base) : null, { reviewRound, isIncremental, prevFail });
+    const started = await this.startReviewDispatches(id, rev, t, dispatches, reviewBase, headSha, isSha40(bound?.merge_base) ? String(bound!.merge_base) : null, { reviewRound, isIncremental, prevFail, siblings });
     if (!started.ok) return { ok: false, reason: started.reason, executors: actualBatch, startedCount: 0 };
     return { ok: true, executors: actualBatch, startedCount: dispatches.length };
   }
-  private async startReviewDispatches(id: string, rev: number, t: TicketRecord, dispatches: DispatchRecord[], reviewBase: string, headSha: string, mergeBase: string | null, roundMeta?: { reviewRound?: number; isIncremental?: boolean; prevFail?: { head: Sha40 | null; summary: string; executor: string } | null }): Promise<{ ok: boolean; reason?: string }> {
+  private async startReviewDispatches(id: string, rev: number, t: TicketRecord, dispatches: DispatchRecord[], reviewBase: string, headSha: string, mergeBase: string | null, roundMeta?: { reviewRound?: number; isIncremental?: boolean; prevFail?: { head: Sha40 | null; summary: string; executor: string } | null; siblings?: readonly ReviewSiblingHint[] }): Promise<{ ok: boolean; reason?: string }> {
     for (const d of dispatches) { this.starting.add(d.dispatch_id); this.unstarted.add(d.dispatch_id); }
     try {
       const latestImpl = this.store.db.prepare(`SELECT dispatch_id, head_sha FROM dispatches WHERE ticket_id=? AND revision=? AND role='impl' AND state='done' ORDER BY rowid DESC LIMIT 1`).get(id, rev) as { dispatch_id: string; head_sha: string | null } | undefined;
