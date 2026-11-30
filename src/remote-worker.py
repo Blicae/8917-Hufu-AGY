@@ -204,6 +204,8 @@ def bind_prompt_argv(argv, hint: str, actual: str):
         out.append(s)
     return out
 
+DIFF_CMD_TIMEOUT_S = 15.0
+
 def handle_diff(payload: dict) -> dict:
     req = payload.get("req") or {}
     wt = str(req.get("worktree") or "")
@@ -211,17 +213,32 @@ def handle_diff(payload: dict) -> dict:
     base_s = str(req.get("base_sha") or "")
     if not SHA40_RE.fullmatch(head_s) or not SHA40_RE.fullmatch(base_s):
         return {"ok": False, "error_code": "SPAWN_FAIL", "summary": "inline review requires valid 40-char base_sha and head_sha"}
+    if not wt or not Path(wt).is_dir():
+        return {"ok": False, "error_code": "SPAWN_FAIL", "summary": "inline review git diff failed: missing worktree"}
     diff_range = f"{base_s}..{head_s}"
-    git_env = {**os.environ, "GIT_TERMINAL_PROMPT": "0"}
-    try:
-        sr = subprocess.run(["git", "-C", wt, "diff", "--stat", diff_range], capture_output=True, text=True, timeout=15, env=git_env)
-        dr = subprocess.run(["git", "-C", wt, "diff", diff_range], capture_output=True, text=True, timeout=15, env=git_env)
-    except Exception as exc:
-        return {"ok": False, "error_code": "SPAWN_FAIL", "summary": f"inline review git diff failed: {str(exc)[:200]}"}
-    if sr.returncode != 0 or dr.returncode != 0:
-        err_msg = (dr.stderr or sr.stderr or "git diff failed").strip()[:200]
-        return {"ok": False, "error_code": "SPAWN_FAIL", "summary": f"inline review git diff failed: {err_msg}"}
-    return {"ok": True, "stat": sr.stdout or "", "diff": dr.stdout or "", "range": diff_range}
+    # 只读查询：禁止刷新 index，避免预取被掐断时留下 index.lock 损坏审查工作树。
+    git_env = {**os.environ, "GIT_TERMINAL_PROMPT": "0", "GIT_OPTIONAL_LOCKS": "0"}
+    prefix = ["git", "-c", "diff.autoRefreshIndex=false", "-C", wt]
+    commands = {"stat": ["diff", "--stat", diff_range], "diff": ["diff", diff_range]}
+    results = {}
+    def run_one(name: str, extra: list) -> None:
+        try:
+            results[name] = subprocess.run([*prefix, *extra], capture_output=True, text=True, timeout=DIFF_CMD_TIMEOUT_S, env=git_env)
+        except Exception as exc:
+            results[name] = exc
+    threads = [threading.Thread(target=run_one, args=(name, extra)) for name, extra in commands.items()]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    for name in ("stat", "diff"):
+        got = results.get(name)
+        if not isinstance(got, subprocess.CompletedProcess):
+            return {"ok": False, "error_code": "SPAWN_FAIL", "summary": f"inline review git diff failed: {str(got or 'git diff failed')[:200]}"}
+        if got.returncode != 0:
+            err_msg = (got.stderr or got.stdout or "git diff failed").strip()[:200]
+            return {"ok": False, "error_code": "SPAWN_FAIL", "summary": f"inline review git diff failed: {err_msg}"}
+    return {"ok": True, "stat": results["stat"].stdout or "", "diff": results["diff"].stdout or "", "range": diff_range}
 
 def _node_bin() -> str:
     env_bin = os.environ.get("HUFU_NODE")
@@ -470,10 +487,8 @@ def handle_start(payload: dict) -> dict:
     if not Path(req["worktree"]).is_dir():
         return {"schema_version": 1, "dispatch_id": did, "remote": "dead", "kind": "error", "error_code": "SPAWN_FAIL", "summary": f"missing remote worktree: {req['worktree']}"}
     if req.get("role") == "review" and spec.get("review_diff_mode") == "inline" and not payload.get("inline_ready"):
-        head_s = str(req.get("head_sha") or "")
-        base_s = str(req.get("base_sha") or "")
-        if not SHA40_RE.fullmatch(head_s) or not SHA40_RE.fullmatch(base_s):
-            return {"schema_version": 1, "dispatch_id": did, "remote": "dead", "kind": "error", "error_code": "SPAWN_FAIL", "summary": "inline review requires valid 40-char base_sha and head_sha"}
+        # 预取未把补丁附上时不得写 prompt / 回执，也不得拉起审查进程。
+        return {"schema_version": 1, "dispatch_id": did, "remote": "dead", "kind": "error", "error_code": "SPAWN_FAIL", "summary": "inline review diff was not attached before start"}
     rdir = run_dir_for(host_cfg, did)
     rdir.mkdir(parents=True, exist_ok=True)
     try:

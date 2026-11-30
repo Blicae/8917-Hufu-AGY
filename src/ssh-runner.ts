@@ -20,6 +20,8 @@ export interface SshRunnerEnv {
 }
 
 const VALID_OPS = new Set(['start', 'status', 'cancel', 'inspect', 'merge-base', 'is-ancestor', 'merge-local', 'gc', 'host-probe', 'resolve-ref', 'ensure-worktree']);
+/** 两条 git diff 并行，各 15s。SSH 预算盖住查询和回传，并给随后的启动留下余量。 */
+const INLINE_DIFF_SSH_TIMEOUT_MS = 26_000;
 const REMOTE_BOOT = `python3 -u -c "import json,sys;getattr(sys.stdout,'reconfigure',lambda **k:None)(encoding='utf-8');p=json.loads(sys.stdin.buffer.read().decode('utf-8'));exec(p['script'],{'__name__':'__main__','_P':p})"`;
 
 const PRESETS: Record<string, ExecutorSpec> = {
@@ -273,6 +275,12 @@ function remoteDiffText(text: string): string {
   return redactInlineDiff(text).replaceAll('[REDACTED_SECRET]', '[REDACTED]');
 }
 
+function clipUtf8(buf: Buffer, capBytes: number): string {
+  let end = Math.min(capBytes, buf.length);
+  while (end > 0 && end < buf.length && (buf[end]! & 0xc0) === 0x80) end -= 1;
+  return buf.subarray(0, end).toString('utf8');
+}
+
 export function buildInlinePrompt(prompt: string, stat: string, diff: string, range: string, capBytes: number): string {
   const fence = '```';
   const blocks: string[] = [];
@@ -280,7 +288,7 @@ export function buildInlinePrompt(prompt: string, stat: string, diff: string, ra
   if (safeStat) blocks.push(`### diff --stat\n${fence}text\n${safeStat.slice(0, 4000)}\n${fence}`);
   let safeDiff = remoteDiffText(diff);
   const buf = Buffer.from(safeDiff, 'utf8');
-  if (buf.length > capBytes) safeDiff = `${buf.subarray(0, capBytes).toString('utf8')}\n... [diff truncated at ${capBytes} bytes]`;
+  if (buf.length > capBytes) safeDiff = `${clipUtf8(buf, capBytes)}\n... [diff truncated at ${capBytes} bytes]`;
   blocks.push(safeDiff.trim() ? `### diff\n${fence}diff\n${safeDiff.trim()}\n${fence}` : `(empty diff for ${range})`);
   return `${remoteDiffText(prompt).trimEnd()}\n\n## Inline Diff (read-only reference)\n\n${blocks.join('\n\n')}\n`;
 }
@@ -460,21 +468,29 @@ export async function runSshOp(
     }) : '';
     if (exName && family) startFamilies = { [exName]: family };
     if (spec && req.role === 'review' && spec.review_diff_mode === 'inline') {
-      const diffRes = await call({ script, op: 'start', phase: 'diff', req, host_cfg: minHostCfg }, 20000);
-      if (diffRes.timedOut || diffRes.code === null || diffRes.code !== 0) {
-        const msg = (diffRes.stderr || diffRes.stdout || (diffRes.timedOut ? 'ssh start timeout' : `ssh start failed (${diffRes.errCode ?? diffRes.code})`)).trim().slice(0, 500);
-        const obs = { schema_version: 1, dispatch_id: dispatchId, remote: 'unknown' as const, kind: 'error' as const, ...(diffRes.errCode === 'ENOENT' ? { error_code: 'SPAWN_FAIL' as const } : {}), summary: msg };
+      // 预取失败时启动请求尚未发出，必须 dead/SPAWN_FAIL。unknown 会让引擎进入 cancel_uncertain。
+      const diffRes = await call({ script, op: 'start', phase: 'diff', req, host_cfg: minHostCfg }, INLINE_DIFF_SSH_TIMEOUT_MS);
+      const failPrefetch = (summary: string) => {
+        const obs = deadObs(dispatchId, 'SPAWN_FAIL', summary);
         if (req.receipt_path) writeJsonAtomic(String(req.receipt_path), obs);
         return { code: 0, out: obs };
+      };
+      if (diffRes.timedOut || diffRes.code === null || diffRes.code !== 0) {
+        const why = diffRes.timedOut
+          ? 'inline review diff prefetch timed out before start'
+          : `inline review diff prefetch failed before start (${diffRes.errCode ?? diffRes.code ?? 'disconnect'})`;
+        return failPrefetch(why);
       }
       const diff = parseOut<Record<string, unknown>>(diffRes.stdout);
-      if (diff?.ok === true) {
-        promptText = buildInlinePrompt(promptText, String(diff.stat ?? ''), String(diff.diff ?? ''), String(diff.range ?? ''), diffCap(spec));
+      const stat = typeof diff?.stat === 'string' ? diff.stat : null;
+      const patch = typeof diff?.diff === 'string' ? diff.diff : null;
+      const range = typeof diff?.range === 'string' ? diff.range : '';
+      if (diff?.ok === true && stat !== null && patch !== null) {
+        promptText = buildInlinePrompt(promptText, stat, patch, range, diffCap(spec));
         inlineReady = true;
       } else if (!diff || Object.hasOwn(diff, 'ok') || diff.error_code) {
-        const obs = deadObs(dispatchId, 'SPAWN_FAIL', String(diff?.summary ?? 'inline review git diff failed'));
-        if (req.receipt_path) writeJsonAtomic(String(req.receipt_path), obs);
-        return { code: 0, out: obs };
+        // ok:false、缺字段或无法解析都停在启动前。没有 ok/error_code 的回包不是 diff 结果，留给下面的正式启动。
+        return failPrefetch(String(diff?.summary ?? 'inline review git diff failed'));
       }
     }
     if (spec) launch = buildLaunch(req, spec, textField(hostCfg.thinking), family);

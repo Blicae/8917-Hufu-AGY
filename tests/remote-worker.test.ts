@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -317,6 +317,174 @@ test('host-probe and resolve-ref run through the dumb worker', async () => {
       sshHosts: { 'gpu-box': { ssh_host: 'compute.example.internal', runs_dir: runs } },
     }, localPyExec);
     assert.equal((missing.out as { sha: string | null }).sha, null);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+const WORKER_BOOT = "import json,sys;getattr(sys.stdout,'reconfigure',lambda **k:None)(encoding='utf-8');p=json.loads(sys.stdin.buffer.read().decode('utf-8'));exec(p['script'],{'__name__':'__main__','_P':p})";
+
+function runWorker(py: string, payload: unknown, env: NodeJS.ProcessEnv): Promise<{ code: number | null; stdout: string; stderr: string }> {
+  return new Promise((resolve) => {
+    const child = spawn(py, ['-u', '-c', WORKER_BOOT], { shell: false, windowsHide: true, env, stdio: ['pipe', 'pipe', 'pipe'] });
+    let stdout = '', stderr = '';
+    child.stdout?.on('data', (c) => { stdout += c; });
+    child.stderr?.on('data', (c) => { stderr += c; });
+    child.on('error', (err) => resolve({ code: null, stdout, stderr: stderr + err.message }));
+    child.on('close', (code) => resolve({ code, stdout, stderr }));
+    child.stdin?.end(JSON.stringify(payload));
+  });
+}
+
+test('inline diff prefetch failure is dead before start and does not keep a partial diff', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'hufu-rw-prefetch-'));
+  const promptPath = path.join(tmp, 'prompt.md');
+  const receiptPath = path.join(tmp, 'receipt.json');
+  fs.writeFileSync(promptPath, '# Review\n');
+  const secret = 'prefetch-secret-value';
+  const base = 'a'.repeat(40);
+  const head = 'b'.repeat(40);
+  const envCfg = { sshHosts: { 'gpu-box': { ssh_host: 'compute.example.internal', runs_dir: tmp } } };
+  const req = {
+    dispatch_id: 'd-pre',
+    host: 'gpu-box',
+    worktree: '/srv/wt',
+    branch: 'feat/x',
+    prompt_path: promptPath,
+    receipt_path: receiptPath,
+    executor: 'codex',
+    role: 'review',
+    base_sha: base,
+    head_sha: head,
+  };
+  try {
+    for (const mode of ['timeout', 'drop'] as const) {
+      const calls: Array<{ timeoutMs?: number; phase?: string; op?: string }> = [];
+      const started = await runSshOp('start', req, envCfg, async (_bin, _args, opts) => {
+        const payload = JSON.parse(opts.stdinText ?? '{}') as { op?: string; phase?: string };
+        calls.push({ timeoutMs: opts.timeoutMs, phase: payload.phase, op: payload.op });
+        const stdout = JSON.stringify({ ok: true, stat: '1 file', diff: `+API_KEY=${secret}\n`, range: `${base}..${head}` });
+        if (mode === 'timeout') return { code: null, stdout, stderr: '', timedOut: true };
+        return { code: null, stdout, stderr: 'Connection reset', errCode: 'ECONNRESET' };
+      });
+      assert.equal(calls.length, 1, mode);
+      assert.equal(calls[0]?.op, 'start');
+      assert.equal(calls[0]?.phase, 'diff');
+      assert.equal(calls[0]?.timeoutMs, 26_000);
+      const obs = started.out as { remote?: string; error_code?: string; summary?: string };
+      assert.equal(started.code, 0);
+      assert.equal(obs.remote, 'dead');
+      assert.equal(obs.error_code, 'SPAWN_FAIL');
+      assert.match(obs.summary ?? '', /before start/);
+      assert.equal((obs.summary ?? '').includes(secret), false);
+      const receipt = fs.readFileSync(receiptPath, 'utf8');
+      assert.equal(receipt.includes('"remote":"unknown"') || receipt.includes('"remote": "unknown"'), false);
+      assert.equal(receipt.includes(secret), false);
+      const saved = JSON.parse(receipt) as { remote?: string; error_code?: string };
+      assert.equal(saved.remote, 'dead');
+      assert.equal(saved.error_code, 'SPAWN_FAIL');
+    }
+
+    const calls: Array<{ timeoutMs?: number; phase?: string; inlineReady?: boolean; prompt?: string }> = [];
+    const ok = await runSshOp('start', req, envCfg, async (_bin, _args, opts) => {
+      const payload = JSON.parse(opts.stdinText ?? '{}') as { phase?: string; inline_ready?: boolean; prompt_text?: string };
+      calls.push({ timeoutMs: opts.timeoutMs, phase: payload.phase, inlineReady: payload.inline_ready, prompt: payload.prompt_text });
+      if (payload.phase === 'diff') {
+        return { code: 0, stdout: JSON.stringify({ ok: true, stat: '1 file', diff: `+API_KEY=${secret}\n+  const ok_keep = 1;\n`, range: `${base}..${head}` }), stderr: '' };
+      }
+      return { code: 0, stdout: JSON.stringify({ schema_version: 1, dispatch_id: 'd-pre', remote: 'alive', kind: 'started' }), stderr: '' };
+    });
+    assert.equal((ok.out as { remote?: string }).remote, 'alive');
+    assert.equal(calls.length, 2);
+    assert.equal(calls[0]?.timeoutMs, 26_000);
+    assert.equal(calls[1]?.phase, undefined);
+    assert.equal(calls[1]?.timeoutMs, 40_000);
+    assert.equal(calls[1]?.inlineReady, true);
+    assert.match(calls[1]?.prompt ?? '', /## Inline Diff/);
+    assert.match(calls[1]?.prompt ?? '', /\[REDACTED\]/);
+    assert.match(calls[1]?.prompt ?? '', /const ok_keep = 1;/);
+    assert.equal((calls[1]?.prompt ?? '').includes(secret), false);
+
+    const wide = buildInlinePrompt('p', '', `${'你'.repeat(20)}END`, 'a..b', 10);
+    assert.equal(wide.includes('\uFFFD'), false);
+    assert.equal(wide.includes('END'), false);
+    assert.match(wide, /diff truncated at 10 bytes/);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('diff prefetch runs both git queries without taking the index lock and refuses a hollow start', async () => {
+  const py = findPython();
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'hufu-rw-diff-lock-'));
+  const logPath = path.join(tmp, 'git-calls.jsonl');
+  const runs = path.join(tmp, 'runs');
+  const wt = path.join(tmp, 'wt');
+  fs.mkdirSync(wt, { recursive: true });
+  const logLiteral = JSON.stringify(logPath);
+  const patched = `import json as _json, subprocess as _subprocess, threading as _threading, time as _time
+_log = ${logLiteral}
+_lock = _threading.Lock()
+def _run(args, **kwargs):
+    cmd = [str(x) for x in args]
+    if cmd and cmd[0] == "git":
+        env = kwargs.get("env") or {}
+        rec = {"at": _time.time(), "locks": env.get("GIT_OPTIONAL_LOCKS", ""), "args": cmd}
+        with _lock:
+            with open(_log, "a", encoding="utf-8") as fh:
+                fh.write(_json.dumps(rec) + "\\n")
+        _time.sleep(0.4)
+        return _subprocess.CompletedProcess(cmd, 0, stdout="ok\\n", stderr="")
+    raise AssertionError("unexpected subprocess: " + " ".join(cmd))
+_subprocess.run = _run
+${fs.readFileSync(srcPy, 'utf8')}`;
+  const base = 'a'.repeat(40);
+  const head = 'b'.repeat(40);
+  try {
+    const diff = await runWorker(py, {
+      script: patched,
+      op: 'start',
+      phase: 'diff',
+      req: { worktree: wt, base_sha: base, head_sha: head },
+    }, { ...process.env });
+    assert.equal(diff.code, 0, diff.stderr);
+    const body = JSON.parse(diff.stdout) as { ok?: boolean; stat?: string; diff?: string };
+    assert.equal(body.ok, true, diff.stdout);
+    assert.equal(body.stat?.trim(), 'ok');
+    assert.equal(body.diff?.trim(), 'ok');
+    const logs = fs.readFileSync(logPath, 'utf8').trim().split(/\r?\n/).filter(Boolean).map((line) => JSON.parse(line) as { at: number; locks: string; args: string[] });
+    assert.equal(logs.length, 2);
+    const starts = logs.map((row) => row.at).sort((a, b) => a - b);
+    assert.ok((starts[1] ?? 0) - (starts[0] ?? 0) < 0.25, `git queries ran sequentially: ${starts.join(',')}`);
+    for (const row of logs) {
+      assert.equal(row.locks, '0');
+      assert.ok(row.args.includes('diff.autoRefreshIndex=false'));
+      assert.ok(row.args.includes('diff'));
+      assert.equal(row.args.includes('shell'), false);
+    }
+    assert.equal(logs.some((row) => row.args.includes('--stat')), true);
+    assert.equal(logs.some((row) => row.args.includes('diff') && !row.args.includes('--stat')), true);
+
+    const hollow = await runWorker(py, {
+      script: fs.readFileSync(srcPy, 'utf8'),
+      op: 'start',
+      req: {
+        dispatch_id: 'd-hollow',
+        executor: 'rev',
+        role: 'review',
+        worktree: wt,
+        base_sha: base,
+        head_sha: head,
+      },
+      host_cfg: { runs_dir: runs },
+      executors: { rev: { command: 'fake-cli', review_diff_mode: 'inline', review_args: ['--prompt-file', '{prompt_file}'] } },
+    }, { ...process.env });
+    assert.equal(hollow.code, 0, hollow.stderr);
+    const refused = JSON.parse(hollow.stdout) as { remote?: string; error_code?: string; summary?: string };
+    assert.equal(refused.remote, 'dead');
+    assert.equal(refused.error_code, 'SPAWN_FAIL');
+    assert.match(refused.summary ?? '', /not attached before start/);
+    assert.equal(fs.existsSync(runs), false);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
