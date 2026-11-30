@@ -65,6 +65,17 @@ function git(cwd: string, args: string[]): string {
     },
   }).trim();
 }
+function initRepo(wt: string): void {
+  fs.mkdirSync(wt, { recursive: true });
+  git(wt, ['init', '-b', 'main']);
+  git(wt, ['config', 'core.quotepath', 'true']);
+  git(wt, ['config', 'diff.renames', 'true']);
+}
+function commitAll(wt: string, msg: string): string {
+  git(wt, ['add', '-A']);
+  git(wt, ['commit', '-m', msg]);
+  return git(wt, ['rev-parse', 'HEAD']);
+}
 function makeRepo(root: string): { wt: string; base: string; head: string } {
   const wt = path.join(root, 'wt');
   fs.mkdirSync(path.join(wt, 'src'), { recursive: true });
@@ -241,6 +252,77 @@ test('in-scope diff, missing worktree, non-git dir, and remote host do not block
   } finally { close(store, dir); }
 });
 
+test('rename source and quoted unicode paths are scoped from raw diff names', async () => {
+  const dir = tmp();
+  const wt = path.join(dir, 'wt-ren');
+  initRepo(wt);
+  fs.mkdirSync(path.join(wt, 'legacy'), { recursive: true });
+  fs.writeFileSync(path.join(wt, 'legacy', 'old.txt'), 'same-body\n');
+  fs.writeFileSync(path.join(wt, 'README.md'), 'base\n');
+  const base = commitAll(wt, 'base');
+  fs.mkdirSync(path.join(wt, 'src'), { recursive: true });
+  git(wt, ['mv', 'legacy/old.txt', 'src/old.txt']);
+  fs.writeFileSync(path.join(wt, 'src', '说明.ts'), 'in\n');
+  fs.mkdirSync(path.join(wt, '文档'), { recursive: true });
+  fs.writeFileSync(path.join(wt, '文档', '说明.md'), 'out\n');
+  const head = commitAll(wt, 'rename-and-zh');
+  const { store, engine, ad } = boot(dir, () => head);
+  try {
+    store.putTicket(ticket({
+      id: 'ren', state: 'running', worktree: wt, base_sha: base, branch: 'feat/ren',
+      allowed_files: ['src/'], review_fails: 1,
+    }));
+    await engine.ingest({ schema_version: 1, dispatch_id: implDispatch(store, 'ren'), remote: 'dead', kind: 'done', exit_code: 0, head_sha: head });
+    const t = store.getTicket('ren')!;
+    assert.equal(t.state, 'queued');
+    assert.equal(t.review_fails, 1);
+    const ev = store.why('ren').filter((e) => e.event_type === 'scope_violation');
+    assert.equal(ev.length, 1);
+    assert.deepEqual((JSON.parse(ev[0]!.payload_json) as { outside: string[] }).outside, ['legacy/old.txt', '文档/说明.md']);
+    assert.equal(t.pending_input_json.includes('src/说明.ts'), false);
+    assert.equal(t.pending_input_json.includes('src/old.txt'), false);
+    assert.match(t.pending_input_json, /legacy\/old\.txt/);
+    assert.match(t.pending_input_json, /文档\/说明\.md/);
+    assert.equal(/\\[0-7]{3}/.test(t.pending_input_json), false);
+    const again = await engine.beginReviews('ren');
+    assert.deepEqual(again, { ok: false, reason: 'scope_violation' });
+    assert.equal(ad.starts, 0);
+    assert.equal(reviewCount(store, 'ren'), 0);
+    assert.equal(store.getTicket('ren')!.review_fails, 1);
+  } finally { close(store, dir); }
+});
+
+test('failed diff read on a real local worktree stays queued for another verification pass', async () => {
+  const dir = tmp();
+  const repo = makeRepo(dir);
+  const missing = 'd'.repeat(40);
+  const { store, engine, ad } = boot(dir, () => missing);
+  try {
+    store.putTicket(ticket({
+      id: 'unread', state: 'running', worktree: repo.wt, base_sha: repo.base,
+      allowed_files: ['src'], review_fails: 1,
+    }));
+    await engine.ingest({ schema_version: 1, dispatch_id: implDispatch(store, 'unread'), remote: 'dead', kind: 'done', exit_code: 0, head_sha: missing });
+    const t = store.getTicket('unread')!;
+    assert.equal(t.state, 'queued');
+    assert.equal(t.hops, 1);
+    assert.equal(t.review_fails, 1);
+    assert.equal(t.pending_input_json, '[]');
+    assert.equal(store.lastEvent('unread'), 'impl_done');
+    assert.equal(store.why('unread').some((e) => e.event_type === 'scope_violation'), false);
+    assert.equal(store.why('unread').filter((e) => e.event_type === 'scope_unread').length, 1);
+    const again = await engine.beginReviews('unread');
+    assert.deepEqual(again, { ok: false, reason: 'scope_unread' });
+    assert.equal(ad.starts, 0);
+    assert.equal(reviewCount(store, 'unread'), 0);
+    assert.equal(store.getTicket('unread')!.state, 'queued');
+    assert.equal(store.getTicket('unread')!.pending_input_json, '[]');
+    assert.equal(store.getTicket('unread')!.review_fails, 1);
+    assert.equal(store.lastEvent('unread'), 'impl_done');
+    assert.equal(store.why('unread').filter((e) => e.event_type === 'scope_unread').length, 1);
+  } finally { close(store, dir); }
+});
+
 test('verify_commands gate redacts output and does not spawn reviewers or burn review_fails', async () => {
   const dir = tmp();
   const box = path.join(dir, 'box');
@@ -251,6 +333,10 @@ test('verify_commands gate redacts output and does not spawn reviewers or burn r
       id: 'vf', worktree: box, review_fails: 1,
       verify_commands: [[process.execPath, '-e', `process.stdout.write("token ${TOKEN} here"); process.exit(1)`]],
     }));
+    const rawCmd = store.db.prepare(`SELECT verify_commands FROM tickets WHERE id='vf'`).get() as { verify_commands: string };
+    assert.equal(rawCmd.verify_commands.includes(TOKEN), false);
+    assert.match(rawCmd.verify_commands, /REDACTED_SECRET/);
+    assert.equal(JSON.stringify(store.getTicket('vf')!.verify_commands).includes(TOKEN), false);
     const res = await engine.beginReviews('vf');
     assert.deepEqual(res, { ok: false, reason: 'verify_failed' });
     assert.equal(ad.starts, 0);
@@ -275,6 +361,34 @@ test('verify_commands gate redacts output and does not spawn reviewers or burn r
     assert.equal(ok.ok, true);
     assert.equal(store.getTicket('okv')!.state, 'reviewing');
     assert.ok(ad.starts >= 1);
+  } finally { close(store, dir); }
+});
+
+test('stop during worktree inspection does not start verify commands', async () => {
+  const dir = tmp();
+  const box = path.join(dir, 'box');
+  fs.mkdirSync(box);
+  const marker = path.join(dir, 'verify-ran.txt');
+  const { store, engine, ad } = boot(dir);
+  ad.inspectWorktree = async () => {
+    await engine.stopTicket('race');
+    return { clean: true, head_sha: HEAD, stash_count: 0, extra_ignored: [], status_text: '' };
+  };
+  try {
+    store.putTicket(ticket({
+      id: 'race', worktree: box, review_fails: 1,
+      verify_commands: [[process.execPath, '-e', `require('node:fs').writeFileSync(${JSON.stringify(marker)}, 'x')`]],
+    }));
+    const res = await engine.beginReviews('race');
+    assert.deepEqual(res, { ok: false, reason: 'stale_or_busy' });
+    assert.equal(fs.existsSync(marker), false);
+    assert.equal(ad.starts, 0);
+    assert.equal(reviewCount(store, 'race'), 0);
+    const t = store.getTicket('race')!;
+    assert.equal(t.state, 'stopped');
+    assert.equal(t.review_fails, 1);
+    assert.equal(t.pending_input_json, '[]');
+    assert.equal(store.why('race').some((e) => e.event_type === 'verify_failed' || e.event_type === 'scope_violation'), false);
   } finally { close(store, dir); }
 });
 

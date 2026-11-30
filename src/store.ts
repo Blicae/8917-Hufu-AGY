@@ -2,12 +2,16 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync, type SQLInputValue } from 'node:sqlite';
+import { redactInlineDiff, redactSecrets } from './env.ts';
 import { normalizeTicketSpec, type AuditRecord, type CardRecord, type DispatchRecord, type ExecutorLiveStatus, type GcRecord, type GcState, type ModelScoreDay, type ModelScoreItem, type TicketRecord } from './types.ts';
 import { isSelfPluginDir, nearestReal, normWtKey, pathHash, resolveWorkspace } from './workspace.ts';
 
 const PROTECTED_STATES = ['launching', 'running', 'reviewing', 'merging', 'waiting_human', 'cancel_uncertain'] as const;
 const PROTECTED_SQL = `(${PROTECTED_STATES.map((s) => `'${s}'`).join(',')})`;
 const asP = (row: object) => row as Record<string, SQLInputValue>;
+/** 校验参数会随票据详情整行返回，落库前先脱敏。已脱敏文本再次处理保持不变。 */
+const redactStoredText = (s: string): string => redactInlineDiff(redactSecrets(s).text);
+const redactStoredCommands = (cmds: string[][]): string[][] => cmds.map((argv) => argv.map((a) => redactStoredText(a)));
 const SHA_RE = /^[0-9a-f]{40}$/;
 const isHead = (v: unknown): v is string => typeof v === 'string' && SHA_RE.test(v);
 /** 分钟，加到 UTC 上得到本地墙钟。UTC+8 为 480，与 JS getTimezoneOffset 符号相反。 */
@@ -114,10 +118,11 @@ CREATE TABLE IF NOT EXISTS audit_log (seq INTEGER PRIMARY KEY AUTOINCREMENT, tic
   private hydrateTicket(row: Record<string, unknown> | undefined): TicketRecord | undefined {
     if (!row) return undefined;
     const spec = normalizeTicketSpec(row);
+    const commands = redactStoredCommands(spec.verify_commands);
     const out = { ...row } as unknown as TicketRecord;
     if (spec.allowed_files.length) out.allowed_files = spec.allowed_files;
     else delete out.allowed_files;
-    if (spec.verify_commands.length) out.verify_commands = spec.verify_commands;
+    if (commands.length) out.verify_commands = commands;
     else delete out.verify_commands;
     out.review_group = spec.review_group;
     return out;
@@ -128,7 +133,8 @@ CREATE TABLE IF NOT EXISTS audit_log (seq INTEGER PRIMARY KEY AUTOINCREMENT, tic
   listGc(): GcRecord[] { return this.db.prepare(`SELECT * FROM gc_queue WHERE state!='done' ORDER BY updated_at DESC`).all() as unknown as GcRecord[]; }
   saveTicket(t: TicketRecord): void {
     const spec = normalizeTicketSpec(t);
-    const row = { wave: t.wave ?? 1, depends_on_json: t.depends_on_json ?? '[]', skills_json: t.skills_json ?? '[]', tags_json: t.tags_json ?? '[]', tips: t.tips ?? null, ...t, allowed_files: spec.allowed_files.length ? JSON.stringify(spec.allowed_files) : null, verify_commands: spec.verify_commands.length ? JSON.stringify(spec.verify_commands) : null, review_group: spec.review_group, updated_at: this.now() };
+    const commands = redactStoredCommands(spec.verify_commands);
+    const row = { wave: t.wave ?? 1, depends_on_json: t.depends_on_json ?? '[]', skills_json: t.skills_json ?? '[]', tags_json: t.tags_json ?? '[]', tips: t.tips ?? null, ...t, allowed_files: spec.allowed_files.length ? JSON.stringify(spec.allowed_files) : null, verify_commands: commands.length ? JSON.stringify(commands) : null, review_group: spec.review_group, updated_at: this.now() };
     this.db.prepare(`INSERT INTO tickets(id,title,state,revision,host,worktree,branch,target_branch,base_sha,head_sha,reviewed_sha,author_family,mr_iid,mr_url,start_fails,review_fails,hops,pending_input_json,updated_at,wave,depends_on_json,skills_json,tags_json,tips,allowed_files,verify_commands,review_group)
       VALUES(@id,@title,@state,@revision,@host,@worktree,@branch,@target_branch,@base_sha,@head_sha,@reviewed_sha,@author_family,@mr_iid,@mr_url,@start_fails,@review_fails,@hops,@pending_input_json,@updated_at,@wave,@depends_on_json,@skills_json,@tags_json,@tips,@allowed_files,@verify_commands,@review_group)
       ON CONFLICT(id) DO UPDATE SET title=excluded.title,state=excluded.state,revision=excluded.revision,host=excluded.host,worktree=excluded.worktree,branch=excluded.branch,target_branch=excluded.target_branch,base_sha=excluded.base_sha,head_sha=excluded.head_sha,reviewed_sha=excluded.reviewed_sha,author_family=excluded.author_family,mr_iid=excluded.mr_iid,mr_url=excluded.mr_url,start_fails=excluded.start_fails,review_fails=excluded.review_fails,hops=excluded.hops,pending_input_json=excluded.pending_input_json,updated_at=excluded.updated_at,wave=excluded.wave,depends_on_json=excluded.depends_on_json,skills_json=excluded.skills_json,tags_json=excluded.tags_json,tips=excluded.tips,allowed_files=excluded.allowed_files,verify_commands=excluded.verify_commands,review_group=excluded.review_group`).run(asP(row));

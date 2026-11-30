@@ -417,31 +417,29 @@ export class HufuEngine {
     const sha = (this.gitRead(worktree, ['rev-parse', 'HEAD']) ?? '').trim().toLowerCase();
     return isSha40(sha) ? sha : '';
   }
+  /** `--no-renames` 把改名拆成源删除+目标新增；`-z` 给原始路径，避免八进制转义把中文误判越界。失败返回 null。 */
   private diffNames(worktree: string, base: string, head: string): string[] | null {
-    const out = this.gitRead(worktree, ['diff', '--name-only', `${base}..${head}`]);
+    const out = this.gitRead(worktree, ['diff', '--no-renames', '--name-only', '-z', `${base}..${head}`]);
     if (out == null) return null;
-    const files: string[] = [];
-    for (const line of out.split(/\r?\n/)) {
-      let s = line.trim();
-      if (!s) continue;
-      if (s.startsWith('"') && s.endsWith('"')) {
-        try { s = JSON.parse(s) as string; } catch { s = s.slice(1, -1); }
-      }
-      files.push(s);
-    }
-    return files;
+    return out.split('\0').filter((s) => s.length > 0);
   }
-  private scopeHit(t: TicketRecord, headHint?: string | null): { outside: string[]; allowed: string[]; base: string; head: string } | null {
+  /** null 表示不必拦截。`unread` 表示真实本地仓库读失败，不得当成范围内。 */
+  private scopeHit(t: TicketRecord, headHint?: string | null): { outside: string[]; allowed: string[]; base: string; head: string } | { unread: true; base: string; head: string } | null {
     const allowed = t.allowed_files ?? [];
     if (!allowed.length || t.host !== 'local' || !t.worktree || !fs.existsSync(t.worktree)) return null;
     if (!fs.existsSync(path.join(t.worktree, '.git'))) return null;
     const base = typeof t.base_sha === 'string' ? t.base_sha.trim().toLowerCase() : '';
     if (!isSha40(base)) return null;
     const hinted = typeof headHint === 'string' ? headHint.trim().toLowerCase() : '';
-    const head = isSha40(hinted) ? hinted : (isSha40(t.head_sha) ? t.head_sha : this.readHeadSha(t.worktree));
-    if (!head || head === base) return null;
+    const stored = isSha40(t.head_sha) ? t.head_sha : '';
+    let head = isSha40(hinted) ? hinted : stored;
+    if (!head) {
+      head = this.readHeadSha(t.worktree);
+      if (!head) return { unread: true, base, head: '' };
+    }
+    if (head === base) return null;
     const files = this.diffNames(t.worktree, base, head);
-    if (!files) return null;
+    if (!files) return { unread: true, base, head };
     const outside: string[] = [];
     for (const f of files) {
       if (fileMatchesAllowed(f, allowed)) continue;
@@ -472,43 +470,67 @@ export class HufuEngine {
       this.audit(id, 'scope_violation', String(hit.outside.length), null, { outside: hit.outside.slice(0, 100), allowed_files: hit.allowed, base_sha: hit.base, head_sha: hit.head });
     });
   }
-  /** impl_done 之后：本地真实 git 工作树才核对 allowed_files。越界则留在 queued，不增加 review_fails。 */
+  /** 读失败不写 pending，避免被当成打回实现。状态保持 queued，下一轮仍走审查前核验。同一 base/head 只记一条。 */
+  private noteScopeUnread(id: string, rev: number, base: string, head: string): void {
+    this.store.tx(() => {
+      const cur = this.store.getTicket(id);
+      if (!cur || cur.revision !== rev) return;
+      if (cur.state !== 'queued' && cur.state !== 'launching' && cur.state !== 'running') return;
+      const prev = this.store.db.prepare(`SELECT payload_json FROM audit_log WHERE ticket_id=? AND event_type='scope_unread' ORDER BY seq DESC LIMIT 1`).get(id) as { payload_json: string } | undefined;
+      if (prev) {
+        try {
+          const p = JSON.parse(prev.payload_json) as { base_sha?: string; head_sha?: string };
+          if (p.base_sha === base && p.head_sha === head) return;
+        } catch { /* 坏记录则再记一条 */ }
+      }
+      this.audit(id, 'scope_unread', 'diff_read_failed', null, { base_sha: base, head_sha: head });
+    });
+  }
+  /** impl_done 之后：本地真实 git 工作树才核对 allowed_files。越界则留在 queued，不增加 review_fails。读失败同样留在 queued 待核验。 */
   private guardScopeAfterImpl(id: string, headHint?: string | null): void {
     const t = this.store.getTicket(id);
-    if (!t) return;
+    if (!t || (t.state !== 'queued' && t.state !== 'launching' && t.state !== 'running')) return;
     const hit = this.scopeHit(t, headHint);
-    if (hit) this.noteScopeViolation(id, t.revision, hit);
+    if (!hit) return;
+    if ('unread' in hit) { this.noteScopeUnread(id, t.revision, hit.base, hit.head); return; }
+    this.noteScopeViolation(id, t.revision, hit);
   }
-  private blockOnScope(t: TicketRecord, rev: number, headHint?: string | null): boolean {
-    const hit = this.scopeHit(t, headHint);
-    if (!hit) return false;
+  /** 事务内确认票据仍可进审。通过后调用方才能在事务外启动 git 或校验进程。 */
+  private claimQueued(id: string, rev: number): TicketRecord | null {
+    return this.store.tx(() => {
+      const cur = this.store.getTicket(id);
+      if (!cur || cur.revision !== rev || cur.state !== 'queued' || this.store.isWorktreeProtected(cur.worktree, cur.host)) return null;
+      return cur;
+    });
+  }
+  private blockOnScope(t: TicketRecord, rev: number, headHint?: string | null): 'scope_violation' | 'scope_unread' | 'stale_or_busy' | null {
+    const live = this.claimQueued(t.id, rev);
+    if (!live) return 'stale_or_busy';
+    const hit = this.scopeHit(live, headHint);
+    if (!hit) return null;
+    if ('unread' in hit) { this.noteScopeUnread(t.id, rev, hit.base, hit.head); return 'scope_unread'; }
     this.noteScopeViolation(t.id, rev, hit);
-    return true;
+    return 'scope_violation';
   }
-  private runVerify(t: TicketRecord): { ok: true } | { ok: false; argv: string[]; output: string } {
-    const cmds = t.verify_commands ?? [];
-    if (!cmds.length || t.host !== 'local' || !t.worktree || !fs.existsSync(t.worktree)) return { ok: true };
-    const env = this.gitReadEnv();
-    for (const argv of cmds) {
-      const bin = argv[0];
-      if (!bin) return { ok: false, argv, output: 'empty argv' };
-      let res: ReturnType<typeof spawnSync>;
-      try {
-        res = spawnSync(bin, argv.slice(1), { cwd: t.worktree, encoding: 'utf8', shell: false, windowsHide: true, timeout: 60_000, env });
-      } catch (e) { return { ok: false, argv, output: (e as Error).message }; }
-      if (res.error || res.status !== 0) {
-        const out = (v: unknown) => typeof v === 'string' ? v : '';
-        return { ok: false, argv, output: [`exit ${res.status ?? 'null'}`, out(res.stdout), out(res.stderr), res.error?.message ?? ''].filter(Boolean).join('\n') };
-      }
+  private runOneVerify(t: TicketRecord, argv: string[]): { ok: true } | { ok: false; argv: string[]; output: string } {
+    const bin = argv[0];
+    if (!bin) return { ok: false, argv, output: 'empty argv' };
+    let res: ReturnType<typeof spawnSync>;
+    try {
+      res = spawnSync(bin, argv.slice(1), { cwd: t.worktree, encoding: 'utf8', shell: false, windowsHide: true, timeout: 60_000, env: this.gitReadEnv() });
+    } catch (e) { return { ok: false, argv, output: (e as Error).message }; }
+    if (res.error || res.status !== 0) {
+      const out = (v: unknown) => typeof v === 'string' ? v : '';
+      return { ok: false, argv, output: [`exit ${res.status ?? 'null'}`, out(res.stdout), out(res.stderr), res.error?.message ?? ''].filter(Boolean).join('\n') };
     }
     return { ok: true };
   }
-  private noteVerifyFailed(id: string, rev: number, argv: string[], output: string): void {
+  private noteVerifyFailed(id: string, rev: number, argv: string[], output: string): boolean {
     const clipped = [...redactAuditText(output.slice(0, 32_000)).replace(/\s+/g, ' ').trim()].slice(0, 800).join('');
     const line = redactAuditText(`verify_failed: ${JSON.stringify(argv)} :: ${clipped}`);
-    this.store.tx(() => {
+    return this.store.tx(() => {
       const cur = this.store.getTicket(id);
-      if (!cur || cur.revision !== rev || cur.state !== 'queued') return;
+      if (!cur || cur.revision !== rev || cur.state !== 'queued' || this.store.isWorktreeProtected(cur.worktree, cur.host)) return false;
       const arr = this.pendingLines(cur.pending_input_json).filter((x) => !x.startsWith('verify_failed:'));
       arr.push(line);
       cur.pending_input_json = JSON.stringify(arr);
@@ -516,13 +538,23 @@ export class HufuEngine {
       this.store.saveTicket(cur);
       const safeCmd = argv.map((a) => redactAuditText(a));
       this.audit(id, 'verify_failed', safeCmd[0] ?? 'verify', null, pay({ command: safeCmd }, clipped));
+      return true;
     });
   }
-  private blockOnVerify(t: TicketRecord, rev: number): boolean {
-    const hit = this.runVerify(t);
-    if (hit.ok) return false;
-    this.noteVerifyFailed(t.id, rev, hit.argv, hit.output);
-    return true;
+  /** 每条命令启动前重新取得进审资格，进程本身放在事务外。停票或工作树被占用则不再启动。 */
+  private blockOnVerify(t: TicketRecord, rev: number): 'verify_failed' | 'stale_or_busy' | null {
+    const cmds = t.verify_commands ?? [];
+    if (!cmds.length || t.host !== 'local' || !t.worktree || !fs.existsSync(t.worktree)) return null;
+    for (let i = 0; i < cmds.length; i++) {
+      const live = this.claimQueued(t.id, rev);
+      if (!live || live.host !== 'local' || !live.worktree || !fs.existsSync(live.worktree)) return 'stale_or_busy';
+      const argv = live.verify_commands?.[i] ?? cmds[i];
+      if (!argv) continue;
+      const hit = this.runOneVerify(live, argv);
+      if (hit.ok) continue;
+      return this.noteVerifyFailed(t.id, rev, hit.argv, hit.output) ? 'verify_failed' : 'stale_or_busy';
+    }
+    return null;
   }
   private lastReviewExcerpt(ticketId: string): string {
     const row = this.store.db.prepare(`SELECT payload_json, summary FROM audit_log WHERE ticket_id=? AND event_type='review_verdict' ORDER BY seq DESC LIMIT 1`).get(ticketId) as { payload_json: string; summary: string } | undefined;
@@ -551,16 +583,20 @@ export class HufuEngine {
   }
   /** 进审前验净树、工作树锁与 HEAD !== base_sha，然后派发异家族审查。 */
   async beginReviews(id: string, maxParallel?: number, maxHostInFlight?: number | null): Promise<{ ok: boolean; reason?: string; executors?: string[] }> {
-    const t = this.store.getTicket(id);
-    if (!t || t.state !== 'queued') return { ok: false, reason: t ? 'invalid_state' : 'missing' };
-    if (this.store.isWorktreeProtected(t.worktree, t.host)) return { ok: false, reason: 'worktree_busy' };
-    const rev = t.revision, insp = await this.adapter.inspectWorktree(t.host, t.worktree);
+    const first = this.store.getTicket(id);
+    if (!first || first.state !== 'queued') return { ok: false, reason: first ? 'invalid_state' : 'missing' };
+    if (this.store.isWorktreeProtected(first.worktree, first.host)) return { ok: false, reason: 'worktree_busy' };
+    const rev = first.revision, insp = await this.adapter.inspectWorktree(first.host, first.worktree);
+    const t = this.claimQueued(id, rev);
+    if (!t) return { ok: false, reason: 'stale_or_busy' };
     if (!insp.clean || !insp.head_sha || insp.head_sha === t.base_sha) {
       this.store.tx(() => { const cur = this.store.getTicket(id)!; if (cur.revision === rev && cur.state === 'queued') { cur.state = 'waiting_human'; this.store.saveTicket(cur); this.audit(id, 'gate_reject', 'clean_commit'); } });
       return { ok: false, reason: 'clean_commit' };
     }
-    if (this.blockOnScope(t, rev, insp.head_sha)) return { ok: false, reason: 'scope_violation' };
-    if (this.blockOnVerify(t, rev)) return { ok: false, reason: 'verify_failed' };
+    const scopeReason = this.blockOnScope(t, rev, insp.head_sha);
+    if (scopeReason) return { ok: false, reason: scopeReason };
+    const verifyReason = this.blockOnVerify(t, rev);
+    if (verifyReason) return { ok: false, reason: verifyReason };
     const prevFail = this.lastFailedReview(id);
     if (prevFail?.head && insp.head_sha === prevFail.head) {
       this.store.tx(() => {
