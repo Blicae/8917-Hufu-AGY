@@ -130,7 +130,7 @@ function raise(current: DoctorStatus, next: DoctorStatus): DoctorStatus {
 export function createDoctorExec(spawn: DoctorSpawn = spawnSync as unknown as DoctorSpawn): DoctorExec {
   return (cmd, args) => {
     try {
-      const res = spawn(cmd, args, DOCTOR_SPAWN_OPTS);
+      const res = spawn(cmd, args, { ...DOCTOR_SPAWN_OPTS, shell: false, windowsHide: true });
       const stdout = textOf(res.stdout);
       const stderr = textOf(res.stderr);
       if (res.error) return { ok: false, stdout, stderr: stderr || res.error.message };
@@ -294,7 +294,12 @@ const WIN_BATCH = /\.(?:cmd|bat)$/i;
 const SHIM_DP0 = /"%dp0%\\([^"\r\n]+\.(?:cjs|mjs|js))"/i;
 const SHIM_TILDE = /"%~dp0([^"\r\n]+\.(?:cjs|mjs|js))"/i;
 
+function isUncPath(file: string): boolean {
+  return /^(?:\\\\|\/\/)/.test(file);
+}
+
 function isFile(file: string): boolean {
+  if (!file || isUncPath(file)) return false;
   try { return fs.statSync(file).isFile(); } catch { return false; }
 }
 
@@ -389,12 +394,50 @@ export function resolveLocalLaunch(command: string, platform: string, pathEnv = 
   return launchMissing(`${command} not on PATH`);
 }
 
-function probeCommand(name: string, command: string, exec: DoctorExec, platform: string, homeDir: string): ProbeHit {
-  if (!command || command.startsWith('-') || /[\u0000-\u001F\u007F]/.test(command)) {
-    return { name, command, found: false, unsafe: true, einval: false, note: 'unsafe command token' };
+function resolveExternalRunnerLaunch(command: string, platform: string, pathEnv = process.env.PATH): LocalLaunch {
+  if (platform !== 'win32') {
+    if (explicitPath(command)) {
+      return isFile(command) ? launchOk(command) : launchMissing(`explicit path missing: ${command}`);
+    }
+    return launchMissing(`${command} not on PATH`);
+  }
+  const dirs = (pathEnv ?? '').split(path.delimiter).filter(Boolean);
+  if (NODE_SCRIPT.test(command)) {
+    const label = explicitPath(command) && !isFile(command) ? `explicit path missing: ${command}` : '';
+    return label ? launchMissing(label) : { spawnable: false, einval: true, note: `external runner script not directly spawnable with shell:false (EFTYPE): ${command}` };
+  }
+  if (WIN_BATCH.test(command)) {
+    if (explicitPath(command)) return isFile(command) ? launchEinval(command) : launchMissing(`explicit path missing: ${command}`);
+    const hit = dirs.map((dir) => path.join(dir, command)).find((file) => isFile(file));
+    return hit ? launchEinval(hit) : launchMissing(`${command} not on PATH`);
+  }
+  if (WIN_EXE.test(command)) {
+    if (explicitPath(command)) return isFile(command) ? launchOk(command) : launchMissing(`explicit path missing: ${command}`);
+    const hit = dirs.map((dir) => path.join(dir, command)).find((file) => isFile(file));
+    return hit ? launchOk(hit) : launchMissing(`${command} not on PATH`);
+  }
+  if (explicitPath(command)) {
+    return isFile(command) ? launchOk(command) : launchMissing(`explicit path missing: ${command}`);
+  }
+  for (const dir of dirs) {
+    for (const ext of ['.exe', '.com']) {
+      const exe = path.join(dir, `${command}${ext}`);
+      if (isFile(exe)) return launchOk(exe);
+    }
+  }
+  const batchHit = dirs.flatMap((dir) => [path.join(dir, `${command}.cmd`), path.join(dir, `${command}.bat`)]).find((file) => isFile(file));
+  if (batchHit) return launchEinval(batchHit);
+  return launchMissing(`${command} not on PATH`);
+}
+
+function probeCommand(name: string, command: string, exec: DoctorExec, platform: string, homeDir: string, externalRunner = false): ProbeHit {
+  if (!command || command.startsWith('-') || /[\u0000-\u001F\u007F]/.test(command) || isUncPath(command)) {
+    return { name, command, found: false, unsafe: true, einval: false, note: isUncPath(command) ? 'unsafe UNC path' : 'unsafe command token' };
   }
   if (platform === 'win32' || explicitPath(command) || NODE_SCRIPT.test(command)) {
-    const launch = resolveLocalLaunch(command, platform, process.env.PATH, homeDir);
+    const launch = externalRunner
+      ? resolveExternalRunnerLaunch(command, platform, process.env.PATH)
+      : resolveLocalLaunch(command, platform, process.env.PATH, homeDir);
     return { name, command, found: launch.spawnable, unsafe: false, einval: launch.einval, note: launch.note };
   }
   const lookup = pathLookupCommand(platform);
@@ -426,8 +469,8 @@ function executorCheck(cfg: HufuConfig, exec: DoctorExec, platform: string, home
     };
   }
   const hits = [
-    ...extra.map((item) => probeCommand(item.name, item.command, exec, platform, homeDir)),
-    ...names.map((name) => probeCommand(name, commandForExecutor(name, cfg.runner.executors), exec, platform, homeDir)),
+    ...extra.map((item) => probeCommand(item.name, item.command, exec, platform, homeDir, true)),
+    ...names.map((name) => probeCommand(name, commandForExecutor(name, cfg.runner.executors), exec, platform, homeDir, false)),
   ];
   let status: DoctorStatus = 'ok';
   for (const hit of hits) {

@@ -631,4 +631,62 @@ describe('doctor', { concurrency: false }, () => {
       fs.rmSync(cwd, { recursive: true, force: true });
     }
   });
+
+  test('offline doctor rejects Windows UNC review executor without statSync and flags .cmd/.mjs external runner on Windows', () => {
+    const cwd = makeRepo('hufu-doctor-unc-');
+    const shimDir = path.join(cwd, 'bin');
+    fs.mkdirSync(shimDir, { recursive: true });
+    const shimEntry = path.join(shimDir, 'runner-entry.mjs');
+    const shimCmd = path.join(shimDir, 'ext-runner.cmd');
+    fs.writeFileSync(shimEntry, 'console.log("ok");\n');
+    fs.writeFileSync(shimCmd, '@"%~dp0runner-entry.mjs" %*\n');
+    const userFile = path.join(cwd, 'user.json');
+    writeJson(path.join(cwd, '.hufu', 'config.json'), {
+      schema_version: 1,
+      tracker: { kind: 'local', target_branch: 'main' },
+      workflow: { review_executors: ['\\\\evil-share\\share\\tool.exe'] },
+    });
+    writeJson(userFile, {
+      schema_version: 1,
+      runner: { command: shimCmd },
+    });
+    const statCalls: string[] = [];
+    const origStatSync = fs.statSync;
+    const { exec, calls } = recordingExec();
+    try {
+      (fs as any).statSync = (target: fs.PathLike, opts?: any) => {
+        statCalls.push(String(target));
+        return origStatSync(target as any, opts);
+      };
+      const report = runDoctor({
+        cwd,
+        offline: true,
+        pluginDir: path.join(cwd, 'no-plugin'),
+        exec,
+        env: isolatedEnv({ HUFU_USER_CONFIG: userFile }),
+      }, 'win32');
+      const exCheck = check(report, 'executors');
+      assert.equal(exCheck.status, 'fail');
+      assert.match(exCheck.detail ?? '', /unsafe UNC path/);
+      assert.match(exCheck.detail ?? '', /not spawnable with shell:false/);
+      assert.equal(statCalls.some((p) => p.startsWith('\\\\') || p.startsWith('//')), false);
+      assertNoSsh(calls);
+
+      writeJson(userFile, {
+        schema_version: 1,
+        runner: { command: shimEntry },
+      });
+      const mjsReport = runDoctor({
+        cwd,
+        offline: true,
+        pluginDir: path.join(cwd, 'no-plugin'),
+        exec,
+        env: isolatedEnv({ HUFU_USER_CONFIG: userFile }),
+      }, 'win32');
+      assert.match(check(mjsReport, 'executors').detail ?? '', /EFTYPE/);
+    } finally {
+      (fs as any).statSync = origStatSync;
+      fs.rmSync(cwd, { recursive: true, force: true });
+    }
+  });
 });
