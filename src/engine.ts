@@ -3,7 +3,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { toObs } from './adapter.ts';
-import { buildWorkerEnv, redactInlineDiff, redactSecrets } from './env.ts';
+import { buildWorkerEnv, redactCommandArgv, redactInlineDiff, redactSecrets } from './env.ts';
 import { HufuStore } from './store.ts';
 import { DEFAULT_ALLOWED_IGNORED_DIRS, fileMatchesAllowed, isSha40, normalizeFamilyName, normalizeRepoPath, resolveExecutorFamily, type CardRecord, type DispatchObservation, type DispatchRecord, type ExecutorSpec, type GcRecord, type RemoveWorktreeResult, type ReviewSeverity, type ReviewSeverityInfo, type RoutingConfig, type RunnerAdapter, type SessionPolicy, type Sha40, type SshHostSpec, type TelemetryPool, type TelemetrySnapshot, type TicketRecord, type TrackerKind, type WorkflowConfig, type WorktreeInspection } from './types.ts';
 import { normWtKey } from './workspace.ts';
@@ -495,6 +495,38 @@ export class HufuEngine {
     if ('unread' in hit) { this.noteScopeUnread(id, t.revision, hit.base, hit.head); return; }
     this.noteScopeViolation(id, t.revision, hit);
   }
+  private verifyLockKey(id: string): string { return `verify_lock:${id}`; }
+  private isVerifyLockLive(raw: unknown): boolean {
+    if (!raw || typeof raw !== 'object') return false;
+    const lock = raw as { pid?: unknown; expires_at?: unknown };
+    const pid = Number(lock.pid);
+    const expiresAt = Number(lock.expires_at);
+    if (!Number.isInteger(pid) || pid <= 0 || !Number.isFinite(expiresAt) || expiresAt <= Date.now()) return false;
+    try { process.kill(pid, 0); return true; } catch (e) { return (e as NodeJS.ErrnoException).code === 'EPERM'; }
+  }
+  private lockVerifyCancelUncertain(cur: TicketRecord): void {
+    const rev = cur.revision;
+    cur.state = 'cancel_uncertain';
+    this.store.saveTicket(cur);
+    this.store.db.prepare(`INSERT OR IGNORE INTO cards(id,ticket_id,expected_revision,kind,title,body,options_json,decision,decided_at) VALUES(?,?,?,?,?,?,?,?,?)`)
+      .run(`card:${cur.id}:verify_cu:${rev}`, cur.id, rev, 'cancel_uncertain', '校验停票待确认', '', JSON.stringify(['confirmed_dead', 'confirmed_dead_stop']), null, null);
+    this.audit(cur.id, 'cancel_uncertain', 'verify_lock_active');
+  }
+  /** 事务内确认票据可进审并登记跨进程校验占位；提交后方可在事务外运行校验命令。 */
+  private claimVerifySlot(id: string, rev: number, owner: string): TicketRecord | null {
+    return this.store.tx(() => {
+      const cur = this.store.getTicket(id);
+      if (!cur || cur.revision !== rev || cur.state !== 'queued' || this.store.isWorktreeProtected(cur.worktree, cur.host)) return null;
+      const key = this.verifyLockKey(id);
+      const existing = this.store.getMetaJson<{ owner?: unknown }>(key);
+      if (this.isVerifyLockLive(existing) && existing?.owner !== owner) return null;
+      this.store.setMetaJson(key, { owner, pid: process.pid, rev, expires_at: Date.now() + 90_000 });
+      return cur;
+    });
+  }
+  private releaseVerifySlot(id: string, owner: string): void {
+    this.store.releaseMetaLock(this.verifyLockKey(id), owner);
+  }
   /** 事务内确认票据仍可进审。通过后调用方才能在事务外启动 git 或校验进程。 */
   private claimQueued(id: string, rev: number): TicketRecord | null {
     return this.store.tx(() => {
@@ -526,8 +558,9 @@ export class HufuEngine {
     return { ok: true };
   }
   private noteVerifyFailed(id: string, rev: number, argv: string[], output: string): boolean {
+    const safeCmd = redactCommandArgv(argv);
     const clipped = [...redactAuditText(output.slice(0, 32_000)).replace(/\s+/g, ' ').trim()].slice(0, 800).join('');
-    const line = redactAuditText(`verify_failed: ${JSON.stringify(argv)} :: ${clipped}`);
+    const line = redactAuditText(`verify_failed: ${JSON.stringify(safeCmd)} :: ${clipped}`);
     return this.store.tx(() => {
       const cur = this.store.getTicket(id);
       if (!cur || cur.revision !== rev || cur.state !== 'queued' || this.store.isWorktreeProtected(cur.worktree, cur.host)) return false;
@@ -536,25 +569,29 @@ export class HufuEngine {
       cur.pending_input_json = JSON.stringify(arr);
       cur.state = 'queued';
       this.store.saveTicket(cur);
-      const safeCmd = argv.map((a) => redactAuditText(a));
       this.audit(id, 'verify_failed', safeCmd[0] ?? 'verify', null, pay({ command: safeCmd }, clipped));
       return true;
     });
   }
-  /** 每条命令启动前重新取得进审资格，进程本身放在事务外。停票或工作树被占用则不再启动。 */
+  /** 每条命令启动前登记并续约校验锁，进程本身在事务外运行；停票看见校验锁时转入 cancel_uncertain。 */
   private blockOnVerify(t: TicketRecord, rev: number): 'verify_failed' | 'stale_or_busy' | null {
     const cmds = t.verify_commands ?? [];
     if (!cmds.length || t.host !== 'local' || !t.worktree || !fs.existsSync(t.worktree)) return null;
-    for (let i = 0; i < cmds.length; i++) {
-      const live = this.claimQueued(t.id, rev);
-      if (!live || live.host !== 'local' || !live.worktree || !fs.existsSync(live.worktree)) return 'stale_or_busy';
-      const argv = live.verify_commands?.[i] ?? cmds[i];
-      if (!argv) continue;
-      const hit = this.runOneVerify(live, argv);
-      if (hit.ok) continue;
-      return this.noteVerifyFailed(t.id, rev, hit.argv, hit.output) ? 'verify_failed' : 'stale_or_busy';
+    const owner = `${process.pid}:${BOOT_ID}:${crypto.randomBytes(4).toString('hex')}`;
+    try {
+      for (let i = 0; i < cmds.length; i++) {
+        const live = this.claimVerifySlot(t.id, rev, owner);
+        if (!live || live.host !== 'local' || !live.worktree || !fs.existsSync(live.worktree)) return 'stale_or_busy';
+        const argv = live.verify_commands?.[i] ?? cmds[i];
+        if (!argv) continue;
+        const hit = this.runOneVerify(live, argv);
+        if (hit.ok) continue;
+        return this.noteVerifyFailed(t.id, rev, hit.argv, hit.output) ? 'verify_failed' : 'stale_or_busy';
+      }
+      return null;
+    } finally {
+      this.releaseVerifySlot(t.id, owner);
     }
-    return null;
   }
   private lastReviewExcerpt(ticketId: string): string {
     const row = this.store.db.prepare(`SELECT payload_json, summary FROM audit_log WHERE ticket_id=? AND event_type='review_verdict' ORDER BY seq DESC LIMIT 1`).get(ticketId) as { payload_json: string; summary: string } | undefined;
@@ -1410,6 +1447,10 @@ export class HufuEngine {
       const rows = this.store.db.prepare(`SELECT dispatch_id FROM dispatches WHERE ticket_id=? AND finished_at IS NULL`).all(t.id) as Array<{ dispatch_id: string }>;
       for (const row of rows) this.store.finishDispatch(row.dispatch_id, 'cancelled', 'stopped', 0, null);
       if (uncertain || t.state === 'cancel_uncertain') return;
+      if (this.isVerifyLockLive(this.store.getMetaJson(this.verifyLockKey(t.id)))) {
+        this.lockVerifyCancelUncertain(t);
+        return;
+      }
       t.state = 'stopped';
       this.store.saveTicket(t);
       this.store.db.prepare(`UPDATE cards SET decision='cancelled', decided_at=? WHERE ticket_id=? AND decision IS NULL AND id!=? AND kind!='cancel_uncertain'`).run(this.store.now(), t.id, cardId);
@@ -1427,6 +1468,10 @@ export class HufuEngine {
     return this.store.tx(() => {
       const cur = this.store.getTicket(id)!;
       if (!uncertain && cur.state !== 'cancel_uncertain' && cur.state !== 'merging') {
+        if (this.isVerifyLockLive(this.store.getMetaJson(this.verifyLockKey(id)))) {
+          this.lockVerifyCancelUncertain(cur);
+          return cur;
+        }
         cur.state = 'stopped'; this.store.saveTicket(cur);
         this.store.db.prepare(`UPDATE cards SET decision='cancelled', decided_at=? WHERE ticket_id=? AND decision IS NULL AND kind!='cancel_uncertain'`).run(this.store.now(), id);
         this.audit(id, 'stop', 'no_more_dispatch');

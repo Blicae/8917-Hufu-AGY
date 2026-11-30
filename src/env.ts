@@ -125,3 +125,29 @@ export function redactInlineDiff(text: string): string {
     .replace(PLAIN_TOKEN_RE, '[REDACTED_SECRET]')
     .replace(DASH_TOKEN_RE, '[REDACTED_SECRET]');
 }
+
+const SENSITIVE_ARG_FLAG_RE = /^--?(?:password|pass|passwd|pwd|token|secret|api[-_]?key|private[-_]?key|credential|auth(?:[-_]?token)?)$/i;
+/** 仅用于展示、审计与详情视图脱敏，严禁写回待执行的 verify_commands，覆盖 `--password val` 分段传参。 */
+export function redactCommandArgv(argv: readonly string[]): string[] {
+  const out: string[] = [];
+  let maskNext = false;
+  for (const arg of argv) {
+    if (maskNext) {
+      out.push('[REDACTED_SECRET]');
+      maskNext = false;
+      continue;
+    }
+    if (SENSITIVE_ARG_FLAG_RE.test(arg)) {
+      out.push(arg);
+      maskNext = true;
+      continue;
+    }
+    out.push(redactSecrets(redactInlineDiff(arg)).text);
+  }
+  return out;
+}
+
+export function redactTicketForView<T extends { verify_commands?: string[][] }>(ticket: T): T {
+  if (!ticket.verify_commands?.length) return ticket;
+  return { ...ticket, verify_commands: ticket.verify_commands.map((argv) => redactCommandArgv(argv)) };
+}

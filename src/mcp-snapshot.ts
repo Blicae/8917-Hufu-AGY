@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { buildRemoteRunnerEnv } from './env.ts';
+import { buildRemoteRunnerEnv, redactTicketForView } from './env.ts';
 import { evaluateAdmission, probeLocalHost, Recent429Tracker } from './admission.ts';
 import { configSignature, isSha40, loadConfigWithSig, normalizeFamilyName, resolveExecutorFamily, type BulletinEntry, type CapabilityItem, type HostHealthSnapshot, type HufuConfig, type MergeGateCheck, type MergeGateView, type ModelScoreDay, type MrDetail, type RunnerAdapter, type SessionGuardSnapshot, type SessionPolicy, type TelemetryPool, type TelemetrySnapshot, type TicketRecord, type TrackerSnapshot, type WaveSummary, type WorkspaceSummary } from './types.ts';
 import { HufuStore, resolveDbPath } from './store.ts';
@@ -836,7 +836,7 @@ export async function ticketDetail(c: Ctx, args: Record<string, any>) {
   const dispatches = (c.store.db.prepare(`SELECT dispatch_id, revision, role, executor, family, state, error_code, exit_code, created_at, finished_at, model_version, thinking, head_sha, duration_ms, input_tokens, output_tokens, cache_read_tokens, live_activity FROM dispatches WHERE ticket_id=? ORDER BY rowid DESC LIMIT 30`).all(id) as Array<Record<string, any>>).map((d) => ({ ...d, live_activity: typeof d.live_activity === 'string' ? redactSecrets(d.live_activity).text : d.live_activity }));
   const events = redactEvents(c.store.why(id).slice(-40));
   const tr = t.mr_iid != null ? probeCached(c, t.mr_iid) : null;
-  return okRes({ ticket: t, merge_gate: t.state === 'ready_to_merge' ? computeMergeGate(c, t, tr) : null, dispatches, events, mr_detail });
+  return okRes({ ticket: redactTicketForView(t), merge_gate: t.state === 'ready_to_merge' ? computeMergeGate(c, t, tr) : null, dispatches, events, mr_detail });
 }
 
 export function setCampaign(c: Ctx, args: Record<string, any>, flag: { mutated: boolean }) {

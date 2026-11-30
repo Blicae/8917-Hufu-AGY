@@ -6,6 +6,7 @@ import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import { HufuEngine, extractReviewSeverity } from '../src/engine.ts';
+import { redactCommandArgv, redactTicketForView } from '../src/env.ts';
 import { HufuStore } from '../src/store.ts';
 import { fileMatchesAllowed, normalizeRepoPath, normalizeTicketSpec, type DispatchRecord, type RunnerAdapter, type TicketRecord, type WorkflowConfig } from '../src/types.ts';
 
@@ -323,20 +324,25 @@ test('failed diff read on a real local worktree stays queued for another verific
   } finally { close(store, dir); }
 });
 
-test('verify_commands gate redacts output and does not spawn reviewers or burn review_fails', async () => {
+test('verify_commands preserves raw executable argv while redacting display, feedback, audit, and split secrets', async () => {
   const dir = tmp();
   const box = path.join(dir, 'box');
   fs.mkdirSync(box);
   const { store, engine, ad } = boot(dir);
   try {
+    const splitPass = 'PlainSecretPass99';
     store.putTicket(ticket({
       id: 'vf', worktree: box, review_fails: 1,
-      verify_commands: [[process.execPath, '-e', `process.stdout.write("token ${TOKEN} here"); process.exit(1)`]],
+      verify_commands: [[process.execPath, '-e', `const token = "x"; process.stdout.write("token ${TOKEN} here"); process.exit(token === "x" ? 1 : 0)`, '--password', splitPass]],
     }));
-    const rawCmd = store.db.prepare(`SELECT verify_commands FROM tickets WHERE id='vf'`).get() as { verify_commands: string };
-    assert.equal(rawCmd.verify_commands.includes(TOKEN), false);
-    assert.match(rawCmd.verify_commands, /REDACTED_SECRET/);
-    assert.equal(JSON.stringify(store.getTicket('vf')!.verify_commands).includes(TOKEN), false);
+    // Executable argv stays exact in SQLite/store so scripts referencing "token" keep real exit code 1.
+    assert.equal(store.getTicket('vf')!.verify_commands?.[0]?.includes('--password'), true);
+    assert.equal(store.getTicket('vf')!.verify_commands?.[0]?.includes(splitPass), true);
+    const view = redactTicketForView(store.getTicket('vf')!);
+    assert.equal(JSON.stringify(view.verify_commands).includes(TOKEN), false);
+    assert.equal(JSON.stringify(view.verify_commands).includes(splitPass), false);
+    assert.deepEqual(redactCommandArgv(['tool', '--password', splitPass, '--token=abc']), ['tool', '--password', '[REDACTED_SECRET]', '--token=[REDACTED_SECRET]']);
+
     const res = await engine.beginReviews('vf');
     assert.deepEqual(res, { ok: false, reason: 'verify_failed' });
     assert.equal(ad.starts, 0);
@@ -345,11 +351,32 @@ test('verify_commands gate redacts output and does not spawn reviewers or burn r
     assert.equal(t.state, 'queued');
     assert.equal(t.review_fails, 1);
     assert.equal(t.pending_input_json.includes(TOKEN), false);
+    assert.equal(t.pending_input_json.includes(splitPass), false);
     assert.match(t.pending_input_json, /verify_failed:/);
     assert.match(t.pending_input_json, /REDACTED_SECRET/);
     const ev = store.why('vf').find((e) => e.event_type === 'verify_failed')!;
     assert.equal(ev.payload_json.includes(TOKEN), false);
+    assert.equal(ev.payload_json.includes(splitPass), false);
     assert.match(ev.payload_json, /REDACTED_SECRET/);
+
+    // Verify executable preservation on `const token = "x"` check specifically: if redacted to [REDACTED_SECRET], script would exit 0 instead of 1.
+    store.putTicket(ticket({
+      id: 'vf-tok-var', worktree: box, review_fails: 0,
+      verify_commands: [[process.execPath, '-e', 'const token = "keep"; process.exit(token === "keep" ? 1 : 0)']],
+    }));
+    assert.deepEqual(await engine.beginReviews('vf-tok-var', 1), { ok: false, reason: 'verify_failed' });
+    assert.equal(store.getTicket('vf-tok-var')!.state, 'queued');
+
+    // Live cross-process verify lock prevents stopTicket from claiming stopped while active.
+    const boxLock = path.join(dir, 'box-lock');
+    fs.mkdirSync(boxLock);
+    store.putTicket(ticket({ id: 'vf-lock', worktree: boxLock }));
+    store.setMetaJson('verify_lock:vf-lock', { owner: 'other-worker', pid: process.pid, rev: 1, expires_at: Date.now() + 60_000 });
+    const blockedStop = await engine.stopTicket('vf-lock');
+    assert.equal(blockedStop.state, 'cancel_uncertain');
+    assert.ok(store.listOpenCards().some((c) => c.ticket_id === 'vf-lock' && c.kind === 'cancel_uncertain'));
+    assert.deepEqual(await engine.beginReviews('vf-lock'), { ok: false, reason: 'invalid_state' });
+    store.releaseMetaLock('verify_lock:vf-lock', 'other-worker');
 
     store.putTicket(ticket({ id: 'sh', worktree: box, verify_commands: [['node -e process.exit(0)']] }));
     const shelled = await engine.beginReviews('sh');
