@@ -717,6 +717,36 @@ const redactJsonText = (raw: string): string => {
 };
 export const redactEvents = (rows: ReturnType<HufuStore['why']>) => rows.map((e) => ({ ...e, summary: redactSecrets(e.summary).text, payload_json: redactJsonText(e.payload_json) }));
 
+const WHY_LABEL: Record<string, string> = {
+  upsert: '提交', dep_wait: '等待依赖', dep_unlocked: '依赖已满足', impl_done: '编码完成', review_bound: '进入审查',
+  review_verdict: '审查结论', review_void: '审查作废', review_group_wait: '等待同组编码', ready: '待合并',
+  scope_violation: '越界', verify_failed: '校验失败', quota_freeze: '额度冻结', start_fail: '启动失败',
+  append: '追加需求', gate_reject: '门禁拒绝', reconcile_merge: '已核销合入', reconcile_indirect_merge: '间接合入',
+  manual_close: '手动收口', decide_card: '卡片裁决', retry_in_place: '原地重试', stop: '停止',
+};
+/** 审计链的短时间线。已脱敏、只保留最近若干条，并限制总长度。 */
+export function formatWhy(events: Array<{ event_type?: string; summary?: string; created_at?: string }>, ticket?: { id?: string; state?: string; title?: string } | null): string {
+  const clip = (v: unknown, n: number) => oneLine(redactSecrets(typeof v === 'string' ? v : '').text, n);
+  const id = clip(ticket?.id, 80);
+  const state = clip(ticket?.state, 40);
+  const title = clip(ticket?.title, 60);
+  const head = [id, state ? `[${state}]` : '', title ? `「${title}」` : ''].filter(Boolean).join(' ');
+  const recent = events.slice(-10);
+  if (!recent.length) return head ? `${head}：尚无审计事件` : '尚无审计事件';
+  const bits = recent.map((e) => {
+    const type = clip(e.event_type, 40) || 'event';
+    const label = WHY_LABEL[type] ?? type;
+    const when = typeof e.created_at === 'string' ? (e.created_at.match(/T(\d{2}:\d{2}:\d{2})/)?.[1] ?? '') : '';
+    const sum = clip(e.summary, 72);
+    const body = sum && sum !== type ? `${label}(${type}): ${sum}` : `${label}(${type})`;
+    return when ? `${when} ${body}` : body;
+  });
+  const omitted = events.length > recent.length ? `（仅最近 ${recent.length} 条）` : '';
+  const text = `${head ? `${head}\n` : ''}${bits.join(' → ')}${omitted}`;
+  const chars = [...text];
+  return chars.length <= 800 ? text : `${chars.slice(0, 799).join('')}…`;
+}
+
 function remoteHostname(url: string): string {
   if (url.includes('://')) { try { return new URL(url).hostname.toLowerCase(); } catch { return ''; } }
   return (url.match(/^[^@]+@([^:/]+)[:/]/)?.[1] ?? '').toLowerCase();

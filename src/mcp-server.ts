@@ -6,18 +6,18 @@ import { listUserWorkspaceHints, loadConfig, type WorkspaceSummary } from './typ
 import { isSelfPluginDir, normFsPath, pathHash, resolveWorkspace } from './workspace.ts';
 import { verifyApproveOverride, verifyCancelDead, decideCardAction } from './mcp-cards.ts';
 import { bindMr, runCloseTicket, runGcPrune, runReconcile, runSubmitTicket, runSubmitWave, syncInflight } from './mcp-reconcile.ts';
-import { type Ctx, FLYING, SERVER_VERSION, admissionCfgFor, admissionFor, boardSummary, clearKickPending, depsOf, detectCapabilities, docPreviewRel, ensureFreshHostHealth, enter, errRes, leave, maybeReloadConfig, okRes, openCtx, readDocPreview, readPanelHtml, redactEvents, setCampaign, snapshot, ticketDetail, writeStateMd } from './mcp-snapshot.ts';
+import { type Ctx, FLYING, SERVER_VERSION, admissionCfgFor, admissionFor, boardSummary, clearKickPending, depsOf, detectCapabilities, docPreviewRel, ensureFreshHostHealth, enter, errRes, formatWhy, leave, maybeReloadConfig, okRes, openCtx, readDocPreview, readPanelHtml, redactEvents, setCampaign, snapshot, ticketDetail, writeStateMd } from './mcp-snapshot.ts';
 
 export { detectCapabilities };
 
-const UI_URI = 'ui://hufu/panel', UI_MIME = 'text/html;profile=mcp-app', S_OPT = { type: 'string' }, N_OPT = { type: 'number' }, B_OPT = { type: 'boolean' }, S_ARR = { type: 'array', items: S_OPT }, NULL_OBJ = { anyOf: [{ type: 'object' }, { type: 'null' }] };
+const UI_URI = 'ui://hufu/panel', UI_MIME = 'text/html;profile=mcp-app', S_OPT = { type: 'string' }, N_OPT = { type: 'number' }, B_OPT = { type: 'boolean' }, S_ARR = { type: 'array', items: S_OPT }, ARGV_ARR = { type: 'array', items: S_ARR }, NULL_OBJ = { anyOf: [{ type: 'object' }, { type: 'null' }] };
 const APP_ONLY = new Set(['hufu_ui_poll', 'hufu_ui_ticket_detail', 'hufu_ui_doc_preview']);
 const PANE_META = { ui: { resourceUri: UI_URI }, 'com.google.antigravity/ui': { entrypoints: [{ type: 'aux_pane', title: '虎符' }, { type: 'global', title: '虎符 · 看板' }] } }, APP_META = { ui: { visibility: ['app'] } };
 const PROTO = new Set(['2024-11-05', '2025-03-26', '2025-06-18', '2025-11-25']);
 const TOOLS = [
   { name: 'hufu_board_summary', description: '读取当前虎符看板摘要并打开面板', inputSchema: { type: 'object', properties: { cwd: S_OPT, compact: B_OPT } }, _meta: PANE_META },
-  { name: 'hufu_submit_ticket', description: '提交一张单票并可选立即派发（branch/worktree/base_sha 可省略自动派生并确保隔离工作树）', inputSchema: { type: 'object', required: ['title'], properties: { id: S_OPT, title: S_OPT, prompt: S_OPT, worktree: S_OPT, branch: S_OPT, target_branch: S_OPT, base_sha: S_OPT, host: S_OPT, cwd: S_OPT, author_family: S_OPT, mr_iid: N_OPT, mr_url: S_OPT, kick: B_OPT, executor: S_OPT, wave: N_OPT, depends_on: S_ARR, skills: S_ARR, tags: S_ARR, tips: S_OPT } } },
-  { name: 'hufu_submit_wave', description: '原子校验 DAG 依赖并批量提交一个波次的多张票据，按主机健康准入平滑起跑', inputSchema: { type: 'object', required: ['tickets'], properties: { cwd: S_OPT, wave: N_OPT, target_branch: S_OPT, host: S_OPT, coding_pin: S_OPT, review_pin: S_OPT, kick: B_OPT, tickets: { type: 'array', items: { type: 'object', required: ['title'], properties: { id: S_OPT, title: S_OPT, prompt: S_OPT, worktree: S_OPT, branch: S_OPT, target_branch: S_OPT, base_sha: S_OPT, host: S_OPT, author_family: S_OPT, mr_iid: N_OPT, mr_url: S_OPT, executor: S_OPT, wave: N_OPT, depends_on: S_ARR, skills: S_ARR, tags: S_ARR, tips: S_OPT } } } } } },
+  { name: 'hufu_submit_ticket', description: '提交一张单票并可选立即派发（branch/worktree/base_sha 可省略自动派生并确保隔离工作树）', inputSchema: { type: 'object', required: ['title'], properties: { id: S_OPT, title: S_OPT, prompt: S_OPT, worktree: S_OPT, branch: S_OPT, target_branch: S_OPT, base_sha: S_OPT, host: S_OPT, cwd: S_OPT, author_family: S_OPT, mr_iid: N_OPT, mr_url: S_OPT, kick: B_OPT, executor: S_OPT, wave: N_OPT, depends_on: S_ARR, skills: S_ARR, tags: S_ARR, tips: S_OPT, allowed_files: S_ARR, verify_commands: ARGV_ARR, review_group: S_OPT } } },
+  { name: 'hufu_submit_wave', description: '原子校验 DAG 依赖并批量提交一个波次的多张票据，按主机健康准入平滑起跑', inputSchema: { type: 'object', required: ['tickets'], properties: { cwd: S_OPT, wave: N_OPT, target_branch: S_OPT, host: S_OPT, coding_pin: S_OPT, review_pin: S_OPT, kick: B_OPT, tickets: { type: 'array', items: { type: 'object', required: ['title'], properties: { id: S_OPT, title: S_OPT, prompt: S_OPT, worktree: S_OPT, branch: S_OPT, target_branch: S_OPT, base_sha: S_OPT, host: S_OPT, author_family: S_OPT, mr_iid: N_OPT, mr_url: S_OPT, executor: S_OPT, wave: N_OPT, depends_on: S_ARR, skills: S_ARR, tags: S_ARR, tips: S_OPT, allowed_files: S_ARR, verify_commands: ARGV_ARR, review_group: S_OPT } } } } } },
   { name: 'hufu_bind_mr', description: '后补绑定票据的 PR/MR 编号与链接', inputSchema: { type: 'object', required: ['ticket_id', 'mr_iid'], properties: { cwd: S_OPT, ticket_id: S_OPT, mr_iid: N_OPT, mr_url: S_OPT } } },
   { name: 'hufu_append_input', description: '向指定票据软追加需求并递增 revision（传入 retry: true 可将 failed 票据原地重置失败计数并重新入队）', inputSchema: { type: 'object', required: ['ticket_id'], properties: { cwd: S_OPT, ticket_id: S_OPT, text: S_OPT, retry: B_OPT } } },
   { name: 'hufu_answer_card', description: '参谋回答阻塞卡片（单写幂等）', inputSchema: { type: 'object', required: ['card_id', 'decision'], properties: { cwd: S_OPT, card_id: S_OPT, decision: S_OPT } } },
@@ -232,7 +232,12 @@ async function main(): Promise<void> {
         if (!res.ok) return errRes(res.err);
         flag.mutated = true; return okRes({ ticket: res.ticket });
       }
-      if (name === 'hufu_why') return okRes({ events: redactEvents(c.store.why(String(args.ticket_id ?? ''))) });
+      if (name === 'hufu_why') {
+        const id = String(args.ticket_id ?? '');
+        const events = redactEvents(c.store.why(id));
+        const summary = formatWhy(events, c.store.getTicket(id));
+        return okRes({ events, summary }, summary);
+      }
       if (name === 'hufu_submit_ticket') return await runSubmitTicket(c, args, flag);
       if (name === 'hufu_submit_wave') return await runSubmitWave(c, args, flag);
       if (name === 'hufu_append_input') {
