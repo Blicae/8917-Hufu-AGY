@@ -1284,6 +1284,8 @@ if (mode === 'meta') {
   const secret = 'supersecretvalue';
   const tail = 'Z'.repeat(1182);
   process.stdout.write('H'.repeat(400) + 'API_KEY=' + secret + '\\n' + tail);
+} else if (mode === 'argv') {
+  console.log(JSON.stringify({ argv: process.argv.slice(2) }));
 } else {
   console.error('unknown mode ' + mode);
   process.exit(2);
@@ -1297,6 +1299,9 @@ if (mode === 'meta') {
         executors: {
           'meta-over': { command: mockCli, args: ['meta'], model: 'fixture-runner-model', thinking: 'low', family: 'claude', prompt_mode: 'stdin' },
           'meta-arg': { command: mockCli, args: ['fast', '--model', 'fixture-arg-model'], thinking: 'med', family: 'claude', prompt_mode: 'stdin' },
+          'meta-flag': { command: mockCli, args: ['argv', '--model', 'actual-m'], model: 'default-m', thinking: 'low', family: 'claude', prompt_mode: 'stdin' },
+          'meta-eq': { command: mockCli, args: ['argv', '--model=actual-m'], model: 'default-m', family: 'claude', prompt_mode: 'stdin' },
+          'meta-req': { command: mockCli, args: ['argv'], model: 'actual-m', family: 'claude', prompt_mode: 'stdin' },
           'code-noise': { command: mockCli, args: ['noise'], family: 'claude', prompt_mode: 'stdin' },
           'code-quota-tail': { command: mockCli, args: ['quota-tail'], family: 'claude', prompt_mode: 'stdin' },
           'code-quota-buried': { command: mockCli, args: ['quota-buried'], family: 'claude', prompt_mode: 'stdin' },
@@ -1318,6 +1323,7 @@ if (mode === 'meta') {
     const promptPath = path.join(root, 'prompt.md');
     fs.writeFileSync(promptPath, 'run test');
     const readRaw = (p: string): RawReceipt => JSON.parse(fs.readFileSync(p, 'utf8')) as RawReceipt;
+    const argvOf = (raw: RawReceipt): string[] => (JSON.parse(raw.summary ?? '{}') as { argv?: string[] }).argv ?? [];
     const poll = async (id: string, receipt: string): Promise<DispatchObservation> => {
       let obs: DispatchObservation = { schema_version: 1, dispatch_id: id, remote: 'alive' };
       await waitUntil(async () => {
@@ -1326,7 +1332,7 @@ if (mode === 'meta') {
       }, 15000);
       return obs;
     };
-    const start = (id: string, executor: string, role: 'impl' | 'review', extra: { thinking?: string; head_sha?: string } = {}) => {
+    const start = (id: string, executor: string, role: 'impl' | 'review', extra: { thinking?: string; head_sha?: string; model?: string } = {}) => {
       const receipt = path.join(root, id, 'receipt.json');
       return adapter.start({
         schema_version: 1, ticket_id: 'T-META', dispatch_id: id, revision: 1, host: 'local', worktree: wt, branch: 'feat/local',
@@ -1355,6 +1361,27 @@ if (mode === 'meta') {
     assert.equal(obsArg.thinking, 'med');
     assert.equal(Number.isInteger(rawArg.worker_duration_ms), true);
     assert.ok((rawArg.worker_duration_ms ?? -1) >= 0);
+
+    const rFlag = await start('d-flag', 'meta-flag', 'impl', { model: 'default-m' });
+    const obsFlag = await poll('d-flag', rFlag);
+    const rawFlag = readRaw(rFlag);
+    assert.equal(obsFlag.kind, 'done');
+    assert.equal(obsFlag.model_version, 'actual-m');
+    assert.equal(rawFlag.model_version, 'actual-m');
+    assert.equal(rawFlag.thinking, 'low');
+    assert.deepEqual(argvOf(rawFlag), ['argv', '--model', 'actual-m']);
+
+    const rEq = await start('d-eq', 'meta-eq', 'impl', { model: 'default-m' });
+    const rawEq = readRaw(await poll('d-eq', rEq).then(() => rEq));
+    assert.equal(rawEq.model_version, 'actual-m');
+    assert.deepEqual(argvOf(rawEq), ['argv', '--model=actual-m']);
+
+    const rReq = await start('d-reqm', 'meta-req', 'impl', { model: 'default-m' });
+    const obsReq = await poll('d-reqm', rReq);
+    const rawReq = readRaw(rReq);
+    assert.equal(obsReq.model_version, 'actual-m');
+    assert.equal(rawReq.model_version, 'actual-m');
+    assert.deepEqual(argvOf(rawReq), ['argv', '--model', 'actual-m']);
 
     const rNoise = await start('d-noise', 'code-noise', 'impl');
     const obsNoise = await poll('d-noise', rNoise);
@@ -1439,7 +1466,10 @@ if (mode === 'meta') {
       return defaultSshExec(py, ['-u', '-c', m[1]!], opts);
     };
     const sshEnv = {
-      sshHosts: { 'gpu-box': { ssh_host: 'compute.example.internal', runs_dir: runsDir } },
+      sshHosts: {
+        'gpu-box': { ssh_host: 'compute.example.internal', runs_dir: runsDir },
+        'think-box': { ssh_host: 'compute.example.internal', runs_dir: runsDir, thinking: 'host-tier' },
+      },
       executors: {
         'meta-ssh': { command: process.execPath, args: [mockCli, 'meta'], model: 'fixture-spec-model', thinking: 'low', prompt_mode: 'stdin' as const, family: 'claude' },
         'noise-ssh': { command: process.execPath, args: [mockCli, 'noise'], prompt_mode: 'stdin' as const, family: 'claude' },
@@ -1447,6 +1477,11 @@ if (mode === 'meta') {
         'ask-ssh': { command: process.execPath, args: [mockCli, 'ask'], review_args: [mockCli, 'ask'], model: 'fixture-spec-model', thinking: 'low', prompt_mode: 'stdin' as const, family: 'openai' },
         'bad-ssh': { command: process.execPath, args: [mockCli, 'ask-bad'], review_args: [mockCli, 'ask-bad'], thinking: 'med', prompt_mode: 'stdin' as const, family: 'gemini' },
         'secret-ssh': { command: process.execPath, args: [mockCli, 'secret-tail'], prompt_mode: 'stdin' as const, family: 'claude' },
+        'flag-ssh': { command: process.execPath, args: [mockCli, 'argv', '--model', 'actual-m'], model: 'default-m', prompt_mode: 'stdin' as const, family: 'claude' },
+        'eq-ssh': { command: process.execPath, args: [mockCli, 'argv', '--model=actual-m'], model: 'default-m', prompt_mode: 'stdin' as const, family: 'claude' },
+        'inject-ssh': { command: process.execPath, args: [mockCli, 'argv'], model: 'actual-m', prompt_mode: 'stdin' as const, family: 'claude' },
+        'host-think': { command: process.execPath, args: [mockCli, 'argv', '--thinking', '{thinking}'], prompt_mode: 'stdin' as const, family: 'claude' },
+        'host-spec': { command: process.execPath, args: [mockCli, 'argv', '--thinking', '{thinking}'], thinking: 'spec-tier', prompt_mode: 'stdin' as const, family: 'claude' },
       },
     };
     const sshRun = (did: string) => {
@@ -1463,8 +1498,8 @@ if (mode === 'meta') {
       }, 20000);
       return raw;
     };
-    const sshStart = (did: string, executor: string, role: 'impl' | 'review', extra: Record<string, unknown> = {}) => runSshOp('start', {
-      dispatch_id: did, host: 'gpu-box', worktree: wt, branch: 'feat/local', prompt_path: promptPath,
+    const sshStart = (did: string, executor: string, role: 'impl' | 'review', extra: Record<string, unknown> = {}, host = 'gpu-box') => runSshOp('start', {
+      dispatch_id: did, host, worktree: wt, branch: 'feat/local', prompt_path: promptPath,
       receipt_path: path.join(root, `${did}-local.json`), executor, role, ...extra,
     }, sshEnv, localPyExec);
 
@@ -1472,7 +1507,7 @@ if (mode === 'meta') {
     assert.equal(metaStart.code, 0, JSON.stringify(metaStart.out));
     const rawSshMeta = await waitRemote('dmeta');
     assert.equal(rawSshMeta.kind, 'done', JSON.stringify(rawSshMeta));
-    assert.equal(rawSshMeta.model_version, 'fixture-req-model');
+    assert.equal(rawSshMeta.model_version, 'fixture-spec-model');
     assert.equal(rawSshMeta.thinking, 'high');
     assert.equal(Number.isInteger(rawSshMeta.worker_duration_ms), true);
     assert.ok((rawSshMeta.worker_duration_ms ?? -1) >= 100, `ssh worker_duration_ms=${rawSshMeta.worker_duration_ms}`);
@@ -1507,7 +1542,7 @@ if (mode === 'meta') {
     const rawSshAsk = await waitRemote('dask');
     assert.equal(rawSshAsk.review?.verdict, 'ask', JSON.stringify(rawSshAsk));
     assert.equal(rawSshAsk.review?.verdict_invalid, false);
-    assert.equal(rawSshAsk.model_version, 'fixture-req-model');
+    assert.equal(rawSshAsk.model_version, 'fixture-spec-model');
     assert.equal(rawSshAsk.thinking, 'high');
     assert.equal(fs.existsSync(path.join(sshRun('dask'), 'review-summary.md')), true);
     if (process.platform !== 'win32') assert.equal(fs.statSync(path.join(sshRun('dask'), 'review-summary.md')).mode & 0o777, 0o600);
@@ -1519,6 +1554,38 @@ if (mode === 'meta') {
     assert.equal(rawSshBad.review?.verdict_invalid, true);
     assert.equal(rawSshBad.thinking, 'med');
     assert.equal(Object.hasOwn(rawSshBad, 'model_version'), false);
+
+    const flagStart = await sshStart('dflag', 'flag-ssh', 'impl', { model: 'default-m' });
+    assert.equal(flagStart.code, 0, JSON.stringify(flagStart.out));
+    const rawSshFlag = await waitRemote('dflag');
+    assert.equal(rawSshFlag.kind, 'done', JSON.stringify(rawSshFlag));
+    assert.equal(rawSshFlag.model_version, 'actual-m');
+    assert.deepEqual(argvOf(rawSshFlag), ['argv', '--model', 'actual-m']);
+
+    const eqStart = await sshStart('deq', 'eq-ssh', 'impl', { model: 'default-m' });
+    assert.equal(eqStart.code, 0, JSON.stringify(eqStart.out));
+    const rawSshEq = await waitRemote('deq');
+    assert.equal(rawSshEq.model_version, 'actual-m', JSON.stringify(rawSshEq));
+    assert.deepEqual(argvOf(rawSshEq), ['argv', '--model=actual-m']);
+
+    const injectStart = await sshStart('dinject', 'inject-ssh', 'impl', { model: 'default-m' });
+    assert.equal(injectStart.code, 0, JSON.stringify(injectStart.out));
+    const rawSshInject = await waitRemote('dinject');
+    assert.equal(rawSshInject.model_version, 'actual-m', JSON.stringify(rawSshInject));
+    assert.deepEqual(argvOf(rawSshInject), ['argv', '--model', 'actual-m']);
+
+    const hostStart = await sshStart('dhost', 'host-think', 'impl', {}, 'think-box');
+    assert.equal(hostStart.code, 0, JSON.stringify(hostStart.out));
+    const rawSshHost = await waitRemote('dhost');
+    assert.equal(rawSshHost.thinking, 'host-tier', JSON.stringify(rawSshHost));
+    assert.equal(Object.hasOwn(rawSshHost, 'model_version'), false);
+    assert.deepEqual(argvOf(rawSshHost), ['argv', '--thinking', 'host-tier']);
+
+    const hostSpecStart = await sshStart('dhostspec', 'host-spec', 'impl', {}, 'think-box');
+    assert.equal(hostSpecStart.code, 0, JSON.stringify(hostSpecStart.out));
+    const rawSshHostSpec = await waitRemote('dhostspec');
+    assert.equal(rawSshHostSpec.thinking, 'spec-tier', JSON.stringify(rawSshHostSpec));
+    assert.deepEqual(argvOf(rawSshHostSpec), ['argv', '--thinking', 'spec-tier']);
 
     const secretSshStart = await sshStart('dsecret', 'secret-ssh', 'impl');
     assert.equal(secretSshStart.code, 0, JSON.stringify(secretSshStart.out));

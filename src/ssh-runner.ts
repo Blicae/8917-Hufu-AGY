@@ -260,9 +260,45 @@ def _git(args, **kwargs):
     env["GIT_TERMINAL_PROMPT"] = "0"
     return subprocess.run(args, env=env, **kwargs)
 
+def _text(v) -> str:
+    return v.strip() if isinstance(v, str) else ""
+
+def resolved_thinking(req: dict, spec: dict, host_cfg: dict) -> str:
+    host = host_cfg if isinstance(host_cfg, dict) else {}
+    for src in (req.get("thinking"), spec.get("thinking"), host.get("thinking")):
+        s = _text(src)
+        if s:
+            return s
+    return ""
+
+def model_from_argv(args: list) -> str:
+    for i, item in enumerate(args):
+        s = str(item)
+        if s in ("--model", "-m") and i + 1 < len(args):
+            nxt = str(args[i + 1]).strip()
+            if nxt and not nxt.startswith("-") and "{" not in nxt:
+                return nxt
+        if s.startswith("--model="):
+            nxt = s.split("=", 1)[1].strip()
+            if nxt and "{" not in nxt:
+                return nxt
+    return ""
+
+def _has_model_flag(args: list) -> bool:
+    return any(str(a) == "--model" or str(a) == "-m" or str(a).startswith("--model=") for a in args)
+
+def launched_model(args: list, raw_args: list, spec: dict) -> str:
+    flagged = model_from_argv(args)
+    if flagged:
+        return flagged
+    model = _text(spec.get("model"))
+    if model and any("{model}" in str(x) for x in raw_args):
+        return model
+    return ""
+
 def expand_args(raw_args: list, req: dict, spec: dict, prompt_file: Path, host_cfg: dict) -> list:
-    model = str(spec.get("model") or "")
-    thinking = str(req.get("thinking") or spec.get("thinking") or host_cfg.get("thinking") or "")
+    model = _text(spec.get("model"))
+    thinking = resolved_thinking(req, spec, host_cfg)
     rep = {
         "{prompt_file}": str(prompt_file),
         "{worktree}": str(req.get("worktree") or ""),
@@ -280,7 +316,7 @@ def expand_args(raw_args: list, req: dict, spec: dict, prompt_file: Path, host_c
             if k in s:
                 s = s.replace(k, v)
         out.append(s)
-    if model and not any("{model}" in str(x) for x in raw_args) and "--model" not in out and "-m" not in out:
+    if model and not any("{model}" in str(x) for x in raw_args) and not _has_model_flag(out):
         pos = next((i for i, a in enumerate(out) if a == "--" or (a == "-" and i == len(out) - 1)), len(out))
         out[pos:pos] = ["--model", model]
     return out
@@ -293,31 +329,6 @@ def git_head(wt: str):
 _DIFF_LINE_RE = re.compile(r"^(?:diff --git\b|index [0-9a-f]{7,}|@@ |\\ No newline at end of file|--- |\+\+\+ |[+-]{3}\s|[+-])")
 _ASSERT_LINE_RE = re.compile(r"^(?:not ok\b|ok \d+\b|#|AssertionError\b|assert(?:ion)?(?:[.:\s]|$)|Expected\b|Received\b|actual:|expected:|operator:|Traceback\b|FAILED\b|pytest\b|vitest\b|jest\b)", re.I)
 _CLI_HEAD_RE = re.compile(r"^(?:fatal|error|exception|api error|http error)\b|^(?:HTTP/\d+(?:\.\d+)?\s+429\b|HTTP\s+429\b|429\b)|^(?:quota exceeded|too many requests|usage limit(?: reached)?|rate[-_ ]?limit(?: exceeded)?)[.!]?$", re.I)
-
-def configured_model(spec: dict, req: dict) -> str:
-    for src in (req.get("model"), spec.get("model")):
-        if isinstance(src, str) and src.strip():
-            return src.strip()
-    raw = spec.get("review_args") if req.get("role") == "review" and isinstance(spec.get("review_args"), list) else (spec.get("args") or [])
-    if not isinstance(raw, list):
-        return ""
-    for i, item in enumerate(raw):
-        s = str(item)
-        if s in ("--model", "-m") and i + 1 < len(raw):
-            nxt = str(raw[i + 1]).strip()
-            if nxt and not nxt.startswith("-") and "{" not in nxt:
-                return nxt
-        if s.startswith("--model="):
-            nxt = s.split("=", 1)[1].strip()
-            if nxt and "{" not in nxt:
-                return nxt
-    return ""
-
-def configured_thinking(req: dict, spec: dict) -> str:
-    for src in (req.get("thinking"), spec.get("thinking")):
-        if isinstance(src, str) and src.strip():
-            return src.strip()
-    return ""
 
 def _quota_noise(raw: str) -> bool:
     if not raw or raw[0] in (" ", "\t"):
@@ -466,8 +477,8 @@ def run_worker(state_file: Path) -> int:
     poll_s = min(1.0, max(0.05, timeout_s / 4.0))
     started_ms = None
     def _finalize(obs):
-        model = configured_model(spec, req)
-        thinking = configured_thinking(req, spec)
+        model = launched_model(args, raw_args, spec)
+        thinking = resolved_thinking(req, spec, host_cfg)
         if model:
             obs["model_version"] = model
         if thinking:

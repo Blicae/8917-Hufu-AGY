@@ -93,13 +93,12 @@ function familyOfSpec(executor: string, spec: ExecutorSpec): string {
   return normalizeFamilyName(executor) || normalizeFamilyName(cmdBase) || '';
 }
 
-function expandArgs(rawArgs: string[], req: DispatchRequest, model?: string, thinking?: string): string[] {
-  const th = req.thinking ?? thinking ?? '';
+function expandArgs(rawArgs: string[], req: DispatchRequest, model: string, thinking: string): string[] {
   const map: Record<string, string> = {
     '{prompt_file}': req.prompt_path, '{worktree}': req.worktree, '{branch}': req.branch,
     '{role}': req.role, '{ticket_id}': req.ticket_id, '{dispatch_id}': req.dispatch_id,
     ...(model ? { '{model}': model } : {}),
-    ...(th ? { '{thinking}': th } : {}),
+    ...(thinking ? { '{thinking}': thinking } : {}),
   };
   return rawArgs.map((a) => Object.entries(map).reduce((s, [k, v]) => s.split(k).join(v), a));
 }
@@ -143,27 +142,35 @@ function textField(v: unknown): string {
   return typeof v === 'string' ? v.trim() : '';
 }
 
-function configuredModel(spec: ExecutorSpec, req: DispatchRequest): string {
-  const reqModel = textField((req as DispatchRequest & { model?: unknown }).model);
-  if (reqModel) return reqModel;
-  const specModel = textField(spec.model);
-  if (specModel) return specModel;
-  const raw = req.role === 'review' && Array.isArray(spec.review_args) ? spec.review_args : (spec.args ?? []);
-  for (let i = 0; i < raw.length; i++) {
-    const a = raw[i] ?? '';
-    if ((a === '--model' || a === '-m') && raw[i + 1]) {
-      const next = raw[i + 1]!.trim();
+/** 与 `{thinking}` 替换使用同一档位：请求优先，其次执行器配置。 */
+function resolvedThinking(req: DispatchRequest, spec: ExecutorSpec): string {
+  return textField(req.thinking) || textField(spec.thinking);
+}
+
+function modelFromArgs(args: readonly string[]): string {
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i] ?? '';
+    if ((a === '--model' || a === '-m') && args[i + 1]) {
+      const next = args[i + 1]!.trim();
       if (next && !next.startsWith('-') && !next.includes('{')) return next;
     }
-    const eq = /^--model=(.+)$/.exec(a);
+    const eq = /^--model=(.*)$/.exec(a);
     const inline = eq?.[1]?.trim() ?? '';
     if (inline && !inline.includes('{')) return inline;
   }
   return '';
 }
 
-function configuredThinking(spec: ExecutorSpec, req: DispatchRequest): string {
-  return textField(req.thinking) || textField(spec.thinking);
+function hasModelFlag(args: readonly string[]): boolean {
+  return args.some((a) => a === '--model' || a === '-m' || a.startsWith('--model='));
+}
+
+/** 回执模型取最终 argv，不采用请求里未进入启动参数的 model。 */
+function launchedModel(args: readonly string[], raw: readonly string[], specModel: string): string {
+  const flagged = modelFromArgs(args);
+  if (flagged) return flagged;
+  if (specModel && raw.some((x) => x.includes('{model}'))) return specModel;
+  return '';
 }
 
 function isQuotaNoiseLine(raw: string): boolean {
@@ -225,18 +232,21 @@ function parseVerdict(text: string): { verdict: 'pass' | 'fail' | 'ask'; verdict
   return { verdict: 'ask', verdict_invalid: true };
 }
 
-function cmdSpawn(spec: ExecutorSpec, req: DispatchRequest, promptText: string): { bin: string; args: string[]; stdinText: string | null } {
+function cmdSpawn(spec: ExecutorSpec, req: DispatchRequest, promptText: string): { bin: string; args: string[]; stdinText: string | null; modelVersion: string; thinkingTier: string } {
   const raw = req.role === 'review' && Array.isArray(spec.review_args) ? spec.review_args : (spec.args ?? []);
-  const args = expandArgs(raw, req, spec.model, spec.thinking);
-  const mode = spec.prompt_mode === 'file' ? 'file' : 'stdin';
-  if (spec.model && !raw.some((x) => x.includes('{model}')) && !args.includes('--model') && !args.includes('-m')) {
+  const specModel = textField(spec.model);
+  const thinkingTier = resolvedThinking(req, spec);
+  const args = expandArgs(raw, req, specModel, thinkingTier);
+  if (specModel && !raw.some((x) => x.includes('{model}')) && !hasModelFlag(args)) {
     const pos = args.findIndex((a, i) => a === '--' || (a === '-' && i === args.length - 1));
-    args.splice(pos >= 0 ? pos : args.length, 0, '--model', spec.model);
+    args.splice(pos >= 0 ? pos : args.length, 0, '--model', specModel);
   }
+  const modelVersion = launchedModel(args, raw, specModel);
+  const mode = spec.prompt_mode === 'file' ? 'file' : 'stdin';
   let stdinText: string | null = null;
   if (mode === 'file') { if (!raw.some((x) => x.includes('{prompt_file}'))) args.push(req.prompt_path); }
   else stdinText = promptText;
-  return { ...resolveBin(spec.command, args), stdinText };
+  return { ...resolveBin(spec.command, args), stdinText, modelVersion, thinkingTier };
 }
 
 /** 先对全文脱敏再取尾部，避免 1200 字截断切掉 API_KEY= 前缀后凭据残留进回执。 */
@@ -417,7 +427,7 @@ async function handleWorker(statePath: string): Promise<number> {
       spawnReq = { ...req, prompt_path: inlinePath };
     }
   }
-  const { bin, args, stdinText } = cmdSpawn(spec, spawnReq, promptText);
+  const { bin, args, stdinText, modelVersion, thinkingTier } = cmdSpawn(spec, spawnReq, promptText);
   const timeoutMs = req.timeout_ms ?? spec.timeout_ms ?? (Math.max(1000, Number(process.env.HUFU_WORKER_TIMEOUT_MS) || 1_200_000));
   const graceMs = Math.min(120_000, Math.max(200, Math.floor(timeoutMs / 2)));
   const hardMaxMs = Math.min(timeoutMs * 2, timeoutMs + 900_000);
@@ -547,8 +557,6 @@ async function handleWorker(statePath: string): Promise<number> {
       obs = { schema_version: 1, dispatch_id: req.dispatch_id, remote: 'dead', kind: 'done', exit_code: 0, ...(afterHead ? { head_sha: afterHead } : {}), ...(usage ? { usage } : {}), summary };
     }
   }
-  const modelVersion = configuredModel(spec, req);
-  const thinkingTier = configuredThinking(spec, req);
   if (modelVersion) obs.model_version = modelVersion;
   if (thinkingTier) obs.thinking = thinkingTier;
   if (childStartedMs !== null) Object.assign(obs, { worker_duration_ms: Math.max(0, Date.now() - childStartedMs) });
