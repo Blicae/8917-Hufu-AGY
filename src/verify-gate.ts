@@ -1,0 +1,513 @@
+import { spawn, spawnSync } from 'node:child_process';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import type { HufuEngine } from './engine.ts';
+import { buildWorkerEnv, redactCommandArgv, redactInlineDiff, redactSecrets } from './env.ts';
+import { fileMatchesAllowed, isSha40, normalizeRepoPath, type GcRecord, type RemoveWorktreeResult, type Sha40, type TicketRecord, type WorktreeInspection } from './types.ts';
+import { normWtKey } from './workspace.ts';
+
+export type EngineAudit = (ticketId: string, event: string, summary: string, dispatchId?: string | null, payload?: unknown) => void;
+export const BOOT_ID = crypto.randomBytes(8).toString('hex');
+
+/** 先整段脱敏再截断，避免令牌被 160 字边界切碎后绕过识别，并覆盖 API_KEY 一类键值。 */
+export const redactAuditText = (s: string): string => redactInlineDiff(redactSecrets(s).text);
+export const clipNote = (s?: string): string | undefined => {
+  if (!s) return undefined;
+  const t = redactAuditText(s).replace(/\s+/g, ' ').trim();
+  return t ? [...t].slice(0, 160).join('') : undefined;
+};
+export const pay = (base: Record<string, unknown>, note?: string): Record<string, unknown> => {
+  const summary = clipNote(note);
+  return summary ? { ...base, summary } : base;
+};
+export function pendingLines(raw: string | null | undefined): string[] {
+  try {
+    const v = JSON.parse(raw || '[]') as unknown;
+    return Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string') : [];
+  } catch { return []; }
+}
+
+function gitReadEnv(): NodeJS.ProcessEnv {
+  const env = buildWorkerEnv();
+  env.GIT_TERMINAL_PROMPT = '0';
+  return env;
+}
+
+type VerifyResult = { ok: true } | { ok: false; argv: string[]; output: string };
+
+async function runOneVerify(t: TicketRecord, argv: string[]): Promise<VerifyResult> {
+  const bin = argv[0];
+  if (!bin) return { ok: false, argv, output: 'empty argv' };
+
+  try {
+    return await new Promise<VerifyResult>((resolve) => {
+      const child = spawn(bin, argv.slice(1), {
+        cwd: t.worktree, shell: false, windowsHide: true, env: gitReadEnv(), stdio: ['ignore', 'pipe', 'pipe'],
+      });
+      const maxBuffer = 1024 * 1024;
+      let failure = '';
+      const kill = (reason: string) => {
+        if (failure) return;
+        failure = reason;
+        child.kill('SIGKILL');
+        child.stdout.destroy();
+        child.stderr.destroy();
+      };
+      const collect = (stream: typeof child.stdout, name: string) => {
+        const chunks: Buffer[] = [];
+        let size = 0;
+        stream.on('data', (chunk: Buffer) => {
+          chunks.push(chunk.subarray(0, maxBuffer - size));
+          size += chunk.length;
+          if (size > maxBuffer) kill(`${name} maxBuffer exceeded`);
+        });
+        return chunks;
+      };
+      const stdout = collect(child.stdout, 'stdout'), stderr = collect(child.stderr, 'stderr');
+      const timer = setTimeout(() => kill('verify command timed out after 60000ms'), 60_000);
+      child.on('error', (err) => { failure ||= err.message; });
+      child.once('close', (status) => {
+        clearTimeout(timer);
+        if (!failure && status === 0) {
+          resolve({ ok: true });
+          return;
+        }
+        const output = [`exit ${status ?? 'null'}`, Buffer.concat(stdout).toString('utf8'), Buffer.concat(stderr).toString('utf8'), failure].filter(Boolean).join('\n');
+        resolve({ ok: false, argv, output });
+      });
+    });
+  } catch (e) {
+    return { ok: false, argv, output: (e as Error).message };
+  }
+}
+
+type GateHost = Pick<HufuEngine, 'store' | 'adapter' | 'project' | 'trackerKind' | 'allowedIgnored'>;
+
+export class EngineGates {
+  private readonly activeGc = new Set<string>();
+  private readonly engine: GateHost;
+  private readonly audit: EngineAudit;
+
+  constructor(engine: GateHost, audit: EngineAudit) {
+    this.engine = engine;
+    this.audit = audit;
+  }
+
+  private get store() { return this.engine.store; }
+  private get adapter() { return this.engine.adapter; }
+  private gitRead(worktree: string, args: string[]): string | null {
+    try {
+      const res = spawnSync('git', ['-C', worktree, '-c', 'safe.directory=*', ...args], {
+        encoding: 'utf8', shell: false, windowsHide: true, timeout: 10_000, env: gitReadEnv(),
+      });
+      if (res.error || res.status !== 0) return null;
+      return typeof res.stdout === 'string' ? res.stdout : '';
+    } catch { return null; }
+  }
+  private readHeadSha(worktree: string): string {
+    const sha = (this.gitRead(worktree, ['rev-parse', 'HEAD']) ?? '').trim().toLowerCase();
+    return isSha40(sha) ? sha : '';
+  }
+  /** `--no-renames` 把改名拆成源删除+目标新增；`-z` 给原始路径，避免八进制转义把中文误判越界。失败返回 null。 */
+  private diffNames(worktree: string, base: string, head: string): string[] | null {
+    const out = this.gitRead(worktree, ['diff', '--no-renames', '--name-only', '-z', `${base}..${head}`]);
+    if (out == null) return null;
+    return out.split('\0').filter((s) => s.length > 0);
+  }
+  /** null 表示不必拦截。`unread` 表示真实本地仓库读失败，不得当成范围内。 */
+  private scopeHit(t: TicketRecord, headHint?: string | null): { outside: string[]; allowed: string[]; base: string; head: string } | { unread: true; base: string; head: string } | null {
+    const allowed = t.allowed_files ?? [];
+    if (!allowed.length || t.host !== 'local' || !t.worktree || !fs.existsSync(t.worktree)) return null;
+    if (!fs.existsSync(path.join(t.worktree, '.git'))) return null;
+    const base = typeof t.base_sha === 'string' ? t.base_sha.trim().toLowerCase() : '';
+    if (!isSha40(base)) return null;
+    const hinted = typeof headHint === 'string' ? headHint.trim().toLowerCase() : '';
+    const stored = isSha40(t.head_sha) ? t.head_sha : '';
+    let head = isSha40(hinted) ? hinted : stored;
+    if (!head) {
+      head = this.readHeadSha(t.worktree);
+      if (!head) return { unread: true, base, head: '' };
+    }
+    if (head === base) return null;
+    const files = this.diffNames(t.worktree, base, head);
+    if (!files) return { unread: true, base, head };
+    const outside: string[] = [];
+    for (const f of files) {
+      if (fileMatchesAllowed(f, allowed)) continue;
+      outside.push(normalizeRepoPath(f) ?? f);
+    }
+    outside.sort();
+    return outside.length ? { outside, allowed, base, head } : null;
+  }
+  private noteScopeViolation(id: string, rev: number, hit: { outside: string[]; allowed: string[]; base: string; head: string }): void {
+    const shown = hit.outside.slice(0, 20);
+    const more = hit.outside.length > shown.length ? ` 等 ${hit.outside.length} 个文件` : '';
+    const line = redactAuditText(`scope_violation: 改动超出 allowed_files。越界: ${shown.join(', ')}${more}。允许: ${hit.allowed.join(', ')}。请把改动收回允许路径并重新提交后再进入审查。`);
+    this.store.tx(() => {
+      const cur = this.store.getTicket(id);
+      if (!cur || cur.revision !== rev) return;
+      if (cur.state !== 'queued' && cur.state !== 'launching' && cur.state !== 'running') return;
+      const arr = pendingLines(cur.pending_input_json).filter((x) => !x.startsWith('scope_violation:'));
+      arr.push(line);
+      cur.pending_input_json = JSON.stringify(arr);
+      cur.state = 'queued';
+      this.store.saveTicket(cur);
+      this.audit(id, 'scope_violation', String(hit.outside.length), null, { outside: hit.outside.slice(0, 100), allowed_files: hit.allowed, base_sha: hit.base, head_sha: hit.head });
+    });
+  }
+  /** 读失败不写 pending，避免被当成打回实现。状态保持 queued，下一轮仍走审查前核验。同一 base/head 只记一条。 */
+  private noteScopeUnread(id: string, rev: number, base: string, head: string): void {
+    this.store.tx(() => {
+      const cur = this.store.getTicket(id);
+      if (!cur || cur.revision !== rev) return;
+      if (cur.state !== 'queued' && cur.state !== 'launching' && cur.state !== 'running') return;
+      const prev = this.store.db.prepare(`SELECT payload_json FROM audit_log WHERE ticket_id=? AND event_type='scope_unread' ORDER BY seq DESC LIMIT 1`).get(id) as { payload_json: string } | undefined;
+      if (prev) {
+        try {
+          const p = JSON.parse(prev.payload_json) as { base_sha?: string; head_sha?: string };
+          if (p.base_sha === base && p.head_sha === head) return;
+        } catch { /* 坏记录则再记一条 */ }
+      }
+      this.audit(id, 'scope_unread', 'diff_read_failed', null, { base_sha: base, head_sha: head });
+    });
+  }
+  /** impl_done 之后：本地真实 git 工作树才核对 allowed_files。越界则留在 queued，不增加 review_fails。读失败同样留在 queued 待核验。 */
+  guardScopeAfterImpl(id: string, headHint?: string | null): void {
+    const t = this.store.getTicket(id);
+    if (!t || (t.state !== 'queued' && t.state !== 'launching' && t.state !== 'running')) return;
+    const hit = this.scopeHit(t, headHint);
+    if (!hit) return;
+    if ('unread' in hit) { this.noteScopeUnread(id, t.revision, hit.base, hit.head); return; }
+    this.noteScopeViolation(id, t.revision, hit);
+  }
+  private verifyLockKey(id: string): string { return `verify_lock:${id}`; }
+  verifyLockActive(id: string): boolean {
+    return this.store.isProcessLockLive(this.store.getMetaJson(this.verifyLockKey(id)));
+  }
+  lockVerifyCancelUncertain(cur: TicketRecord): void {
+    const rev = cur.revision;
+    cur.state = 'cancel_uncertain';
+    this.store.saveTicket(cur);
+    this.store.db.prepare(`INSERT OR IGNORE INTO cards(id,ticket_id,expected_revision,kind,title,body,options_json,decision,decided_at) VALUES(?,?,?,?,?,?,?,?,?)`)
+      .run(`card:${cur.id}:verify_cu:${rev}`, cur.id, rev, 'cancel_uncertain', '校验停票待确认', '', JSON.stringify(['confirmed_dead', 'confirmed_dead_stop']), null, null);
+    this.audit(cur.id, 'cancel_uncertain', 'verify_lock_active');
+  }
+  /** 事务内确认票据可进审并登记跨进程校验占位；提交后方可在事务外运行校验命令。 */
+  private currentVerifyTicket(t: TicketRecord, rev: number): TicketRecord | null {
+    const cur = this.store.getTicket(t.id);
+    if (!cur || cur.revision !== rev || cur.state !== 'queued' || cur.hops !== t.hops
+      || cur.worktree !== t.worktree || cur.host !== t.host || cur.base_sha !== t.base_sha
+      || cur.branch !== t.branch || cur.target_branch !== t.target_branch || cur.mr_iid !== t.mr_iid || cur.mr_url !== t.mr_url
+      || this.store.isStopIntentLive(t.id) || this.store.isWorktreeProtected(cur.worktree, cur.host)) return null;
+    return cur;
+  }
+
+  reviewCandidate(t: TicketRecord, rev: number): TicketRecord | null {
+    return this.verifyLockActive(t.id) ? null : this.currentVerifyTicket(t, rev);
+  }
+
+  /** 事务内校验票据并续约占位，提交后才启动校验进程。 */
+  private claimVerifySlot(t: TicketRecord, rev: number, owner: string): TicketRecord | null {
+    return this.store.tx(() => {
+      const cur = this.currentVerifyTicket(t, rev);
+      if (!cur) return null;
+      const key = this.verifyLockKey(t.id);
+      const existing = this.store.getMetaJson<{ owner?: unknown }>(key);
+      if (this.store.isProcessLockLive(existing) && existing?.owner !== owner) return null;
+      this.store.setMetaJson(key, { owner, pid: process.pid, rev, expires_at: Date.now() + 90_000 });
+      return cur;
+    });
+  }
+  /** 事务内确认票据仍可进审。通过后调用方才能在事务外启动 git 或校验进程。 */
+  claimQueued(id: string, rev: number): TicketRecord | null {
+    return this.store.tx(() => {
+      const cur = this.store.getTicket(id);
+      if (!cur || cur.revision !== rev || cur.state !== 'queued' || this.store.isStopIntentLive(id) || this.store.isWorktreeProtected(cur.worktree, cur.host) || this.verifyLockActive(id)) return null;
+      if (pendingLines(cur.pending_input_json).some((x) => x.startsWith('clean_commit_nudge:'))) return null;
+      return cur;
+    });
+  }
+  blockOnScope(t: TicketRecord, rev: number, headHint?: string | null): 'scope_violation' | 'scope_unread' | 'stale_or_busy' | null {
+    const live = this.claimQueued(t.id, rev);
+    if (!live) return 'stale_or_busy';
+    const hit = this.scopeHit(live, headHint);
+    if (!hit) return null;
+    if ('unread' in hit) { this.noteScopeUnread(t.id, rev, hit.base, hit.head); return 'scope_unread'; }
+    this.noteScopeViolation(t.id, rev, hit);
+    return 'scope_violation';
+  }
+  private noteVerifyFailed(t: TicketRecord, rev: number, argv: string[], output: string): boolean {
+    const safeCmd = redactCommandArgv(argv);
+    const clipped = [...redactAuditText(output.slice(0, 32_000)).replace(/\s+/g, ' ').trim()].slice(0, 800).join('');
+    const line = redactAuditText(`verify_failed: ${JSON.stringify(safeCmd)} :: ${clipped}`);
+    return this.store.tx(() => {
+      const cur = this.currentVerifyTicket(t, rev);
+      if (!cur) return false;
+      const arr = pendingLines(cur.pending_input_json).filter((x) => !x.startsWith('verify_failed:'));
+      arr.push(line);
+      cur.pending_input_json = JSON.stringify(arr);
+      cur.state = 'queued';
+      this.store.saveTicket(cur);
+      this.audit(t.id, 'verify_failed', safeCmd[0] ?? 'verify', null, pay({ command: safeCmd }, clipped));
+      return true;
+    });
+  }
+  /** 每条命令续约校验锁，停票看见校验锁时转入 cancel_uncertain。 */
+  async blockOnVerify(t: TicketRecord, rev: number, headSha: string): Promise<'verify_failed' | 'stale_or_busy' | null> {
+    const cmds = t.verify_commands ?? [];
+    if (!cmds.length || t.host !== 'local' || !t.worktree || !fs.existsSync(t.worktree)) return null;
+    const owner = `${process.pid}:${BOOT_ID}:${crypto.randomBytes(4).toString('hex')}`;
+    try {
+      for (let i = 0; i < cmds.length; i++) {
+        const live = this.claimVerifySlot(t, rev, owner);
+        if (!live || !fs.existsSync(live.worktree)) return 'stale_or_busy';
+        const argv = live.verify_commands?.[i] ?? cmds[i];
+        if (!argv) continue;
+        const hit = await runOneVerify(live, argv);
+        if (this.store.getMetaJson<{ owner?: string }>(this.verifyLockKey(t.id))?.owner !== owner) return 'stale_or_busy';
+        if (hit.ok) continue;
+        return this.noteVerifyFailed(t, rev, hit.argv, hit.output) ? 'verify_failed' : 'stale_or_busy';
+      }
+      if (!this.currentVerifyTicket(t, rev)) return 'stale_or_busy';
+      const inspected = await this.adapter.inspectWorktree(t.host, t.worktree).catch(() => null);
+      const lock = this.store.getMetaJson<{ owner?: string }>(this.verifyLockKey(t.id));
+      return lock?.owner === owner && inspected?.clean && inspected.head_sha === headSha && this.currentVerifyTicket(t, rev)
+        ? null : 'stale_or_busy';
+    } finally {
+      this.store.releaseMetaLock(this.verifyLockKey(t.id), owner);
+    }
+  }
+
+  private gcOwner(): string { return `${process.pid}:${BOOT_ID}:${new Date().toISOString()}`; }
+  private gcLockStale(owner: unknown, now = Date.now(), ticketId?: string): boolean {
+    if (typeof owner !== 'string') return true;
+    const m = owner.match(/^(\d+):([0-9a-fA-F]+):(.+)$/);
+    if (!m?.[1] || !m[2] || !m[3]) return true;
+    const pid = Number(m[1]);
+    const ts = Date.parse(m[3]);
+    if (!Number.isInteger(pid) || pid <= 0 || !Number.isFinite(ts)) return true;
+    if (ticketId && pid === process.pid && m[2] === BOOT_ID && this.activeGc.has(ticketId)) return false;
+    if (now - ts > 10 * 60 * 1000) return true;
+    try { process.kill(pid, 0); return false; } catch (e) { return (e as NodeJS.ErrnoException).code === 'ESRCH'; }
+  }
+  releaseStaleGcLocks(): void {
+    const rows = this.store.db.prepare(`SELECT ticket_id FROM gc_queue WHERE state='running'`).all() as Array<{ ticket_id: string }>;
+    for (const row of rows) {
+      const owner = this.store.getMetaJson<string>(`gc_lock:${row.ticket_id}`);
+      if (!this.gcLockStale(owner, Date.now(), row.ticket_id)) continue;
+      this.store.tx(() => {
+        const curOwner = this.store.getMetaJson<string>(`gc_lock:${row.ticket_id}`);
+        if (curOwner !== owner) return;
+        this.store.db.prepare(`UPDATE gc_queue SET state='deferred', reason='boot_reconcile', updated_at=? WHERE ticket_id=? AND state='running'`).run(this.store.now(), row.ticket_id);
+        this.store.db.prepare(`DELETE FROM meta WHERE key=?`).run(`gc_lock:${row.ticket_id}`);
+      });
+    }
+  }
+  async approveMerge(id: string, exp?: { revision?: number; sha?: string }, guard?: () => boolean): Promise<{ ok: boolean; reason?: string }> {
+    if (this.store.isStopIntentLive(id)) return { ok: false, reason: 'stopping' };
+    const t = this.store.getTicket(id);
+    if (!t || t.state !== 'ready_to_merge' || !isSha40(t.reviewed_sha)) return { ok: false, reason: 'not_ready' };
+    if (await this.isLocalMode(t)) {
+      if ((exp?.revision !== undefined && t.revision !== exp.revision) || (exp?.sha && t.reviewed_sha !== exp.sha)) return { ok: false, reason: 'stale_view' };
+      return this.approveMergeLocal(id, t.revision, t.reviewed_sha, guard);
+    }
+    if (t.mr_iid == null) return { ok: false, reason: 'not_ready' };
+    if ((exp?.revision !== undefined && t.revision !== exp.revision) || (exp?.sha && t.reviewed_sha !== exp.sha)) return { ok: false, reason: 'stale_view' };
+    const expectedRev = t.revision, expectedSha = t.reviewed_sha;
+    const insp = await this.adapter.inspectWorktree(t.host, t.worktree), tr = await this.adapter.probeTracker(this.engine.project, t.mr_iid);
+    if (insp.head_sha !== expectedSha) return { ok: false, reason: 'head' };
+    if (tr.state !== 'opened') return { ok: false, reason: 'mr_state' };
+    if (tr.ci_state !== 'success' || tr.ci_head_sha !== expectedSha) return { ok: false, reason: 'ci' };
+    if (tr.target_branch && tr.target_branch !== t.target_branch) return { ok: false, reason: 'target_branch' };
+    if (!isSha40(tr.target_tip)) return { ok: false, reason: 'merge_base' };
+    const mb = await this.adapter.checkMergeBase?.(t.host, t.worktree, expectedSha, tr.target_tip, t.mr_iid), bound = this.store.lastPayload(id, 'review_bound');
+    if (typeof bound?.target_branch === 'string' && bound.target_branch && (bound.target_branch !== t.target_branch || (tr.target_branch && bound.target_branch !== tr.target_branch))) return { ok: false, reason: 'target_branch' };
+    if (!mb || !isSha40(mb.merge_base) || !bound || !isSha40(bound.merge_base) || mb.merge_base !== bound.merge_base) return { ok: false, reason: 'merge_base' };
+    if (tr.source_sha !== expectedSha) return { ok: false, reason: 'source_sha' };
+    if (guard && !guard()) return { ok: false, reason: 'auth_revoked' };
+    const iid = t.mr_iid;
+    return this.runClaimedMerge(id, expectedRev, expectedSha, async () => this.adapter.mergeMr ? await this.adapter.mergeMr(this.engine.project, iid, expectedSha, guard) : { merged: false, error: 'mergeMr_unsupported' });
+  }
+  /** 8 条铁谓词按序编排并占住工作树锁；1–5 不过则不调用 removeWorktreeSafe。 */
+  async gcWorktree(id: string, exp?: { worktree?: string; healMissingOnly?: boolean }, guard?: () => boolean | string[]): Promise<GcRecord> {
+    const t = this.store.getTicket(id)!;
+    if (exp?.worktree && normWtKey(t.worktree) !== normWtKey(exp.worktree)) return { ticket_id: id, host: t.host, worktree: t.worktree, branch: t.branch, state: 'blocked', reason: 'stale_view', attempts: 0, updated_at: this.store.now() };
+    const healMissingOnly = exp?.healMissingOnly === true;
+    const g0 = healMissingOnly ? true : (guard ? guard() : true);
+    if (g0 === false) return { ticket_id: id, host: t.host, worktree: t.worktree, branch: t.branch, state: 'ready', reason: 'auth_revoked', attempts: 0, updated_at: this.store.now() };
+    const allow0 = Array.isArray(g0) ? g0 : [...this.engine.allowedIgnored];
+    let prevGc: { state: GcRecord['state']; reason: string | null } = { state: 'ready', reason: null };
+    const lockOwner = this.gcOwner();
+    const locked = this.store.tx(() => {
+      const cur = this.store.getTicket(id)!;
+      if (cur.state !== 'merged') return 'not_merged';
+      const curGc = this.store.db.prepare(`SELECT state, reason FROM gc_queue WHERE ticket_id=?`).get(id) as { state?: string; reason?: string | null } | undefined;
+      if (curGc?.state === 'done') return 'already_done';
+      prevGc = { state: (curGc?.state && curGc.state !== 'running' ? curGc.state : 'ready') as GcRecord['state'], reason: curGc?.reason ?? null };
+      if (curGc?.state === 'running' || this.store.isWorktreeProtected(cur.worktree, cur.host)) return 'worktree_busy';
+      this.store.patchGc(id, 'running', null);
+      this.store.setMetaJson(`gc_lock:${id}`, lockOwner);
+      return null;
+    });
+    if (locked === 'already_done') return this.store.db.prepare(`SELECT * FROM gc_queue WHERE ticket_id=?`).get(id) as unknown as GcRecord;
+    if (locked === 'worktree_busy') return { ticket_id: id, host: t.host, worktree: t.worktree, branch: t.branch, state: 'blocked', reason: 'worktree_busy', attempts: 0, updated_at: this.store.now() };
+    if (locked) {
+      if (healMissingOnly) return (this.store.db.prepare(`SELECT * FROM gc_queue WHERE ticket_id=?`).get(id) as unknown as GcRecord | undefined) ?? { ticket_id: id, host: t.host, worktree: t.worktree, branch: t.branch, state: prevGc.state, reason: locked, attempts: 0, updated_at: this.store.now() };
+      return this.store.patchGc(id, 'blocked', locked);
+    }
+    this.activeGc.add(id);
+    const releaseLockPatch = (state: GcRecord['state'], reason: string | null, extra?: () => void): GcRecord => {
+      return this.store.tx(() => {
+        if (this.store.getMetaJson<string>(`gc_lock:${id}`) !== lockOwner) {
+          return (this.store.db.prepare(`SELECT * FROM gc_queue WHERE ticket_id=?`).get(id) as unknown as GcRecord | undefined)
+            ?? { ticket_id: id, host: t.host, worktree: t.worktree, branch: t.branch, state: 'blocked', reason: 'stale_lock', attempts: 0, updated_at: this.store.now() };
+        }
+        extra?.();
+        this.store.db.prepare(`DELETE FROM meta WHERE key=?`).run(`gc_lock:${id}`);
+        return this.store.patchGc(id, state, reason);
+      });
+    };
+    const persistDrop = (pd: { common: string; branch: string; head: Sha40 }) => {
+      this.store.tx(() => { if (this.store.getMetaJson<string>(`gc_lock:${id}`) === lockOwner) this.store.setMetaJson(`gc_drop:${id}`, pd); });
+    };
+    const finishRm = (rm: RemoveWorktreeResult): GcRecord => {
+      return releaseLockPatch(
+        rm.deferred ? 'deferred' : rm.error === 'auth_revoked' ? 'ready' : rm.removed ? 'done' : 'blocked',
+        rm.deferred ? (rm.error ?? 'deferred') : rm.error === 'auth_revoked' ? 'auth_revoked' : rm.removed ? null : (rm.error ?? 'remove_failed'),
+        () => {
+          if (!rm.removed && rm.pending_drop) persistDrop(rm.pending_drop);
+          else this.store.db.prepare('DELETE FROM meta WHERE key=?').run(`gc_drop:${id}`);
+          if (rm.removed) this.store.db.prepare(`UPDATE cards SET decision='self_healed', decided_at=? WHERE ticket_id=? AND kind='gc_blocked' AND decision IS NULL`).run(this.store.now(), id);
+        },
+      );
+    };
+    const healMissing = (): GcRecord => {
+      return releaseLockPatch('done', 'self_healed_missing_worktree', () => {
+        this.store.db.prepare('DELETE FROM meta WHERE key=?').run(`gc_drop:${id}`);
+        this.store.db.prepare(`UPDATE cards SET decision='self_healed', decided_at=? WHERE ticket_id=? AND kind='gc_blocked' AND decision IS NULL`).run(this.store.now(), id);
+        this.audit(id, 'gc_self_healed', t.worktree);
+      });
+    };
+    try {
+      const local = await this.isLocalMode(t);
+      if (!healMissingOnly && t.host === 'local' && isSha40(t.reviewed_sha) && (this.adapter.hasPendingDrop?.(t.worktree, t.branch, t.reviewed_sha) || this.restoreGcDrop(t))) {
+        const dropCommon = this.store.getMetaJson<{ common?: string }>(`gc_drop:${id}`)?.common;
+        if (!dropCommon) return releaseLockPatch('blocked', 'not_ancestor');
+        const checkDir = path.dirname(dropCommon);
+        if (local) {
+          if (!this.adapter.isAncestor || !(await this.adapter.isAncestor(t.host, checkDir, t.reviewed_sha, t.target_branch))) return releaseLockPatch('blocked', 'not_ancestor');
+        } else {
+          const tr = t.mr_iid == null ? null : await this.adapter.probeTracker(this.engine.project, t.mr_iid);
+          if (!tr || tr.state !== 'merged') return releaseLockPatch('blocked', 'mr_state');
+          const anc = tr.target_tip ? await this.adapter.checkMergeBase?.(t.host, checkDir, t.reviewed_sha, tr.target_tip, t.mr_iid ?? undefined) : undefined;
+          if (!(tr.source_sha === t.reviewed_sha || anc?.mr_head_contains === true)) return releaseLockPatch('blocked', 'not_ancestor');
+        }
+        const g1 = guard ? guard() : true;
+        if (g1 === false) return releaseLockPatch('deferred', 'auth_revoked');
+        return finishRm(await this.adapter.removeWorktreeSafe(t.host, t.worktree, t.branch, t.reviewed_sha, Array.isArray(g1) ? g1 : allow0, guard, persistDrop));
+      }
+      const insp = await this.adapter.inspectWorktree(t.host, t.worktree, allow0);
+      if (insp.missing === true) {
+        const mergeEv = this.store.db.prepare(`SELECT seq, event_type, summary, payload_json FROM audit_log WHERE ticket_id=? AND event_type IN ('merged','reconcile_merge','reconcile_indirect_merge','reconcile_manual','manual_close') ORDER BY seq DESC LIMIT 1`).get(id) as { seq: number; event_type: string; summary: string; payload_json: string } | undefined;
+        const maxWorkSeq = (this.store.db.prepare(`SELECT COALESCE(MAX(seq), 0) AS s FROM audit_log WHERE ticket_id=? AND event_type IN ('upsert','append','impl_done','review_bound')`).get(id) as { s: number }).s;
+        let manualMerged = false;
+        if (mergeEv && mergeEv.seq > maxWorkSeq && mergeEv.summary !== 'manual_close') {
+          try {
+            const p = JSON.parse(mergeEv.payload_json || '{}') as { revision?: number; sha?: string | null; merged?: boolean };
+            const revOk = p.revision === undefined || p.revision === t.revision;
+            const shaOk = !p.sha || !(t.reviewed_sha || t.head_sha) || p.sha === (t.reviewed_sha || t.head_sha);
+            const evOk = mergeEv.event_type === 'reconcile_indirect_merge' || mergeEv.event_type === 'reconcile_merge' || mergeEv.event_type === 'merged' || p.merged === true || (mergeEv.event_type === 'reconcile_manual' && mergeEv.summary !== 'manual_close');
+            manualMerged = revOk && shaOk && p.merged !== false && evOk;
+          } catch { manualMerged = false; }
+        }
+        if (manualMerged) return healMissing();
+        if (local) {
+          const brSha = await this.adapter.resolveRef?.(t.host, t.worktree, `refs/heads/${t.branch}`).catch(() => null);
+          const ancSha = brSha ?? t.reviewed_sha ?? t.head_sha;
+          if (!brSha || (isSha40(ancSha) && await this.adapter.isAncestor?.(t.host, t.worktree, ancSha, t.target_branch))) {
+            return healMissing();
+          }
+        } else {
+          const tr = t.mr_iid == null ? null : await this.adapter.probeTracker(this.engine.project, t.mr_iid).catch(() => null);
+          const chkSha = t.reviewed_sha ?? t.head_sha;
+          const isMerged = tr?.state === 'merged' || (isSha40(chkSha) && await this.adapter.isAncestor?.(t.host, t.worktree, chkSha, t.target_branch).catch(() => false));
+          if (isMerged) return healMissing();
+        }
+        return releaseLockPatch('blocked', 'missing_worktree');
+      }
+      if (healMissingOnly) return releaseLockPatch(prevGc.state, prevGc.reason);
+      const plan = await this.gcRemovalPlan(t, insp, allow0, local, guard);
+      if (plan.reason) return releaseLockPatch(plan.reason === 'auth_revoked' ? 'ready' : 'blocked', plan.reason);
+      return finishRm(await this.adapter.removeWorktreeSafe(t.host, t.worktree, t.branch, t.reviewed_sha!, plan.allow1, guard, persistDrop));
+    } catch (e) { return releaseLockPatch('blocked', (e as Error).message); }
+    finally { this.activeGc.delete(id); }
+  }
+  restoreGcDrop(t: TicketRecord): boolean {
+    const saved = this.store.getMetaJson<{ common?: string; branch?: string; head?: string }>(`gc_drop:${t.id}`);
+    if (!saved?.common || saved.branch !== t.branch || !isSha40(saved.head) || (t.reviewed_sha && saved.head !== t.reviewed_sha)) return false;
+    this.adapter.restorePendingDrop?.(t.worktree, { common: saved.common, branch: saved.branch, head: saved.head });
+    return Boolean(this.adapter.hasPendingDrop?.(t.worktree, t.branch, t.reviewed_sha ?? undefined));
+  }
+  async isLocalMode(t: TicketRecord): Promise<boolean> {
+    if (this.engine.trackerKind === 'local') return t.mr_iid == null;
+    if (this.engine.trackerKind === 'auto' && t.mr_iid == null && !this.engine.project) {
+      return (await this.adapter.detectTracker?.(t.worktree).catch(() => null)) === 'local';
+    }
+    return false;
+  }
+  private async approveMergeLocal(id: string, expectedRev: number, expectedSha: string, guard?: () => boolean): Promise<{ ok: boolean; reason?: string }> {
+    const t = this.store.getTicket(id);
+    if (!t || t.state !== 'ready_to_merge' || t.revision !== expectedRev || t.reviewed_sha !== expectedSha) return { ok: false, reason: 'stale_view' };
+    const insp = await this.adapter.inspectWorktree(t.host, t.worktree);
+    if (!insp.clean) return { ok: false, reason: 'dirty' };
+    if (insp.head_sha !== expectedSha) return { ok: false, reason: 'head' };
+    const bound = this.store.lastPayload(id, 'review_bound');
+    const resolved = !isSha40(t.target_branch) && t.target_branch ? await this.adapter.resolveRef?.(t.host, t.worktree, t.target_branch).catch(() => null) : null;
+    const tip = isSha40(t.target_branch) ? t.target_branch : (resolved ?? (isSha40(bound?.target_tip as unknown) ? String(bound!.target_tip) : t.base_sha));
+    const mb = await this.adapter.checkMergeBase?.(t.host, t.worktree, expectedSha, tip, t.mr_iid ?? undefined);
+    if (!mb || !isSha40(mb.merge_base) || (bound && isSha40(bound.merge_base) && mb.merge_base !== bound.merge_base)) return { ok: false, reason: 'merge_base' };
+    if (guard && !guard()) return { ok: false, reason: 'auth_revoked' };
+    return this.runClaimedMerge(id, expectedRev, expectedSha, async () => {
+      const cur = this.store.getTicket(id);
+      if (!cur) return { merged: false, error: 'missing' };
+      return this.adapter.mergeLocal ? await this.adapter.mergeLocal(cur.host, cur.worktree, cur.branch, cur.target_branch, expectedSha, guard) : { merged: false, error: 'mergeLocal_unsupported' };
+    });
+  }
+  private async runClaimedMerge(id: string, expectedRev: number, expectedSha: string, merge: () => Promise<{ merged: boolean; error?: string }>): Promise<{ ok: boolean; reason?: string }> {
+    if (this.store.isStopIntentLive(id)) return { ok: false, reason: 'stopping' };
+    if (!this.store.claimBranchMerge(id, expectedRev, expectedSha)) return { ok: false, reason: this.store.isStopIntentLive(id) ? 'stopping' : 'branch_busy' };
+    let merged: { merged: boolean; error?: string };
+    try { merged = await merge(); }
+    catch (e) { merged = { merged: false, error: (e as Error).message }; }
+    if (!merged.merged) {
+      this.store.tx(() => { const cur = this.store.getTicket(id)!; if (cur.state === 'merging') { cur.state = 'ready_to_merge'; this.store.saveTicket(cur); } });
+      return { ok: false, reason: merged.error ?? 'merge_failed' };
+    }
+    this.store.tx(() => {
+      const cur = this.store.getTicket(id)!; cur.state = 'merged'; this.store.saveTicket(cur);
+      this.store.putGc({ ticket_id: id, host: cur.host, worktree: cur.worktree, branch: cur.branch, state: 'ready', reason: null, attempts: 0, updated_at: this.store.now() });
+      this.audit(id, 'merged', expectedSha);
+    });
+    return { ok: true };
+  }
+  private async gcRemovalPlan(t: TicketRecord, insp: WorktreeInspection, allow0: string[], local: boolean, guard?: () => boolean | string[]): Promise<{ reason: string | null; allow1: string[] }> {
+    let reason: string | null = null;
+    if (!insp.clean || insp.stash_count !== 0) reason = 'dirty_or_stash';
+    else if (insp.extra_ignored.some((d) => !new Set(allow0).has(d))) reason = 'ignored';
+    else if (!isSha40(t.reviewed_sha) || !isSha40(insp.head_sha) || insp.head_sha !== t.reviewed_sha) reason = 'head';
+    else if (local) {
+      if (!this.adapter.isAncestor || !(await this.adapter.isAncestor(t.host, t.worktree, t.reviewed_sha, t.target_branch))) reason = 'not_ancestor';
+    } else {
+      const tr = t.mr_iid == null ? null : await this.adapter.probeTracker(this.engine.project, t.mr_iid);
+      const ancestry = insp.head_sha && tr?.target_tip ? await this.adapter.checkMergeBase?.(t.host, t.worktree, insp.head_sha, tr.target_tip, t.mr_iid ?? undefined) : undefined;
+      if (!tr || tr.state !== 'merged') reason = 'mr_state';
+      else if (!(tr.source_sha === t.reviewed_sha || ancestry?.mr_head_contains === true)) reason = 'not_ancestor';
+    }
+    const g1 = !reason && guard ? guard() : true;
+    if (!reason && g1 === false) reason = 'auth_revoked';
+    const allow1 = Array.isArray(g1) ? g1 : allow0;
+    if (!reason && Array.isArray(g1) && insp.extra_ignored.some((d) => !new Set(allow1).has(d))) reason = 'ignored';
+    return { reason, allow1 };
+  }
+}
