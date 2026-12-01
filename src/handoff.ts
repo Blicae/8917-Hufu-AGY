@@ -46,15 +46,12 @@ function handoffCfg(cwd: string, cfg?: HufuConfig): HandoffConfig {
   catch { return { ...DEFAULT_HANDOFF }; }
 }
 
-function canonicalOwner(id?: string): string {
-  return id ? crypto.createHash('sha256').update(id).digest('hex').slice(0, 8) : 'default';
-}
 export function shortConv(id?: string): string {
-  return canonicalOwner(id);
+  return id ? crypto.createHash('sha256').update(id).digest('hex').slice(0, 8) : 'default';
 }
 function ownerMatchesConv(owner: string | null, convId?: string): boolean {
   if (!owner || !convId) return false;
-  if (owner === canonicalOwner(convId)) return true;
+  if (owner === shortConv(convId)) return true;
   if (SAFE_OWNER_RE.test(owner)) {
     const compact = convId.toLowerCase().replace(/-/g, '');
     if (compact.startsWith(owner.toLowerCase())) return true;
@@ -62,7 +59,7 @@ function ownerMatchesConv(owner: string | null, convId?: string): boolean {
   return false;
 }
 function handoffSlotFile(root: string, owner: string): string {
-  const safe = SAFE_OWNER_RE.test(owner) ? owner.toLowerCase() : canonicalOwner(owner);
+  const safe = SAFE_OWNER_RE.test(owner) ? owner.toLowerCase() : shortConv(owner);
   return path.join(root, '.hufu', 'handoffs', `${safe}.md`);
 }
 

@@ -146,17 +146,16 @@ function deepMerge(base: Record<string, any>, over: Record<string, any>): Record
   return out;
 }
 
-function readJsonLayer(file: string, warnings: string[]): { raw: Record<string, any> | null; text: string } {
+function readJsonLayer(file: string, warnings: string[]): Record<string, any> | null {
   try {
-    if (!fs.existsSync(file) || !fs.lstatSync(file).isFile()) return { raw: null, text: '' };
-    const text = fs.readFileSync(file, 'utf8');
-    const parsed = sanitizeJson(JSON.parse(text) as unknown);
-    if (!isObj(parsed)) { warnings.push(`invalid_object:${path.basename(file)}`); return { raw: null, text }; }
+    if (!fs.existsSync(file) || !fs.lstatSync(file).isFile()) return null;
+    const parsed = sanitizeJson(JSON.parse(fs.readFileSync(file, 'utf8')) as unknown);
+    if (!isObj(parsed)) { warnings.push(`invalid_object:${path.basename(file)}`); return null; }
     if (parsed.schema_version !== undefined && parsed.schema_version !== 1) warnings.push(`schema_version:${String(parsed.schema_version)}`);
-    return { raw: parsed, text };
+    return parsed;
   } catch (e) {
     warnings.push(`parse_error:${path.basename(file)}:${(e as Error).message}`);
-    return { raw: null, text: '' };
+    return null;
   }
 }
 
@@ -381,19 +380,20 @@ export function configSignature(cwd = process.cwd()): string {
   return buildConfigSignature(cwd);
 }
 
-export function loadConfigWithSig(cwd = process.cwd()): { cfg: HufuConfig; file: string; sig: string } {
+function readConfig(cwd: string) {
   const { ws, root, userFile, repoFile, localFile, opFile } = layerPaths(cwd);
   const warnings: string[] = [], ignored: string[] = [], sources: string[] = [];
-  const uRes = readJsonLayer(userFile, warnings), rRes = path.resolve(repoFile) !== path.resolve(userFile) ? readJsonLayer(repoFile, warnings) : { raw: null, text: '' };
+  const userLayer = readJsonLayer(userFile, warnings);
+  const repoDoc = path.resolve(repoFile) !== path.resolve(userFile) ? readJsonLayer(repoFile, warnings) : null;
   const localExists = fs.existsSync(localFile);
   const localState = localExists ? isTrackedLocal(root, '.hufu/config.local.json', ws.isGit) : 'untracked';
-  const lRes = localState === 'untracked'
+  const localDoc = localState === 'untracked'
     ? readJsonLayer(localFile, warnings)
-    : (warnings.push(localState === 'tracked' ? 'ignored_tracked_config_local' : 'ignored_unverified_config_local'), { raw: null, text: '' });
-  const oRes = opFile ? readJsonLayer(opFile, warnings) : { raw: null, text: '' };
+    : (warnings.push(localState === 'tracked' ? 'ignored_tracked_config_local' : 'ignored_unverified_config_local'), null);
+  const opLayer = opFile ? readJsonLayer(opFile, warnings) : null;
 
-  const uDoc = uRes.raw ?? {};
-  if (uRes.raw) sources.push(`user:${userFile}`);
+  const uDoc = userLayer ?? {};
+  if (userLayer) sources.push(`user:${userFile}`);
   const trustedSet = new Set(Array.isArray(uDoc.trusted_workspaces) ? uDoc.trusted_workspaces.filter((x: unknown): x is string => typeof x === 'string' && x.trim() !== '').map(normFsPath) : []);
   const repoTrusted = trustedSet.has(normFsPath(root));
   const remoteUrl = originRemoteUrl(ws.gitCommonDir);
@@ -407,19 +407,18 @@ export function loadConfigWithSig(cwd = process.cwd()): { cfg: HufuConfig; file:
       }
     }
   }
-  const profName = process.env.HUFU_PROFILE?.trim() || (typeof lRes.raw?.profile === 'string' ? lRes.raw.profile.trim() : '') || bindProf || (typeof uDoc.active_profile === 'string' ? uDoc.active_profile.trim() : '') || '';
+  const profName = process.env.HUFU_PROFILE?.trim() || (typeof localDoc?.profile === 'string' ? localDoc.profile.trim() : '') || bindProf || (typeof uDoc.active_profile === 'string' ? uDoc.active_profile.trim() : '') || '';
   const uBase: Record<string, any> = { ...uDoc };
   for (const k of ['profiles', 'active_profile', 'workspace_bindings', 'trusted_workspaces']) delete uBase[k];
   const profDoc = profName && isObj(uDoc.profiles) && isObj(uDoc.profiles[profName]) ? uDoc.profiles[profName] : {};
   let merged = deepMerge(uBase, profDoc);
   const baseTrackerKind: TrackerKind = TRACKERS.has(merged.tracker?.kind) ? merged.tracker.kind : 'auto';
-  const repoLayer = rRes.raw ? (repoTrusted ? rRes.raw : stripUntrusted(rRes.raw, false, ignored, remoteUrl, baseTrackerKind)) : null;
+  const repoLayer = repoDoc ? (repoTrusted ? repoDoc : stripUntrusted(repoDoc, false, ignored, remoteUrl, baseTrackerKind)) : null;
   let localLayer: Record<string, any> | null = null;
-  if (lRes.raw) {
-    localLayer = repoTrusted ? { ...lRes.raw } : stripUntrusted(lRes.raw, true, ignored, remoteUrl, baseTrackerKind);
+  if (localDoc) {
+    localLayer = repoTrusted ? { ...localDoc } : stripUntrusted(localDoc, true, ignored, remoteUrl, baseTrackerKind);
     delete localLayer.profile;
   }
-  const opLayer = oRes.raw;
   if (repoLayer) {
     sources.push(`repo:${repoFile}`);
     merged = deepMerge(merged, repoLayer);
@@ -476,7 +475,7 @@ export function loadConfigWithSig(cwd = process.cwd()): { cfg: HufuConfig; file:
 
   return {
     file: opFile || repoFile,
-    sig: buildConfigSignature(cwd, localExists ? localState : undefined),
+    localState: localExists ? localState : undefined,
     cfg: {
       schema_version: 1,
       tracker: { kind: tKind, cli: merged.tracker?.cli ?? 'auto', project: process.env.HUFU_TRACKER_PROJECT ?? merged.tracker?.project ?? '', target_branch: process.env.HUFU_TARGET_BRANCH ?? merged.tracker?.target_branch ?? 'main' },
@@ -540,13 +539,19 @@ export function loadConfigWithSig(cwd = process.cwd()): { cfg: HufuConfig; file:
         sources, active_profile: profName || null, ignored_untrusted: ignored, warnings,
         ...(contextTokenThreshold !== undefined ? { handoff_context_threshold_explicit: true } : {}),
       },
-    },
+    } satisfies HufuConfig,
   };
 }
-export function loadConfig(cwd = process.cwd()): HufuConfig { return loadConfigWithSig(cwd).cfg; }
+
+export function loadConfigWithSig(cwd = process.cwd()): { cfg: HufuConfig; file: string; sig: string } {
+  const { cfg, file, localState } = readConfig(cwd);
+  return { cfg, file, sig: buildConfigSignature(cwd, localState) };
+}
+
+export function loadConfig(cwd = process.cwd()): HufuConfig { return readConfig(cwd).cfg; }
 export function listUserWorkspaceHints(): string[] {
   const userFile = process.env.HUFU_USER_CONFIG || path.join(os.homedir(), '.hufu', 'config.json');
-  const parsed = readJsonLayer(userFile, []).raw;
+  const parsed = readJsonLayer(userFile, []);
   if (!parsed) return [];
   const out: string[] = [];
   if (Array.isArray(parsed.trusted_workspaces)) {
