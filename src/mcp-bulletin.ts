@@ -80,7 +80,11 @@ function payloadField(payload: string, key: string): string {
 }
 function actorFlow(event: string, summary: string, executor?: string, target?: string): [string, string] {
   if (event === 'impl_done') return [executor || '编码员', '校验与盲审'];
-  if (event === 'review_verdict') return [executor || '盲审官', summary.endsWith(':pass') ? '合入门禁' : '编码返工'];
+  if (event === 'review_verdict') {
+    const reviewer = executor || '盲审官';
+    if (summary.endsWith(':ask')) return [reviewer, '指挥官'];
+    return [reviewer, summary.endsWith(':pass') ? '合入门禁' : '编码返工'];
+  }
   if (event === 'ask') return [executor || '执行器', '指挥官'];
   if (event === 'decide_card') return ['指挥官', '虎符引擎'];
   if (event === 'merged' || event.startsWith('reconcile_')) return ['虎符引擎', target || 'main'];

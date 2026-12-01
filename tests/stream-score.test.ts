@@ -100,6 +100,7 @@ test('bulletins expose the actual sender, destination and stream of each workflo
     ['impl_done', '2', null, '编码员', '校验与盲审'],
     ['review_verdict', 'reviewer:pass', 'D-review', 'reviewer', '合入门禁'],
     ['review_verdict', 'reviewer:fail', null, '盲审官', '编码返工'],
+    ['review_verdict', 'reviewer:ask', 'D-review', 'reviewer', '指挥官'],
     ['ask', 'ask', 'D-1', 'coder', '指挥官'],
     ['ask', 'ask', null, '执行器', '指挥官'],
     ['decide_card', 'confirm', null, '指挥官', '虎符引擎'],
@@ -208,6 +209,35 @@ test('sync records persisted terminal usage once for disk receipts and adapter s
     });
   }
   assert.equal(c.store.dispatch('alive')?.finished_at, null);
+});
+
+test('two MCP processes consuming the same terminal receipt append one ledger entry', async (t) => {
+  const { c, dir } = workspace(t);
+  const receipt_path = path.join(dir, 'race.json');
+  const receipt = { schema_version: 1, dispatch_id: 'D-1', remote: 'dead', kind: 'ask', ask: { title: '待裁决', text: '测试问题' } };
+  c.store.putTicket(ticket({ state: 'running', worktree: dir }));
+  c.store.insertDispatch(dispatch({ receipt_path }));
+  let childStatus: number | null | undefined, childError = '';
+  t.mock.method(c.adapter, 'status', async () => {
+    // 主进程已拿到在飞记录，另一个进程先消费同一份终态回执。
+    fs.writeFileSync(receipt_path, JSON.stringify(receipt));
+    const child = spawnSync(process.execPath, ['--input-type=module', '-e', `
+      const { openCtx } = await import(process.argv[1]);
+      const { syncInflight } = await import(process.argv[2]);
+      const c = openCtx(process.cwd(), 'test');
+      await syncInflight(c);
+      c.store.db.close();
+    `, new URL('../src/mcp-snapshot.ts', import.meta.url).href, new URL('../src/mcp-reconcile.ts', import.meta.url).href], {
+      cwd: dir, encoding: 'utf8', timeout: 5000, shell: false, windowsHide: true,
+    });
+    childStatus = child.status;
+    childError = child.stderr;
+    return receipt;
+  });
+  await syncInflight(c);
+  assert.equal(childStatus, 0, childError);
+  assert.equal(c.store.dispatch('D-1')?.state, 'ask');
+  assert.deepEqual(readLedgerEntries(path.join(dir, 'usage-ledger.jsonl')).map((row) => row.dispatch_id), ['D-1']);
 });
 
 test('opening an older database normalizes existing stream tags without changing its schema version', (t) => {

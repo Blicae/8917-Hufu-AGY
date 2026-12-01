@@ -313,7 +313,6 @@ async function maybeSyncDepBase(c: Ctx, t: TicketRecord): Promise<boolean> {
   }
   return false;
 }
-const ledgerDispatches = new Set<string>();
 async function ingestTerminal(c: Ctx, obs: DispatchObservation): Promise<void> {
   try { await c.engine.ingest(obs); }
   finally {
@@ -321,17 +320,19 @@ async function ingestTerminal(c: Ctx, obs: DispatchObservation): Promise<void> {
       const row = c.store.dispatch(obs.dispatch_id);
       if (row?.finished_at) {
         const file = path.join(path.dirname(resolveDbPath(process.env.HUFU_DB_PATH, c.cwd)), 'usage-ledger.jsonl');
-        const key = `${file}\0${row.dispatch_id}`;
-        if (!ledgerDispatches.has(key)) {
-          appendLedgerEntry(file, {
-            ts: row.finished_at, repo: c.project || path.basename(c.cwd), host: row.host,
-            ticket_id: row.ticket_id, dispatch_id: row.dispatch_id, role: row.role,
-            executor: row.executor, family: row.family, state: row.state,
-            model_version: row.model_version ?? null, thinking: row.thinking ?? null,
-            duration_ms: row.duration_ms ?? null, input_tokens: row.input_tokens ?? null,
-            output_tokens: row.output_tokens ?? null, cache_read_tokens: row.cache_read_tokens ?? null,
-          });
-          ledgerDispatches.add(key);
+        const key = `usage_ledger:${row.dispatch_id}`;
+        // 两个 MCP 进程可能同时拿到同一条在飞记录。只有一个进程能领取写入权。
+        if (c.store.db.prepare('INSERT OR IGNORE INTO meta(key,value) VALUES (?,?)').run(key, JSON.stringify(row.finished_at)).changes) {
+          try {
+            appendLedgerEntry(file, {
+              ts: row.finished_at, repo: c.project || path.basename(c.cwd), host: row.host,
+              ticket_id: row.ticket_id, dispatch_id: row.dispatch_id, role: row.role,
+              executor: row.executor, family: row.family, state: row.state,
+              model_version: row.model_version ?? null, thinking: row.thinking ?? null,
+              duration_ms: row.duration_ms ?? null, input_tokens: row.input_tokens ?? null,
+              output_tokens: row.output_tokens ?? null, cache_read_tokens: row.cache_read_tokens ?? null,
+            });
+          } catch { c.store.db.prepare('DELETE FROM meta WHERE key=?').run(key); }
         }
       }
     } catch { /* SQLite 已完成终态，账本失败不阻塞对账。 */ }
