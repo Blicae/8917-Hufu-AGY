@@ -1,44 +1,89 @@
 <div align="center">
 
-<img src="./assets/logo.png" width="96" alt="hufu-AGY logo" />
+<img src="./assets/logo.png" width="92" alt="hufu-AGY logo" />
 
 # hufu-AGY（虎符）
 
-**面向 Google Antigravity（macOS / Windows）的异家族审查多 Agent 研发编排器 · 零运行时依赖 · SQLite 崩溃自愈**
+### 别让同一个模型，自己写完又自己给自己打 100 分。
+
+让多路 Coding Agent 在后台并行写完、拉另一个模型家族验收过关再合入——平时不烦你，卡点才发卡，主对话窗永远干净。
+
+<p>
+  <a href="https://github.com/Blicae/hufu-AGY/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/Blicae/hufu-AGY/ci.yml?style=flat&colorA=1c1917&colorB=b83b2a&label=CI" alt="CI" /></a>
+  <a href="https://github.com/Blicae/hufu-AGY/releases"><img src="https://img.shields.io/github/v/release/Blicae/hufu-AGY?style=flat&colorA=1c1917&colorB=b83b2a&label=release" alt="Release" /></a>
+  <a href="https://github.com/Blicae/hufu-AGY/stargazers"><img src="https://img.shields.io/github/stars/Blicae/hufu-AGY?style=flat&colorA=1c1917&colorB=b83b2a&label=stars" alt="Stars" /></a>
+  <a href="https://nodejs.org/"><img src="https://img.shields.io/badge/node-%3E%3D24-1c1917?style=flat&colorA=1c1917&colorB=b83b2a" alt="Node.js >= 24" /></a>
+  <a href="./package.json"><img src="https://img.shields.io/badge/runtime%20deps-0-1c1917?style=flat&colorA=1c1917&colorB=b83b2a" alt="Zero Runtime Dependencies" /></a>
+  <a href="./LICENSE"><img src="https://img.shields.io/badge/license-MIT-1c1917?style=flat&colorA=1c1917&colorB=b83b2a" alt="License: MIT" /></a>
+</p>
 
 **简体中文** · [English](./README.en.md)
 
-[![CI](https://github.com/Blicae/hufu-AGY/actions/workflows/ci.yml/badge.svg)](https://github.com/Blicae/hufu-AGY/actions/workflows/ci.yml)
-[![Release](https://img.shields.io/github/v/release/Blicae/hufu-AGY?label=release)](https://github.com/Blicae/hufu-AGY/releases)
-[![Node.js >= 24](https://img.shields.io/badge/node-%3E%3D24.0.0-339933)](https://nodejs.org/)
-[![Zero Runtime Dependencies](https://img.shields.io/badge/runtime%20deps-0-blue)](./package.json)
-[![License: MIT](https://img.shields.io/badge/license-MIT-yellow)](./LICENSE)
+[它解决什么痛点](#它解决什么痛点) · [真实跑一遍长什么样](#真实跑一遍长什么样) · [硬核反差](#硬核反差为什么靠得住) · [3 分钟上手](#3-分钟本地上手) · [环境自检](#环境自检) · [文档与安全](#文档与安全)
+
+<sub>Works with Claude Code · Codex · Gemini CLI · Grok CLI · Pi · Local &amp; Remote Linux SSH</sub>
+
+<br />
+
+<img src="./docs/assets/workflow-zh.svg" alt="hufu-AGY 异家族审查多 Agent 编排闭环图" width="100%" />
 
 </div>
 
-> **让主对话窗保持干净的「战略参谋」。** 把多波次并行编码、本地预检门禁、异家族 40 位 `HEAD SHA` 代码审查、安全合入与 worktree 清理下沉到无常驻端口的控制面：远端 Linux 算力由内置无状态 SSH Runner 托管，只读面板按活跃状态自适应节流轮询，GitLab / GitHub / SSH 严格冷却限流，隐藏标签页自动暂停。
+---
+
+## 它解决什么痛点？
+
+同时跑多个 Coding Agent 时，真正卡住你的从来不是“不会写代码”，而是这三件事：
+
+1. **同时盯 3 个终端窗口，人先被拖垮**
+   改 A 忘了 B、切分支手误覆写、日志把主对话窗塞爆。虎符把并行工单放进物理隔离的 Git Worktree，本机与远端 Linux 算力机全程无黑窗静默推进，**主对话只做战略参谋**。
+2. **让同一家模型自己审自己，永远橡皮图章**
+   同源模型很容易放过自己的隐性假设和并发漏洞。虎符用硬规则锁死「编码家族 ≠ 审查家族」+ 完整 40 位 `HEAD SHA` 强绑定：审前先过本地构建与单测，发现问题按增量 diff 最多复核 2 轮，仍卡住就弹裁决卡给你拍板。
+3. **对话一压缩，前面拆的活全失忆**
+   状态全部落盘在仓内独立 SQLite（WAL 短事务）与 `.hufu/STATE.md` 增量锚点；后台用零 Token 事件脚本 `hooks.mjs watch` 守望，**没出事不耗 1 个主会话 Token**，出卡点或全波闲下来再叫醒你。
 
 ---
 
-## 10 秒看懂闭环流水线
+## 真实跑一遍长什么样？
 
-区别于「同时开几个 git worktree 各自乱跑」的轻量脚本，每张工单在 `hufu-AGY` 都要走完带确定性硬门禁的状态闭环：
+你在 Antigravity 主对话只说一句话：
 
-```mermaid
-flowchart LR
-  queued["queued 排队"] --> admit["host_probe + Paced Burst 准入"]
-  admit --> run["running Worktree 编码"]
-  run --> verify["verify_commands 审前本地验证"]
-  verify --> rev["reviewing 异家族硬锁 + 40位SHA"]
-  rev --> rtm["ready_to_merge 7道确定性门禁"]
-  rtm --> merged["merged 合入目标分支"]
-  merged --> gc["gc 8道安全清理门禁"]
-  rev -. "2轮熔断 / 需裁决" .-> human["waiting_human 主对话裁决卡"]
+```text
+用虎符把这次改造拆成 3 个并行 worktree（编码 claude，异家族复核 codex），提交后自动推进。
 ```
 
+控制面在本地补齐基线与 worktree，按宿主机健康度滴灌放行，并随手给你一条**零 Token 唤醒命令**：
+
+```text
+✓ 已入队 wave-auth（3 张工单：T1-schema -> T2-api, T3-guard），基线对齐与工作树已就绪
+  watch_cmd: node dist/hooks.mjs watch --cwd /path/to/repo
+
+  [后台并行] T1-schema (claude) ──▶ verify_commands ✓ ──▶ codex 异族复核 PASS (40位SHA锁定) ──▶ 绿灯合入 & 安全清理
+  [后台并行] T3-guard  (claude) ──▶ verify_commands ✓ ──▶ codex 异族复核 FAIL (抓到并发竞态) ──▶ 自动返修 1 轮 ──▶ 复核 PASS ──▶ 合入
+  [主对话窗] 全程 0 轮询 Token 消耗；仅在 2 轮未过或需要人工取舍时收到：
+             [hufu-watch] WAKEUP · 待拍板卡 card:T3:review_cap（approve_override / retry_review / stop）
+```
+
+打开 Antigravity 左侧全局总看板或右侧当前项目只读面板，就能直接看到**四页签（总览 / 战报 / 评分 / 策略）**的实时进度与近 7 日各模型真实战绩，面板没有任何写按钮，外部仓库内容无法通过界面诱导越权。
+
 ---
 
-## 为什么选择 hufu-AGY？5 维工程壁垒
+## 硬核反差：为什么靠得住？
+
+| 对比维度 | 常见多 Agent 脚本 / 重后台框架 | **hufu-AGY（虎符）** |
+|---|---|---|
+| **运行时外部依赖** | 数十个 npm / Python 第三方包 | **`0`**（纯 Node.js 24 原生 `node:sqlite` 构建为单文件产物） |
+| **常驻守护进程与端口** | 自起后台 Daemon 或占用 Web/API 端口 | **`0`**（纯 stdio MCP + 3 个轻量生命周期 Hook + 零 Token `watch`） |
+| **代码审查真实隔离** | 同模型自审，或全靠人工肉眼盯 Diff | **异家族硬锁** + **40 位 `HEAD SHA`** + 审前 `verify_commands` + **`2` 轮**防挑刺封顶 |
+| **合入与清理防炸树** | 人工手动收尾，或直接 `rm -rf` | **`7` 道合入门禁** + **`8` 道 Worktree 安全清理门禁**（防误删未提交/错分支/Stash） |
+| **面板与环境安全边界** | 面板带写按钮 / 完整透传宿主环境变量 | **纯只读四页签面板** + **Worker 凭据零信任剥离** + `shell: false` + **`4` 层配置信任隔离** |
+
+> **吃自己的狗粮（Dogfooding）**：`hufu-AGY` 自身的大量并发重构与硬化补丁，就是通过虎符拆波次、跨模型家族互相审查（真抓出过未提交覆写、停止竞态、跨包构建盲区等真实并发问题）一路迭代收口，并保持 **`204` 条自动化测试全绿**。
+
+<details>
+<summary>展开查看完整能力矩阵与 5 维工程对比</summary>
+
+### 5 维工程壁垒对比
 
 | 对比维度 | 纯提示词 / Skill 模板 | 外部 Worktree TUI / Web 看板 | 常驻重后台编排框架 | **hufu-AGY** |
 |---|---|---|---|---|
@@ -48,19 +93,18 @@ flowchart LR
 | **宿主机与限流保护** | 无硬件与限流感知 | 手工控并发或硬开多槽 | 静态固定并发槽位 | **`host_probe` 健康准入 + Paced Burst 滴灌放行 + 冷却限流 + 零 Token `hooks.mjs watch` 唤醒** |
 | **面板与执行攻击面** | 无面板 | 面板暴露写操作入口 | 重控制面权限集中 | **纯只读四页签看板 + Worker 凭据零信任剥离 + `shell: false` + 四层配置信任隔离** |
 
+### 核心机制清单
+
+- **多工作区物理隔离与双面看板**：每个仓库读写独立 `<git-common-dir>/hufu/hufu.sqlite`，响应 `roots/list_changed` 自动跟随；右侧面板锁定当前项目，左侧全局栏提供只读切换器，暖纸 / 暖暗双主题随活跃状态自适应节流。
+- **确定性编排护栏**：支持 `allowed_files` 改文件越界与同波写冲突守卫、`verify_commands` 审前本地验证与跨进程 `verify_lock`、`review_group` 同域批次协调；`depends_on` 解锁后对干净下游 worktree 自动 fast-forward 对齐基线（前置忽略文件碰撞检测）；支持 `clean_commit` 一次性自救与原子 `stop_intent` 停票保护。
+- **本机 + 远端 Linux SSH 无头调度**：本机 `dist/local-runner.mjs` 与远端 `dist/ssh-runner.mjs` + 无状态哑执行器 `dist/remote-worker.py` 协同，统一在控制面完成 `finalizeRawResult` 裁决与脱敏；内置 `claude`、`codex`、`gemini`、`grok`、`pi` 五套预设，远端共用 `PATH` / `CODEX_HOME` 等只填在 `runner.ssh_hosts.<host>.env`。
+- **真实 5-CLI 用量账本与 7 日因果评分卡**：`token-ledger` 精确采集 5 类 CLI 真实 Token，按「模型版本 + 思考档位」聚合可靠度、少返工、质量分与效率分，自动剥离超时/满槽/429 基建故障，并支持可选 `telemetry.command` 额度探针。
+
+</details>
+
 ---
 
-## 核心能力全景
-
-- **零依赖崩溃自愈控制面**：`package.json` 运行时 `dependencies` 为 **0**，纯 Node 24 内置 `node:sqlite`（WAL 短事务）；无后台常驻端口，按项目根目录隔离 `<git-common-dir>/hufu/hufu.sqlite`，响应 `roots/list_changed` 自动切换上下文。
-- **异家族硬锁与确定性质量门禁**：编码家族与审查家族强制隔离（`runner.families`），审查与合入强绑定完整 40 位 `HEAD SHA` 与 `merge_base`；支持审前 `verify_commands` 与跨进程 `verify_lock`、`allowed_files` 改文件越界与同波写冲突守卫、`review_group` 批次协调；默认 2 轮增量复核防挑刺收敛，连续 2 轮未过即熔断挂主对话裁决卡（`approve_override` / `retry_review` / `stop`）；依赖解锁后自动 fast-forward 对齐基线（前置忽略文件碰撞检测），未提交改动支持 `clean_commit` 一次性自救与原子 `stop_intent` 停票保护；worktree 清理前过 8 道安全校验。
-- **本机与远端 Linux SSH 无头调度**：`dist/local-runner.mjs` 在 macOS / Windows 调度 `claude`、`codex`、`gemini`、`grok`、`pi` 五套内置预设及自定义 CLI；`dist/ssh-runner.mjs` 将远端执行面隔离为无状态哑执行器 `dist/remote-worker.py`，由控制面统一执行 `finalizeRawResult` 裁决、脱敏与额度判定；派发前经过 `host_probe` 动态健康准入与 Paced Burst 滴灌放行，远端共用 `PATH` / `CODEX_HOME` 等只填在 `runner.ssh_hosts.<host>.env`。
-- **纯只读双面看板与实战评分卡**：暖纸 / 暖暗双主题 MCP App（`ui://hufu/panel`）含总览 / 战报 / 评分 / 策略四页签，严格只读无写按钮；右侧面板锁定当前项目，左侧全局栏提供只读项目切换器；内置 5-CLI `token-ledger` 与按「模型版本 + 思考档位」聚合的 7 日因果评分卡（自动剥离基建超时/满槽/限流误扣），并可选挂接外部 `telemetry.command` 额度水位探针。
-- **零 Token 事件唤醒与开箱体检**：提供 `hufu_submit_ticket` 瘦提交、`hufu_submit_wave` 整波提交与 `hufu_append_input(..., retry: true)` 原地重开；派发同时返回 `node dist/hooks.mjs watch --cwd <repo>` 零 Token 后台事件唤醒命令；提供离线确定性 `npm run doctor` 自检。
-
----
-
-## 3 分钟本地 QuickStart（无需 GitLab / GitHub）
+## 3 分钟本地上手
 
 ### 1. 一键构建与安装插件（或直接下载 Release 预构建包）
 
@@ -114,7 +158,7 @@ git pull && npm ci && npm run install:plugin
 | **场景 B：本机控盘 + 自有 Linux SSH 算力机** | Windows/macOS 本机运行 Antigravity，编码与大并发跑在远端 Linux 工作站/GPU 机 | 参考 [远端 SSH 示例](./examples/user-config-remote-ssh.example.json)（`target_host: "gpu-box"` + `ssh_hosts`） | 本机与算力机事先配通 SSH 免密 + `known_hosts`；远端需 `node >= 24`、`python3`、`git` 与已登录 CLI；把非登录 `PATH`/`CODEX_HOME` 等填进 `ssh_hosts.<host>.env` |
 
 1. **受信任用户层**（`~/.hufu/config.json`，另见完整字段参考 [user-config.example.json](./examples/user-config.example.json)）：存放个人 `profiles`、`workspace_bindings`、`tracker`、`runner.command` / `executors` / `ssh_hosts`、主机允许列表及可选 `telemetry.command` 探针。远端共用环境写在 `ssh_hosts.<host>.env`（不要按执行器复制），并写上 `worktrees_root`。`admission` 可省略，省略即自动使用安全默认。
-2. **仓库声明层**（`<repo>/.hufu/config.json`，见 [examples/config.example.json](./examples/config.example.json)）：存放可共享的 `workflow.review_mode`、`budgets`、`hooks`。省略 `gc.allowed_ignored_dirs` 与 `hooks.handoff.max_bytes` 即跟随插件当前默认；只需追加忽略目录时写 `gc.extra_allowed_ignored_dirs`。示例里的 `tracker` 只在该仓库列入 `trusted_workspaces` 后生效。未列入时，仓内 `.hufu/config.json` 里的可执行命令、`tracker`、`gc.allowed_ignored_dirs`，以及静默 `auto_merge` / `gc.auto_delete` 会被剥离。本机授权写入未跟踪的 `.hufu/config.local.json`（建议先将 `.hufu/` 加入 `.gitignore`）：
+2. **仓库声明层**（`<repo>/.hufu/config.json`，见 [examples/config.example.json](./examples/config.example.json)）：存放可共享的 `workflow.review_mode`、`budgets`、`hooks`。省略 `gc.allowed_ignored_dirs` 与 `hooks.handoff.max_bytes` 即跟随插件当前默认；只需追加忽略目录时写 `gc.extra_allowed_ignored_dirs`。未列入 `trusted_workspaces` 时，仓内可执行命令、`tracker`、`gc.allowed_ignored_dirs` 及静默 `auto_merge` / `gc.auto_delete` 会被剥离。本机授权写入未跟踪的 `.hufu/config.local.json`（建议先将 `.hufu/` 加入 `.gitignore`）：
 
 ```json
 {
@@ -127,24 +171,19 @@ git pull && npm ci && npm run install:plugin
 }
 ```
 
-### 3. 在 Antigravity 主对话下达拆票指令
+### 3. 派发与日常控制
 
-```text
-用虎符按 2 个并行 worktree 拆解本次改造（编码 claude，复核 codex），提交后自动推进并在左侧/右侧虎符面板观察进度。
-```
-
-主对话调用瘦身后的 `hufu_submit_ticket`（标题 + 分支）或一次提交一波的 `hufu_submit_wave`。省略的 `base_sha` 与 worktree 由控制面补齐，实际起派仍受 `host_probe` 与 Paced Burst 限制。后台完成「worktree 编码 → 异家族只读复核 → 合入 `main` → 安全清理 worktree」，不把大段 CLI 日志塞回主对话。`failed` 票用 `hufu_append_input(..., retry: true)` 重新入队。
+主对话调用瘦身后的 `hufu_submit_ticket`（标题 + 分支）或一次提交一波的 `hufu_submit_wave`。省略的 `base_sha` 与 worktree 由控制面补齐，实际起派受 `host_probe` 与 Paced Burst 限制。`failed` 票用 `hufu_append_input(..., retry: true)` 原地重开。
 
 ---
 
-## 适用边界：什么时候用「虎符」vs「轻量单线自循环」？
+## 什么时候用虎符 vs 轻量单线循环？
 
 | 维度 | 轻量循环脚本 / 单线 Prompt 闭环 | 虎符 `hufu-AGY` |
 |---|---|---|
 | **典型场景** | 单需求、单分支、改几个文件的快速实现 | 真实工程仓多模块并行、多波次依赖、夜间批量跑 MR/PR |
 | **模型与上下文** | 单模型直跑或单会话多轮返修 | 多模型并行 + 异家族复核 + 零 Token 副官（`.hufu/STATE.md` 增量同步） |
-| **安全性与可观测** | 靠 Prompt 约束，并发易冲突或误动工作树 | SQLite 锁 worktree/目标分支 + 40 位 SHA 门禁 + 可视化看板 & 模型评分卡 |
-| **建议** | 小活直接用轻量循环，省配置 | 并发 ≥ 2 条线、需要跨模型审查或无人值守自动合入时上虎符 |
+| **安全性与可观测** | 靠 Prompt 约束，并发易冲突或误动工作树 | SQLite 锁 worktree/目标分支 + 40 位 SHA 门禁 + 只读看板 & 模型评分卡 |
 
 ---
 
@@ -156,14 +195,24 @@ npm run --silent doctor -- --json
 npm run doctor -- --cwd <repo> --offline
 ```
 
-`npm run doctor` 检查 Node.js 24 与 `node:sqlite`、`git`、配置分层、本机编码执行器与引擎实际审查池（非空的 `workflow.review_executors`，否则 `runner.review_executors`）、SSH 主机字面量与必填字段，以及插件目录和构建产物是否一致。Windows 上按 runner 的 `shell: false` 启动规则判断：普通 `.cmd` 会 `EINVAL`，能解开的 npm `.cmd` 垫片和 `.exe` 可以。`repo_dir` 允许空格，控制字符仍判失败。配置解析失败时只报告文件名、`SyntaxError` 和位置，不回显原文。插件目录尚未安装时该检查为警告。`npm run --silent doctor -- --json` 向 stdout 打印结构化结果，`--silent` 去掉 npm 横幅，输出可以直接解析。`--offline` 下诊断不做网络访问。模块地图与安全边界表见 [docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md)。
+`npm run doctor` 检查 Node.js 24 与 `node:sqlite`、`git`、配置分层、本机编码执行器与引擎实际审查池（非空的 `workflow.review_executors`，否则 `runner.review_executors`）、SSH 主机字面量与必填字段，以及插件目录和构建产物是否一致。Windows 上按 runner 的 `shell: false` 启动规则判断：普通 `.cmd` 会 `EINVAL`，能解开的 npm `.cmd` 垫片和 `.exe` 可以。`repo_dir` 允许空格，控制字符仍判失败。配置解析失败时只报告文件名、`SyntaxError` 和位置，不回显原文。`--offline` 下不做网络访问。模块地图与安全边界表见 [docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md)。
 
-## 常用文档与协议
+---
 
-- [架构说明与安全边界（0.2.11）](./docs/ARCHITECTURE.md)
+## 文档与安全
+
+- [架构说明与安全边界（0.2.11）](./docs/ARCHITECTURE.md)（含四层配置隔离表与 Worker 零信任环境剥离清单）
 - [Runner 与额度遥测接入协议](./docs/RUNNER-PROTOCOL.md)（自定义 CLI 模板 / 远端 Runner / `telemetry.command`）
 - [Antigravity 参谋协作规则](./rules/AGENTS.md)
 - [示例仓库配置](./examples/config.example.json)、[示例用户环境配置](./examples/user-config.example.json)、[本机示例](./examples/user-config-local.example.json) & [远端 SSH 示例](./examples/user-config-remote-ssh.example.json)
-- [变更日志](./CHANGELOG.md)
-- [贡献指南](./CONTRIBUTING.md) · [安全政策](./SECURITY.md)
-- [MIT License](./LICENSE)
+- [变更日志](./CHANGELOG.md) · [贡献指南](./CONTRIBUTING.md) · [安全政策](./SECURITY.md) · [MIT License](./LICENSE)
+
+## Star History
+
+<a href="https://www.star-history.com/#Blicae/hufu-AGY&type=date&legend=top-left">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/svg?repos=Blicae%2Fhufu-AGY&type=date&theme=dark&legend=top-left" />
+    <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/svg?repos=Blicae%2Fhufu-AGY&type=date&legend=top-left" />
+    <img alt="Star History Chart" src="https://api.star-history.com/svg?repos=Blicae%2Fhufu-AGY&type=date&legend=top-left" />
+  </picture>
+</a>

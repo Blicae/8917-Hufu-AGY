@@ -1,0 +1,138 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 540" width="1200" height="540" role="img" aria-label="hufu-AGY cross-family verified multi-agent orchestration workflow diagram">
+  <defs>
+    <style>
+      .sans { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; }
+      .mono { font-family: "JetBrains Mono", "SFMono-Regular", Consolas, "Liberation Mono", monospace; }
+      .t-h1 { font-size: 20px; font-weight: 700; fill: #1C1917; }
+      .t-sub { font-size: 13px; fill: #57534E; }
+      .t-pill { font-size: 12px; font-weight: 600; fill: #B83B2A; }
+      .t-sec { font-size: 13.5px; font-weight: 700; fill: #1C1917; }
+      .t-sec-red { font-size: 13.5px; font-weight: 700; fill: #B83B2A; }
+      .t-sec-ok { font-size: 13.5px; font-weight: 700; fill: #15803D; }
+      .t-sec-warn { font-size: 13.5px; font-weight: 700; fill: #B45309; }
+      .t-body { font-size: 12px; fill: #57534E; }
+      .t-code { font-size: 11px; fill: #44403C; }
+      .t-foot { font-size: 12.5px; font-weight: 600; fill: #1C1917; }
+      .t-foot-sub { font-size: 11.5px; fill: #78716C; }
+    </style>
+    <marker id="arrow-ink" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 1 1 L 9 5 L 1 9 z" fill="#78716C" />
+    </marker>
+    <marker id="arrow-amber" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 1 1 L 9 5 L 1 9 z" fill="#B45309" />
+    </marker>
+  </defs>
+
+  <!-- Outer Warm-Paper Card -->
+  <rect x="6" y="6" width="1188" height="528" rx="18" fill="#FAF7F2" stroke="#E4DDD2" stroke-width="2" />
+
+  <!-- Header Bar -->
+  <rect x="32" y="26" width="68" height="32" rx="8" fill="#B83B2A" />
+  <text x="66" y="47" text-anchor="middle" class="sans" font-size="13" font-weight="700" fill="#FFFFFF">HUFU</text>
+  <text x="116" y="42" class="sans t-h1">Keep main chat clean. Ship gated worktrees off-thread.</text>
+  <text x="116" y="61" class="sans t-sub">Parallel worktree coding, pre-review checks, cross-family review &amp; safe cleanup in one control plane</text>
+
+  <rect x="920" y="26" width="248" height="32" rx="16" fill="#FDF2F0" stroke="#EBC4BE" stroke-width="1.2" />
+  <text x="1044" y="46" text-anchor="middle" class="sans t-pill">0 Deps · 0 Ports · 0-Token Watch</text>
+
+  <line x1="32" y1="76" x2="1168" y2="76" stroke="#E7E0D5" stroke-width="1" />
+
+  <!-- Band 1: Main Chat Advisor and Read-Only Panel -->
+  <rect x="32" y="92" width="556" height="92" rx="12" fill="#FFFFFF" stroke="#E7E0D5" stroke-width="1.5" />
+  <circle cx="54" cy="116" r="6" fill="#B83B2A" />
+  <text x="68" y="121" class="sans t-sec">Antigravity Main Chat (Strategic Advisor)</text>
+  <text x="54" y="145" class="sans t-body">Submit wave (<tspan class="mono t-code">hufu_submit_wave</tspan>)  →  zero-token <tspan class="mono t-code">hooks.mjs watch</tspan> wakeup</text>
+  <text x="54" y="166" class="sans t-body">Zero log spam in chat; surfaces structured decision cards only when blocked</text>
+
+  <rect x="612" y="92" width="556" height="92" rx="12" fill="#FFFFFF" stroke="#E7E0D5" stroke-width="1.5" />
+  <circle cx="634" cy="116" r="6" fill="#15803D" />
+  <text x="648" y="121" class="sans t-sec">Strictly Read-Only 4-Tab Panel (MCP App)</text>
+  <text x="634" y="145" class="sans t-body">Overview · Feed · Scorecard · Policy (dual-surface isolation, throttled polling)</text>
+  <text x="634" y="166" class="sans t-body">Zero mutating buttons: blocks prompt-injection escalation from repo content</text>
+
+  <!-- Connector down from Band 1 to Band 2 -->
+  <path d="M 310 184 L 310 202 L 122 202 L 122 216" fill="none" stroke="#78716C" stroke-width="1.6" marker-end="url(#arrow-ink)" />
+  <path d="M 890 184 L 890 216" fill="none" stroke="#E7E0D5" stroke-width="1.5" stroke-dasharray="4 4" />
+
+  <!-- Band 2: 6-Stage Deterministic Pipeline -->
+  <!-- Stage 1 -->
+  <rect x="32" y="220" width="168" height="106" rx="12" fill="#FFFFFF" stroke="#E7E0D5" stroke-width="1.5" />
+  <text x="116" y="246" text-anchor="middle" class="sans t-sec">1. Admission</text>
+  <text x="116" y="272" text-anchor="middle" class="mono t-code">host_probe</text>
+  <text x="116" y="291" text-anchor="middle" class="mono t-code">+ Paced Burst</text>
+  <text x="116" y="311" text-anchor="middle" class="sans t-body">Load-aware dispatch</text>
+
+  <line x1="200" y1="273" x2="220" y2="273" stroke="#78716C" stroke-width="1.8" marker-end="url(#arrow-ink)" />
+
+  <!-- Stage 2 -->
+  <rect x="224" y="220" width="172" height="106" rx="12" fill="#FFFFFF" stroke="#E7E0D5" stroke-width="1.5" />
+  <text x="310" y="246" text-anchor="middle" class="sans t-sec">2. Parallel Coding</text>
+  <text x="310" y="272" text-anchor="middle" class="sans t-body">Isolated Worktrees</text>
+  <text x="310" y="291" text-anchor="middle" class="mono t-code">Local / Linux SSH</text>
+  <text x="310" y="311" text-anchor="middle" class="sans t-body">allowed_files guard</text>
+
+  <line x1="396" y1="273" x2="416" y2="273" stroke="#78716C" stroke-width="1.8" marker-end="url(#arrow-ink)" />
+
+  <!-- Stage 3 -->
+  <rect x="420" y="220" width="172" height="106" rx="12" fill="#FFFFFF" stroke="#E7E0D5" stroke-width="1.5" />
+  <text x="506" y="246" text-anchor="middle" class="sans t-sec">3. Pre-Check</text>
+  <text x="506" y="272" text-anchor="middle" class="mono t-code">verify_commands</text>
+  <text x="506" y="291" text-anchor="middle" class="mono t-code">+ verify_lock</text>
+  <text x="506" y="311" text-anchor="middle" class="sans t-body">Local build/test gate</text>
+
+  <line x1="592" y1="273" x2="612" y2="273" stroke="#78716C" stroke-width="1.8" marker-end="url(#arrow-ink)" />
+
+  <!-- Stage 4 (Vermilion Accent) -->
+  <rect x="616" y="220" width="184" height="106" rx="12" fill="#FDF2F0" stroke="#B83B2A" stroke-width="2" />
+  <text x="708" y="246" text-anchor="middle" class="sans t-sec-red">4. Cross-Family Review</text>
+  <text x="708" y="272" text-anchor="middle" class="sans t-body">Coder != Reviewer family</text>
+  <text x="708" y="291" text-anchor="middle" class="mono t-code">40-char HEAD SHA lock</text>
+  <text x="708" y="311" text-anchor="middle" class="sans t-body">2-round anti-nitpick cap</text>
+
+  <line x1="800" y1="273" x2="820" y2="273" stroke="#78716C" stroke-width="1.8" marker-end="url(#arrow-ink)" />
+
+  <!-- Stage 5 (Forest Green Accent) -->
+  <rect x="824" y="220" width="168" height="106" rx="12" fill="#F0FDF4" stroke="#15803D" stroke-width="1.8" />
+  <text x="908" y="246" text-anchor="middle" class="sans t-sec-ok">5. 7 Merge Gates</text>
+  <text x="908" y="272" text-anchor="middle" class="mono t-code">SHA / CI / merge_base</text>
+  <text x="908" y="291" text-anchor="middle" class="sans t-body">Auto-merge when green</text>
+  <text x="908" y="311" text-anchor="middle" class="mono t-code">ready_to_merge → merged</text>
+
+  <line x1="992" y1="273" x2="1012" y2="273" stroke="#78716C" stroke-width="1.8" marker-end="url(#arrow-ink)" />
+
+  <!-- Stage 6 -->
+  <rect x="1016" y="220" width="152" height="106" rx="12" fill="#FFFFFF" stroke="#E7E0D5" stroke-width="1.5" />
+  <text x="1092" y="246" text-anchor="middle" class="sans t-sec">6. 8 Safety GC Gates</text>
+  <text x="1092" y="272" text-anchor="middle" class="mono t-code">Worktree GC</text>
+  <text x="1092" y="291" text-anchor="middle" class="sans t-body">Clean tree &amp; stash check</text>
+  <text x="1092" y="311" text-anchor="middle" class="sans t-body">Safe branch teardown</text>
+
+  <!-- Amber Escalation Detour -->
+  <path d="M 708 326 L 708 364" fill="none" stroke="#B45309" stroke-width="1.6" stroke-dasharray="5 4" marker-end="url(#arrow-amber)" />
+  <text x="720" y="352" class="sans t-body" fill="#B45309">2-round cap / dirty tree</text>
+
+  <rect x="430" y="368" width="556" height="58" rx="12" fill="#FFFBEB" stroke="#D97706" stroke-width="1.5" />
+  <text x="708" y="391" text-anchor="middle" class="sans t-sec-warn">waiting_human · Owner Decision Card</text>
+  <text x="708" y="413" text-anchor="middle" class="mono t-code">approve_override (clean tree)  |  retry_review (+1 round)  |  stop (atomic)</text>
+
+  <!-- Loop back from waiting_human to Stage 2 -->
+  <path d="M 430 397 L 310 397 L 310 332" fill="none" stroke="#B45309" stroke-width="1.4" stroke-dasharray="5 4" marker-end="url(#arrow-amber)" />
+  <text x="370" y="390" text-anchor="middle" class="sans t-body">Rework fix</text>
+
+  <!-- Band 3: Bottom Foundation Strip -->
+  <rect x="32" y="446" width="272" height="66" rx="10" fill="#FFFFFF" stroke="#E7E0D5" stroke-width="1.3" />
+  <text x="168" y="473" text-anchor="middle" class="sans t-foot">Node 24 node:sqlite WAL</text>
+  <text x="168" y="495" text-anchor="middle" class="sans t-foot-sub">0 runtime deps · auto reconcileOnBoot</text>
+
+  <rect x="320" y="446" width="272" height="66" rx="10" fill="#FFFFFF" stroke="#E7E0D5" stroke-width="1.3" />
+  <text x="456" y="473" text-anchor="middle" class="sans t-foot">5 Built-in CLI Presets</text>
+  <text x="456" y="495" text-anchor="middle" class="mono t-foot-sub">Claude · Codex · Gemini · Grok · Pi</text>
+
+  <rect x="608" y="446" width="272" height="66" rx="10" fill="#FFFFFF" stroke="#E7E0D5" stroke-width="1.3" />
+  <text x="744" y="473" text-anchor="middle" class="sans t-foot">Zero-Trust Worker Env</text>
+  <text x="744" y="495" text-anchor="middle" class="sans t-foot-sub">Strips push tokens/SSH agent · shell: false</text>
+
+  <rect x="896" y="446" width="272" height="66" rx="10" fill="#FFFFFF" stroke="#E7E0D5" stroke-width="1.3" />
+  <text x="1032" y="473" text-anchor="middle" class="sans t-foot">4-Layer Config + Scorecard</text>
+  <text x="1032" y="495" text-anchor="middle" class="sans t-foot-sub">Version/thinking ledger · infra isolated</text>
+</svg>

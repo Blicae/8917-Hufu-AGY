@@ -1,44 +1,89 @@
 <div align="center">
 
-<img src="./assets/logo.png" width="96" alt="hufu-AGY logo" />
+<img src="./assets/logo.png" width="92" alt="hufu-AGY logo" />
 
-# hufu-AGY (Hufu)
+# hufu-AGY
 
-**Cross-Family Verified Multi-Agent Governance & Crash-Safe SQLite Orchestrator for Google Antigravity**
+### Stop letting one agent grade its own homework.
+
+Run parallel coding worktrees off-thread, enforce cross-family review on exact 40-char SHAs, and wake your main chat only when a decision is needed.
+
+<p>
+  <a href="https://github.com/Blicae/hufu-AGY/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/Blicae/hufu-AGY/ci.yml?style=flat&colorA=1c1917&colorB=b83b2a&label=CI" alt="CI" /></a>
+  <a href="https://github.com/Blicae/hufu-AGY/releases"><img src="https://img.shields.io/github/v/release/Blicae/hufu-AGY?style=flat&colorA=1c1917&colorB=b83b2a&label=release" alt="Release" /></a>
+  <a href="https://github.com/Blicae/hufu-AGY/stargazers"><img src="https://img.shields.io/github/stars/Blicae/hufu-AGY?style=flat&colorA=1c1917&colorB=b83b2a&label=stars" alt="Stars" /></a>
+  <a href="https://nodejs.org/"><img src="https://img.shields.io/badge/node-%3E%3D24-1c1917?style=flat&colorA=1c1917&colorB=b83b2a" alt="Node.js >= 24" /></a>
+  <a href="./package.json"><img src="https://img.shields.io/badge/runtime%20deps-0-1c1917?style=flat&colorA=1c1917&colorB=b83b2a" alt="Zero Runtime Dependencies" /></a>
+  <a href="./LICENSE"><img src="https://img.shields.io/badge/license-MIT-1c1917?style=flat&colorA=1c1917&colorB=b83b2a" alt="License: MIT" /></a>
+</p>
 
 **English** · [简体中文](./README.md)
 
-[![CI](https://github.com/Blicae/hufu-AGY/actions/workflows/ci.yml/badge.svg)](https://github.com/Blicae/hufu-AGY/actions/workflows/ci.yml)
-[![Release](https://img.shields.io/github/v/release/Blicae/hufu-AGY?label=release)](https://github.com/Blicae/hufu-AGY/releases)
-[![Node.js >= 24](https://img.shields.io/badge/node-%3E%3D24.0.0-339933)](https://nodejs.org/)
-[![Zero Runtime Dependencies](https://img.shields.io/badge/runtime%20deps-0-blue)](./package.json)
-[![License: MIT](https://img.shields.io/badge/license-MIT-yellow)](./LICENSE)
+[Why Hufu](#what-problem-does-it-solve) · [See It Work](#see-it-in-action) · [By the Numbers](#by-the-numbers) · [QuickStart](#3-minute-quickstart) · [Doctor](#environment-self-check) · [Docs](#documentation)
+
+<sub>Works with Claude Code · Codex · Gemini CLI · Grok CLI · Pi · Local &amp; Remote Linux SSH</sub>
+
+<br />
+
+<img src="./docs/assets/workflow-en.svg" alt="hufu-AGY cross-family verified multi-agent orchestration workflow" width="100%" />
 
 </div>
 
-> **Keep your main chat session clean as a strategic advisor.** Delegate parallel worktree coding, pre-review checks, cross-family 40-char `HEAD SHA` code review, merge checks, and safe worktree cleanup to a zero-port control plane. Remote Linux workers execute via the stateless SSH runner; panels adapt polling throttling while open and pause when hidden, keeping GitLab, GitHub, and SSH calls within strict cooldowns.
+---
+
+## What Problem Does It Solve?
+
+Running multiple coding agents in parallel rarely fails because models cannot write code—it fails on three operational gaps:
+
+1. **Babysitting 3 terminal panes burns your attention**
+   Branches collide, logs flood your main chat, and half-finished tasks linger. `hufu-AGY` runs each ticket in an isolated Git worktree (locally or over SSH on Linux hosts) so your **main Antigravity chat stays clean as a strategic advisor**.
+2. **Same-family self-review turns into rubber-stamping**
+   One model family reviewing its own patch misses its own blind spots. Hufu enforces a strict **coding family ≠ review family** lock bound to the exact 40-char `HEAD SHA`, runs local `verify_commands` before review, and caps anti-nitpick loops at 2 incremental rounds before surfacing an owner decision card.
+3. **Long chats compact and forget what is in flight**
+   Every ticket, dependency edge, and dispatch state persists in per-repo `node:sqlite` (WAL short transactions) plus `.hufu/STATE.md` delta re-anchoring. A zero-token `hooks.mjs watch` background listener wakes your main session only on blockers or when a wave settles.
 
 ---
 
-## 10-Second Deterministic Pipeline
+## See It in Action
 
-Unlike simple worktree-launching scripts where branches run unchecked, every ticket in `hufu-AGY` traverses a deterministic gate chain:
+Send one instruction in Antigravity chat:
 
-```mermaid
-flowchart LR
-  queued["queued"] --> admit["host_probe + Paced Burst"]
-  admit --> run["running Worktree Coding"]
-  run --> verify["verify_commands Pre-Check"]
-  verify --> rev["reviewing Cross-Family + 40-char SHA"]
-  rev --> rtm["ready_to_merge 7 Merge Gates"]
-  rtm --> merged["merged Target Branch"]
-  merged --> gc["gc 8 Safety Cleanup Gates"]
-  rev -. "2-Round Cap / Escalate" .-> human["waiting_human Owner Card"]
+```text
+Split this refactor into 3 parallel worktrees with Hufu (code with claude, cross-family review with codex), and advance them off-thread.
 ```
 
+The control plane prepares missing base refs and worktrees, throttles launches via `host_probe` + Paced Burst, and emits a **zero-token wakeup command**:
+
+```text
+✓ Queued wave-auth (3 tickets: T1-schema -> T2-api, T3-guard), base refs and worktrees ready
+  watch_cmd: node dist/hooks.mjs watch --cwd /path/to/repo
+
+  [Off-Thread] T1-schema (claude) ──▶ verify_commands ✓ ──▶ codex review PASS (40-char SHA lock) ──▶ green merge & safe GC
+  [Off-Thread] T3-guard  (claude) ──▶ verify_commands ✓ ──▶ codex review FAIL (caught race bug)  ──▶ 1 rework ──▶ PASS ──▶ merge
+  [Main Chat]  0 polling tokens burned; wakes only if a 2-round cap or dirty tree needs your call:
+               [hufu-watch] WAKEUP · decision card card:T3:review_cap (approve_override / retry_review / stop)
+```
+
+Open either the left global plugin sidebar or the project-locked side panel to watch the **4 read-only tabs (Overview / Feed / Scorecard / Policy)** in warm-paper or warm-dark mode—zero mutating buttons, eliminating UI prompt-injection escalation.
+
 ---
 
-## Why hufu-AGY? 5 Engineering Barriers
+## By the Numbers
+
+| Dimension | Typical Multi-Agent Scripts / Daemons | **hufu-AGY** |
+|---|---|---|
+| **Runtime npm dependencies** | Dozens of external packages | **`0`** (Node.js 24 built-in `node:sqlite`, standalone ESM bundles) |
+| **Resident ports / background daemons** | Always-on web/API ports | **`0`** (stdio MCP + 3 lightweight hooks + zero-token `watch`) |
+| **Review isolation & convergence** | Self-review or manual diff inspection | **Cross-family lock** + **40-char `HEAD SHA`** + pre-review checks + **`2`-round** cap |
+| **Merge & worktree safety** | Manual cleanup or raw `rm -rf` | **`7` merge gates** + **`8` worktree GC safety gates** |
+| **Dashboard & worker trust boundary** | Mutating UI / full host env passthrough | **Strictly read-only 4-tab panel** + **zero-trust env stripping** + `shell: false` + **`4`-layer config isolation** |
+
+> **Built by dogfooding Hufu**: `hufu-AGY` itself is continuously hardened through multi-wave Hufu dispatches with cross-family reviews (catching real concurrency races, dirty-worktree edge cases, and package boundaries), backed by **`204` passing automated tests** (`node --test`).
+
+<details>
+<summary>Expand full capability matrix &amp; 5-dimension engineering comparison</summary>
+
+### 5-Dimension Engineering Comparison
 
 | Dimension | Prompt / Skill Templates | External Worktree TUI / Web Kanban | Heavy Resident Daemon Frameworks | **hufu-AGY** |
 |---|---|---|---|---|
@@ -48,19 +93,18 @@ flowchart LR
 | **Host Load & Rate Protection** | Unaware of host load or 429s | Manual slot control or blind fan-out | Static concurrency slots | **`host_probe` admission + Paced Burst + cooldown windows + zero-token `hooks.mjs watch`** |
 | **UI & Execution Attack Surface** | No dashboard | Dashboard exposes mutating buttons | Broad privileged control surface | **Strictly read-only 4-tab panel + zero-trust worker env stripping + `shell: false` + 4-layer config trust isolation** |
 
+### Core Mechanism Inventory
+
+- **Multi-Workspace Isolation & Dual-Surface Dashboard**: Isolates `<git-common-dir>/hufu/hufu.sqlite` per repository root, follows `roots/list_changed`, locks conversation-scoped side panes (`aux_pane`) to the active repo, and offers a read-only workspace switcher in the global plugin sidebar.
+- **Deterministic Orchestration Guards**: Enforces `allowed_files` scope/wave collision checks, `verify_commands` pre-review gates with cross-process `verify_lock`, `review_group` coordination, fast-forward base alignment for untouched `depends_on` worktrees (with ignored-file collision detection), 1-shot `clean_commit` auto-nudge recovery, and atomic `stop_intent` cancellation.
+- **Local + Remote Linux SSH Headless Execution**: `dist/local-runner.mjs` and `dist/ssh-runner.mjs` + stateless `dist/remote-worker.py` centralize verdict parsing, redaction, and quota detection in TypeScript (`finalizeRawResult`); ships presets for `claude`, `codex`, `gemini`, `grok`, and `pi`, keeping shared remote `PATH` / `CODEX_HOME` once on `runner.ssh_hosts.<host>.env`.
+- **5-CLI Usage Ledger & 7-Day Causal Scorecard**: `token-ledger` records verifiable token counts across 5 CLIs and scores models by version + thinking effort while isolating infra timeouts/slots/429s; optionally integrates `telemetry.command` quota probes.
+
+</details>
+
 ---
 
-## Core Capabilities
-
-- **Zero-Dependency Crash-Safe Control Plane**: `dependencies: {}` in `package.json`, built on Node 24's built-in `node:sqlite` (WAL short transactions) with no bound daemon ports; isolates state per repo in `<git-common-dir>/hufu/hufu.sqlite` and follows `roots/list_changed` automatically.
-- **Cross-Family Lock & Deterministic Quality Gates**: Enforces separate coding and review model families (`runner.families`), binds reviews and merges to exact 40-char `HEAD SHA` and `merge_base` checks, runs pre-review `verify_commands` under cross-process `verify_lock`, guards `allowed_files` scope/wave write collisions, coordinates batches via `review_group`, caps anti-nitpick review loops at 2 incremental rounds before owner decision cards (`approve_override` / `retry_review` / `stop`), fast-forwards clean untouched `depends_on` bases on unlock (with ignored-file collision checks), provides 1-shot `clean_commit` recovery and atomic `stop_intent` cancellation, and runs 8 cleanup checks before removing worktrees.
-- **Local & Remote Linux SSH Headless Dispatch**: `dist/local-runner.mjs` schedules built-in presets (`claude`, `codex`, `gemini`, `grok`, `pi`) and custom templates on macOS / Windows; `dist/ssh-runner.mjs` isolates remote execution to stateless `dist/remote-worker.py` while `finalizeRawResult` centralizes verdicts, redaction, and quota detection in TypeScript; `host_probe` + Paced Burst guard every launch and shared remote env (`PATH`, `CODEX_HOME`, etc.) lives once in `runner.ssh_hosts.<host>.env`.
-- **Read-Only Dual-Surface Dashboard & Live Scorecard**: Warm-paper / warm-dark 4-tab MCP App (`ui://hufu/panel`: overview, feed, scorecard, policy) with zero mutating buttons, strict project lock in conversation side panes (`aux_pane`), read-only switcher in the global plugin sidebar, 5-CLI `token-ledger`, 7-day causal model scorecard by version + thinking effort (isolating infra failures from model scores), and optional `telemetry.command` quota probes.
-- **Zero-Token Watch & Self-Check**: Slim `hufu_submit_ticket`, batch `hufu_submit_wave`, and `hufu_append_input(..., retry: true)`; automatically returns ready-to-run `node dist/hooks.mjs watch --cwd <repo>` for zero-token wakeup; includes deterministic offline/JSON `npm run doctor`.
-
----
-
-## 3-Minute Local QuickStart (No GitLab / GitHub Required)
+## 3-Minute QuickStart
 
 ### 1. Build & Install the Plugin (One-Command Sync or Release Archive)
 
@@ -114,7 +158,7 @@ Hufu ships built-in presets for `claude`, `codex`, `gemini`, `grok`, and `pi`, s
 | **Scenario B: Local Advisor + Own Linux SSH Box** | Antigravity UI on macOS/Windows, workers executing headless on your Linux workstation/GPU server | [user-config-remote-ssh.example.json](./examples/user-config-remote-ssh.example.json) (`target_host: "gpu-box"` + `ssh_hosts`) | Key-based `ssh -o BatchMode=yes` + `known_hosts`; remote `node >= 24`, `python3`, `git`, signed-in CLIs, and non-login `PATH` in `ssh_hosts.<host>.env` |
 
 1. **Trusted User Layer** (`~/.hufu/config.json`, also see [examples/user-config.example.json](./examples/user-config.example.json)): holds `profiles`, `workspace_bindings`, `tracker`, `runner.command` / `executors` / `ssh_hosts`, allowed `hosts`, and optional `telemetry.command` probes. Put shared remote variables on `ssh_hosts.<host>.env` once, plus `worktrees_root`. `admission` is optional and uses safe built-in defaults when omitted.
-2. **Repo Declarative Layer** (`<repo>/.hufu/config.json`, see [examples/config.example.json](./examples/config.example.json)): holds shareable `workflow.review_mode`, `budgets`, and `hooks` settings. Omit `gc.allowed_ignored_dirs` and `hooks.handoff.max_bytes` to inherit the current plugin defaults; add directories with `gc.extra_allowed_ignored_dirs`. The sample `tracker` block applies only after the checkout is listed in `trusted_workspaces`. Otherwise executable commands, `tracker`, `gc.allowed_ignored_dirs`, and silent `auto_merge` / `gc.auto_delete` inside that repo file are stripped. Local grants go in an untracked `.hufu/config.local.json` (add `.hufu/` to `.gitignore` first):
+2. **Repo Declarative Layer** (`<repo>/.hufu/config.json`, see [examples/config.example.json](./examples/config.example.json)): holds shareable `workflow.review_mode`, `budgets`, and `hooks` settings. Omit `gc.allowed_ignored_dirs` and `hooks.handoff.max_bytes` to inherit the current plugin defaults; add directories with `gc.extra_allowed_ignored_dirs`. Unless listed in `trusted_workspaces`, executable commands, `tracker`, `gc.allowed_ignored_dirs`, and silent `auto_merge` / `gc.auto_delete` inside that repo file are stripped. Local grants go in an untracked `.hufu/config.local.json` (add `.hufu/` to `.gitignore` first):
 
 ```json
 {
@@ -127,9 +171,9 @@ Hufu ships built-in presets for `claude`, `codex`, `gemini`, `grok`, and `pi`, s
 }
 ```
 
-### 3. Dispatch Work from Antigravity Chat
+### 3. Dispatch & Daily Control
 
-Submit with slim `hufu_submit_ticket` (title + branch) or one-shot `hufu_submit_wave`. The control plane fills a missing `base_sha` and worktree, then paces starts with `host_probe` and Paced Burst. Coding, cross-family review, merge checks, and worktree cleanup stay off-thread. Re-queue a `failed` ticket with `hufu_append_input(..., retry: true)`. `.hufu/STATE.md` and the Hufu panel update live.
+Submit with slim `hufu_submit_ticket` (title + branch) or one-shot `hufu_submit_wave`. The control plane fills a missing `base_sha` and worktree, then paces starts with `host_probe` and Paced Burst. Re-queue a `failed` ticket with `hufu_append_input(..., retry: true)`.
 
 ---
 
@@ -139,7 +183,7 @@ Submit with slim `hufu_submit_ticket` (title + branch) or one-shot `hufu_submit_
 |---|---|---|
 | **Best for** | Small single-branch changes | Multi-worktree parallelism, wave dependencies, unattended PR/MR batches |
 | **Context & Models** | Single-thread loop | Multi-model pools, enforced cross-family review, `.hufu/STATE.md` delta injection |
-| **Safety & Observability** | Prompt-driven conventions | SQLite worktree/branch locks, 40-char SHA gates, warm-paper read-only dashboard & 7-day scorecard |
+| **Safety & Observability** | Prompt-driven conventions | SQLite worktree/branch locks, 40-char SHA gates, read-only dashboard & 7-day scorecard |
 
 ---
 
@@ -153,12 +197,22 @@ npm run doctor -- --cwd <repo> --offline
 
 `npm run doctor` checks Node.js 24 (`node:sqlite`), `git`, four-layer config loading, local coding executors and the active review pool, SSH target & required host fields, Windows `shell: false` spawn rules (`.cmd` npm shims / `.exe` / `.mjs`), and installed plugin parity (`13/13` files). Pass `--offline` to run offline without probing SSH or trackers. See [docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md) for the module boundary map and security isolation tables.
 
+---
+
 ## Documentation
 
 - [Architecture Map & Security Boundaries (0.2.11)](./docs/ARCHITECTURE.md)
 - [Runner & Telemetry Protocol](./docs/RUNNER-PROTOCOL.md)
 - [Advisor Rules](./rules/AGENTS.md)
 - [Repo Config Example](./examples/config.example.json), [User Config Example](./examples/user-config.example.json), [Local Example](./examples/user-config-local.example.json) & [Remote SSH Example](./examples/user-config-remote-ssh.example.json)
-- [Changelog](./CHANGELOG.md)
-- [Contributing Guide](./CONTRIBUTING.md) · [Security Policy](./SECURITY.md)
-- [MIT License](./LICENSE)
+- [Changelog](./CHANGELOG.md) · [Contributing Guide](./CONTRIBUTING.md) · [Security Policy](./SECURITY.md) · [MIT License](./LICENSE)
+
+## Star History
+
+<a href="https://www.star-history.com/#Blicae/hufu-AGY&type=date&legend=top-left">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/svg?repos=Blicae%2Fhufu-AGY&type=date&theme=dark&legend=top-left" />
+    <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/svg?repos=Blicae%2Fhufu-AGY&type=date&legend=top-left" />
+    <img alt="Star History Chart" src="https://api.star-history.com/svg?repos=Blicae%2Fhufu-AGY&type=date&legend=top-left" />
+  </picture>
+</a>
