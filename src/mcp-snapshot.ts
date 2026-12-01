@@ -707,9 +707,14 @@ export const errRes = (msg: string) => ({ isError: true, content: [{ type: 'text
 function redactViewText(v: string): string {
   return redactSecrets(redactInlineDiff(v)).text;
 }
-/** 回包里的票据副本。verify_commands 只在展示层打码，库内 argv 保持原样。 */
-export function presentTicket<T extends { verify_commands?: string[][] }>(ticket: T | null | undefined): T | null | undefined {
-  return ticket ? redactTicketForView(ticket) : ticket;
+/** 回包里的票据副本。title、tips、pending_input_json 与 verify_commands 均只在展示层打码，库内保持原样。 */
+export function presentTicket<T extends { title?: string; tips?: string | null; pending_input_json?: string; verify_commands?: string[][] }>(ticket: T | null | undefined): T | null | undefined {
+  if (!ticket) return ticket;
+  const out = { ...redactTicketForView(ticket) };
+  if (typeof out.title === 'string') out.title = redactViewText(out.title);
+  if (typeof out.tips === 'string') out.tips = redactViewText(out.tips);
+  if (typeof out.pending_input_json === 'string') out.pending_input_json = redactJsonText(out.pending_input_json);
+  return out;
 }
 const redactJsonText = (raw: string): string => {
   try {

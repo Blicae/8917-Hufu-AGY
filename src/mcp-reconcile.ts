@@ -107,15 +107,25 @@ function pendingOf(t: TicketRecord): string[] {
 function depBlocked(c: Ctx, t: TicketRecord): boolean {
   return depsOf(t).some((id) => c.store.getTicket(id)?.state !== 'merged');
 }
+function executorFreezeActive(c: Ctx, ex: string, host: string): boolean {
+  const rec = c.store.getMetaJson<{ until?: unknown }>(executorFreezeKey(ex, host));
+  const ms = typeof rec?.until === 'string' ? Date.parse(rec.until) : NaN;
+  return Number.isFinite(ms) && ms > Date.now();
+}
 function quotaFreezeActive(c: Ctx, p: TicketRecord): boolean {
   if (c.store.lastEvent(p.id) !== 'quota_freeze') return false;
   const until = c.store.lastPayload(p.id, 'quota_freeze')?.until;
   const ms = typeof until === 'string' ? Date.parse(until) : typeof until === 'number' ? until : NaN;
   return Number.isFinite(ms) && ms > Date.now();
 }
-/** 与 syncInflight 的实现派发条件对齐：只把即将或正在编码的同组票当成阻塞。仅 upsert、未 kick 的排队票没有派发意图。 */
+/** 与 syncInflight 的实现派发条件对齐：只把即将或正在编码的同组票当成阻塞。仅 upsert、未 kick 或已冻结的排队票不阻塞同组。 */
 function implDispatchArmed(c: Ctx, p: TicketRecord): boolean {
-  if (getKickPending(c, p.id)) return true;
+  const kp = getKickPending(c, p.id);
+  if (kp) {
+    if (kp.executor) return !executorFreezeActive(c, kp.executor, p.host);
+    if (c.engine.codingPool.length && c.engine.codingPool.every((ex) => executorFreezeActive(c, ex, p.host))) return false;
+    return true;
+  }
   const pend = pendingOf(p);
   const ev = c.store.lastEvent(p.id);
   if (ev === 'append' || ev === 'retry_in_place' || ev === 'review_verdict' || ev === 'review_void' || ev === 'decide_card') return true;
@@ -152,20 +162,21 @@ function shaOrNull(v: unknown): string | null {
   const s = v.trim().toLowerCase();
   return isSha40(s) ? s : null;
 }
-/** 票据 head_sha 要到进审才写入。编码回执和 impl 派发上的 SHA 只给同组提示，不回写本票。 */
+/** 票据 head_sha 要到进审才更新，返工后可能仍指向上一轮。优先读最新成功 impl 派发与 impl_done 的 SHA，最后才兜底票据字段。 */
 function siblingHeadSha(c: Ctx, p: TicketRecord): string | null {
-  const own = shaOrNull(p.head_sha);
-  if (own) return own;
   const row = c.store.db.prepare(`SELECT head_sha, receipt_path FROM dispatches WHERE ticket_id=? AND role='impl' AND state='done' ORDER BY rowid DESC LIMIT 1`).get(p.id) as { head_sha: string | null; receipt_path: string } | undefined;
   const dispatched = shaOrNull(row?.head_sha);
   if (dispatched) return dispatched;
   const audited = shaOrNull(c.store.lastPayload(p.id, 'impl_done')?.head_sha);
   if (audited) return audited;
-  if (!row?.receipt_path) return null;
-  try {
-    const raw = JSON.parse(fs.readFileSync(row.receipt_path, 'utf8')) as { head_sha?: unknown };
-    return shaOrNull(raw.head_sha);
-  } catch { return null; }
+  if (row?.receipt_path) {
+    try {
+      const raw = JSON.parse(fs.readFileSync(row.receipt_path, 'utf8')) as { head_sha?: unknown };
+      const fromReceipt = shaOrNull(raw.head_sha);
+      if (fromReceipt) return fromReceipt;
+    } catch {}
+  }
+  return shaOrNull(p.head_sha);
 }
 function reviewSiblingHints(c: Ctx, self: TicketRecord): ReviewSiblingHint[] {
   const group = self.review_group?.trim();
@@ -440,11 +451,7 @@ function quotaCanRetryNow(c: Ctx, t: TicketRecord, isReview: boolean): boolean {
   const payUntil = c.store.lastPayload(t.id, 'quota_freeze')?.until;
   const payMs = typeof payUntil === 'string' ? Date.parse(payUntil) : typeof payUntil === 'number' ? payUntil : NaN;
   if (Number.isFinite(payMs) && payMs > Date.now()) return false;
-  if (isReview ? (c.engine.workflow.review_mode === 'none' || c.engine.selectReviewers(t.author_family, false, t.host, ticketTags(t)).length > 0) : c.engine.codingPool.some((ex) => {
-    const rec = c.store.getMetaJson<{ until?: unknown }>(executorFreezeKey(ex, t.host));
-    const ms = typeof rec?.until === 'string' ? Date.parse(rec.until) : NaN;
-    return !Number.isFinite(ms) || ms <= Date.now();
-  })) return true;
+  if (isReview ? (c.engine.workflow.review_mode === 'none' || c.engine.selectReviewers(t.author_family, false, t.host, ticketTags(t)).length > 0) : c.engine.codingPool.some((ex) => !executorFreezeActive(c, ex, t.host))) return true;
   const row = c.store.db.prepare(`SELECT retry_after_at FROM dispatches WHERE ticket_id=? ORDER BY rowid DESC LIMIT 1`).get(t.id) as { retry_after_at: string | null } | undefined;
   const untilMs = row?.retry_after_at ? Date.parse(row.retry_after_at) : NaN;
   return !Number.isFinite(untilMs) || Date.now() >= untilMs;

@@ -3908,6 +3908,165 @@ test('watch wakes immediately for a ready ticket stored in a non-git workspace d
   } finally {
     if (child.exitCode === null) child.kill();
     try { fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); } catch {}
-    try { fs.rmSync(path.dirname(dbPath), { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); } catch {}
+    try { fs.rmSync(dbPath ? path.dirname(dbPath) : '', { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); } catch {}
+  }
+});
+
+test('W3-mcp-orchestration R2 regressions: frozen kick_pending peer unblocks group, presentTicket redacts title passwords, and rework sibling SHA updates', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'hufu-w3r2-'));
+  const repo = path.join(root, 'repo');
+  const sibWt = path.join(root, 'wt-sib');
+  const revWt = path.join(root, 'wt-rev');
+  const frzWt = path.join(root, 'wt-frz');
+  const startLog = path.join(root, 'starts.json');
+  const promptLog = path.join(root, 'prompt.txt');
+  fs.writeFileSync(startLog, '[]');
+  fs.mkdirSync(repo, { recursive: true });
+  git(repo, ['init', '-b', 'main']);
+  git(repo, ['config', 'user.email', 'w3r2@example.com']);
+  git(repo, ['config', 'user.name', 'w3r2']);
+  fs.writeFileSync(path.join(repo, 'README.md'), 'init\n');
+  git(repo, ['add', 'README.md']);
+  git(repo, ['commit', '-m', 'init']);
+  const baseSha = git(repo, ['rev-parse', 'HEAD']);
+
+  git(repo, ['worktree', 'add', '-b', 'feat/sib', sibWt]);
+  fs.writeFileSync(path.join(sibWt, 's.txt'), 'r1\n');
+  git(sibWt, ['add', 's.txt']);
+  git(sibWt, ['commit', '-m', 'sib-r1']);
+  const sibR1 = git(sibWt, ['rev-parse', 'HEAD']);
+  fs.writeFileSync(path.join(sibWt, 's.txt'), 'r2\n');
+  git(sibWt, ['add', 's.txt']);
+  git(sibWt, ['commit', '-m', 'sib-r2']);
+  const sibR2 = git(sibWt, ['rev-parse', 'HEAD']);
+
+  git(repo, ['worktree', 'add', '-b', 'feat/rev', revWt]);
+  fs.writeFileSync(path.join(revWt, 'r.txt'), 'rev\n');
+  git(revWt, ['add', 'r.txt']);
+  git(revWt, ['commit', '-m', 'rev-1']);
+  const revSha = git(revWt, ['rev-parse', 'HEAD']);
+
+  git(repo, ['worktree', 'add', '-b', 'feat/frz', frzWt]);
+
+  const runnerScript = path.join(root, 'runner.mjs');
+  fs.writeFileSync(runnerScript, `
+import fs from 'node:fs';
+const op = process.argv[2];
+const reqIdx = process.argv.indexOf('--request');
+const req = reqIdx >= 0 ? JSON.parse(fs.readFileSync(process.argv[reqIdx + 1], 'utf8')) : {};
+if (op === 'start') {
+  const arr = JSON.parse(fs.readFileSync(${JSON.stringify(startLog)}, 'utf8'));
+  arr.push({ dispatch_id: req.dispatch_id, ticket_id: req.ticket_id, role: req.role, head_sha: req.head_sha });
+  fs.writeFileSync(${JSON.stringify(startLog)}, JSON.stringify(arr));
+  if (req.role === 'review' && req.prompt_path && fs.existsSync(req.prompt_path)) {
+    fs.writeFileSync(${JSON.stringify(promptLog)}, fs.readFileSync(req.prompt_path, 'utf8'));
+  }
+  fs.writeFileSync(req.receipt_path, JSON.stringify({ schema_version: 1, dispatch_id: req.dispatch_id, remote: 'alive', kind: 'started' }));
+  process.stdout.write(JSON.stringify({ schema_version: 1, dispatch_id: req.dispatch_id, remote: 'alive', kind: 'started' }));
+} else if (op === 'status') {
+  process.stdout.write(JSON.stringify({ schema_version: 1, dispatch_id: req.dispatch_id, remote: 'alive', kind: 'started' }));
+} else {
+  process.stdout.write(JSON.stringify({ schema_version: 1, dispatch_id: req.dispatch_id, remote: 'dead' }));
+}
+`);
+
+  fs.mkdirSync(path.join(repo, '.hufu'), { recursive: true });
+  fs.writeFileSync(path.join(repo, '.hufu', 'config.json'), JSON.stringify({
+    schema_version: 1,
+    tracker: { kind: 'local', target_branch: 'main' },
+    runner: { target_host: 'local', coding_executors: ['codex'], review_executors: ['claude'] },
+    workflow: { review_mode: 'single', auto_merge: false },
+  }));
+  const dbPath = path.join(root, 'hufu.sqlite');
+  const userCfgPath = path.join(root, 'user-config.json');
+  fs.writeFileSync(userCfgPath, JSON.stringify({
+    schema_version: 1,
+    runner: { command: process.execPath, args: [runnerScript], admission: { enabled: false } },
+    workflow: { review_mode: 'single', auto_merge: false },
+  }));
+
+  const seed = new HufuStore(dbPath);
+  const now = seed.now();
+  // Freeze codex explicitly in store meta so pinned kick returns codex:frozen with kick_pending set.
+  seed.setMetaJson('executor_freeze:codex', { until: new Date(Date.now() + 600_000).toISOString(), since: now, reason: 'QUOTA_FREEZE' });
+  // Seed reworked sibling: stale ticket.head_sha = sibR1, newer done impl dispatch = sibR2.
+  seed.putTicket({
+    id: 'T-SIB-REWORK', title: 'sib', state: 'queued', revision: 1, host: 'local',
+    worktree: sibWt, branch: 'feat/sib', target_branch: 'main', base_sha: baseSha,
+    head_sha: sibR1, reviewed_sha: null, author_family: 'grok', mr_iid: null, mr_url: null,
+    start_fails: 0, review_fails: 1, hops: 2, pending_input_json: '[]', review_group: 'grp-r2', updated_at: now,
+  });
+  seed.insertDispatch({
+    dispatch_id: 'D-SIB-IMPL-2', ticket_id: 'T-SIB-REWORK', revision: 1, role: 'impl', executor: 'codex',
+    family: 'openai', host: 'local', state: 'done', remote_handle: null, exit_code: 0, error_code: null,
+    retry_after_at: null, receipt_path: path.join(root, 'sib-r2.json'), created_at: now, finished_at: now, head_sha: sibR2,
+  });
+  seed.putTicket({
+    id: 'T-REV-R2', title: 'rev', state: 'queued', revision: 1, host: 'local',
+    worktree: revWt, branch: 'feat/rev', target_branch: 'main', base_sha: baseSha,
+    head_sha: null, reviewed_sha: null, author_family: 'grok', mr_iid: null, mr_url: null,
+    start_fails: 0, review_fails: 0, hops: 1, pending_input_json: '[]', review_group: 'grp-r2', updated_at: now,
+  });
+  seed.audit('T-REV-R2', 'impl_done', '1', null, { head_sha: revSha });
+  seed.db.close();
+
+  const client = new McpClient(path.join(process.cwd(), 'dist', 'mcp-server.mjs'), {
+    ...process.env,
+    HUFU_CWD: repo,
+    HUFU_DB_PATH: dbPath,
+    HUFU_USER_CONFIG: userCfgPath,
+    HUFU_APP_HTML: path.join(process.cwd(), 'dist', 'app.html'),
+    HUFU_SKIP_BOOT_RECONCILE: '1',
+  });
+  try {
+    await client.request('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'w3r2', version: '1.0' } });
+    const html = (await client.request('resources/read', { uri: 'ui://hufu/panel' })).result.contents[0].text as string;
+    const uiToken = html.match(/__HUFU_UI_TOKEN__="([0-9a-f]+)"/)![1]!;
+
+    // 1 + 2. Submit pinned frozen peer with PASSWORD=... in title; response must redact password and NOT block group!
+    const secretVal = 'SuperTitleSecret88';
+    const sub = await client.request('tools/call', {
+      name: 'hufu_submit_ticket',
+      arguments: {
+        id: 'T-FRZ-PEER', title: `Deploy PASSWORD=${secretVal}`, worktree: frzWt, branch: 'feat/frz',
+        target_branch: 'main', base_sha: baseSha, review_group: 'grp-r2', kick: true, executor: 'codex',
+      },
+    });
+    assert.equal(sub.result.isError ?? false, false, JSON.stringify(sub.result));
+    assert.match(sub.result.structuredContent.kicked.reason ?? '', /frozen/);
+    assert.equal(JSON.stringify(sub.result).includes(secretVal), false);
+    assert.match(sub.result.structuredContent.ticket.title, /REDACTED_SECRET/);
+
+    const stopRes = await client.request('tools/call', { name: 'hufu_stop_ticket', arguments: { ticket_id: 'T-FRZ-PEER' } });
+    assert.equal(JSON.stringify(stopRes.result).includes(secretVal), false);
+    assert.match(stopRes.result.structuredContent.ticket.title, /REDACTED_SECRET/);
+
+    // Note: restore T-FRZ-PEER to queued with kick_pending by submitting another pinned frozen peer to verify guard directly:
+    const frz2Wt = path.join(root, 'wt-frz2');
+    git(repo, ['worktree', 'add', '-b', 'feat/frz2', frz2Wt]);
+    const sub2 = await client.request('tools/call', {
+      name: 'hufu_submit_ticket',
+      arguments: {
+        id: 'T-FRZ-LIVE', title: `Another PASSWORD=${secretVal}`, worktree: frz2Wt, branch: 'feat/frz2',
+        target_branch: 'main', base_sha: baseSha, review_group: 'grp-r2', kick: true, executor: 'codex',
+      },
+    });
+    assert.equal(JSON.stringify(sub2.result).includes(secretVal), false);
+
+    // 3. Poll: T-REV-R2 must NOT get stuck on frozen T-FRZ-LIVE, and sibling hint must carry sibR2 (not stale sibR1)!
+    for (let i = 0; i < 4; i += 1) {
+      await client.request('tools/call', { name: 'hufu_ui_poll', arguments: { _ui_token: uiToken, force: true } });
+      if (fs.existsSync(promptLog)) break;
+    }
+    const revDet = (await client.request('tools/call', { name: 'hufu_ui_ticket_detail', arguments: { _ui_token: uiToken, ticket_id: 'T-REV-R2' } })).result.structuredContent;
+    assert.equal(revDet.ticket.state, 'reviewing');
+    assert.equal(fs.existsSync(promptLog), true);
+    const prompt = fs.readFileSync(promptLog, 'utf8');
+    assert.equal(prompt.includes(sibR2), true, prompt);
+    assert.equal(prompt.includes(sibR1), false, prompt);
+  } finally {
+    await client.close();
+    await new Promise((r) => setTimeout(r, 150));
+    try { fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); } catch {}
   }
 });
