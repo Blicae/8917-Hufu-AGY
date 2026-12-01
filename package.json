@@ -1,6 +1,6 @@
 {
   "name": "hufu-agy",
-  "version": "0.2.10",
+  "version": "0.2.11",
   "private": true,
   "description": "Lightweight headless multi-agent orchestration plugin for Antigravity Desktop (macOS & Windows).",
   "type": "module",

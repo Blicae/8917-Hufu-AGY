@@ -2,6 +2,44 @@
 
 本文件按 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.0.0/) 与三段式语义版本（`X.Y.Z`）记录 `hufu-AGY` 的发布变更。
 
+## [0.2.11] - 2026-12-01
+
+### 新增
+
+- **内置零 Token 事件唤醒（[watch.ts](./src/watch.ts)、[hooks.ts](./src/hooks.ts)、[mcp-snapshot.ts](./src/mcp-snapshot.ts)）**：
+  - 将零 Token 事件唤醒命令收编为插件内建能力 `node dist/hooks.mjs watch --cwd <repo>`（按需懒加载 `node:sqlite`，避免在普通钩子静默路径引入 stderr 噪声，并在静默轮询期间推进基线游标）；
+  - 提交单票（`hufu_submit_ticket`）或波次（`hufu_submit_wave`）时自动返回可直接挂后台的 `watch_cmd`。
+- **多 CLI 真实用量账本与额度探针桥接（[token-ledger.ts](./src/token-ledger.ts)、`telemetry-bridge`）**：
+  - 新增 5 种 headless CLI（Claude / Codex / Gemini / Grok / Pi）真实 token 用量提取器与只追加账本（`token-ledger`），缺失字段保持 `null` 而不臆测补齐；
+  - 新增 fail-open 额度探针桥接（优先读取 Orca 实时窗口限流，降级回退快照并自动脱敏凭据）。
+- **远端无状态哑执行器（[remote-worker.py](./src/remote-worker.py)、[ssh-runner.ts](./src/ssh-runner.ts)）**：
+  - 将远端执行面抽离为独立无状态 Python 哑执行器 `dist/remote-worker.py`，仅负责子进程托管、流式采样与原始产物回传，由控制面 `finalizeRawResult` 统一解析裁决与脱敏，消除远端/本地两套逻辑分叉。
+- **编排护栏与批量复核（[engine.ts](./src/engine.ts)、[store.ts](./src/store.ts)、[mcp-reconcile.ts](./src/mcp-reconcile.ts)、[mcp-snapshot.ts](./src/mcp-snapshot.ts)）**：
+  - 新增 `allowed_files` 改文件越界与同波次写冲突守卫、`verify_commands` 审前本地验证门禁及跨进程验证锁（`verify_lock`）、`review_group` 同域任务合并审查协调与卡点接管卡片；
+  - 升级 `formatWhy` 提供人类可读的票据卡点归因与下一步动作指引。
+- **环境自检与架构地图（[doctor.ts](./scripts/doctor.ts)、[ARCHITECTURE.md](./docs/ARCHITECTURE.md)）**：
+  - 新增 `npm run doctor`（支持 `--offline --json`），覆盖 Node.js 24 / `node:sqlite`、Git、配置分层校验、Windows `.cmd`/`.mjs` 外部执行器可达性、`UNC` 路径安全拦截与已安装插件一致性体检，并补齐 `0.2.11` 架构地图文档。
+
+### 修复与加固
+
+- **评分与归因真实化（[store.ts](./src/store.ts)、[engine.ts](./src/engine.ts)、[adapter.ts](./src/adapter.ts)）**：
+  - 修复跨 `head_sha` 洗分、真实派发失败漏记分、派发命令行与退出归因错位及审计日志脱敏问题；
+  - 上报真实 runner 元数据并修复由 `stderr` 关键字误判引发的假性额度冻结（`quota_from_stderr`）。
+- **观测式超时与存活守护（[local-runner.ts](./src/local-runner.ts)、[adapter.ts](./src/adapter.ts)）**：
+  - 基于真实流式输出与文件活动状态驱动超时判定，避免有产出的慢任务被静态阈值提前强杀；
+  - 补齐 `--mark` 进程命令标记校验、PID 复用保守 `unknown` 判定、Windows 内置 Codex 评审参数预设（`--ephemeral -`，避免受限于读沙箱）以及通用卡片 `stop` 与 `review_stuck` 接管状态机修复。
+- **控制面拆分、卫生门禁与看板打磨（[mcp-server.ts](./src/mcp-server.ts)、[mcp-cards.ts](./src/mcp-cards.ts)、[panel.ts](./src/ui/panel.ts)、[admission.ts](./src/admission.ts)、[hygiene.test.ts](./tests/hygiene.test.ts)）**：
+  - 将 `mcp-server.ts` 模块化拆分为 `mcp-snapshot.ts`、`mcp-cards.ts`、`mcp-reconcile.ts` 并强化控制面响应与命令参数的展示期脱敏；
+  - 校准实测 headless CLI 内存准入基线、打磨只读看板自适应紧凑水位，并将 `tests/hygiene.test.ts` 升级为覆盖 `src/` 与 `scripts/` 的递归静态卫生检查。
+
+### 验证
+
+- `npm run typecheck` 通过（`tsc --noEmit`）
+- `npm run build` 通过（`dist/mcp-server.mjs`、`dist/hooks.mjs`、`dist/local-runner.mjs`、`dist/ssh-runner.mjs`、`dist/remote-worker.py`、`dist/app.html`）
+- `npm test` 全部通过（`199/199` 用例全绿、0 失败 0 跳过）
+- `npm run loc` 通过（`src/` 合计 `12,198` 行；`package.json` 运行时 `dependencies` 为 `{}`）
+- `npm run doctor -- --offline --json` 返回 `ok: true`
+
 ## [0.2.10] - 2026-11-30
 
 ### 修复与改进

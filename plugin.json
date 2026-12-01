@@ -1,7 +1,7 @@
 {
   "name": "hufu-agy",
   "displayName": "虎符 · Hufu",
-  "version": "0.2.10",
+  "version": "0.2.11",
   "description": "Zero-dependency headless orchestration for Antigravity Desktop, with built-in local and SSH headless runners and a read-only warm-paper dashboard.",
   "logo": "assets/logo.png",
   "author": {
