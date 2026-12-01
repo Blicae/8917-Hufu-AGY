@@ -156,6 +156,7 @@ test('review-only efficiency uses 90–480 seconds and averages individual dispa
   const finished_at = '2026-11-28T03:08:00.000Z';
   const samples = [
     dispatch({ dispatch_id: 'fast', executor: 'fast', role: 'review', state: 'pass', duration_ms: 90_000, finished_at }),
+    dispatch({ dispatch_id: 'at-180', executor: 'at-180', role: 'review', state: 'pass', duration_ms: 180_000, finished_at }),
     dispatch({ dispatch_id: 'slow', executor: 'slow', role: 'review', state: 'pass', finished_at }),
     dispatch({ dispatch_id: 'first', executor: 'repeat', role: 'review', state: 'fail', duration_ms: 90_000, finished_at }),
     dispatch({ dispatch_id: 'second', executor: 'repeat', role: 'review', state: 'pass', revision: 2, finished_at }),
@@ -170,6 +171,7 @@ test('review-only efficiency uses 90–480 seconds and averages individual dispa
     return [model.avg_dur_s, model.eff];
   };
   assert.deepEqual(efficiency('fast'), [90, 15]);
+  assert.deepEqual(efficiency('at-180'), [180, 12.9]);
   assert.deepEqual(efficiency('slow'), [480, 6]);
   assert.deepEqual(efficiency('repeat'), [285, 10.5]);
   assert.deepEqual(efficiency('mixed'), [285, 13.7]);
@@ -211,12 +213,14 @@ test('sync records persisted terminal usage once for disk receipts and adapter s
 test('opening an older database normalizes existing stream tags without changing its schema version', (t) => {
   const { c, dbPath } = workspace(t);
   c.store.putTicket(ticket({ tags_json: '["stream:legacy"]' }));
+  c.store.putTicket(ticket({ id: 'escaped', tags_json: String.raw`["stream\u003aescaped"]` }));
   c.store.putTicket(ticket({ id: 'malformed', tags_json: '[' }));
   c.store.db.exec('ALTER TABLE tickets DROP COLUMN stream_id');
   const reopened = new HufuStore(dbPath);
   try {
     assert.equal(reopened.getMetaJson<number>('schema_version'), 5);
     assert.equal(reopened.getTicket('T-1')?.stream_id, 'legacy');
+    assert.equal(reopened.getTicket('escaped')?.stream_id, 'escaped');
     assert.equal(reopened.getTicket('malformed')?.stream_id, null);
   } finally { reopened.db.close(); }
 });

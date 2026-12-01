@@ -85,7 +85,7 @@ CREATE TABLE IF NOT EXISTS audit_log (seq INTEGER PRIMARY KEY AUTOINCREMENT, tic
       this.ensureColumn('tickets', cols, 'stream_id', 'TEXT');
       if (!hadStreamId) {
         const update = this.db.prepare(`UPDATE tickets SET stream_id=? WHERE id=?`);
-        const tagged = this.db.prepare(`SELECT id,tags_json FROM tickets WHERE instr(tags_json,'stream:')>0`).all() as Array<{ id: string; tags_json: string }>;
+        const tagged = this.db.prepare(`SELECT id,tags_json FROM tickets WHERE tags_json<>'[]'`).all() as Array<{ id: string; tags_json: string }>;
         for (const { id, tags_json } of tagged) {
           const stream = streamIdFromTagsJson(tags_json);
           if (stream !== null) update.run(stream, id);
