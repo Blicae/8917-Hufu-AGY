@@ -60,6 +60,26 @@ flowchart LR
 
 ## 配置分层
 
-`loadConfigWithSig()` 按四层合并：`~/.hufu/config.json`（或 `HUFU_USER_CONFIG`）、仓库 `.hufu/config.json`、未跟踪的 `.hufu/config.local.json`、`HUFU_CONFIG`。未列入 `trusted_workspaces` 的仓库层会被剥掉可执行命令、`ssh_hosts`、`auto_merge` 与 `gc.auto_delete`。字段表见 [RUNNER-PROTOCOL.md](./RUNNER-PROTOCOL.md)。
+`loadConfigWithSig()` 按四层合并，遵循「受信任用户层优先、未授权仓库层强制剥离可执行与静默自动字段」的零信任边界（详见 [src/types.ts](../src/types.ts)）：
 
-`npm run doctor`（`scripts/doctor.ts`）读的就是这一层结果，并检查 Node 24、`node:sqlite`、`git`、本机编码池与引擎实际审查池、SSH 字面量与必填字段，以及插件目录一致性。审查池取非空的 `workflow.review_executors`，否则取 `runner.review_executors`。本机命令按 local-runner 的 `shell: false` 规则判断：Windows 上普通 `.cmd`/`.bat` 会 `EINVAL`，只有 `.exe` 和能解开成 `node <entry>` 的 npm `.cmd` 垫片算可达。SSH 目标拒绝前导 `-`、空白和控制字符；`repo_dir` 允许空格，仍拒绝控制字符。JSON 解析失败时诊断只保留文件名、`SyntaxError` 和位置，不回显原文。诊断不调用 `ssh`。
+| 层级 | 来源路径 | 信任等级 | 剥离与隔离策略 |
+|---|---|---|---|
+| **L1 · 用户层** | `~/.hufu/config.json`（或 `HUFU_USER_CONFIG`） | **受信任** | 持有 `profiles`、`workspace_bindings`、`trusted_workspaces`、`runner`、`ssh_hosts`、`telemetry`、`tracker`、`hosts` |
+| **L2 · 仓库层** | `<repo>/.hufu/config.json` | 默认**不可信**（需命中 `trusted_workspaces` 才放行） | 未授权时剥离 `runner.{command,args,executors,ssh_hosts,families,hosts,local_fallback,target_host,worktrees_root,admission}`、`telemetry.{command,args}`、`tracker.cli`、`workflow.{extra_instructions,auto_merge}`、`gc.{allowed_ignored_dirs,extra_allowed_ignored_dirs,exclude_ignored_dirs,auto_delete}`；`tracker.{project,target_branch,kind}` 仅在与 git `origin` 校验匹配时保留 |
+| **L3 · 本机授权层** | `<repo>/.hufu/config.local.json`（未跟踪） | **本机半受信任**（`allowAuto = true`） | 允许本机显式开启 `workflow.auto_merge` 与 `gc.auto_delete`；若仓库未加入 `trusted_workspaces`，仍剥离可执行命令字段及 `profile` |
+| **L4 · 环境覆写层** | `HUFU_CONFIG` | **运行时覆写** | 作为最终层合并进运行时签名 |
+
+字段全量契约见 [RUNNER-PROTOCOL.md](./RUNNER-PROTOCOL.md)。
+
+### Worker 零信任环境变量剥离清单
+
+`src/env.ts` 在拉起任意本机无头 Worker、远端 SSH Runner 或额度遥测探针前统一执行确定性清洗，且全程 `shell: false`、`windowsHide: true`：
+
+| 构造器 | 适用目标 | 剥离变量（Strip） | 强制注入（Inject） |
+|---|---|---|---|
+| `buildWorkerEnv()` | 本机无头编码 / 审查 CLI | 托管推送与 Git 认证变量（`GITLAB_TOKEN`、`GLAB_TOKEN`、`GH_TOKEN`、`GITHUB_TOKEN`、`CI_JOB_TOKEN`、`GIT_ASKPASS`、`GIT_CONFIG_*`、`*ASKPASS*` 等）、`SSH_AUTH_SOCK`，以及宿主嵌套标识（`CLAUDECODE`、`CLAUDE_CODE_*` 除 `CLAUDE_CODE_OAUTH_TOKEN`、`CODEX_*` 除 `CODEX_HOME`、`ANTIGRAVITY_*`、`AGENT_AUTOLOOP_*`、`HUFU_RUNNER_*`） | `GIT_TERMINAL_PROMPT=0`、`GIT_SSH_COMMAND=false`、`ForwardAgent=no`、`GIT_CONFIG_PARAMETERS="'core.sshCommand=false' 'ssh.forwardAgent=false'"`、`HUFU_WORKER=1`、`HUFU_DISABLE_HOOKS=1` |
+| `buildRemoteRunnerEnv()` | 远端 SSH Runner & `telemetry.command` 探针 | 同上剥离推送凭据与宿主嵌套标识（按需保留 `SSH_AUTH_SOCK` 以维持 SSH 密钥免密通信） | `GIT_TERMINAL_PROMPT=0`、`HUFU_WORKER=1`、`HUFU_DISABLE_HOOKS=1` |
+
+`npm run doctor`（`scripts/doctor.ts`）读的就是这套四层配置结果，并检查 Node 24、`node:sqlite`、`git`、本机编码池与引擎实际审查池、SSH 字面量与必填字段，以及插件目录一致性。审查池取非空的 `workflow.review_executors`，否则取 `runner.review_executors`。本机命令按 local-runner 的 `shell: false` 规则判断：Windows 上普通 `.cmd`/`.bat` 会 `EINVAL`，只有 `.exe` 和能解开成 `node <entry>` 的 npm `.cmd` 垫片算可达。SSH 目标拒绝前导 `-`、空白和控制字符；`repo_dir` 允许空格，仍拒绝控制字符。JSON 解析失败时诊断只保留文件名、`SyntaxError` 和位置，不回显原文。诊断不调用 `ssh`。
+
+> 一期历史设计归档已移至 [./archive/SPEC-v1.3.md](./archive/SPEC-v1.3.md) 与 [./archive/TICKETS-v1.md](./archive/TICKETS-v1.md)。

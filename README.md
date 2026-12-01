@@ -1,39 +1,62 @@
 <div align="center">
 
-<img src="./assets/logo.png" width="88" alt="hufu-AGY logo" />
+<img src="./assets/logo.png" width="96" alt="hufu-AGY logo" />
 
 # hufu-AGY（虎符）
 
-**面向 Antigravity 桌面端（macOS / Windows）的零依赖无头多 Agent 研发编排插件**
+**面向 Google Antigravity（macOS / Windows）的异家族审查多 Agent 研发编排器 · 零运行时依赖 · SQLite 崩溃自愈**
 
 **简体中文** · [English](./README.en.md)
 
 [![CI](https://github.com/Blicae/hufu-AGY/actions/workflows/ci.yml/badge.svg)](https://github.com/Blicae/hufu-AGY/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/Blicae/hufu-AGY?label=release)](https://github.com/Blicae/hufu-AGY/releases)
 [![Node.js >= 24](https://img.shields.io/badge/node-%3E%3D24.0.0-339933)](https://nodejs.org/)
 [![Zero Runtime Dependencies](https://img.shields.io/badge/runtime%20deps-0-blue)](./package.json)
 [![License: MIT](https://img.shields.io/badge/license-MIT-yellow)](./LICENSE)
 
 </div>
 
-> **让主对话窗保持干净的「战略参谋」。** 把多波次并行编码、CI 核验、异家族 40 位 `HEAD SHA` 代码审查、安全合入与 worktree 清理下沉到无常驻端口的控制面：远端 Linux 算力由内置 SSH Runner 无头执行，面板打开时按活跃状态自适应节流轮询，GitLab / GitHub / SSH 严格冷却限流，隐藏标签页自动暂停。
+> **让主对话窗保持干净的「战略参谋」。** 把多波次并行编码、本地预检门禁、异家族 40 位 `HEAD SHA` 代码审查、安全合入与 worktree 清理下沉到无常驻端口的控制面：远端 Linux 算力由内置无状态 SSH Runner 托管，只读面板按活跃状态自适应节流轮询，GitLab / GitHub / SSH 严格冷却限流，隐藏标签页自动暂停。
 
 ---
 
-## 核心特性
+## 10 秒看懂闭环流水线
 
-- **零运行时依赖 · 无独立守护进程**：`package.json` 运行时 `dependencies` 为 **0**，纯 Node 24 原生 `node:sqlite`（WAL 短事务）构建为单文件产物；无后台常驻端口，零端口冲突。
-- **内置本机与 SSH 无头调度**：`dist/local-runner.mjs` 在 macOS / Windows 本机调度 `claude`、`codex`、`gemini` 及自定义 CLI 模板；`dist/ssh-runner.mjs` 通过 SSH 在自有远端 Linux 主机上无黑窗执行 Worker。无后台常驻端口。GitLab / GitHub / SSH 访问按冷却窗口限流。
-- **动态健康准入与瘦提交（0.2.8）**：派发前做 `host_probe`（远端即 `host-probe`），按 Paced Burst 小批放行，不把一整波同时拉起。`hufu_submit_ticket` 只需标题和分支，同一波用 `hufu_submit_wave`；省略的 `base_sha` 与 worktree 由 `resolve-ref` / `ensure-worktree` 补齐。`failed` 票用 `hufu_append_input(..., retry: true)` 重新入队。远端共用的 `PATH`、`PI_CODING_AGENT_DIR`、`CODEX_HOME` 只写在 `runner.ssh_hosts.<host>.env`。省略 `admission` 即用内置安全默认。
-- **两轮收敛与防挑刺审查门禁（0.2.9）**：复核轮自动禁止在未提交修复的同一 `head_sha` 上反复刷审；第 2 轮默认收窄至 `prev_fail_head..head_sha` 增量 diff 并锚定上轮阻塞清单复核，明文禁报多条件极端边角与普通测试挑刺；连续 2 轮仍未过审即自动熔断并交用户一句话裁决（`approve_override` 核验净树后拍板放行、`retry_review` 仅追加 1 轮返修复核，或 `stop` 终止）。
-- **确定性质量与安全门禁**：
-  - **异家族硬锁**：编码家族与审查家族强制隔离（支持自定义 `runner.families`），杜绝自写自审；
-  - **40 位 SHA 强绑定**：审查通过只认完整 40 位 `HEAD SHA` 与基线 `merge_base`，审后改代码自动作废重审；
-  - **零信任剥离凭据**：向 Worker 派发时自动剥离推送 Token / SSH Agent / 嵌套 Agent 环境变量，全链路 `shell: false`；
-  - **双预算熔断 + 8 门禁清理**：分离起派故障、审查返修（默认 2 轮封顶）与总跳数熔断；worktree 清理前执行 8 项干净度/分支/未提交/越权目录校验。
-- **暖纸 / 暖暗双主题纯只读四页签看板（MCP Apps `ui://hufu/panel`）**：总览 / 战报 / 评分 / 策略，顶栏带版本标识；面板打开时按活跃状态自适应节流刷新，隐藏标签页自动暂停。合入与清理严格走受信任配置预授权（`workflow.auto_merge` / `gc.auto_delete`）或显式确认。
-- **多工作区物理隔离与双面看板（0.2.10）**：MCP 控制面按项目根目录维护独立上下文池，每个仓库各自读写自己的 `<git-common-dir>/hufu/hufu.sqlite`，响应 `roots/list_changed` 自动跟随；对话内打开的右侧面板严格锁定当前项目，从左侧全局插件栏打开的总看板则在顶栏提供紧凑只读项目切换器。
-- **零 Token 唤醒、编排护栏与环境体检（0.2.11）**：派发后自动给出 `node dist/hooks.mjs watch --cwd <repo>`（零 Token 后台事件唤醒）；支持 `allowed_files` 越界与同波写冲突守卫、`verify_commands` 审前本地验证与跨进程锁、`review_group` 批次协调，以及依赖解锁基线自动对齐、`clean_commit` 一次性自动补提交回捞与 `stop_intent` 停止保护；提供无状态远端 `remote-worker.py`、5-CLI `token-ledger` 与 `npm run doctor` 自检。
-- **模型实战评分卡与额度水位**：按「模型版本 + 思考档位」持续聚合最近 7 日可靠性、少返工、质量与效率得分（基建超时/满槽/限流自动剥离不误扣模型分），并可选接入外部额度遥测脚本。
+区别于「同时开几个 git worktree 各自乱跑」的轻量脚本，每张工单在 `hufu-AGY` 都要走完带确定性硬门禁的状态闭环：
+
+```mermaid
+flowchart LR
+  queued["queued 排队"] --> admit["host_probe + Paced Burst 准入"]
+  admit --> run["running Worktree 编码"]
+  run --> verify["verify_commands 审前本地验证"]
+  verify --> rev["reviewing 异家族硬锁 + 40位SHA"]
+  rev --> rtm["ready_to_merge 7道确定性门禁"]
+  rtm --> merged["merged 合入目标分支"]
+  merged --> gc["gc 8道安全清理门禁"]
+  rev -. "2轮熔断 / 需裁决" .-> human["waiting_human 主对话裁决卡"]
+```
+
+---
+
+## 为什么选择 hufu-AGY？5 维工程壁垒
+
+| 对比维度 | 纯提示词 / Skill 模板 | 外部 Worktree TUI / Web 看板 | 常驻重后台编排框架 | **hufu-AGY** |
+|---|---|---|---|---|
+| **宿主集成形态** | 纯对话约束，容易漂移丢状态 | 独立桌面或外部 Web 服务，脱离宿主 | 常驻独立进程 / 监听端口 | **Antigravity 原生 MCP App + 3 个轻量 Hook，无常驻端口** |
+| **审查可信度** | 同会话软约束，易同源盲区自审放水 | 依赖人工看 Diff，缺少家族隔离 | 通用流水线，缺少异族硬锁 | **异家族硬锁 + 40 位 `HEAD SHA` 强绑定 + 审前 `verify_commands` + 2 轮防挑刺收敛** |
+| **持久化与崩溃自愈** | 无持久化状态机 | 依赖本地终端，崩溃后难对账 | 外部数据库 + 多第三方依赖 | **零运行时依赖（Node 24 `node:sqlite` WAL 短事务），重启 `reconcileOnBoot` 自动自愈** |
+| **宿主机与限流保护** | 无硬件与限流感知 | 手工控并发或硬开多槽 | 静态固定并发槽位 | **`host_probe` 健康准入 + Paced Burst 滴灌放行 + 冷却限流 + 零 Token `hooks.mjs watch` 唤醒** |
+| **面板与执行攻击面** | 无面板 | 面板暴露写操作入口 | 重控制面权限集中 | **纯只读四页签看板 + Worker 凭据零信任剥离 + `shell: false` + 四层配置信任隔离** |
+
+---
+
+## 核心能力全景
+
+- **零依赖崩溃自愈控制面**：`package.json` 运行时 `dependencies` 为 **0**，纯 Node 24 内置 `node:sqlite`（WAL 短事务）；无后台常驻端口，按项目根目录隔离 `<git-common-dir>/hufu/hufu.sqlite`，响应 `roots/list_changed` 自动切换上下文。
+- **异家族硬锁与确定性质量门禁**：编码家族与审查家族强制隔离（`runner.families`），审查与合入强绑定完整 40 位 `HEAD SHA` 与 `merge_base`；支持审前 `verify_commands` 与跨进程 `verify_lock`、`allowed_files` 改文件越界与同波写冲突守卫、`review_group` 批次协调；默认 2 轮增量复核防挑刺收敛，连续 2 轮未过即熔断挂主对话裁决卡（`approve_override` / `retry_review` / `stop`）；依赖解锁后自动 fast-forward 对齐基线（前置忽略文件碰撞检测），未提交改动支持 `clean_commit` 一次性自救与原子 `stop_intent` 停票保护；worktree 清理前过 8 道安全校验。
+- **本机与远端 Linux SSH 无头调度**：`dist/local-runner.mjs` 在 macOS / Windows 调度 `claude`、`codex`、`gemini`、`grok`、`pi` 五套内置预设及自定义 CLI；`dist/ssh-runner.mjs` 将远端执行面隔离为无状态哑执行器 `dist/remote-worker.py`，由控制面统一执行 `finalizeRawResult` 裁决、脱敏与额度判定；派发前经过 `host_probe` 动态健康准入与 Paced Burst 滴灌放行，远端共用 `PATH` / `CODEX_HOME` 等只填在 `runner.ssh_hosts.<host>.env`。
+- **纯只读双面看板与实战评分卡**：暖纸 / 暖暗双主题 MCP App（`ui://hufu/panel`）含总览 / 战报 / 评分 / 策略四页签，严格只读无写按钮；右侧面板锁定当前项目，左侧全局栏提供只读项目切换器；内置 5-CLI `token-ledger` 与按「模型版本 + 思考档位」聚合的 7 日因果评分卡（自动剥离基建超时/满槽/限流误扣），并可选挂接外部 `telemetry.command` 额度水位探针。
+- **零 Token 事件唤醒与开箱体检**：提供 `hufu_submit_ticket` 瘦提交、`hufu_submit_wave` 整波提交与 `hufu_append_input(..., retry: true)` 原地重开；派发同时返回 `node dist/hooks.mjs watch --cwd <repo>` 零 Token 后台事件唤醒命令；提供离线确定性 `npm run doctor` 自检。
 
 ---
 
@@ -133,11 +156,11 @@ npm run --silent doctor -- --json
 npm run doctor -- --cwd <repo> --offline
 ```
 
-`npm run doctor` 检查 Node.js 24 与 `node:sqlite`、`git`、配置分层、本机编码执行器与引擎实际审查池（非空的 `workflow.review_executors`，否则 `runner.review_executors`）、SSH 主机字面量与必填字段，以及插件目录和构建产物是否一致。Windows 上按 runner 的 `shell: false` 启动规则判断：普通 `.cmd` 会 `EINVAL`，不能算可用；能解开的 npm `.cmd` 垫片和 `.exe` 可以。`repo_dir` 允许空格，控制字符仍判失败。配置解析失败时只报告文件名、`SyntaxError` 和位置，不回显原文。插件目录尚未安装时该检查为警告。`npm run --silent doctor -- --json` 向 stdout 打印结构化结果，`--silent` 去掉 npm 横幅，输出可以直接解析。`--offline` 下诊断不做网络访问。模块地图见 [docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md)。
+`npm run doctor` 检查 Node.js 24 与 `node:sqlite`、`git`、配置分层、本机编码执行器与引擎实际审查池（非空的 `workflow.review_executors`，否则 `runner.review_executors`）、SSH 主机字面量与必填字段，以及插件目录和构建产物是否一致。Windows 上按 runner 的 `shell: false` 启动规则判断：普通 `.cmd` 会 `EINVAL`，能解开的 npm `.cmd` 垫片和 `.exe` 可以。`repo_dir` 允许空格，控制字符仍判失败。配置解析失败时只报告文件名、`SyntaxError` 和位置，不回显原文。插件目录尚未安装时该检查为警告。`npm run --silent doctor -- --json` 向 stdout 打印结构化结果，`--silent` 去掉 npm 横幅，输出可以直接解析。`--offline` 下诊断不做网络访问。模块地图与安全边界表见 [docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md)。
 
 ## 常用文档与协议
 
-- [架构说明（0.2.11）](./docs/ARCHITECTURE.md)
+- [架构说明与安全边界（0.2.11）](./docs/ARCHITECTURE.md)
 - [Runner 与额度遥测接入协议](./docs/RUNNER-PROTOCOL.md)（自定义 CLI 模板 / 远端 Runner / `telemetry.command`）
 - [Antigravity 参谋协作规则](./rules/AGENTS.md)
 - [示例仓库配置](./examples/config.example.json)、[示例用户环境配置](./examples/user-config.example.json)、[本机示例](./examples/user-config-local.example.json) & [远端 SSH 示例](./examples/user-config-remote-ssh.example.json)

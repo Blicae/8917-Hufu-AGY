@@ -1,8 +1,8 @@
 # `hufu-AGY` 一期施工票单（v1.3）
 
-> **历史一期归档规格**：本票单只记录一期施工范围。现行行为以当前代码与 [CHANGELOG.md](../CHANGELOG.md) 为准。文中的执行器名称均为中性示例。
+> **历史一期归档规格**：本票单只记录一期施工范围。现行行为以当前代码与 [CHANGELOG.md](../../CHANGELOG.md) 为准。文中的执行器名称均为中性示例。
 >
-> **基线规格**：[docs/SPEC-v1.3.md](./SPEC-v1.3.md)（`src/` 核心 TS 严格 **`≤ 1,200 行`**，零运行时 npm 依赖，Node `>= 24.0.0`）  
+> **基线规格**：[SPEC-v1.3.md](./SPEC-v1.3.md)（`src/` 核心 TS 严格 **`≤ 1,200 行`**，零运行时 npm 依赖，Node `>= 24.0.0`）  
 > **编排波次**：`T0（地基契约） → Wave 1 并行 [T1, T2, T3]（零文件重叠） → Wave 2 集成 [T4]`  
 > **审查纪律**：每张票实现与审查异家族分离（推荐编码 `coder-a`/`coder-b`，前端 `T3` 可用 `kimi`，双审固定 `reviewer-a + reviewer-b`），全票通过 `npm run typecheck && npm test && npm run loc` 方可合入。
 

@@ -35,9 +35,9 @@
   - `depends_on` 依赖解锁后对尚未动手且干净的下游 worktree 自动执行安全 fast-forward 对齐最新基线（支持远端 tracker `origin/<target_branch>` 探测，并前置 `--no-renames` 新增/重命名路径碰撞检测防止覆盖本地忽略文件，审计记录 `base_synced`）；
   - 强化编码阶段提交硬约束；工作树存在未提交改动时在同修订内提供一次自动补提交提醒（`clean_commit_nudge`），仍失败则生成带状态摘要与 `retry_impl` / `stop` 的 `clean_commit` 接管卡片，且全量汇总历史所有已完工 `impl` 家族确保跨家族审查隔离；
   - `stopTicket` 与 `answerCard` 停止分支在异步取消前先持久化跨进程 `stop_intent` 锁，并在起派、审查、合入认领（`claimBranchMerge`）及 `adapter.start` 返回前后做事务级核验，关闭停止/重入竞态窗口。
-- **引导规范统一与开源首页打磨（[SKILL.md](./skills/hufu-setup/SKILL.md)、[README.md](./README.md)、[README.en.md](./README.en.md)）**：
+- **引导规范统一与开源首页精装修（[SKILL.md](./skills/hufu-setup/SKILL.md)、[README.md](./README.md)、[README.en.md](./README.en.md)、[ARCHITECTURE.md](./docs/ARCHITECTURE.md)）**：
   - 移除示例用户配置中的过时硬编码 `admission` 覆盖，在 `hufu-setup` 补充 Codex `--json` / Grok `streaming-json` / `pi` 无审批参数推荐与 `npm run doctor` 自检步骤；
-  - 更新中英文首页 Hero 视觉、补充 `0.2.11` 核心特性与 `13` 文件插件清单校验说明。
+  - 更新中英文首页 Hero 视觉、补充 `10 秒闭环流水线` Mermaid 图、5 维工程壁垒对比、5 大主题核心能力、`0.2.11` 与 `13` 文件插件清单说明；在 [docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md) 补齐四层配置隔离与 Worker 零信任环境剥离表，并将一期归档文档迁移至 [docs/archive/](./docs/archive/)。
 
 ### 验证
 

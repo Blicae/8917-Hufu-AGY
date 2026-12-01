@@ -1,7 +1,7 @@
 # hufu-AGY · Agent 开发协作地图
 
 > 本文件是项目级 Agent 入口（保持极短地图化）。
-> **[docs/SPEC-v1.3.md](./docs/SPEC-v1.3.md) 与 [docs/TICKETS-v1.md](./docs/TICKETS-v1.md) 是历史一期设计归档**，只保留当时的施工边界与票单。现行行为以当前代码与 [CHANGELOG.md](./CHANGELOG.md) 为准。
+> **[docs/archive/SPEC-v1.3.md](./docs/archive/SPEC-v1.3.md) 与 [docs/archive/TICKETS-v1.md](./docs/archive/TICKETS-v1.md) 是历史一期设计归档**，只保留当时的施工边界与票单。现行行为以当前代码与 [CHANGELOG.md](./CHANGELOG.md) 为准。
 
 ## 铁律（违反任一条直接拒收）
 

@@ -1,39 +1,62 @@
 <div align="center">
 
-<img src="./assets/logo.png" width="88" alt="hufu-AGY logo" />
+<img src="./assets/logo.png" width="96" alt="hufu-AGY logo" />
 
 # hufu-AGY (Hufu)
 
-**Zero-Dependency Headless Multi-Agent Orchestration Plugin for Antigravity Desktop (macOS / Windows)**
+**Cross-Family Verified Multi-Agent Governance & Crash-Safe SQLite Orchestrator for Google Antigravity**
 
 **English** · [简体中文](./README.md)
 
 [![CI](https://github.com/Blicae/hufu-AGY/actions/workflows/ci.yml/badge.svg)](https://github.com/Blicae/hufu-AGY/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/Blicae/hufu-AGY?label=release)](https://github.com/Blicae/hufu-AGY/releases)
 [![Node.js >= 24](https://img.shields.io/badge/node-%3E%3D24.0.0-339933)](https://nodejs.org/)
 [![Zero Runtime Dependencies](https://img.shields.io/badge/runtime%20deps-0-blue)](./package.json)
 [![License: MIT](https://img.shields.io/badge/license-MIT-yellow)](./LICENSE)
 
 </div>
 
-> **Keep your main chat session clean as a strategic advisor.** Delegate parallel worktree coding, verification gates, cross-family 40-char `HEAD SHA` code review, merge checks, and safe worktree cleanup to a zero-port control plane. Remote Linux workers execute via the built-in SSH runner; panels adapt polling throttling while open and pause when hidden, keeping GitLab, GitHub, and SSH calls within strict cooldowns.
+> **Keep your main chat session clean as a strategic advisor.** Delegate parallel worktree coding, pre-review checks, cross-family 40-char `HEAD SHA` code review, merge checks, and safe worktree cleanup to a zero-port control plane. Remote Linux workers execute via the stateless SSH runner; panels adapt polling throttling while open and pause when hidden, keeping GitLab, GitHub, and SSH calls within strict cooldowns.
 
 ---
 
-## Key Features
+## 10-Second Deterministic Pipeline
 
-- **Zero Runtime Dependencies & No Daemon**: `dependencies: {}` in `package.json`. Built on Node 24's built-in `node:sqlite` (WAL short transactions) and bundled into standalone ESM artifacts with no background daemon or port conflicts.
-- **Built-in Local and SSH Runners**: `dist/local-runner.mjs` schedules `claude`, `codex`, `gemini`, and custom CLI templates on macOS / Windows. `dist/ssh-runner.mjs` runs headless workers on your own remote Linux hosts over SSH, with no extra console window. There is no resident background port. GitLab, GitHub, and SSH calls use cooldown limits.
-- **Health Admission and Slim Submit (0.2.8)**: Before a start, Hufu runs `host_probe` (the remote op is `host-probe`) and releases work with Paced Burst, so a wave does not start all at once. `hufu_submit_ticket` needs a title and a branch; `hufu_submit_wave` submits one wave in one call. Omitted `base_sha` and worktree values are filled by `resolve-ref` / `ensure-worktree`. A `failed` ticket is re-queued with `hufu_append_input(..., retry: true)`. Shared remote `PATH`, `PI_CODING_AGENT_DIR`, and `CODEX_HOME` live once on `runner.ssh_hosts.<host>.env`. Omit `admission` to keep the built-in safe defaults.
-- **2-Round Anti-Nitpick Review Convergence (0.2.9)**: Blocks re-reviewing the exact same failed `head_sha` without a new fix commit; narrows Round 2 to the incremental `prev_fail_head..head_sha` diff focused strictly on verifying prior blockers without inventing new edge-case nitpicks; trips after 2 consecutive failed reviews into an explicit owner decision card (`approve_override` after clean-tree verification, `retry_review` granting strictly 1 more check round, or `stop`).
-- **Deterministic Quality & Safety Gates**:
-  - **Cross-Family Review Lock**: Coding family and review family must differ (extensible via `runner.families`), preventing self-review.
-  - **40-Char SHA Binding**: Reviews and merges bind to exact 40-char `HEAD SHA` and `merge_base` checks; post-review edits void prior approvals.
-  - **Zero-Trust Worker Env**: Strips push tokens, SSH agent sockets, and nested agent env vars before spawning workers (`shell: false`).
-  - **Split Budgets & 8-Gate Worktree GC**: Separates start failures, review rework limits (default max 2), and hop fuses; verifies cleanliness, branch identity, and stash state before removing worktrees.
-- **Read-Only Warm-Paper Dashboard (MCP Apps `ui://hufu/panel`)**: warm-paper and warm-dark themes, four read-only tabs (总览 / 战报 / 评分 / 策略: overview, reports, scorecard, policy), a version mark in the header, and adaptive near-real-time refresh while the panel is open. Hidden tabs pause polling. Merge and cleanup still require trusted `workflow.auto_merge` / `gc.auto_delete` or an explicit confirmation.
-- **Multi-Workspace Isolation & Dual-Surface Dashboard (0.2.10)**: maintains an isolated context pool per repository root so each project reads and writes its own `<git-common-dir>/hufu/hufu.sqlite`, automatically tracks `roots/list_changed`, locks conversation-scoped side panes (`aux_pane`) strictly to the active project, and shows a compact read-only workspace switcher in the left global plugin sidebar.
-- **Zero-Token Watch, Orchestration Guards & Self-Check (0.2.11)**: emits ready-to-run `node dist/hooks.mjs watch --cwd <repo>` (`watch_cmd`) for zero-token wakeup; enforces `allowed_files` scope/wave collision guards, `verify_commands` pre-review checks with cross-process locking, and `review_group` coordination; auto-syncs untouched `depends_on` worktree bases on unlock, provides 1-shot `clean_commit` auto-nudge recovery and atomic `stop_intent` cancellation; separates stateless `remote-worker.py`, 5-CLI `token-ledger`, and `npm run doctor`.
-- **Live Model Scorecard & Telemetry**: Tracks reliability, low-rework rate, review quality, and efficiency by model version + reasoning effort, separating infra timeouts/rate-limits from model quality.
+Unlike simple worktree-launching scripts where branches run unchecked, every ticket in `hufu-AGY` traverses a deterministic gate chain:
+
+```mermaid
+flowchart LR
+  queued["queued"] --> admit["host_probe + Paced Burst"]
+  admit --> run["running Worktree Coding"]
+  run --> verify["verify_commands Pre-Check"]
+  verify --> rev["reviewing Cross-Family + 40-char SHA"]
+  rev --> rtm["ready_to_merge 7 Merge Gates"]
+  rtm --> merged["merged Target Branch"]
+  merged --> gc["gc 8 Safety Cleanup Gates"]
+  rev -. "2-Round Cap / Escalate" .-> human["waiting_human Owner Card"]
+```
+
+---
+
+## Why hufu-AGY? 5 Engineering Barriers
+
+| Dimension | Prompt / Skill Templates | External Worktree TUI / Web Kanban | Heavy Resident Daemon Frameworks | **hufu-AGY** |
+|---|---|---|---|---|
+| **Host Integration** | Soft prompt constraints; state drifts easily | Standalone TUI or external web service outside the IDE | Resident daemon / bound listening ports | **Native Antigravity MCP App + 3 lightweight hooks, zero bound ports** |
+| **Review Integrity** | Same-session soft rule; same-family blind spots | Manual diff reading; no family lock | Generic pipeline; no family isolation | **Cross-family lock + 40-char `HEAD SHA` binding + pre-review `verify_commands` + 2-round anti-nitpick cap** |
+| **Persistence & Crash Recovery** | No persistent state machine | Tied to terminal sessions; hard to reconcile | External DB + many runtime dependencies | **0 runtime deps (Node 24 `node:sqlite` WAL short tx); automatic `reconcileOnBoot`** |
+| **Host Load & Rate Protection** | Unaware of host load or 429s | Manual slot control or blind fan-out | Static concurrency slots | **`host_probe` admission + Paced Burst + cooldown windows + zero-token `hooks.mjs watch`** |
+| **UI & Execution Attack Surface** | No dashboard | Dashboard exposes mutating buttons | Broad privileged control surface | **Strictly read-only 4-tab panel + zero-trust worker env stripping + `shell: false` + 4-layer config trust isolation** |
+
+---
+
+## Core Capabilities
+
+- **Zero-Dependency Crash-Safe Control Plane**: `dependencies: {}` in `package.json`, built on Node 24's built-in `node:sqlite` (WAL short transactions) with no bound daemon ports; isolates state per repo in `<git-common-dir>/hufu/hufu.sqlite` and follows `roots/list_changed` automatically.
+- **Cross-Family Lock & Deterministic Quality Gates**: Enforces separate coding and review model families (`runner.families`), binds reviews and merges to exact 40-char `HEAD SHA` and `merge_base` checks, runs pre-review `verify_commands` under cross-process `verify_lock`, guards `allowed_files` scope/wave write collisions, coordinates batches via `review_group`, caps anti-nitpick review loops at 2 incremental rounds before owner decision cards (`approve_override` / `retry_review` / `stop`), fast-forwards clean untouched `depends_on` bases on unlock (with ignored-file collision checks), provides 1-shot `clean_commit` recovery and atomic `stop_intent` cancellation, and runs 8 cleanup checks before removing worktrees.
+- **Local & Remote Linux SSH Headless Dispatch**: `dist/local-runner.mjs` schedules built-in presets (`claude`, `codex`, `gemini`, `grok`, `pi`) and custom templates on macOS / Windows; `dist/ssh-runner.mjs` isolates remote execution to stateless `dist/remote-worker.py` while `finalizeRawResult` centralizes verdicts, redaction, and quota detection in TypeScript; `host_probe` + Paced Burst guard every launch and shared remote env (`PATH`, `CODEX_HOME`, etc.) lives once in `runner.ssh_hosts.<host>.env`.
+- **Read-Only Dual-Surface Dashboard & Live Scorecard**: Warm-paper / warm-dark 4-tab MCP App (`ui://hufu/panel`: overview, feed, scorecard, policy) with zero mutating buttons, strict project lock in conversation side panes (`aux_pane`), read-only switcher in the global plugin sidebar, 5-CLI `token-ledger`, 7-day causal model scorecard by version + thinking effort (isolating infra failures from model scores), and optional `telemetry.command` quota probes.
+- **Zero-Token Watch & Self-Check**: Slim `hufu_submit_ticket`, batch `hufu_submit_wave`, and `hufu_append_input(..., retry: true)`; automatically returns ready-to-run `node dist/hooks.mjs watch --cwd <repo>` for zero-token wakeup; includes deterministic offline/JSON `npm run doctor`.
 
 ---
 
@@ -128,11 +151,11 @@ npm run --silent doctor -- --json
 npm run doctor -- --cwd <repo> --offline
 ```
 
-`npm run doctor` checks Node.js 24 (`node:sqlite`), `git`, four-layer config loading, local coding executors and the active review pool, SSH target & required host fields, Windows `shell: false` spawn rules (`.cmd` npm shims / `.exe` / `.mjs`), and installed plugin parity (`13/13` files). Pass `--offline` to run offline without probing SSH or trackers. See [docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md) for the module boundary map.
+`npm run doctor` checks Node.js 24 (`node:sqlite`), `git`, four-layer config loading, local coding executors and the active review pool, SSH target & required host fields, Windows `shell: false` spawn rules (`.cmd` npm shims / `.exe` / `.mjs`), and installed plugin parity (`13/13` files). Pass `--offline` to run offline without probing SSH or trackers. See [docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md) for the module boundary map and security isolation tables.
 
 ## Documentation
 
-- [Architecture Map (0.2.11)](./docs/ARCHITECTURE.md)
+- [Architecture Map & Security Boundaries (0.2.11)](./docs/ARCHITECTURE.md)
 - [Runner & Telemetry Protocol](./docs/RUNNER-PROTOCOL.md)
 - [Advisor Rules](./rules/AGENTS.md)
 - [Repo Config Example](./examples/config.example.json), [User Config Example](./examples/user-config.example.json), [Local Example](./examples/user-config-local.example.json) & [Remote SSH Example](./examples/user-config-remote-ssh.example.json)
