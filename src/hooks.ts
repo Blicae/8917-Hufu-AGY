@@ -2,9 +2,9 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { loadConfig } from './config.ts';
+import { DEFAULT_HANDOFF, loadConfig } from './config.ts';
 import { redactSecrets } from './env.ts';
-import { bindSessionHealthReader, DEFAULT_HANDOFF, formatHandoffIndex, inspectHandoff, maybeHandoffPrompt, readFencedHandoff, shortConv, syncHandoffMtime } from './handoff.ts';
+import { bindSessionHealthReader, formatHandoffIndex, inspectHandoff, maybeHandoffPrompt, readFencedHandoff, shortConv, syncHandoffMtime } from './handoff.ts';
 import type { HandoffConfig, HufuConfig } from './types.ts';
 import { runWatch } from './watch.ts';
 import { clipUtf8, inspectSafeFile, isInsideReal, isSelfPluginDir, resolveWorkspace } from './workspace.ts';
@@ -79,17 +79,19 @@ export type SessionHealth = {
 
 const DEFAULT_COMPACT_CEILING = 512000;
 
-function safeHooksCfg(cwd: string): HufuConfig['hooks'] & { handoff: HandoffConfig; compaction_warn_count: number } {
+function safeHooksCfg(cwd: string): HufuConfig['hooks'] & { handoff: HandoffConfig; compaction_warn_count: number; contextCeiling: number | null } {
   try {
-    const h = loadConfig(cwd).hooks;
+    const { hooks: h, config_meta: meta } = loadConfig(cwd);
+    const threshold = h.handoff?.context_token_threshold;
     return {
       state_md_max_bytes: h.state_md_max_bytes || MAX,
       transcript_warn_bytes: h.transcript_warn_bytes || WARN,
       compaction_warn_count: h.compaction_warn_count || 4,
       handoff: { ...DEFAULT_HANDOFF, ...(h.handoff ?? {}) },
+      contextCeiling: meta?.handoff_context_threshold_explicit && threshold !== undefined ? Math.floor(threshold) : null,
     };
   } catch {
-    return { state_md_max_bytes: MAX, transcript_warn_bytes: WARN, compaction_warn_count: 4, handoff: { ...DEFAULT_HANDOFF } };
+    return { state_md_max_bytes: MAX, transcript_warn_bytes: WARN, compaction_warn_count: 4, handoff: { ...DEFAULT_HANDOFF }, contextCeiling: null };
   }
 }
 
@@ -104,7 +106,6 @@ function medianTokens(samples: number[]): number | null {
   return xs.length % 2 ? xs[mid]! : Math.round((xs[mid - 1]! + xs[mid]!) / 2);
 }
 
-
 type Water = {
   observed: number | null;
   source: 'observed' | 'config' | 'default';
@@ -113,16 +114,9 @@ type Water = {
   level: 'ok' | 'warn' | 'critical';
 };
 
-function configuredContextCeiling(cwd: string): number | null {
-  try {
-    const n = loadConfig(cwd).hooks.handoff?.context_token_threshold;
-    return typeof n === 'number' && Number.isFinite(n) && n > 0 ? n : null;
-  } catch { return null; }
-}
-
-function waterOf(cwd: string, cur: Cursor, cfg: ReturnType<typeof safeHooksCfg>): Water {
+function waterOf(cur: Cursor, cfg: ReturnType<typeof safeHooksCfg>): Water {
   const observed = medianTokens(Array.isArray(cur.compact_samples) ? cur.compact_samples : []);
-  const explicit = observed ? null : configuredContextCeiling(cwd);
+  const explicit = cfg.contextCeiling;
   const source: Water['source'] = observed ? 'observed' : explicit ? 'config' : 'default';
   const ceiling = observed ?? explicit ?? DEFAULT_COMPACT_CEILING;
   const tokens = finiteToken(cur.context_tokens) ?? 0;
@@ -132,14 +126,12 @@ function waterOf(cwd: string, cur: Cursor, cfg: ReturnType<typeof safeHooksCfg>)
   return { observed, source, ceiling, ratio, level };
 }
 
-
 export { redactSecrets };
 
 function redactThenClip(raw: { buf: Buffer; size: number }, max: number, note = NOTE): string {
   const redacted = Buffer.from(redactSecrets(raw.buf.toString('utf8')).text, 'utf8');
   return clipUtf8(redacted, max, raw.size > max || redacted.length > max, note);
 }
-
 
 function readSafeFile(cwd: string, file: string, maxRead: number): { buf: Buffer; size: number; mtimeMs: number } | null {
   const res = inspectSafeFile(cwd, file, maxRead);
@@ -285,14 +277,13 @@ export function readSessionHealth(cwd: string): SessionHealth {
   };
 }
 
-function projectHealth(cwd: string, convId: string | undefined, c: Cursor, promoteActive = true): void {
+function projectHealth(cwd: string, convId: string | undefined, c: Cursor, water: Water, promoteActive: boolean): void {
   const hp = sessionHealthPath(cwd);
   const nowIso = new Date().toISOString();
   const convKey = convId || 'default';
   const isRealConv = Boolean(convId && convId !== 'default');
   const txBytes = c.tx_bytes ?? 0;
   const txSinceComp = Math.max(0, txBytes - (c.last_compaction_tx_bytes ?? 0));
-  const water = waterOf(cwd, c, safeHooksCfg(cwd));
   const slot: SessionHealthSlot = {
     updated_at: nowIso,
     compactions: c.compactions ?? 0,
@@ -567,9 +558,7 @@ function inject(text: string, userMarkdown?: string): string {
   return JSON.stringify({ injectSteps: [{ systemMessage: sys }] });
 }
 
-
-function warnPrompt(cur: Cursor, cfg: ReturnType<typeof safeHooksCfg>, curConv: string | undefined, cwd: string): string | undefined {
-  const water = waterOf(cwd, cur, cfg);
+function warnPrompt(cur: Cursor, cfg: ReturnType<typeof safeHooksCfg>, curConv: string | undefined, water: Water): string | undefined {
   const overTx = (cur.tx_bytes ?? 0) > cfg.transcript_warn_bytes;
   const overComp = (cur.compactions ?? 0) >= (cfg.compaction_warn_count || 6);
   const overRatio = water.ratio >= 0.90;
@@ -588,7 +577,6 @@ function warnPrompt(cur: Cursor, cfg: ReturnType<typeof safeHooksCfg>, curConv: 
   if (overRatio) parts.push(`上下文已到压缩线 ${Math.round(water.ratio * 100)}%`);
   return `【虎符 · 护航】${parts.join('，')}，建议适时新开一个窗口继续，以免主对话被执行尾气拖慢。\n\n一键接棒口令：\`接棒 ${tag}\` / \`resume handoff ${tag}\``;
 }
-
 
 export function runHook(event: string, cwd: string, transcriptPath?: string, conversationId?: string, extra?: HookExtra): string {
   if (process.env.HUFU_DISABLE_HOOKS === '1' || process.env.HUFU_WORKER === '1' || extra?.isSubagent === true) return '';
@@ -635,6 +623,7 @@ export function runHook(event: string, cwd: string, transcriptPath?: string, con
     }
   }
   syncHandoffMtime(anchorRoot, cur, conversationId);
+  const water = waterOf(cur, cfg);
 
   if (event === 'SessionStart' || event === 'PreInvocation') {
     const stateRaw = readSafeFile(anchorRoot, path.join(anchorRoot, '.hufu', 'STATE.md'), cfg.state_md_max_bytes + 64)
@@ -646,14 +635,14 @@ export function runHook(event: string, cwd: string, transcriptPath?: string, con
 
     if (event === 'PreInvocation') {
       const mustReanchor = Boolean(cur.pending_reanchor);
-      const userMd = warnPrompt(cur, cfg, conversationId, anchorRoot);
+      const userMd = warnPrompt(cur, cfg, conversationId, water);
       const resumeRes = wantsResume && cfg.handoff.enabled ? readFencedHandoff(anchorRoot, cfg.handoff.max_bytes, conversationId, true, resumeOwner) : { block: '', over: false };
       const stateChanged = Boolean(stateText) && (!prev || prev.hash !== hash || (version > 0 && prev.version !== version));
-      const checkpointTip = mustReanchor ? '' : maybeHandoffPrompt(anchorRoot, ws, cfg, cur, conversationId, tx, Boolean(resumeRes.block), waterOf(anchorRoot, cur, cfg).level);
+      const checkpointTip = mustReanchor ? '' : maybeHandoffPrompt(anchorRoot, ws, cfg, cur, conversationId, tx, Boolean(resumeRes.block), water.level);
       if (!mustReanchor && !stateChanged && !userMd && !resumeRes.block && !checkpointTip) {
         if (tx || prev || (conversationId && conversationId !== 'default')) {
           writeAtomicJson(hookCursorPath(anchorRoot, conversationId), cur);
-          projectHealth(anchorRoot, conversationId, cur, true);
+          projectHealth(anchorRoot, conversationId, cur, water, true);
         }
         return '';
       }
@@ -672,12 +661,12 @@ export function runHook(event: string, cwd: string, transcriptPath?: string, con
             ? '【防偏移重锚】检测到对话压缩，已重新注入工作区语义交接快照：'
             : (userMd ? '【虎符换窗提醒】检测到对话压缩，请留意下方会话健康提示。' : '');
         writeAtomicJson(hookCursorPath(anchorRoot, conversationId), cur);
-        projectHealth(anchorRoot, conversationId, cur, true);
+        projectHealth(anchorRoot, conversationId, cur, water, true);
         const out = `${anchored}${slimTip}${ho.block}`.trimStart();
         return (out || userMd) ? inject(out || '【防偏移重锚】', userMd) : '';
       }
       writeAtomicJson(hookCursorPath(anchorRoot, conversationId), cur);
-      projectHealth(anchorRoot, conversationId, cur, true);
+      projectHealth(anchorRoot, conversationId, cur, water, true);
       const delta = [stateChanged ? bulletinDelta(stateText) : '', resumeRes.block.trimStart(), checkpointTip].filter(Boolean).join('\n\n') || '【虎符换窗提醒】请留意下方会话健康提示。';
       return inject(delta, userMd);
     }
@@ -685,7 +674,7 @@ export function runHook(event: string, cwd: string, transcriptPath?: string, con
     if (!stateText) {
       if (tx || prev || (conversationId && conversationId !== 'default')) {
         writeAtomicJson(hookCursorPath(anchorRoot, conversationId), cur);
-        projectHealth(anchorRoot, conversationId, cur, true);
+        projectHealth(anchorRoot, conversationId, cur, water, true);
       }
       return hIndex ? inject(hIndex.trimStart()) : '';
     }
@@ -694,12 +683,12 @@ export function runHook(event: string, cwd: string, transcriptPath?: string, con
     cur.reanchors = (cur.reanchors ?? 0) + 1;
     cur.last_reanchor_at = new Date().toISOString();
     writeAtomicJson(hookCursorPath(anchorRoot, conversationId), cur);
-    projectHealth(anchorRoot, conversationId, cur, true);
+    projectHealth(anchorRoot, conversationId, cur, water, true);
     return inject(`${stateText}${hIndex}`);
   }
 
   if (event === 'Stop') {
-    if (tx || prev) { writeAtomicJson(hookCursorPath(anchorRoot, conversationId), cur); projectHealth(anchorRoot, conversationId, cur, false); }
+    if (tx || prev) { writeAtomicJson(hookCursorPath(anchorRoot, conversationId), cur); projectHealth(anchorRoot, conversationId, cur, water, false); }
     return '';
   }
   return '';

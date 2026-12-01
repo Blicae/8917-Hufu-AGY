@@ -36,7 +36,7 @@ export interface WaveSlotSpec { label?: string; summary?: string; rules?: string
 export interface CampaignPlan { campaign_id?: string; goal: string; doc?: string; milestone?: string; policy?: string; tips?: string; wave_slots?: Record<string, string | WaveSlotSpec>; updated_at?: string; }
 export interface HandoffConfig {
   enabled: boolean; auto_init: boolean; allow_worktree?: boolean; max_bytes: number; delta_bytes: number;
-  min_turns: number; context_token_threshold?: number; stale_hours: number;
+  min_turns: number; context_token_threshold: number; stale_hours: number;
 }
 export interface HandoffSlotSummary {
   owner: string; file: string; age_sec: number; bytes: number; sections_ok: number; freshness: string;
@@ -260,6 +260,7 @@ export interface RoutingConfig {
 export interface ConfigMeta {
   sources: string[];
   active_profile?: string | null;
+  handoff_context_threshold_explicit?: boolean;
   ignored_untrusted: string[];
   warnings: string[];
 }

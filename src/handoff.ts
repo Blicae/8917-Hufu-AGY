@@ -1,7 +1,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { loadConfig } from './config.ts';
+import { DEFAULT_HANDOFF, loadConfig } from './config.ts';
 import { redactSecrets } from './env.ts';
 import type { SessionHealth } from './hooks.ts';
 import type { HandoffCompass, HandoffConfig, HandoffDiagnostic, HandoffSlotSummary, HufuConfig } from './types.ts';
@@ -11,11 +11,6 @@ const H_NOTE = '\n…[已截断：HANDOFF.md 超过上限]';
 const H_OWNER = /^<!--\s*hufu-handoff:v=\d+\s+owner=([0-9a-f]{6,24})\s*-->$/i;
 const SAFE_OWNER_RE = /^[0-9a-f]{6,24}$/i;
 const H_SEC = /^##\s*([1-5])(?:[.\s、:]|$)/gm;
-
-export const DEFAULT_HANDOFF: HandoffConfig = {
-  enabled: true, auto_init: false, allow_worktree: false, max_bytes: 4096,
-  delta_bytes: 409600, min_turns: 4, context_token_threshold: 360000, stale_hours: 72,
-};
 
 type HealthReader = (cwd: string) => SessionHealth;
 let readHealth: HealthReader | undefined;

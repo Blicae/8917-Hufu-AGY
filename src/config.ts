@@ -2,16 +2,20 @@ import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { DEFAULT_ALLOWED_IGNORED_DIRS, isValidTrackerProject, type AdmissionConfig, type ExecutorSpec, type HufuConfig, type ReviewMode, type SshHostSpec, type TelemetryConfig, type TrackerKind } from './types.ts';
+import { DEFAULT_ALLOWED_IGNORED_DIRS, isValidTrackerProject, type AdmissionConfig, type ExecutorSpec, type HandoffConfig, type HufuConfig, type ReviewMode, type SshHostSpec, type TelemetryConfig, type TrackerKind } from './types.ts';
 import { normFsPath, remoteHost, resolveWorkspace } from './workspace.ts';
 
-/** 合并结果里显式写出的正数才算配置天花板；缺省不填，水位线继续用 512000。 */
+export const DEFAULT_HANDOFF: HandoffConfig = {
+  enabled: true, auto_init: false, allow_worktree: false, max_bytes: 4096,
+  delta_bytes: 409600, min_turns: 4, context_token_threshold: 360000, stale_hours: 72,
+};
+
 function explicitContextThreshold(handoff: unknown): number | undefined {
-  if (!handoff || typeof handoff !== 'object' || Array.isArray(handoff)) return undefined;
-  if (!Object.hasOwn(handoff, 'context_token_threshold')) return undefined;
-  const n = Number((handoff as { context_token_threshold?: unknown }).context_token_threshold);
-  if (!Number.isFinite(n) || n <= 0) return undefined;
-  return Math.max(32000, Math.floor(n));
+  if (!isObj(handoff) || !Object.hasOwn(handoff, 'context_token_threshold')) return undefined;
+  const raw: unknown = handoff.context_token_threshold;
+  if (typeof raw !== 'number' && typeof raw !== 'string') return undefined;
+  const n = Number(raw);
+  return Number.isFinite(n) && n > 0 ? Math.max(32000, n) : undefined;
 }
 
 const DEF_CODE = ['claude', 'codex'], DEF_REV = ['codex', 'claude', 'gemini'];
@@ -428,7 +432,8 @@ export function loadConfigWithSig(cwd = process.cwd()): { cfg: HufuConfig; file:
     sources.push(`operator:${opFile}`);
     merged = deepMerge(merged, opLayer);
   }
-  const gcFold = foldIgnoredDirs([uBase, profDoc, repoLayer, localLayer, opLayer]);
+  const layers = [uBase, profDoc, repoLayer, localLayer, opLayer];
+  const gcFold = foldIgnoredDirs(layers);
   if (gcFold.warning) warnings.push(gcFold.warning);
 
   const tKind = TRACKERS.has(merged.tracker?.kind) ? merged.tracker.kind : 'auto';
@@ -466,7 +471,8 @@ export function loadConfigWithSig(cwd = process.cwd()): { cfg: HufuConfig; file:
   const revPool = strArr(merged.workflow?.review_executors) ?? revExecs;
   const rtRaw = isObj(merged.routing) ? merged.routing : {};
 
-  const contextTokenThreshold = explicitContextThreshold(merged.hooks?.handoff);
+  const contextTokenThreshold = layers.map((layer) => explicitContextThreshold(layer?.hooks?.handoff))
+    .findLast((value) => value !== undefined);
 
   return {
     file: opFile || repoFile,
@@ -517,11 +523,11 @@ export function loadConfigWithSig(cwd = process.cwd()): { cfg: HufuConfig; file:
           enabled: merged.hooks?.handoff?.enabled !== false,
           auto_init: merged.hooks?.handoff?.auto_init === true,
           allow_worktree: merged.hooks?.handoff?.allow_worktree === true,
-          max_bytes: Math.min(8192, Math.max(512, Number(merged.hooks?.handoff?.max_bytes) || 4096)),
-          delta_bytes: Math.max(16384, Number(merged.hooks?.handoff?.delta_bytes) || 409600),
-          min_turns: Math.max(1, Number(merged.hooks?.handoff?.min_turns) || 4),
-          ...(contextTokenThreshold !== undefined ? { context_token_threshold: contextTokenThreshold } : {}),
-          stale_hours: Math.max(1, Number(merged.hooks?.handoff?.stale_hours) || 72),
+          max_bytes: Math.min(8192, Math.max(512, Number(merged.hooks?.handoff?.max_bytes) || DEFAULT_HANDOFF.max_bytes)),
+          delta_bytes: Math.max(16384, Number(merged.hooks?.handoff?.delta_bytes) || DEFAULT_HANDOFF.delta_bytes),
+          min_turns: Math.max(1, Number(merged.hooks?.handoff?.min_turns) || DEFAULT_HANDOFF.min_turns),
+          context_token_threshold: contextTokenThreshold ?? DEFAULT_HANDOFF.context_token_threshold,
+          stale_hours: Math.max(1, Number(merged.hooks?.handoff?.stale_hours) || DEFAULT_HANDOFF.stale_hours),
         },
       },
       gc: {
@@ -530,7 +536,10 @@ export function loadConfigWithSig(cwd = process.cwd()): { cfg: HufuConfig; file:
         ...(gcFold.extra.length ? { extra_allowed_ignored_dirs: gcFold.extra } : {}),
         ...(gcFold.exclude.length ? { exclude_ignored_dirs: gcFold.exclude } : {}),
       },
-      config_meta: { sources, active_profile: profName || null, ignored_untrusted: ignored, warnings },
+      config_meta: {
+        sources, active_profile: profName || null, ignored_untrusted: ignored, warnings,
+        ...(contextTokenThreshold !== undefined ? { handoff_context_threshold_explicit: true } : {}),
+      },
     },
   };
 }
