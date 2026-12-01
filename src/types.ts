@@ -33,7 +33,19 @@ export interface WorkflowConfig {
   auto_merge?: boolean;
 }
 export interface WaveSlotSpec { label?: string; summary?: string; rules?: string[]; }
-export interface CampaignPlan { campaign_id?: string; goal: string; doc?: string; milestone?: string; policy?: string; tips?: string; wave_slots?: Record<string, string | WaveSlotSpec>; updated_at?: string; }
+export interface StreamSpec { id: string; label: string; summary?: string; }
+export interface StreamSummary extends StreamSpec { total: number; merged: number; ready: number; active: number; attention: number; failed: number; stopped?: number; }
+export interface CampaignPlan { campaign_id?: string; goal: string; doc?: string; milestone?: string; policy?: string; tips?: string; wave_slots?: Record<string, string | WaveSlotSpec>; streams?: StreamSpec[]; updated_at?: string; }
+export const isStreamId = (value: unknown): value is string => typeof value === 'string' && /^[A-Za-z0-9._-]{1,64}$/.test(value);
+export function streamIdFromTags(tags: unknown): string | null {
+  if (!Array.isArray(tags)) return null;
+  for (const tag of tags) {
+    if (typeof tag !== 'string' || !tag.startsWith('stream:')) continue;
+    const id = tag.slice('stream:'.length);
+    if (isStreamId(id)) return id;
+  }
+  return null;
+}
 export interface HandoffConfig {
   enabled: boolean; auto_init: boolean; allow_worktree?: boolean; max_bytes: number; delta_bytes: number;
   min_turns: number; context_token_threshold: number; stale_hours: number;
@@ -100,6 +112,7 @@ export interface BulletinEntry {
   seq: number; ts: string; ticket_id: string; host: string; executor: string; level: 'info' | 'warn' | 'ok' | 'err'; text: string; title?: string; label?: string;
   stage?: 'code' | 'review' | 'rework' | 'approved' | 'ci_ok' | 'merged' | 'fuse' | 'info'; model_version?: string | null; thinking?: string | null; detail?: string; dispatch_id?: string | null;
   role?: string | null; duration_ms?: number | null; input_tokens?: number | null; output_tokens?: number | null; cache_read_tokens?: number | null; wave?: number | null; mr_iid?: number | null;
+  stream_id?: string | null; actor_from?: string | null; actor_to?: string | null;
 }
 export interface MergeGateCheck { id: string; label: string; ok: boolean; detail?: string; }
 export interface MergeGateView { substate: string; tone: 'ok' | 'warn' | 'err'; blocked_step?: string; checks: MergeGateCheck[]; }
@@ -115,6 +128,7 @@ export interface TrackSummary {
   branch: string; target_branch?: string; executor: string | null; model_version?: string | null; thinking?: string | null;
   progress_pct: number; merge_gate?: MergeGateView | null;
   history: Array<{ id: string; state: TicketState; title: string }>;
+  stream_id?: string | null;
 }
 export interface TrackerSnapshot {
   schema_version: 1; kind?: 'gitlab' | 'github' | 'local'; project: string; iid: number; url: string; state: 'opened' | 'merged' | 'closed' | 'unknown';
@@ -148,7 +162,7 @@ export type TicketState = 'queued' | 'launching' | 'running' | 'reviewing' | 're
 export interface TicketInput {
   id?: string; title?: string; prompt?: string; worktree?: string; branch?: string; target_branch?: string;
   base_sha?: string; host?: string; author_family?: string | null; wave?: number;
-  depends_on?: string[]; skills?: string[]; tags?: string[]; tips?: string | null;
+  depends_on?: string[]; skills?: string[]; tags?: string[]; tips?: string | null; stream_id?: string | null;
   allowed_files?: string[]; verify_commands?: string[][]; review_group?: string | null;
 }
 export interface TicketRecord {
@@ -156,7 +170,7 @@ export interface TicketRecord {
   branch: string; target_branch: string; base_sha: Sha40; head_sha: Sha40 | null; reviewed_sha: Sha40 | null;
   author_family: string | null; mr_iid: number | null; mr_url: string | null;
   start_fails: number; review_fails: number; hops: number; pending_input_json: string; updated_at: string;
-  wave?: number; depends_on_json?: string; skills_json?: string; tags_json?: string; tips?: string | null;
+  wave?: number; depends_on_json?: string; skills_json?: string; tags_json?: string; tips?: string | null; stream_id?: string | null;
   /** 仓库相对路径或目录前缀。空则不限制改动范围。 */
   allowed_files?: string[];
   /** 显式 argv 数组。禁止 shell 字符串。空则审查前不跑校验命令。 */
@@ -314,6 +328,24 @@ export function normalizeFamilyName(raw?: string | null): string {
   if (e.startsWith('glm') || e.includes('-glm') || e.startsWith('zhipu')) return 'zhipu';
   if (e === 'pi' || e.startsWith('pi-') || e.startsWith('pi_')) return 'pi';
   return '';
+}
+
+export const DEF_REV_POOL = ['codex', 'claude', 'gemini'] as const;
+
+export function familyOf(executor: string | null | undefined, custom?: Record<string, string>): string {
+  if (!executor) return '';
+  const trimmed = executor.trim();
+  if (!trimmed) return '';
+  if (custom) {
+    const exact = custom[trimmed] ?? custom[trimmed.toLowerCase()];
+    if (typeof exact === 'string' && exact.trim()) return normalizeFamilyName(exact.trim()) || exact.trim().toLowerCase();
+  }
+  return normalizeFamilyName(trimmed);
+}
+/** 审查集合 pool - {author_family}，禁止自审与同家族互审。 */
+export function reviewExecutors(author: string | null | undefined, pool: readonly string[] = DEF_REV_POOL, custom?: Record<string, string>): string[] {
+  const fam = familyOf(author, custom);
+  return pool.filter((e) => { const ef = familyOf(e, custom); return Boolean(ef) && ef !== fam; });
 }
 
 /** 按主机覆写 > 全局家族表 > 全局执行器定义 > 执行器别名顺序解析有效模型家族。 */

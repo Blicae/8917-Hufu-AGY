@@ -3,8 +3,9 @@ import path from 'node:path';
 import { executorFreezeKey, type ReviewSiblingHint } from './engine.ts';
 import { toObs } from './adapter.ts';
 import { redactSecrets } from './hooks.ts';
-import type { HufuStore } from './store.ts';
-import { isSha40, type SessionPolicy, type TicketRecord, type TrackerSnapshot } from './types.ts';
+import { resolveDbPath, type HufuStore } from './store.ts';
+import { appendLedgerEntry } from './token-ledger.ts';
+import { isSha40, type DispatchObservation, type SessionPolicy, type TicketRecord, type TrackerSnapshot } from './types.ts';
 import { resolveRefDirFor, sameWorktree } from './mcp-submit.ts';
 import { decideCardAction } from './mcp-cards.ts';
 import { type Ctx, DONE, admissionCfgFor, admissionFor, autoMergeEvidenceOk, clearKickPending, depsOf, enter, errRes, getKickPending, leave, liveAuthorizedConfig, maybeReloadConfig, okRes, oneLine, presentTicket, probeCached, probeIdentityOf, refreshHostHealth, repoOriginHost, sameTarget, setKickPending, strArr, writeStateMd } from './mcp-snapshot.ts';
@@ -312,6 +313,31 @@ async function maybeSyncDepBase(c: Ctx, t: TicketRecord): Promise<boolean> {
   }
   return false;
 }
+const ledgerDispatches = new Set<string>();
+async function ingestTerminal(c: Ctx, obs: DispatchObservation): Promise<void> {
+  try { await c.engine.ingest(obs); }
+  finally {
+    try {
+      const row = c.store.dispatch(obs.dispatch_id);
+      if (row?.finished_at) {
+        const file = path.join(path.dirname(resolveDbPath(process.env.HUFU_DB_PATH, c.cwd)), 'usage-ledger.jsonl');
+        const key = `${file}\0${row.dispatch_id}`;
+        if (!ledgerDispatches.has(key)) {
+          appendLedgerEntry(file, {
+            ts: row.finished_at, repo: c.project || path.basename(c.cwd), host: row.host,
+            ticket_id: row.ticket_id, dispatch_id: row.dispatch_id, role: row.role,
+            executor: row.executor, family: row.family, state: row.state,
+            model_version: row.model_version ?? null, thinking: row.thinking ?? null,
+            duration_ms: row.duration_ms ?? null, input_tokens: row.input_tokens ?? null,
+            output_tokens: row.output_tokens ?? null, cache_read_tokens: row.cache_read_tokens ?? null,
+          });
+          ledgerDispatches.add(key);
+        }
+      }
+    } catch { /* SQLite 已完成终态，账本失败不阻塞对账。 */ }
+  }
+}
+
 export async function syncInflight(c: Ctx): Promise<void> {
   if (c.stale) return;
   if (c.syncing) {
@@ -338,7 +364,7 @@ export async function syncInflight(c: Ctx): Promise<void> {
           const obs = row?.schema_version === 1 ? toObs(d.dispatch_id, raw, 'unknown') : undefined;
           if (obs && consumableTerminal(obs)) {
             if (workerConfirmedGone(d.receipt_path)) {
-              await c.engine.ingest(obs); changed = true; handled = true;
+              await ingestTerminal(c, obs); changed = true; handled = true;
             } else {
               sawDiskTerminal = true;
             }
@@ -355,7 +381,7 @@ export async function syncInflight(c: Ctx): Promise<void> {
           } else if (obs.remote === 'unknown') {
             c.engine.noteLivenessUnknown(d, obs);
           } else if (consumableTerminal(obs) && (workerConfirmedGone(d.receipt_path) || obs.summary?.startsWith('pid reused:'))) {
-            await c.engine.ingest(obs); changed = true;
+            await ingestTerminal(c, obs); changed = true;
           }
         }
       }

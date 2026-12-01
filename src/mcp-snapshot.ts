@@ -4,14 +4,17 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { buildRemoteRunnerEnv, redactInlineDiff, redactTicketForView } from './env.ts';
+import { buildRemoteRunnerEnv, redactTicketForView } from './env.ts';
 import { evaluateAdmission, probeLocalHost, Recent429Tracker } from './admission.ts';
-import { configSignature, isSha40, loadConfigWithSig, normalizeFamilyName, resolveExecutorFamily, type BulletinEntry, type CapabilityItem, type HostHealthSnapshot, type HufuConfig, type MergeGateCheck, type MergeGateView, type ModelScoreDay, type MrDetail, type RunnerAdapter, type SessionGuardSnapshot, type SessionPolicy, type TelemetryPool, type TelemetrySnapshot, type TicketRecord, type TrackerSnapshot, type WaveSummary, type WorkspaceSummary } from './types.ts';
+import { configSignature, isSha40, isStreamId, loadConfigWithSig, normalizeFamilyName, resolveExecutorFamily, type CampaignPlan, type CapabilityItem, type HostHealthSnapshot, type HufuConfig, type MergeGateCheck, type MergeGateView, type ModelScoreDay, type MrDetail, type RunnerAdapter, type SessionGuardSnapshot, type SessionPolicy, type StreamSummary, type TelemetryPool, type TelemetrySnapshot, type TicketRecord, type TicketState, type TrackerSnapshot, type WaveSummary, type WorkspaceSummary } from './types.ts';
 import { HufuStore, resolveDbPath } from './store.ts';
 import { HufuEngine } from './engine.ts';
 import { createAdapter } from './adapter.ts';
 import { inspectHandoff, readSessionHealth, redactSecrets } from './hooks.ts';
-import { isInsideReal, normFsPath, pathHash, resolveWorkspace } from './workspace.ts';
+import { normFsPath, pathHash, resolveWorkspace } from './workspace.ts';
+import { NOISE_LIST, REASON_CN, boardPresentation, bulletinOf, okRes, oneLine, redactEvents, redactViewText, writeStateDocument } from './mcp-bulletin.ts';
+
+export { docPreviewRel, formatWhy, okRes, oneLine, presentTicket, readDocPreview, redactEvents } from './mcp-bulletin.ts';
 
 declare const __HUFU_VERSION__: string | undefined;
 function bundledVersion(): string {
@@ -101,7 +104,6 @@ export const leave = (c: Ctx): void => {
     try { c.store.db.close(); } catch {}
   }
 };
-export const oneLine = (s: string, n = 120) => [...s.replace(/\s+/g, ' ').trim()].slice(0, n).join('');
 export const depsOf = (t: TicketRecord): string[] => { try { const v = JSON.parse(t.depends_on_json || '[]') as unknown; return Array.isArray(v) ? v.map(String) : []; } catch { return []; } };
 export const asObj = (v: unknown): Record<string, any> => v && typeof v === 'object' && !Array.isArray(v) ? v as Record<string, any> : {};
 export const strArr = (v: unknown): string[] | null => Array.isArray(v) && v.every((x) => typeof x === 'string') ? v : null;
@@ -186,98 +188,6 @@ export function detectCapabilities(cwd: string, cfg: HufuConfig): CapabilityItem
   );
   capMemo = { key, items }; return items;
 }
-function bLevel(ev: string, summary: string): BulletinEntry['level'] {
-  if ((ev === 'gc' && summary === 'done') || ev === 'gc_self_healed') return 'ok';
-  if (ev.includes('fail') || ev.includes('error') || ev === 'fuse' || ev === 'cancel_uncertain' || summary.includes(':fail')) return 'err';
-  if (ev === 'merged' || ev === 'reconcile_merge' || ev === 'reconcile_indirect_merge' || ev === 'reconcile_manual' || ev === 'manual_close' || ev === 'ready' || ev === 'impl_done' || ev === 'dep_unlocked' || ev === 'base_synced' || summary.includes(':pass')) return 'ok';
-  if (ev === 'dep_wait' || ev === 'quota_freeze' || ev === 'review_void' || ev === 'gate_reject' || ev === 'clean_commit_nudge' || ev === 'base_sync_skip' || ev === 'self_review' || ev.startsWith('gc')) return 'warn';
-  return 'info';
-}
-function payloadSummary(payload: string): string {
-  try { const v = JSON.parse(payload) as { summary?: unknown }; return typeof v.summary === 'string' ? v.summary : ''; } catch { return ''; }
-}
-const NOISE_EV = new Set(['alive', 'claim_worktree', 'claim_merge', 'upsert', 'review_bound', 'reconcile_alive', 'route']);
-const REASON_CN: Record<string, string> = {
-  clean_commit: '工作树未提交干净或未产生新提交',
-  worktree_busy: '工作树忙',
-  branch_busy: '目标分支正在合入其他票',
-  review_evidence: '等待异族审查完整凭证',
-  no_cross_family_reviewer: '缺少非作者家族审查器',
-  ci: '等待 CI 门禁通过',
-  merge_base: '目标分支已前进，需先同步基准',
-  mr_state: '合并请求尚未处于打开状态',
-  done: '工作树已清理',
-  boot_reconcile: '启动对账重排清理',
-};
-function cleanSum(raw: string): string {
-  return raw
-    .replace(/\b[0-9a-f]{40}\b/gi, '')
-    .replace(/[`*_]+/g, '')
-    .replace(/Reached the maximum number of turns/gi, '已达最大轮次上限')
-    .replace(/worker timeout/gi, '执行超时，等待确认')
-    .replace(/\s+/g, ' ')
-    .trim();
-}
-function evLabel(ev: string, sum: string): string {
-  if (ev === 'impl_done') return '编码完成';
-  if (ev === 'review_verdict') return sum.endsWith(':pass') ? '复核通过' : sum.endsWith(':fail') ? '复核打回' : '复核提问';
-  if (ev === 'ready') return '待合入';
-  if (ev === 'merged') return '已合入';
-  if (ev === 'gc') return sum === 'done' ? '已清理' : '清理提醒';
-  if (ev === 'start_fail') return '执行受阻';
-  if (ev === 'cancel_uncertain') return '停止待确认';
-  if (ev === 'quota_freeze') return '限流冷却';
-  if (ev === 'ask') return '待拍板';
-  if (ev === 'decide_card') return '已解卡';
-  if (ev === 'dep_unlocked') return '依赖解锁';
-  if (ev === 'base_synced') return '基线已同步';
-  if (ev === 'base_sync_skip') return '基线同步跳过';
-  if (ev === 'dep_wait') return '等待前置';
-  if (ev === 'append') return '追加需求';
-  if (ev === 'stop') return '已停止';
-  if (ev === 'fuse') return '预算熔断';
-  if (ev === 'review_error') return '复核异常';
-  if (ev === 'review_void') return '复核作废';
-  if (ev === 'gate_reject') return '门禁驳回';
-  if (ev === 'clean_commit_nudge') return '自动补提交提醒';
-  if (ev === 'retry_impl') return '重试补提交';
-  if (ev === 'self_review') return '缺异族审查';
-  if (ev === 'auto_merge_skip') return '暂缓合入';
-  if (ev === 'auto_gc_skip') return '暂缓清理';
-  if (ev === 'reconcile_merge') return '合入对账';
-  if (ev === 'reconcile_indirect_merge') return '已间接合入';
-  if (ev === 'reconcile_manual') return '手动核销';
-  if (ev === 'manual_close') return '人工收口';
-  if (ev === 'gc_self_healed') return '清理自愈';
-  return ev;
-}
-function payloadField(payload: string, key: string): string {
-  try { const v = (JSON.parse(payload) as Record<string, unknown>)[key]; return typeof v === 'string' ? v : ''; } catch { return ''; }
-}
-const NOISE_LIST = [...NOISE_EV];
-function bulletinOf(c: Ctx, tickets: TicketRecord[]): BulletinEntry[] {
-  const byId = new Map(tickets.map((t) => [t.id, t]));
-  const picked = c.store.recentAudit(200, NOISE_LIST);
-  return picked.map((a) => {
-    const t = byId.get(a.ticket_id), d = a.dispatch_id ? c.store.dispatch(a.dispatch_id) : undefined;
-    const human = cleanSum(redactSecrets(payloadSummary(a.payload_json)).text);
-    const rawFull = cleanSum(redactSecrets(payloadField(a.payload_json, 'full_summary')).text || human), label = evLabel(a.event_type, a.summary);
-    const safeSum = redactSecrets(a.summary).text;
-    const reason = REASON_CN[a.summary] ?? cleanSum(safeSum);
-    let fallback = label;
-    if (a.event_type === 'start_fail') fallback = `第 ${safeSum} 次执行未完成`;
-    else if (a.event_type === 'quota_freeze') fallback = `${safeSum} 触发限流冷却`;
-    else if (a.event_type === 'review_verdict') fallback = label;
-    else if (a.event_type === 'gc') fallback = a.summary === 'done' ? '工作树已安全清理' : `${label}（${reason || safeSum}）`;
-    else if (reason && a.summary !== 'ask' && !reason.includes(':')) fallback = `${label}（${reason}）`;
-    const text = oneLine(human || fallback), detail = (rawFull || text).slice(0, 800);
-    return { seq: a.seq, ts: a.created_at, ticket_id: a.ticket_id, title: t?.title || a.ticket_id, label, host: d?.host || t?.host || '', executor: d?.executor || t?.author_family || '', model_version: d?.model_version ?? null, thinking: d?.thinking ?? null, dispatch_id: a.dispatch_id ?? null, role: d?.role ?? null, duration_ms: d?.duration_ms ?? null, input_tokens: d?.input_tokens ?? null, output_tokens: d?.output_tokens ?? null, cache_read_tokens: d?.cache_read_tokens ?? null, wave: t?.wave ?? null, mr_iid: t?.mr_iid ?? null, level: bLevel(a.event_type, a.summary), text, ...(detail !== text ? { detail } : {}) };
-  });
-}
-const clipBytes = (s: string, max: number): string => {
-  const cap = Math.min(max, 2048), b = Buffer.from(s, 'utf8'); if (b.length <= cap) return s;
-  let end = cap; while (end > 0 && (b[end]! & 0xc0) === 0x80) end--; return b.subarray(0, end).toString('utf8');
-};
 export function readPanelHtml(_cwd: string, uiToken: string): string {
   const here = path.dirname(fileURLToPath(import.meta.url));
   const hit = [process.env.HUFU_APP_HTML, path.join(here, 'app.html')].find((p): p is string => Boolean(p && fs.existsSync(p)));
@@ -551,10 +461,39 @@ export const clearKickPending = (c: Ctx, id: string) => {
   try { c.store.db.prepare(`DELETE FROM meta WHERE key=?`).run(`kick_pending:${id}`); } catch {}
 };
 
+const emptyCounts = () => ({ total: 0, merged: 0, ready: 0, active: 0, attention: 0, failed: 0 });
+function countTicket(counts: Omit<WaveSummary, 'wave'>, state: TicketState): void {
+  counts.total += 1;
+  if (state === 'merged') counts.merged += 1;
+  else if (state === 'ready_to_merge') counts.ready += 1;
+  else if (state === 'waiting_human' || state === 'cancel_uncertain') counts.attention += 1;
+  else if (state === 'failed') counts.failed += 1;
+  else if (state === 'stopped') counts.stopped = (counts.stopped ?? 0) + 1;
+  else counts.active += 1;
+}
+
+function summarizeStreams(plan: CampaignPlan | null, tickets: TicketRecord[]): StreamSummary[] {
+  const streams = new Map<string, StreamSummary>();
+  for (const spec of Array.isArray(plan?.streams) ? plan.streams : []) {
+    if (!isStreamId(spec?.id) || typeof spec.label !== 'string' || streams.has(spec.id)) continue;
+    const summary = typeof spec.summary === 'string' ? { summary: spec.summary } : {};
+    streams.set(spec.id, { id: spec.id, label: spec.label, ...summary, ...emptyCounts() });
+  }
+  for (const t of tickets) {
+    const id = t.stream_id;
+    if (!id) continue;
+    const counts = streams.get(id) ?? { id, label: id, ...emptyCounts() };
+    countTicket(counts, t.state);
+    streams.set(id, counts);
+  }
+  return [...streams.values()];
+}
+
 export function snapshot(c: Ctx, workspaces: WorkspaceSummary[] = []) {
   maybeReloadConfig(c);
   refreshTelemetry(c);
   refreshHostHealth(c, c.targetHost || 'local');
+  const plan = c.store.getMetaJson<CampaignPlan>('campaign_plan');
   const tickets = c.store.listTickets(), cards = c.store.listOpenCards(), gc_queue = c.store.listGc(), gcMap = new Map(gc_queue.map((g) => [g.ticket_id, g])), known = new Map(tickets.map((t) => [t.id, t.state]));
   const lastImpl = (t: TicketRecord) => c.store.db.prepare(`SELECT executor, model_version, thinking FROM dispatches WHERE ticket_id=? AND revision=? AND role='impl' ORDER BY created_at DESC LIMIT 1`).get(t.id, t.revision) as { executor: string; model_version: string | null; thinking: string | null } | undefined;
   const groups = new Map<string, TicketRecord[]>();
@@ -566,18 +505,12 @@ export function snapshot(c: Ctx, workspaces: WorkspaceSummary[] = []) {
   for (const [key, list] of groups.entries()) {
     const sorted = [...list].sort((a, b) => (TRACK_RANK[b.state] ?? 0) - (TRACK_RANK[a.state] ?? 0) || b.updated_at.localeCompare(a.updated_at) || b.id.localeCompare(a.id));
     const best = sorted[0]!, impl = lastImpl(best);
-    tracks.push({ key, wave: best.wave ?? 1, title: best.title, state: best.state, active_id: best.id, attempts: list.length, mr_iid: best.mr_iid, mr_url: best.mr_url, branch: best.branch, target_branch: best.target_branch, executor: impl?.executor ?? best.author_family, model_version: impl?.model_version ?? null, thinking: impl?.thinking ?? null, progress_pct: PCT[best.state] ?? 0, merge_gate: best.state === 'ready_to_merge' ? computeMergeGate(c, best) : null, history: sorted.slice(1).map((x) => ({ id: x.id, state: x.state, title: x.title })) });
+    tracks.push({ key, wave: best.wave ?? 1, stream_id: best.stream_id ?? null, title: best.title, state: best.state, active_id: best.id, attempts: list.length, mr_iid: best.mr_iid, mr_url: best.mr_url, branch: best.branch, target_branch: best.target_branch, executor: impl?.executor ?? best.author_family, model_version: impl?.model_version ?? null, thinking: impl?.thinking ?? null, progress_pct: PCT[best.state] ?? 0, merge_gate: best.state === 'ready_to_merge' ? computeMergeGate(c, best) : null, history: sorted.slice(1).map((x) => ({ id: x.id, state: x.state, title: x.title })) });
   }
   const waveMap = new Map<number, WaveSummary>();
   for (const tr of tracks) {
-    const g = waveMap.get(tr.wave) ?? { wave: tr.wave, total: 0, merged: 0, ready: 0, active: 0, attention: 0, failed: 0 };
-    g.total += 1;
-    if (tr.state === 'merged') g.merged += 1;
-    else if (tr.state === 'ready_to_merge') g.ready += 1;
-    else if (tr.state === 'waiting_human' || tr.state === 'cancel_uncertain') g.attention += 1;
-    else if (tr.state === 'failed') g.failed += 1;
-    else if (tr.state === 'stopped') g.stopped = (g.stopped ?? 0) + 1;
-    else g.active += 1;
+    const g = waveMap.get(tr.wave) ?? { wave: tr.wave, ...emptyCounts() };
+    countTicket(g, tr.state);
     waveMap.set(tr.wave, g);
   }
   const waves = [...waveMap.values()].sort((a, b) => a.wave - b.wave);
@@ -586,7 +519,7 @@ export function snapshot(c: Ctx, workspaces: WorkspaceSummary[] = []) {
     const d = c.store.db.prepare(`SELECT role, created_at, live_activity FROM dispatches WHERE ticket_id=? ORDER BY rowid DESC LIMIT 1`).get(t.id) as { role: string; created_at: string; live_activity: string | null } | undefined;
     const depends_on = depsOf(t), started_at = d?.created_at ?? null, impl = lastImpl(t);
     const liveAct = d?.live_activity ? redactViewText(d.live_activity) : null;
-    return { id: t.id, title: t.title, state: t.state, branch: t.branch, target_branch: t.target_branch, host: t.host, executor: impl?.executor ?? t.author_family, model_version: impl?.model_version ?? null, thinking: impl?.thinking ?? null, role: d?.role ?? null, live_activity: liveAct, started_at, updated_at: t.updated_at, elapsed_s: started_at ? Math.max(0, Math.floor((Date.now() - Date.parse(started_at)) / 1000)) : null, wave: t.wave ?? 1, depends_on, blocked_by: depends_on.filter((id) => known.get(id) !== 'merged'), mr_iid: t.mr_iid, mr_url: t.mr_url, tracker_kind: c.cfg.tracker.kind, progress_pct: PCT[t.state] ?? 0, ...extra };
+    return { id: t.id, title: t.title, state: t.state, branch: t.branch, target_branch: t.target_branch, host: t.host, executor: impl?.executor ?? t.author_family, model_version: impl?.model_version ?? null, thinking: impl?.thinking ?? null, role: d?.role ?? null, live_activity: liveAct, started_at, updated_at: t.updated_at, elapsed_s: started_at ? Math.max(0, Math.floor((Date.now() - Date.parse(started_at)) / 1000)) : null, wave: t.wave ?? 1, stream_id: t.stream_id ?? null, depends_on, blocked_by: depends_on.filter((id) => known.get(id) !== 'merged'), mr_iid: t.mr_iid, mr_url: t.mr_url, tracker_kind: c.cfg.tracker.kind, progress_pct: PCT[t.state] ?? 0, ...extra };
   };
   const ready = tickets.filter((t) => t.state === 'ready_to_merge').map((t) => row(t, { revision: t.revision, reviewed_sha: t.reviewed_sha, reviewers: revs(t).filter((r) => r.state === 'pass').map((r) => r.executor), merge_gate: computeMergeGate(c, t) }));
   const flying = tickets.filter((t) => FLYING.has(t.state)).map((t) => row(t, { hops: t.hops, reviewers: revs(t), events: c.store.why(t.id).slice(-4).map((e) => ({ event_type: e.event_type, summary: redactViewText(e.summary) })) }));
@@ -600,171 +533,10 @@ export function snapshot(c: Ctx, workspaces: WorkspaceSummary[] = []) {
   const bulletinCounts = c.store.bulletinCounts(NOISE_LIST);
   const busyExecutors = Object.fromEntries(Object.entries(c.store.liveBusyByExecutor()).map(([k, v]) => [k, { ...v, activity: v.activity ? redactViewText(v.activity) : null }]));
   const scored = cachedScoreBundle(c, remoteScoreHosts(tickets, c.store.inflight().map((d) => d.host)));
-  return { workspace_id: pathHash(c.cwd), workspaces, state_version: c.stateVersion, synced_at: new Date().toISOString(), server_version: SERVER_VERSION, repo: path.basename(c.cwd) || c.project || 'hufu', target_branch: c.targetBranch, tracker_kind: c.cfg.tracker.kind, workflow: c.cfg.workflow, routing: c.cfg.routing, config_meta: c.cfg.config_meta, capabilities: detectCapabilities(c.cwd, c.cfg), bulletin: bulletins, bulletin_total: bulletinCounts.total, bulletin_today: bulletinCounts.today, cards, ready, flying, gc_queue, done, waves, tracks, plan: c.store.getMetaJson('campaign_plan'), release: c.store.getMetaJson('release_state'), policy: c.store.getMetaJson(`session_policy:${c.sessionId}`), executors: { coding: c.cfg.runner.coding_executors, review: c.engine.reviewPool, pools: executor_pools }, busy_executors: busyExecutors, host_health: liveHostSnapshot(c, c.targetHost || 'local'), guard: computeGuard(c, tickets), scorecard: scored.days, scorecard_by_host: scored.byHost, telemetry: c.telemetryCache ?? null, auto_merge: isAutoMergeActive(c.cfg), gc_auto_delete: Boolean(c.cfg.gc.auto_delete) };
+  return { workspace_id: pathHash(c.cwd), workspaces, state_version: c.stateVersion, synced_at: new Date().toISOString(), server_version: SERVER_VERSION, repo: path.basename(c.cwd) || c.project || 'hufu', target_branch: c.targetBranch, tracker_kind: c.cfg.tracker.kind, workflow: c.cfg.workflow, routing: c.cfg.routing, config_meta: c.cfg.config_meta, capabilities: detectCapabilities(c.cwd, c.cfg), bulletin: bulletins, bulletin_total: bulletinCounts.total, bulletin_today: bulletinCounts.today, cards, ready, flying, gc_queue, done, waves, streams: summarizeStreams(plan, tickets), tracks, plan, release: c.store.getMetaJson('release_state'), policy: c.store.getMetaJson(`session_policy:${c.sessionId}`), executors: { coding: c.cfg.runner.coding_executors, review: c.engine.reviewPool, pools: executor_pools }, busy_executors: busyExecutors, host_health: liveHostSnapshot(c, c.targetHost || 'local'), guard: computeGuard(c, tickets), scorecard: scored.days, scorecard_by_host: scored.byHost, telemetry: c.telemetryCache ?? null, auto_merge: isAutoMergeActive(c.cfg), gc_auto_delete: Boolean(c.cfg.gc.auto_delete) };
 }
-function refuseOutside(c: Ctx, p: string, allowMissing = false): void {
-  let st: fs.Stats;
-  try { st = fs.lstatSync(p); }
-  catch (e) {
-    if (allowMissing && (e as NodeJS.ErrnoException).code === 'ENOENT') return;
-    throw e;
-  }
-  if (st.isSymbolicLink()) throw new Error(`refusing symlink: ${p}`);
-  if (!isInsideReal(c.cwd, p)) throw new Error(`refusing path outside workspace: ${p}`);
-}
-export function writeStateMd(c: Ctx): void {
-  const tmps: string[] = [];
-  try {
-    const s = snapshot(c);
-    const dir = path.join(c.cwd, '.hufu');
-    const target = path.join(dir, 'STATE.md');
-    if (s.tracks.length === 0 && s.cards.length === 0 && s.gc_queue.length === 0 && !s.plan && !s.release && !fs.existsSync(target)) return;
-    const rawCid = (s.plan as { campaign_id?: unknown } | null)?.campaign_id;
-    const cid = typeof rawCid === 'string' && /^[A-Za-z0-9._-]{1,48}$/.test(rawCid.trim()) ? rawCid.trim() : '';
-    const sum = `- 待拍板: ${s.cards.length} | 待合入: ${s.ready.length} | 在飞: ${s.flying.length} | 待清理: ${s.gc_queue.length}`;
-    const goal = (s.plan as { goal?: string; milestone?: string } | null)?.goal;
-    const ms = (s.plan as { milestone?: string } | null)?.milestone;
-    const trMerged = s.tracks.filter((x) => x.state === 'merged').length;
-    const trReady = s.tracks.filter((x) => x.state === 'ready_to_merge').length;
-    const trHold = s.tracks.filter((x) => x.state === 'waiting_human' || x.state === 'cancel_uncertain').length;
-    const trActive = s.tracks.filter((x) => !['merged', 'ready_to_merge', 'waiting_human', 'cancel_uncertain', 'failed', 'stopped'].includes(x.state)).length;
-    const wStr = s.waves.map((w) => `W${w.wave}:${w.merged}/${w.total}`).join(' ');
-    const headExtra = [
-      goal ? oneLine(`- 目标: ${goal}${ms ? ` · ${ms}` : ''}`, 120) : '',
-      s.tracks.length ? oneLine(`- 方向: ${s.tracks.length}（已合 ${trMerged} · 待合 ${trReady} · 推进 ${trActive} · 待裁 ${trHold}）${wStr ? `| 波次: ${wStr}` : ''}`, 120) : '',
-      s.guard.prior_debt > 0 ? oneLine(`- 前轮欠账: ${s.guard.prior_debt} 项未收口（${s.guard.prior_debt_ids.slice(0, 4).join(', ')}）`, 120) : '',
-    ].filter(Boolean);
-    const activeTracks = s.tracks.filter((x) => !['merged', 'ready_to_merge', 'failed', 'stopped'].includes(x.state));
-    const mid = [...s.cards.slice(0, 4).map((x) => oneLine(`- [CARD ${x.kind}] ${x.ticket_id} (${x.id}): ${x.title}`, 120)), ...s.ready.slice(0, 4).map((r) => oneLine(`- [READY] ${r.id} (${String(r.reviewed_sha ?? '').slice(0, 8)}) ${r.title}`, 120)), ...activeTracks.slice(0, 6).map((f) => oneLine(`- [${f.state}] ${f.active_id} (${f.attempts}轮) ${f.title}`, 120)), ...s.gc_queue.slice(0, 3).map((g) => oneLine(`- [GC ${g.state}] ${g.ticket_id}: ${g.worktree}`, 120))];
-    const tail = ['## Latest Bulletin', ...(s.bulletin ?? []).slice(-4).map((b) => oneLine(`- ${b.text}`, 125))];
-    const header = cid ? `<!-- hufu:v=${c.stateVersion} campaign=${cid} -->` : `<!-- hufu:v=${c.stateVersion} -->`;
-    const pack = () => [header, '# Hufu Live State', sum, ...headExtra, ...mid, ...tail].slice(0, 60);
-    let lines = pack();
-    while (mid.length && Buffer.byteLength(lines.join('\n') + '\n', 'utf8') > Math.min(c.maxBytes, 2048)) { mid.pop(); lines = pack(); }
-    const content = clipBytes(redactSecrets(lines.join('\n') + '\n').text, c.maxBytes);
-    fs.mkdirSync(dir, { recursive: true });
-    refuseOutside(c, dir);
-    refuseOutside(c, target, true);
-    c.stateVersion += 1;
-    const stamped = content.replace(/hufu:v=\d+/, `hufu:v=${c.stateVersion}`);
-    const writeAtomicSafe = (dest: string, data: string) => {
-      const tmp = `${dest}.tmp.${process.pid}.${crypto.randomBytes(6).toString('hex')}`;
-      const fd = fs.openSync(tmp, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL, 0o600);
-      tmps.push(tmp);
-      try { fs.writeFileSync(fd, data, 'utf8'); } finally { fs.closeSync(fd); }
-      fs.renameSync(tmp, dest);
-    };
-    writeAtomicSafe(target, stamped);
-    if (cid) {
-      const cDir = path.join(dir, 'states');
-      fs.mkdirSync(cDir, { recursive: true });
-      refuseOutside(c, cDir);
-      const cTarget = path.join(cDir, `${cid}.md`);
-      refuseOutside(c, cTarget, true);
-      writeAtomicSafe(cTarget, stamped);
-    }
-  } catch (e) { process.stderr.write(`[hufu] STATE.md write err: ${(e as Error).message}\n`); }
-  finally { for (const tmp of tmps) { try { fs.rmSync(tmp, { force: true }); } catch { /* already renamed */ } } }
-}
-const PREVIEW_MAX = 16384;
-const PREVIEW_OWNER = /^[0-9a-f]{6,24}$/i;
-export function docPreviewRel(doc: unknown, ownerRaw: unknown): string {
-  if (doc === 'state') {
-    if (ownerRaw !== undefined && ownerRaw !== null && String(ownerRaw).trim() !== '') throw new Error('invalid_owner');
-    return '.hufu/STATE.md';
-  }
-  if (doc !== 'handoff') throw new Error('invalid_doc');
-  if (typeof ownerRaw === 'string' && ownerRaw.trim()) {
-    const owner = ownerRaw.trim();
-    if (!PREVIEW_OWNER.test(owner)) throw new Error('invalid_owner');
-    return `.hufu/handoffs/${owner.toLowerCase()}.md`;
-  }
-  return '.hufu/HANDOFF.md';
-}
-export function readDocPreview(root: string, rel: string): { text: string; rel: string; truncated: boolean; bytes: number } {
-  const file = path.resolve(root, ...rel.split('/'));
-  const dir = path.dirname(file);
-  if (!isInsideReal(root, dir)) throw new Error('unsafe_path');
-  let dst: fs.Stats;
-  try { dst = fs.lstatSync(dir); }
-  catch (e) { throw (e as NodeJS.ErrnoException).code === 'ENOENT' ? new Error('missing_doc') : new Error('unsafe_path'); }
-  if (dst.isSymbolicLink() || !dst.isDirectory() || !isInsideReal(root, dir)) throw new Error('unsafe_path');
-  let st: fs.Stats;
-  try { st = fs.lstatSync(file); }
-  catch (e) { throw (e as NodeJS.ErrnoException).code === 'ENOENT' ? new Error('missing_doc') : new Error('unsafe_path'); }
-  if (st.isSymbolicLink() || !st.isFile() || !isInsideReal(root, file)) throw new Error('unsafe_path');
-  const fd = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0));
-  try {
-    const dst2 = fs.lstatSync(dir);
-    if (dst2.isSymbolicLink() || !dst2.isDirectory() || !isInsideReal(root, dir)) throw new Error('unsafe_path');
-    if ((dst.ino !== 0 && dst2.ino !== dst.ino) || (dst.dev !== 0 && dst2.dev !== dst.dev)) throw new Error('unsafe_path');
-    const fst = fs.fstatSync(fd);
-    if (fst.isSymbolicLink() || !fst.isFile() || !isInsideReal(root, file)) throw new Error('unsafe_path');
-    if ((st.ino !== 0 && fst.ino !== st.ino) || (st.dev !== 0 && fst.dev !== st.dev)) throw new Error('unsafe_path');
-    const buf = Buffer.allocUnsafe(Math.min(fst.size, PREVIEW_MAX));
-    const n = buf.length ? fs.readSync(fd, buf, 0, buf.length, 0) : 0;
-    return { text: redactSecrets(buf.subarray(0, n).toString('utf8')).text, rel, truncated: fst.size > PREVIEW_MAX, bytes: fst.size };
-  } finally { fs.closeSync(fd); }
-}
-export const okRes = (data: unknown, text?: string) => ({ content: [{ type: 'text', text: text ?? JSON.stringify(data) }], structuredContent: data });
+export function writeStateMd(c: Ctx): void { writeStateDocument(c, snapshot); }
 export const errRes = (msg: string) => ({ isError: true, content: [{ type: 'text', text: msg }] });
-/** 展示用脱敏：先挡键值口令，再挡独立令牌。不写回存储。 */
-function redactViewText(v: string): string {
-  return redactSecrets(redactInlineDiff(v)).text;
-}
-/** 回包里的票据副本。title、tips、pending_input_json 与 verify_commands 均只在展示层打码，库内保持原样。 */
-export function presentTicket<T extends { title?: string; tips?: string | null; pending_input_json?: string; verify_commands?: string[][] }>(ticket: T | null | undefined): T | null | undefined {
-  if (!ticket) return ticket;
-  const out = { ...redactTicketForView(ticket) };
-  if (typeof out.title === 'string') out.title = redactViewText(out.title);
-  if (typeof out.tips === 'string') out.tips = redactViewText(out.tips);
-  if (typeof out.pending_input_json === 'string') out.pending_input_json = redactJsonText(out.pending_input_json);
-  return out;
-}
-const redactJsonText = (raw: string): string => {
-  try {
-    const walk = (v: unknown): unknown => typeof v === 'string'
-      ? redactViewText(v)
-      : Array.isArray(v)
-        ? v.map(walk)
-        : v && typeof v === 'object'
-          ? Object.fromEntries(Object.entries(v as Record<string, unknown>).map(([k, val]) => [k, walk(val)]))
-          : v;
-    return JSON.stringify(walk(JSON.parse(raw)));
-  } catch { return redactViewText(raw); }
-};
-export const redactEvents = (rows: ReturnType<HufuStore['why']>) => rows.map((e) => ({ ...e, summary: redactViewText(e.summary), payload_json: redactJsonText(e.payload_json) }));
-
-const WHY_LABEL: Record<string, string> = {
-  upsert: '提交', dep_wait: '等待依赖', dep_unlocked: '依赖已满足', base_synced: '基线已同步', base_sync_skip: '基线同步跳过', impl_done: '编码完成', review_bound: '进入审查',
-  review_verdict: '审查结论', review_void: '审查作废', review_group_wait: '等待同组编码', ready: '待合并',
-  scope_violation: '越界', verify_failed: '校验失败', quota_freeze: '额度冻结', start_fail: '启动失败',
-  append: '追加需求', gate_reject: '门禁拒绝', clean_commit_nudge: '补提交提醒', retry_impl: '重试编码', reconcile_merge: '已核销合入', reconcile_indirect_merge: '间接合入',
-  manual_close: '手动收口', decide_card: '卡片裁决', retry_in_place: '原地重试', stop: '停止',
-};
-/** 审计链的短时间线。已脱敏、只保留最近若干条，并限制总长度。 */
-export function formatWhy(events: Array<{ event_type?: string; summary?: string; created_at?: string }>, ticket?: { id?: string; state?: string; title?: string } | null): string {
-  const clip = (v: unknown, n: number) => oneLine(redactViewText(typeof v === 'string' ? v : ''), n);
-  const id = clip(ticket?.id, 80);
-  const state = clip(ticket?.state, 40);
-  const title = clip(ticket?.title, 60);
-  const head = [id, state ? `[${state}]` : '', title ? `「${title}」` : ''].filter(Boolean).join(' ');
-  const recent = events.slice(-10);
-  if (!recent.length) return head ? `${head}：尚无审计事件` : '尚无审计事件';
-  const bits = recent.map((e) => {
-    const type = clip(e.event_type, 40) || 'event';
-    const label = WHY_LABEL[type] ?? type;
-    const when = typeof e.created_at === 'string' ? (e.created_at.match(/T(\d{2}:\d{2}:\d{2})/)?.[1] ?? '') : '';
-    const sum = clip(e.summary, 72);
-    const body = sum && sum !== type ? `${label}(${type}): ${sum}` : `${label}(${type})`;
-    return when ? `${when} ${body}` : body;
-  });
-  const omitted = events.length > recent.length ? `（仅最近 ${recent.length} 条）` : '';
-  const text = `${head ? `${head}\n` : ''}${bits.join(' → ')}${omitted}`;
-  const chars = [...text];
-  return chars.length <= 800 ? text : `${chars.slice(0, 799).join('')}…`;
-}
-
 function remoteHostname(url: string): string {
   if (url.includes('://')) { try { return new URL(url).hostname.toLowerCase(); } catch { return ''; } }
   return (url.match(/^[^@]+@([^:/]+)[:/]/)?.[1] ?? '').toLowerCase();
@@ -859,6 +631,7 @@ export function unboundSnapshot(workspaces: WorkspaceSummary[] = []) {
     gc_queue: [],
     done: [],
     waves: [],
+    streams: [] as StreamSummary[],
     tracks: [],
     plan: null,
     release: null,
@@ -878,32 +651,12 @@ export function unboundSnapshot(workspaces: WorkspaceSummary[] = []) {
 export function unboundBoardSummary(args: Record<string, any>, workspaces: WorkspaceSummary[] = []) {
   const s = unboundSnapshot(workspaces);
   const brief = `【虎符 · 态势】未绑定项目工作区（检测到 ${workspaces.length} 个历史项目；调用时传入 cwd 或在面板顶部选择工作区）`;
-  const body = args.compact === true ? { unbound: true, workspace_id: '', state_version: 0, repo: s.repo, target_branch: '', workspaces, plan: null, release: null, waves: [], tracks: [], cards: [], ready: [], gc_queue: [], guard: null, auto_merge: false, gc_auto_delete: false } : s;
+  const body = args.compact === true ? { unbound: true, workspace_id: '', state_version: 0, repo: s.repo, target_branch: '', workspaces, plan: null, release: null, waves: [], streams: s.streams, tracks: [], cards: [], ready: [], gc_queue: [], guard: null, auto_merge: false, gc_auto_delete: false } : s;
   return okRes(body, brief);
 }
 
 export function boardSummary(c: Ctx, args: Record<string, any>, workspaces: WorkspaceSummary[]) {
-  const s = snapshot(c, workspaces);
-  const trMerged = s.tracks.filter((x) => x.state === 'merged').length;
-  const trReady = s.tracks.filter((x) => x.state === 'ready_to_merge').length;
-  const trHold = s.tracks.filter((x) => x.state === 'waiting_human' || x.state === 'cancel_uncertain').length;
-  const trActive = s.tracks.filter((x) => !['merged', 'ready_to_merge', 'waiting_human', 'cancel_uncertain', 'failed', 'stopped'].includes(x.state)).length;
-  const goal = (s.plan as { goal?: string } | null)?.goal;
-  const cfgSrc = s.config_meta?.sources?.length ? s.config_meta.sources.join('+') : 'default';
-  const runnerLabel = c.cfg.runner.command === 'builtin' ? 'builtin' : path.basename(c.cfg.runner.command);
-  const safeCfgMeta = s.config_meta ? { sources: s.config_meta.sources, active_profile: s.config_meta.active_profile ?? null, ignored_untrusted: s.config_meta.ignored_untrusted } : undefined;
-  const convTag = s.guard?.active_conv ? ` · 会话=${s.guard.active_conv.slice(0, 8)}` : '';
-  const brief = [
-    `【虎符 · 态势】${s.repo}${s.target_branch ? ` (${s.target_branch})` : ''}${convTag}`,
-    goal ? `目标=${oneLine(goal, 80)}` : '',
-    `配置=${cfgSrc} · runner=${runnerLabel}(${c.targetHost})`,
-    `方向=${s.tracks.length}(已合${trMerged}/待合${trReady}/推进${trActive}/待裁${trHold}), 待拍板=${s.cards.length}, 待清理=${s.gc_queue.length}`,
-    s.waves.length ? `波次=${s.waves.map((w) => { const eff = Math.max(0, w.total - (w.stopped ?? 0)); return eff === 0 ? `W${w.wave}:无有效项` : `W${w.wave}:${w.merged}/${eff}`; }).join(' ')}` : '',
-    s.cards.length ? `待处理卡=${s.cards.slice(0, 5).map((x) => `${x.id}(${x.ticket_id}:${x.kind})`).join('; ')}` : '',
-  ].filter(Boolean).join('\n');
-  const { bulletin_total: _bulletinTotal, bulletin_today: _bulletinToday, scorecard_by_host: _scorecardByHost, ...boardSnap } = s;
-  const body = args.compact === true ? { workspace_id: s.workspace_id, state_version: s.state_version, repo: s.repo, target_branch: s.target_branch, ...(safeCfgMeta ? { config_meta: safeCfgMeta } : {}), plan: s.plan, release: s.release, waves: s.waves, tracks: s.tracks, cards: s.cards, ready: s.ready, flying: s.flying, gc_queue: s.gc_queue, guard: s.guard, auto_merge: s.auto_merge, gc_auto_delete: s.gc_auto_delete } : boardSnap;
-  return okRes(body, brief);
+  return boardPresentation(c, args, snapshot(c, workspaces));
 }
 
 export async function ticketDetail(c: Ctx, args: Record<string, any>) {
