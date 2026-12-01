@@ -56,6 +56,7 @@ export interface HandoffCompass {
 }
 export interface PriorDebtItem { id: string; title: string; wave: number; state: string; substate?: string; }
 export interface SessionGuardSnapshot {
+  active_conv?: string | null;
   compactions: number; reanchors: number; transcript_bytes: number; warn_bytes: number;
   tx_bytes_since_compaction?: number;
   state_md_bytes: number; prior_debt: number; prior_debt_ids: string[]; prior_debt_items?: PriorDebtItem[]; last_reanchor_at: string | null;

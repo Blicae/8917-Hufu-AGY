@@ -44,6 +44,25 @@ export type HookExtra = {
   lastUserInput?: string; isSubagent?: boolean;
 };
 
+export type SessionHealthSlot = {
+  updated_at: string;
+  compactions: number;
+  reanchors: number;
+  transcript_bytes: number;
+  tx_bytes_since_compaction: number;
+  last_reanchor_at: string | null;
+  user_turns: number;
+  context_tokens: number | null;
+  observed_compact_tokens: number | null;
+  compact_threshold_source: 'observed' | 'config' | 'default';
+  context_level: 'ok' | 'warn' | 'critical';
+  context_ceiling: number;
+  handoff_mtime_ms: number;
+  last_handoff_turn: number;
+  last_handoff_tx_bytes: number;
+  pending_handoff: boolean;
+};
+
 export type SessionHealth = {
   active_conv?: string | null; compactions: number; reanchors: number;
   transcript_bytes: number; tx_bytes_since_compaction?: number; last_reanchor_at: string | null;
@@ -55,6 +74,7 @@ export type SessionHealth = {
   handoff_mtime_ms?: number; last_handoff_turn?: number; last_handoff_tx_bytes?: number;
   pending_handoff?: boolean;
   recent_convs?: Array<{ conv: string; updated_at: string; compactions: number; turns: number }>;
+  sessions?: Record<string, SessionHealthSlot>;
 };
 
 const DEFAULT_COMPACT_CEILING = 512000;
@@ -321,57 +341,104 @@ export function hookCursorPath(cwd: string, conversationId?: string): string {
   return path.join(os.homedir(), '.hufu', 'hook-cursors', ws.worktreeKey, name);
 }
 
+function sessionSlotPath(hp: string, convKey: string): string {
+  return path.join(path.dirname(hp), 'sessions', `${safeId(convKey)}.json`);
+}
+
+function activeConvPath(hp: string): string {
+  return path.join(path.dirname(hp), 'active-conv.json');
+}
+
+function normalizeHealthRecord(raw: Partial<SessionHealth> | null | undefined, activeOverride?: string | null): SessionHealth | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const n0 = (v: unknown) => (typeof v === 'number' && v >= 0 ? Math.floor(v) : 0);
+  const txBytes = n0(raw.transcript_bytes);
+  const source = raw.compact_threshold_source === 'observed' || raw.compact_threshold_source === 'config' || raw.compact_threshold_source === 'default' ? raw.compact_threshold_source : 'default';
+  const level = raw.context_level === 'ok' || raw.context_level === 'warn' || raw.context_level === 'critical' ? raw.context_level : 'ok';
+  const observed = finiteToken(raw.observed_compact_tokens);
+  const ceiling = finiteToken(raw.context_ceiling) ?? observed ?? DEFAULT_COMPACT_CEILING;
+  return {
+    active_conv: activeOverride !== undefined ? activeOverride : (typeof raw.active_conv === 'string' ? raw.active_conv : null),
+    compactions: n0(raw.compactions),
+    reanchors: n0(raw.reanchors),
+    transcript_bytes: txBytes,
+    tx_bytes_since_compaction: typeof raw.tx_bytes_since_compaction === 'number' ? n0(raw.tx_bytes_since_compaction) : txBytes,
+    last_reanchor_at: typeof raw.last_reanchor_at === 'string' ? raw.last_reanchor_at : null,
+    ...(typeof raw.user_turns === 'number' ? { user_turns: n0(raw.user_turns) } : {}),
+    ...(typeof raw.context_tokens === 'number' ? { context_tokens: n0(raw.context_tokens) } : {}),
+    observed_compact_tokens: observed,
+    compact_threshold_source: source,
+    context_level: level,
+    context_ceiling: ceiling,
+    ...(typeof raw.handoff_mtime_ms === 'number' ? { handoff_mtime_ms: raw.handoff_mtime_ms } : {}),
+    ...(typeof raw.last_handoff_turn === 'number' ? { last_handoff_turn: n0(raw.last_handoff_turn) } : {}),
+    ...(typeof raw.last_handoff_tx_bytes === 'number' ? { last_handoff_tx_bytes: n0(raw.last_handoff_tx_bytes) } : {}),
+    ...(typeof raw.pending_handoff === 'boolean' ? { pending_handoff: raw.pending_handoff } : {}),
+    ...(Array.isArray(raw.recent_convs) ? { recent_convs: raw.recent_convs.slice(0, 5) } : {}),
+    ...(raw.sessions && typeof raw.sessions === 'object' && !Array.isArray(raw.sessions) ? { sessions: raw.sessions } : {}),
+  };
+}
+
 export function readSessionHealth(cwd: string): SessionHealth {
   const empty: SessionHealth = {
     compactions: 0, reanchors: 0, transcript_bytes: 0, tx_bytes_since_compaction: 0, last_reanchor_at: null,
     observed_compact_tokens: null, compact_threshold_source: 'default', context_level: 'ok', context_ceiling: DEFAULT_COMPACT_CEILING,
   };
+  const hp = sessionHealthPath(cwd);
+  let base: Partial<SessionHealth> | null = null;
+  try { base = JSON.parse(fs.readFileSync(hp, 'utf8')) as Partial<SessionHealth>; } catch {}
+  const sessions: Record<string, SessionHealthSlot> = base?.sessions && typeof base.sessions === 'object' && !Array.isArray(base.sessions) ? { ...base.sessions } : {};
   try {
-    const raw = JSON.parse(fs.readFileSync(sessionHealthPath(cwd), 'utf8')) as Partial<SessionHealth>;
-    if (!raw || typeof raw !== 'object') return empty;
-    const n0 = (v: unknown) => (typeof v === 'number' && v >= 0 ? Math.floor(v) : 0);
-    const txBytes = n0(raw.transcript_bytes);
-    const source = raw.compact_threshold_source === 'observed' || raw.compact_threshold_source === 'config' || raw.compact_threshold_source === 'default' ? raw.compact_threshold_source : 'default';
-    const level = raw.context_level === 'ok' || raw.context_level === 'warn' || raw.context_level === 'critical' ? raw.context_level : 'ok';
-    const observed = finiteToken(raw.observed_compact_tokens);
-    const ceiling = finiteToken(raw.context_ceiling) ?? observed ?? DEFAULT_COMPACT_CEILING;
-    return {
-      active_conv: typeof raw.active_conv === 'string' ? raw.active_conv : null,
-      compactions: n0(raw.compactions),
-      reanchors: n0(raw.reanchors),
-      transcript_bytes: txBytes,
-      tx_bytes_since_compaction: typeof raw.tx_bytes_since_compaction === 'number' ? n0(raw.tx_bytes_since_compaction) : txBytes,
-      last_reanchor_at: typeof raw.last_reanchor_at === 'string' ? raw.last_reanchor_at : null,
-      ...(typeof raw.user_turns === 'number' ? { user_turns: n0(raw.user_turns) } : {}),
-      ...(typeof raw.context_tokens === 'number' ? { context_tokens: n0(raw.context_tokens) } : {}),
-      observed_compact_tokens: observed,
-      compact_threshold_source: source,
-      context_level: level,
-      context_ceiling: ceiling,
-      ...(typeof raw.handoff_mtime_ms === 'number' ? { handoff_mtime_ms: raw.handoff_mtime_ms } : {}),
-      ...(typeof raw.last_handoff_turn === 'number' ? { last_handoff_turn: n0(raw.last_handoff_turn) } : {}),
-      ...(typeof raw.last_handoff_tx_bytes === 'number' ? { last_handoff_tx_bytes: n0(raw.last_handoff_tx_bytes) } : {}),
-      ...(typeof raw.pending_handoff === 'boolean' ? { pending_handoff: raw.pending_handoff } : {}),
-      ...(Array.isArray(raw.recent_convs) ? { recent_convs: raw.recent_convs.slice(0, 5) } : {}),
-    };
-  } catch { return empty; }
+    const dir = path.join(path.dirname(hp), 'sessions');
+    for (const f of fs.readdirSync(dir)) {
+      if (!f.endsWith('.json')) continue;
+      try {
+        const rec = JSON.parse(fs.readFileSync(path.join(dir, f), 'utf8')) as SessionHealthSlot & { conv?: string };
+        if (rec && typeof rec === 'object' && typeof rec.conv === 'string') {
+          const { conv, ...slot } = rec;
+          sessions[conv] = slot;
+        }
+      } catch {}
+    }
+  } catch {}
+  let pinnedConv: string | null = null;
+  try {
+    const ac = JSON.parse(fs.readFileSync(activeConvPath(hp), 'utf8')) as { active_conv?: unknown };
+    if (typeof ac?.active_conv === 'string' && ac.active_conv) pinnedConv = ac.active_conv;
+  } catch {}
+  const derivedRecent = Object.entries(sessions)
+    .map(([conv, sl]) => ({ conv, updated_at: String(sl.updated_at ?? ''), compactions: sl.compactions ?? 0, turns: sl.user_turns ?? 0 }))
+    .sort((a, b) => b.updated_at.localeCompare(a.updated_at))
+    .slice(0, 5);
+  if (pinnedConv && sessions[pinnedConv]) {
+    const normalized = normalizeHealthRecord(sessions[pinnedConv], pinnedConv);
+    if (normalized) {
+      return {
+        ...normalized,
+        recent_convs: derivedRecent.length ? derivedRecent : (Array.isArray(base?.recent_convs) ? base!.recent_convs!.slice(0, 5) : []),
+        sessions,
+      };
+    }
+  }
+  const fallback = normalizeHealthRecord(base);
+  if (!fallback) return empty;
+  return {
+    ...fallback,
+    ...(derivedRecent.length ? { recent_convs: derivedRecent } : {}),
+    ...(Object.keys(sessions).length ? { sessions } : {}),
+  };
 }
 
-function projectHealth(cwd: string, convId: string | undefined, c: Cursor): void {
+function projectHealth(cwd: string, convId: string | undefined, c: Cursor, promoteActive = true): void {
   const hp = sessionHealthPath(cwd);
-  let prevConvs: NonNullable<SessionHealth['recent_convs']> = [];
-  try {
-    const old = JSON.parse(fs.readFileSync(hp, 'utf8')) as Partial<SessionHealth>;
-    if (Array.isArray(old.recent_convs)) prevConvs = old.recent_convs;
-  } catch {}
-  const convKey = convId ?? 'default';
-  const entry = { conv: convKey, updated_at: new Date().toISOString(), compactions: c.compactions ?? 0, turns: c.user_turns ?? 0 };
-  const recent_convs = [entry, ...prevConvs.filter((x) => x && x.conv !== convKey)].slice(0, 5);
+  const nowIso = new Date().toISOString();
+  const convKey = convId || 'default';
+  const isRealConv = Boolean(convId && convId !== 'default');
   const txBytes = c.tx_bytes ?? 0;
   const txSinceComp = Math.max(0, txBytes - (c.last_compaction_tx_bytes ?? 0));
   const water = waterOf(cwd, c, safeHooksCfg(cwd));
-  writeAtomicJson(hp, {
-    active_conv: convId ?? null,
+  const slot: SessionHealthSlot = {
+    updated_at: nowIso,
     compactions: c.compactions ?? 0,
     reanchors: c.reanchors ?? 0,
     transcript_bytes: txBytes,
@@ -387,6 +454,46 @@ function projectHealth(cwd: string, convId: string | undefined, c: Cursor): void
     last_handoff_turn: c.last_handoff_turn ?? 0,
     last_handoff_tx_bytes: c.last_handoff_tx_bytes ?? 0,
     pending_handoff: (c.consecutive_unwritten ?? 0) > 0,
+  };
+  writeAtomicJson(sessionSlotPath(hp, convKey), { conv: convKey, ...slot });
+  try {
+    const sDir = path.join(path.dirname(hp), 'sessions');
+    const files = fs.readdirSync(sDir).filter((f) => f.endsWith('.json'));
+    if (files.length > 16) {
+      const ranked = files.map((f) => {
+        const fp = path.join(sDir, f);
+        try { return { fp, mtime: fs.statSync(fp).mtimeMs }; } catch { return { fp, mtime: 0 }; }
+      }).sort((a, b) => b.mtime - a.mtime);
+      for (const extra of ranked.slice(16)) { try { fs.rmSync(extra.fp, { force: true }); } catch {} }
+    }
+  } catch {}
+
+  let pinnedConv: string | null = null;
+  if (promoteActive && isRealConv) {
+    pinnedConv = convId!;
+    writeAtomicJson(activeConvPath(hp), { active_conv: pinnedConv, updated_at: nowIso });
+  } else {
+    try {
+      const ac = JSON.parse(fs.readFileSync(activeConvPath(hp), 'utf8')) as { active_conv?: unknown };
+      if (typeof ac?.active_conv === 'string' && ac.active_conv) pinnedConv = ac.active_conv;
+    } catch {}
+  }
+
+  // 具名会话的 Stop 事件仅落盘独立槽文件，绝不写共享顶层 session-health.json，彻底消除并发覆盖与 recent_convs 丢失
+  if (!promoteActive && isRealConv) return;
+  if (!promoteActive && pinnedConv) return;
+
+  let prevConvs: NonNullable<SessionHealth['recent_convs']> = [];
+  try {
+    const parsed = JSON.parse(fs.readFileSync(hp, 'utf8')) as Partial<SessionHealth>;
+    if (Array.isArray(parsed?.recent_convs)) prevConvs = parsed.recent_convs;
+  } catch {}
+  const entry = { conv: convKey, updated_at: nowIso, compactions: slot.compactions, turns: slot.user_turns };
+  const recent_convs = [entry, ...prevConvs.filter((x) => x && x.conv !== convKey)].slice(0, 5);
+  const { updated_at: _u, ...topFields } = slot;
+  writeAtomicJson(hp, {
+    active_conv: isRealConv ? convId! : pinnedConv,
+    ...topFields,
     recent_convs,
   } satisfies SessionHealth);
 }
@@ -796,7 +903,7 @@ function warnPrompt(cur: Cursor, cfg: ReturnType<typeof safeHooksCfg>, curConv: 
   if (overTx) parts.push(`对话记录已超过 ${(cfg.transcript_warn_bytes / 1048576).toFixed(0)}MB`);
   if (overComp) parts.push(`主会话已累计压缩 ${cur.compactions ?? 0} 次`);
   if (overRatio) parts.push(`上下文已到压缩线 ${Math.round(water.ratio * 100)}%`);
-  return `${parts.join('，')}，建议适时新开一个窗口继续，以免主对话被执行尾气拖慢。\n\n一键接棒口令：\`接棒 ${tag}\` / \`resume handoff ${tag}\``;
+  return `【虎符 · 护航】${parts.join('，')}，建议适时新开一个窗口继续，以免主对话被执行尾气拖慢。\n\n一键接棒口令：\`接棒 ${tag}\` / \`resume handoff ${tag}\``;
 }
 
 function maybeHandoffPrompt(
@@ -902,7 +1009,10 @@ export function runHook(event: string, cwd: string, transcriptPath?: string, con
       const stateChanged = Boolean(stateText) && (!prev || prev.hash !== hash || (version > 0 && prev.version !== version));
       const checkpointTip = mustReanchor ? '' : maybeHandoffPrompt(anchorRoot, ws, cfg, cur, conversationId, tx, Boolean(resumeRes.block));
       if (!mustReanchor && !stateChanged && !userMd && !resumeRes.block && !checkpointTip) {
-        if (tx || prev) { writeAtomicJson(hookCursorPath(anchorRoot, conversationId), cur); projectHealth(anchorRoot, conversationId, cur); }
+        if (tx || prev || (conversationId && conversationId !== 'default')) {
+          writeAtomicJson(hookCursorPath(anchorRoot, conversationId), cur);
+          projectHealth(anchorRoot, conversationId, cur, true);
+        }
         return '';
       }
       if (stateText) { cur.version = version; cur.hash = hash; }
@@ -920,18 +1030,21 @@ export function runHook(event: string, cwd: string, transcriptPath?: string, con
             ? '【防偏移重锚】检测到对话压缩，已重新注入工作区语义交接快照：'
             : (userMd ? '【虎符换窗提醒】检测到对话压缩，请留意下方会话健康提示。' : '');
         writeAtomicJson(hookCursorPath(anchorRoot, conversationId), cur);
-        projectHealth(anchorRoot, conversationId, cur);
+        projectHealth(anchorRoot, conversationId, cur, true);
         const out = `${anchored}${slimTip}${ho.block}`.trimStart();
         return (out || userMd) ? inject(out || '【防偏移重锚】', userMd) : '';
       }
       writeAtomicJson(hookCursorPath(anchorRoot, conversationId), cur);
-      projectHealth(anchorRoot, conversationId, cur);
+      projectHealth(anchorRoot, conversationId, cur, true);
       const delta = [stateChanged ? bulletinDelta(stateText) : '', resumeRes.block.trimStart(), checkpointTip].filter(Boolean).join('\n\n') || '【虎符换窗提醒】请留意下方会话健康提示。';
       return inject(delta, userMd);
     }
 
     if (!stateText) {
-      if (tx || prev) { writeAtomicJson(hookCursorPath(anchorRoot, conversationId), cur); projectHealth(anchorRoot, conversationId, cur); }
+      if (tx || prev || (conversationId && conversationId !== 'default')) {
+        writeAtomicJson(hookCursorPath(anchorRoot, conversationId), cur);
+        projectHealth(anchorRoot, conversationId, cur, true);
+      }
       return hIndex ? inject(hIndex.trimStart()) : '';
     }
     cur.version = version; cur.hash = hash;
@@ -939,12 +1052,12 @@ export function runHook(event: string, cwd: string, transcriptPath?: string, con
     cur.reanchors = (cur.reanchors ?? 0) + 1;
     cur.last_reanchor_at = new Date().toISOString();
     writeAtomicJson(hookCursorPath(anchorRoot, conversationId), cur);
-    projectHealth(anchorRoot, conversationId, cur);
+    projectHealth(anchorRoot, conversationId, cur, true);
     return inject(`${stateText}${hIndex}`);
   }
 
   if (event === 'Stop') {
-    if (tx || prev) { writeAtomicJson(hookCursorPath(anchorRoot, conversationId), cur); projectHealth(anchorRoot, conversationId, cur); }
+    if (tx || prev) { writeAtomicJson(hookCursorPath(anchorRoot, conversationId), cur); projectHealth(anchorRoot, conversationId, cur, false); }
     return '';
   }
   return '';

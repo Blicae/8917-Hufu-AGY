@@ -169,14 +169,14 @@ function emit(human: string, json: unknown, jsonOnly: boolean): void {
 }
 
 function emitExisting(hit: ExistingWake, jsonOnly: boolean): void {
-  emit(`[hufu-watch] IMMEDIATE cards=${hit.cards.length} ready=${hit.ready.length}`, {
+  emit(`【虎符 · 到态唤醒】[hufu-watch] IMMEDIATE cards=${hit.cards.length} ready=${hit.ready.length}`, {
     event: 'existing', cards: hit.cards, ready_to_merge: hit.ready,
   }, jsonOnly);
 }
 
 function emitWake(events: WatchEvent[], cur: WatchSnapshot, jsonOnly: boolean): void {
   const body = events.map((e) => (e.type === 'all_idle' ? 'all_idle:' : `${e.type}:${e.id}`)).join(', ');
-  emit(`[hufu-watch] WAKEUP ${body}`, {
+  emit(`【虎符 · 到态唤醒】[hufu-watch] WAKEUP ${body}`, {
     event: 'transition', events, flying: cur.flying, openCards: [...cur.openCards],
   }, jsonOnly);
 }

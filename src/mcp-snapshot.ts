@@ -35,7 +35,7 @@ const MODES = new Set(['standard', 'matt', 'single', 'dual', 'none']);
 const PCT: Record<string, number> = { queued: 10, launching: 22, running: 48, reviewing: 72, merging: 88, waiting_human: 60, cancel_uncertain: 60, ready_to_merge: 92, merged: 100, stopped: 100, failed: 100 };
 
 type HostHealthEntry = { snap: HostHealthSnapshot | null; at: number; pending?: boolean };
-export type Ctx = { cwd: string; cfg: HufuConfig; cfgPath: string; cfgSig: string; project: string; maxBytes: number; targetBranch: string; targetHost: string; uiToken: string; sessionId: string; store: HufuStore; adapter: RunnerAdapter; engine: HufuEngine; ops: number; stale: boolean; stateVersion: number; trackers429: Map<string, Recent429Tracker>; waveTimers: Set<ReturnType<typeof setTimeout>>; hostHealthMap: Map<string, HostHealthEntry>; submitTail?: Promise<void>; syncing?: boolean; syncQueued?: boolean; syncPromise?: Promise<void> | null; originHostMemo?: string; originUrlMemo?: string; telemetryCache?: TelemetrySnapshot | null; telemetryAt?: number; telemetryPending?: boolean; probeIdentity?: string; probeCache?: Map<string, { snap: TrackerSnapshot; at: number }>; probePending?: Set<string>; detailCache?: Map<string, { detail: MrDetail | null; at: number }>; mrLookupAt?: Map<string, number>; cuProbeAt?: Map<string, number>; indirectProbeAt?: Map<string, number>; gcHealAt?: Map<string, number>; scorecardCache?: { sig: string; days: ModelScoreDay[]; byHost: Record<string, ModelScoreDay[]> } };
+export type Ctx = { cwd: string; cfg: HufuConfig; cfgPath: string; cfgSig: string; project: string; maxBytes: number; targetBranch: string; targetHost: string; uiToken: string; sessionId: string; store: HufuStore; adapter: RunnerAdapter; engine: HufuEngine; ops: number; stale: boolean; stateVersion: number; trackers429: Map<string, Recent429Tracker>; waveTimers: Set<ReturnType<typeof setTimeout>>; hostHealthMap: Map<string, HostHealthEntry>; submitTail?: Promise<void>; syncing?: boolean; syncQueued?: boolean; syncPromise?: Promise<void> | null; originHostMemo?: string; originUrlMemo?: string; telemetryCache?: TelemetrySnapshot | null; telemetryAt?: number; telemetryPending?: boolean; probeIdentity?: string; probeCache?: Map<string, { snap: TrackerSnapshot; at: number }>; probePending?: Set<string>; detailCache?: Map<string, { detail: MrDetail | null; at: number }>; mrLookupAt?: Map<string, number>; cuProbeAt?: Map<string, number>; indirectProbeAt?: Map<string, number>; gcHealAt?: Map<string, number>; lastProbe?: Map<string, number>; liveStamp?: Map<string, number>; scorecardCache?: { sig: string; days: ModelScoreDay[]; byHost: Record<string, ModelScoreDay[]> } };
 
 export function maybeReloadConfig(c: Ctx): boolean {
   const sig = configSignature(c.cwd);
@@ -444,6 +444,7 @@ function computeGuard(c: Ctx, tickets: TicketRecord[]): SessionGuardSnapshot {
     ...(t.state === 'ready_to_merge' ? { substate: computeMergeGate(c, t).substate } : {}),
   }));
   const guard: SessionGuardSnapshot = {
+    active_conv: health.active_conv ?? null,
     compactions: health.compactions,
     reanchors: health.reanchors,
     transcript_bytes: health.transcript_bytes,
@@ -838,6 +839,49 @@ export function liveAuthorizedConfig(c: Ctx, field: 'auto_merge' | 'auto_delete'
   }
 }
 
+export function unboundSnapshot(workspaces: WorkspaceSummary[] = []) {
+  return {
+    unbound: true,
+    workspace_id: '',
+    workspaces,
+    state_version: 0,
+    synced_at: new Date().toISOString(),
+    server_version: SERVER_VERSION,
+    repo: '未绑定工作区',
+    target_branch: '',
+    tracker_kind: 'local' as const,
+    bulletin: [],
+    bulletin_total: 0,
+    bulletin_today: 0,
+    cards: [],
+    ready: [],
+    flying: [],
+    gc_queue: [],
+    done: [],
+    waves: [],
+    tracks: [],
+    plan: null,
+    release: null,
+    policy: null,
+    executors: { coding: [], review: [], pools: {} },
+    busy_executors: {},
+    host_health: null,
+    guard: null,
+    scorecard: [],
+    scorecard_by_host: {},
+    telemetry: null,
+    auto_merge: false,
+    gc_auto_delete: false,
+  };
+}
+
+export function unboundBoardSummary(args: Record<string, any>, workspaces: WorkspaceSummary[] = []) {
+  const s = unboundSnapshot(workspaces);
+  const brief = `【虎符 · 态势】未绑定项目工作区（检测到 ${workspaces.length} 个历史项目；调用时传入 cwd 或在面板顶部选择工作区）`;
+  const body = args.compact === true ? { unbound: true, workspace_id: '', state_version: 0, repo: s.repo, target_branch: '', workspaces, plan: null, release: null, waves: [], tracks: [], cards: [], ready: [], gc_queue: [], guard: null, auto_merge: false, gc_auto_delete: false } : s;
+  return okRes(body, brief);
+}
+
 export function boardSummary(c: Ctx, args: Record<string, any>, workspaces: WorkspaceSummary[]) {
   const s = snapshot(c, workspaces);
   const trMerged = s.tracks.filter((x) => x.state === 'merged').length;
@@ -848,7 +892,9 @@ export function boardSummary(c: Ctx, args: Record<string, any>, workspaces: Work
   const cfgSrc = s.config_meta?.sources?.length ? s.config_meta.sources.join('+') : 'default';
   const runnerLabel = c.cfg.runner.command === 'builtin' ? 'builtin' : path.basename(c.cfg.runner.command);
   const safeCfgMeta = s.config_meta ? { sources: s.config_meta.sources, active_profile: s.config_meta.active_profile ?? null, ignored_untrusted: s.config_meta.ignored_untrusted } : undefined;
+  const convTag = s.guard?.active_conv ? ` · 会话=${s.guard.active_conv.slice(0, 8)}` : '';
   const brief = [
+    `【虎符 · 态势】${s.repo}${s.target_branch ? ` (${s.target_branch})` : ''}${convTag}`,
     goal ? `目标=${oneLine(goal, 80)}` : '',
     `配置=${cfgSrc} · runner=${runnerLabel}(${c.targetHost})`,
     `方向=${s.tracks.length}(已合${trMerged}/待合${trReady}/推进${trActive}/待裁${trHold}), 待拍板=${s.cards.length}, 待清理=${s.gc_queue.length}`,

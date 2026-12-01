@@ -4,9 +4,10 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { listUserWorkspaceHints, loadConfig, type WorkspaceSummary } from './types.ts';
 import { isSelfPluginDir, normFsPath, pathHash, resolveWorkspace } from './workspace.ts';
+import { resolveDbPath } from './store.ts';
 import { verifyApproveOverride, verifyCancelDead, decideCardAction } from './mcp-cards.ts';
 import { bindMr, runCloseTicket, runGcPrune, runReconcile, runSubmitTicket, runSubmitWave, syncInflight } from './mcp-reconcile.ts';
-import { type Ctx, FLYING, SERVER_VERSION, admissionCfgFor, admissionFor, boardSummary, clearKickPending, depsOf, detectCapabilities, docPreviewRel, ensureFreshHostHealth, enter, errRes, formatWhy, leave, maybeReloadConfig, okRes, openCtx, presentTicket, readDocPreview, readPanelHtml, redactEvents, setCampaign, snapshot, ticketDetail, writeStateMd } from './mcp-snapshot.ts';
+import { type Ctx, FLYING, SERVER_VERSION, admissionCfgFor, admissionFor, boardSummary, clearKickPending, depsOf, detectCapabilities, docPreviewRel, ensureFreshHostHealth, enter, errRes, formatWhy, leave, maybeReloadConfig, okRes, openCtx, presentTicket, readDocPreview, readPanelHtml, redactEvents, setCampaign, snapshot, ticketDetail, unboundBoardSummary, unboundSnapshot, writeStateMd } from './mcp-snapshot.ts';
 
 export { detectCapabilities };
 
@@ -73,7 +74,7 @@ async function main(): Promise<void> {
           try { await next.engine.reconcileOnBoot(); writeStateMd(next); } catch (e) { process.stderr.write(`[hufu] boot reconcile err: ${(e as Error).message}\n`); } finally { leave(next); }
         }
       }
-      if (opts.setDefault || isSelfPluginDir(holder.cur.cwd)) {
+      if (opts.setDefault) {
         const old = holder.cur;
         holder.cur = next;
         if (old !== next && isSelfPluginDir(old.cwd)) {
@@ -123,18 +124,32 @@ async function main(): Promise<void> {
       return { id: pathHash(root), name: path.basename(root) || ctx?.project || 'hufu', ...(targetBranch ? { target_branch: targetBranch } : {}), active, attention, ready, current: root === activeNorm };
     });
   };
+  const activeContexts = (): Ctx[] => {
+    const out: Ctx[] = [];
+    const seenDb = new Set<string>();
+    const pushCtx = (ctx: Ctx) => {
+      if (ctx.stale || isSelfPluginDir(ctx.cwd)) return;
+      const dbKey = normFsPath(resolveDbPath(process.env.HUFU_DB_PATH, ctx.cwd));
+      if (seenDb.has(dbKey)) return;
+      seenDb.add(dbKey);
+      out.push(ctx);
+    };
+    pushCtx(holder.cur);
+    for (const ctx of ctxPool.values()) pushCtx(ctx);
+    return out;
+  };
   const findCtxByTicket = (ticketId: string): Ctx | undefined => {
     if (!ticketId) return undefined;
-    if (!isSelfPluginDir(holder.cur.cwd) && holder.cur.store.getTicket(ticketId)) return holder.cur;
-    for (const ctx of ctxPool.values()) if (!ctx.stale && ctx !== holder.cur && ctx.store.getTicket(ticketId)) return ctx;
-    return undefined;
+    const hits = activeContexts().filter((ctx) => Boolean(ctx.store.getTicket(ticketId)));
+    if (hits.length > 1) throw new Error('ambiguous_workspace: multiple active workspaces contain this ticket_id; pass cwd explicitly');
+    return hits[0];
   };
   const findCtxByCard = (cardId: string): Ctx | undefined => {
     if (!cardId) return undefined;
     const hasCard = (ctx: Ctx) => Boolean(ctx.store.db.prepare('SELECT 1 FROM cards WHERE id=? LIMIT 1').get(cardId));
-    if (!isSelfPluginDir(holder.cur.cwd) && hasCard(holder.cur)) return holder.cur;
-    for (const ctx of ctxPool.values()) if (!ctx.stale && ctx !== holder.cur && hasCard(ctx)) return ctx;
-    return undefined;
+    const hits = activeContexts().filter(hasCard);
+    if (hits.length > 1) throw new Error('ambiguous_workspace: multiple active workspaces contain this card_id; pass cwd explicitly');
+    return hits[0];
   };
   if (process.env.HUFU_SKIP_BOOT_RECONCILE !== '1' && !isSelfPluginDir(holder.cur.cwd)) {
     const c0 = enter(holder.cur);
@@ -181,8 +196,9 @@ async function main(): Promise<void> {
         if (!dir) return errRes('invalid_cwd: path does not exist or is a plugin dir');
         if (pinnedRoot && normFsPath(dir) !== normFsPath(pinnedRoot)) return errRes('cwd_conflict: workspace already bound to a different repo');
         rootsState = 'done';
+        const promote = isSelfPluginDir(holder.cur.cwd) || hostRoots.length === 0 || hostRoots.includes(normFsPath(dir));
         try {
-          bound = pinnedRoot ? holder.cur : await getOrOpenCtx(dir, { setDefault: isSelfPluginDir(holder.cur.cwd) });
+          bound = pinnedRoot ? holder.cur : await getOrOpenCtx(dir, { setDefault: promote });
         } finally { finishRoots(); }
       } else {
         if (rootsWait) await rootsWait;
@@ -199,17 +215,23 @@ async function main(): Promise<void> {
           const dir = resolveRepoDir(String(args.worktree), true);
           if (dir && String(args.host || loadConfig(dir).runner.target_host || 'local') === 'local') { rootsState = 'done'; try { bound = await getOrOpenCtx(dir, { setDefault: true }); } finally { finishRoots(); } }
         }
-        if (!bound && !pinnedRoot && ctxPool.size > 1) {
+        if (!bound && !pinnedRoot && ctxPool.size >= 1) {
           if (typeof args.card_id === 'string' && args.card_id.trim()) bound = findCtxByCard(args.card_id.trim());
           else if (typeof args.ticket_id === 'string' && args.ticket_id.trim()) bound = findCtxByTicket(args.ticket_id.trim());
         }
-        if (!bound && !pinnedRoot && isSelfPluginDir(holder.cur.cwd) && (name === 'hufu_ui_poll' || name === 'hufu_board_summary')) {
-          const firstKnown = discoverKnownRoots()[0];
-          if (firstKnown) bound = await getOrOpenCtx(firstKnown, { setDefault: true });
+        if (!bound && !pinnedRoot && isSelfPluginDir(holder.cur.cwd) && hostRoots[0]) {
+          bound = await getOrOpenCtx(hostRoots[0], { setDefault: true });
         }
       }
     } catch (e) { return errRes((e as Error).message); }
-    const c = enter(bound ?? holder.cur); const flag = { mutated: false };
+    const targetCtx = bound ?? holder.cur;
+    if (isSelfPluginDir(targetCtx.cwd) && !pinnedRoot) {
+      if (name === 'hufu_ui_poll') return okRes(unboundSnapshot(listWorkspaceSummaries('')));
+      if (name === 'hufu_board_summary') return unboundBoardSummary(args, listWorkspaceSummaries(''));
+      if (name === 'hufu_ui_doc_preview' || name === 'hufu_ui_ticket_detail') return errRes('unknown_workspace');
+      return errRes('unbound_workspace: pass local repo cwd or configure HUFU_CWD');
+    }
+    const c = enter(targetCtx); const flag = { mutated: false };
     try {
       if (name === 'hufu_board_summary') return boardSummary(c, args, listWorkspaceSummaries(c.cwd));
       if (name === 'hufu_ui_poll') {

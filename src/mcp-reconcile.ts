@@ -512,8 +512,8 @@ function sameWorktree(host: string, a: string, b: string): boolean {
   }
   return normFsPath(a) === normFsPath(b);
 }
-const liveStamp = new Map<string, number>();
 function refreshLocalLive(c: Ctx, d: { dispatch_id: string; receipt_path: string; live_activity?: string | null }): void {
+  const liveStamp = c.liveStamp ?? (c.liveStamp = new Map());
   const livePath = path.join(path.dirname(d.receipt_path), 'live.json');
   let st: fs.Stats;
   try { st = fs.statSync(livePath); } catch { return; }
@@ -531,8 +531,8 @@ function refreshLocalLive(c: Ctx, d: { dispatch_id: string; receipt_path: string
 }
 function pruneRuntimeMaps(c: Ctx): void {
   const live = new Set(c.store.inflight().map((d) => d.dispatch_id));
-  for (const id of lastProbe.keys()) if (!live.has(id)) lastProbe.delete(id);
-  for (const id of liveStamp.keys()) if (!live.has(id)) liveStamp.delete(id);
+  if (c.lastProbe) for (const id of [...c.lastProbe.keys()]) if (!live.has(id)) c.lastProbe.delete(id);
+  if (c.liveStamp) for (const id of [...c.liveStamp.keys()]) if (!live.has(id)) c.liveStamp.delete(id);
   const openTickets = new Set(c.store.listTickets().filter((t) => !DONE.has(t.state)).map((t) => t.id));
   const dropIds = (m?: Map<string, number>) => { if (!m) return; for (const id of [...m.keys()]) if (!openTickets.has(id)) m.delete(id); };
   dropIds(c.mrLookupAt);
@@ -543,7 +543,6 @@ function pruneRuntimeMaps(c: Ctx): void {
   const gcIds = new Set(c.store.listGc().map((g) => g.ticket_id));
   if (c.gcHealAt) for (const id of [...c.gcHealAt.keys()]) if (!gcIds.has(id)) c.gcHealAt.delete(id);
 }
-const lastProbe = new Map<string, number>();
 function readPidFile(file: string): number | null {
   try {
     const n = Number(fs.readFileSync(file, 'utf8').trim());
@@ -609,6 +608,7 @@ export async function syncInflight(c: Ctx): Promise<void> {
   const run = (async () => {
     try {
     let changed = maybeReloadConfig(c);
+    const lastProbe = c.lastProbe ?? (c.lastProbe = new Map());
     for (const d of c.store.inflight()) {
       if (c.engine.starting.has(d.dispatch_id)) { lastProbe.set(d.dispatch_id, Date.now()); continue; }
       let handled = false;

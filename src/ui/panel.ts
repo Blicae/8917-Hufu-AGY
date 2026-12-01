@@ -18,6 +18,7 @@ type Ticket = {
 type DetailDispatch = { role: string; executor: string; model_version?: string | null; thinking?: string | null; state: string; error_code?: string | null; created_at: string; finished_at?: string | null; duration_ms?: number | null; input_tokens?: number | null; output_tokens?: number | null; cache_read_tokens?: number | null; live_activity?: string | null };
 type DetailBody = { ticket?: Ticket; merge_gate?: MergeGateView | null; dispatches?: DetailDispatch[]; events?: Array<{ event_type: string; summary: string; created_at: string }>; mr_detail?: MrDetail | null };
 type Snap = {
+  unbound?: boolean;
   workspace_id?: string; workspaces?: WorkspaceSummary[]; synced_at?: string; server_version?: string;
   repo?: string; target_branch?: string; tracker_kind?: TrackerKind; workflow?: WorkflowConfig; routing?: RoutingConfig; config_meta?: ConfigMeta; capabilities?: Capability[]; bulletin?: Bulletin[];
   cards?: Card[]; ready?: Ticket[]; flying?: Ticket[]; gc_queue?: Gc[]; done?: Ticket[]; waves?: WaveSummary[]; tracks?: TrackSummary[]; plan?: Plan | null; release?: Release | null;
@@ -151,12 +152,8 @@ function localTodayStartMs(nowMs = Date.now()): number {
   const d = new Date(nowMs);
   return new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
 }
-function isArchivedRow(r: Row, nowMs = Date.now()): boolean {
-  if (r.state === 'merged' || r.state === 'stopped') {
-    const ts = r.updatedAt ? Date.parse(r.updatedAt) : NaN;
-    return !Number.isFinite(ts) || ts < localTodayStartMs(nowMs);
-  }
-  return false;
+function isArchivedRow(r: Row, _nowMs = Date.now()): boolean {
+  return r.state === 'merged' || r.state === 'stopped';
 }
 function resetTxt(hours?: number | null): string {
   if (hours == null || !Number.isFinite(hours) || hours < 0) return '';
@@ -188,7 +185,7 @@ const asSnap = (v: unknown): Snap | null => {
   const objOk = (k: string) => s[k] === undefined || s[k] === null || isPlain(s[k]);
   if (!['cards', 'ready', 'flying', 'gc_queue', 'done', 'bulletin', 'scorecard', 'capabilities', 'waves', 'tracks', 'workspaces'].every(arrOk)) return null;
   if (!['plan', 'release', 'policy', 'workflow', 'config_meta', 'routing', 'executors', 'telemetry', 'guard', 'busy_executors', 'host_health'].every(objOk)) return null;
-  return Array.isArray(s.cards) || Array.isArray(s.flying) || Array.isArray(s.bulletin) || Array.isArray(s.scorecard) || Array.isArray(s.tracks) ? (s as Snap) : null;
+  return s.unbound === true || Array.isArray(s.cards) || Array.isArray(s.flying) || Array.isArray(s.bulletin) || Array.isArray(s.scorecard) || Array.isArray(s.tracks) ? (s as Snap) : null;
 };
 const safeHttpUrl = (raw: string | null | undefined): string | null => {
   if (!raw || typeof raw !== 'string') return null;
@@ -270,6 +267,20 @@ const execPill = (exec: string, mv?: string | null, th?: string | null): string 
   const base = mv || exec || '未分配';
   return th ? `${base} · ${th}` : base;
 };
+function visibleBulletinsOf(s: Snap, rows: Row[], nowMs = Date.now()): { allB: Bulletin[]; visibleB: Bulletin[]; hiddenFeedCount: number } {
+  const allB = [...(s.bulletin ?? [])].sort((a, b) => b.seq - a.seq);
+  const rowById = new Map(rows.map((r) => [r.id, r]));
+  const todayMs = localTodayStartMs(nowMs);
+  const archivedTicketIds = new Set(rows.filter((r) => isArchivedRow(r, nowMs)).map((r) => r.id));
+  const isArchivedBulletin = (b: Bulletin, r?: Row): boolean => {
+    if (r) return archivedTicketIds.has(r.id);
+    const ts = Date.parse(b.ts);
+    return !Number.isFinite(ts) || ts < todayMs;
+  };
+  const hiddenFeedCount = allB.filter((b) => isArchivedBulletin(b, rowById.get(b.ticket_id))).length;
+  const visibleB = showDone ? allB : allB.filter((b) => !isArchivedBulletin(b, rowById.get(b.ticket_id)));
+  return { allB, visibleB, hiddenFeedCount };
+}
 function bulletinMax(s: Snap): number { return (s.bulletin ?? []).reduce((m, b) => Math.max(m, b.seq), 0); }
 function bulletinTotalOf(s: Snap): number {
   return typeof s.bulletin_total === 'number' && Number.isFinite(s.bulletin_total) ? Math.max(0, Math.floor(s.bulletin_total)) : (s.bulletin ?? []).length;
@@ -376,7 +387,7 @@ applyLang();
 function syncChrome(rows: Row[]): void {
   const repo = [last.repo || '当前仓库', last.target_branch].filter(Boolean).join(' · ');
   const wsList = last.workspaces ?? [];
-  const showWsSwitcher = wsList.length > 1 && (isGlobalSurface || !lockedByConversation);
+  const showWsSwitcher = (wsList.length > 1 || (Boolean(last.unbound) && wsList.length > 0)) && (isGlobalSurface || !lockedByConversation);
   if (showWsSwitcher) {
     repoEl.innerHTML = `<button type="button" class="repo-btn" data-act="ws-toggle" aria-expanded="${wsPopOpen ? 'true' : 'false'}" title="切换观测项目（各项目库物理隔离）">${esc(repo)} ▾</button>`;
     if (wsPopOpen) {
@@ -461,10 +472,11 @@ function syncChrome(rows: Row[]): void {
   }
   refreshEl.classList.toggle('spin', refreshing);
   tabBtns().forEach((b, i) => { const on = i === tab; b.classList.toggle('on', on); b.setAttribute('aria-selected', on ? 'true' : 'false'); });
-  const bLen = (last.bulletin ?? []).length;
+  const { visibleB } = visibleBulletinsOf(last, rows);
+  const bLen = visibleB.length;
   const bStr = bLen > 0 ? String(bLen) : '';
   if (tlBadgeEl.textContent !== bStr) tlBadgeEl.textContent = bStr;
-  dotEl.classList.toggle('hidden', !(booted && tab !== 1 && (last.bulletin ?? []).some((b) => b.seq > seenSeq)));
+  dotEl.classList.toggle('hidden', !(booted && tab !== 1 && visibleB.some((b) => b.seq > seenSeq)));
   const live = liveDay(last);
   const scStr = live && live.runs > 0 ? num(live.avg) : '';
   if (scEl.textContent !== scStr) scEl.textContent = scStr;
@@ -698,6 +710,10 @@ function matrixProgressHTML(scopeRows: Row[], label: string, archivedN = 0): str
 }
 
 function overviewHTML(s: Snap, rows: Row[]): string {
+  if (s.unbound) {
+    const wsCount = (s.workspaces ?? []).length;
+    return `<div class="ov-id"><b>未绑定项目工作区</b></div><p class="editorial-lead">当前面板尚未锚定具体项目库（各项目按 <code>.hufu</code> 物理隔离，绝不跨仓混显）。${wsCount > 0 ? '请点击顶部工作区下拉切换观测项目，或在当前会话调用一次虎符工具自动绑定。' : '请在当前项目会话调用一次虎符工具以绑定工作区。'}</p>`;
+  }
   const tracks = tracksOf(s, rows);
   const allRepRows = tracks.map((tr) => tr.rep);
   const guard = s.guard ?? {}, ho = guard.handoff ?? null;
@@ -823,13 +839,15 @@ function overviewHTML(s: Snap, rows: Row[]): string {
     return `<div class="task-row" data-task-id="${esc(r.id)}"><button type="button" class="task-btn" data-act="detail" data-id="${esc(r.id)}" aria-expanded="${open ? 'true' : 'false'}"><span class="task-main"><code class="tk-id">${esc(r.id)}</code><span class="task-name">${clean(rawTitle(r.title))}</span></span><span class="task-status">${cliTag}<span>${esc(stTxt)}</span><span class="dot ${dotClsFor(r.state)}"></span></span></button><div class="acc ${open ? 'open' : ''}"><div class="acc-in">${open ? taskDetailHTML(r) : ''}</div></div></div>`;
   }).join('') || `<p class="empty">${archivedN > 0 ? `${esc(t('noActive'))} ${archivedN} ${esc(t('histTail'))}` : esc(t('emptyTickets'))}</p>`;
 
-  const hiddenHint = !showDone && archivedN > 0 && visibleRows.length > 0 ? ` · ${t('feedFold')} ${archivedN}` : '';
-  const subBar = `<div class="grp-subbar"><span>${esc(TRACK[s.tracker_kind ?? 'auto'] ?? '自动')} · ${esc(MODE[s.workflow?.review_mode ?? 'single'] ?? '单审')}${esc(hiddenHint)}</span><button type="button" class="text-link" data-act="jump-feed">看实时流水 ↗</button></div>`;
+  const hiddenHint = !showDone && archivedN > 0 && visibleRows.length > 0 ? ` · 已折叠完结 ${archivedN}` : '';
+  const toggleDoneBtn = archivedN > 0 ? `<button type="button" class="text-link" data-act="toggle-done">${showDone ? '仅看在推进' : `查看已完结 (${archivedN})`}</button>` : '';
+  const subBar = `<div class="grp-subbar"><span>${esc(TRACK[s.tracker_kind ?? 'auto'] ?? '自动')} · ${esc(MODE[s.workflow?.review_mode ?? 'single'] ?? '单审')}${esc(hiddenHint)}</span><span>${toggleDoneBtn ? `${toggleDoneBtn} · ` : ''}<button type="button" class="text-link" data-act="jump-feed">看实时流水 ↗</button></span></div>`;
   const queueCard = `<article class="grp-card"><div class="grp-hd"><span class="grp-hd-l"><span class="dot ${listDot}"></span><span class="grp-title">${esc(showDone ? t('allTasks') : t('activeToday'))}</span>${cliChips ? `<span class="grp-clis">${cliChips}</span>` : ''}</span><span class="grp-hd-r"><span class="grp-stat">${esc(statText)}</span></span></div><div class="grp-body">${subBar}${rowsHtml}</div></article>`;
   const bodyWaves = allRepRows.length ? `${matrixHtml}${queueCard}` : `<p class="empty">${esc(t('emptyTickets'))}</p>`;
   const todayN = bulletinTodayOf(s), totalN = bulletinTotalOf(s);
+  const convShort = guard.active_conv ? String(guard.active_conv).slice(0, 8) : '';
 
-  return `<div class="ov-id"><b>${esc(s.repo || t('repoFallback'))}</b>${s.target_branch ? `<span class="ov-branch">${esc(s.target_branch)}</span>` : ''}</div>
+  return `<div class="ov-id"><b>${esc(s.repo || t('repoFallback'))}</b>${s.target_branch ? `<span class="ov-branch">${esc(s.target_branch)}</span>` : ''}${convShort ? `<span class="ov-branch" title="当前绑定的主会话短 ID">会话 ${esc(convShort)}</span>` : ''}</div>
 <p class="editorial-lead">${lead}</p>
 <div class="nums-row"><div class="num-item"><span class="num-val accent">${activeTracks}</span><span class="num-lbl">${esc(t('parallel'))}</span></div><div class="num-item"><span class="num-val">${readyTracks}</span><span class="num-lbl">${esc(t('readyMerge'))}</span></div><div class="num-item" title="${esc(`${t('cum')} ${totalN}`)}"><span class="num-val">${todayN}</span><span class="num-lbl">${esc(t('todayPush'))}</span></div><div class="num-item"><span class="num-val ${band.level === 'critical' ? 'err' : band.level === 'warn' ? 'warn' : ''}">${comp} ${esc(t('times'))}</span><span class="num-lbl">${esc(t('compacts'))}</span></div></div>
 ${guardShell}${decisionCard}${releaseHTML(s.release)}
@@ -865,17 +883,8 @@ function statePillMeta(state?: string | null, label?: string | null, level?: Lev
 }
 
 function boardHTML(s: Snap, rows: Row[]): string {
-  const allB = [...(s.bulletin ?? [])].sort((a, b) => b.seq - a.seq);
   const rowById = new Map(rows.map((r) => [r.id, r]));
-  const nowMs = Date.now(), todayMs = localTodayStartMs(nowMs);
-  const archivedTicketIds = new Set(rows.filter((r) => isArchivedRow(r, nowMs)).map((r) => r.id));
-  const isArchivedBulletin = (b: Bulletin, r?: Row): boolean => {
-    if (r) return archivedTicketIds.has(r.id);
-    const ts = Date.parse(b.ts);
-    return !Number.isFinite(ts) || ts < todayMs;
-  };
-  const hiddenFeedCount = allB.filter((b) => isArchivedBulletin(b, rowById.get(b.ticket_id))).length;
-  const visibleB = showDone ? allB : allB.filter((b) => !isArchivedBulletin(b, rowById.get(b.ticket_id)));
+  const { allB, visibleB, hiddenFeedCount } = visibleBulletinsOf(s, rows);
 
   const totalUsage = sumBulletinUsage(allB);
   const subParts = [`${visibleB.length} / ${t('cum')} ${bulletinTotalOf(s)} ${t('feedSub')}`, totalUsage.inT !== null || totalUsage.outT !== null ? `已上报外模 ${fmtK(totalUsage.totalKnown)} tok` : ''].filter(Boolean).join(' · ');
@@ -917,7 +926,10 @@ function boardHTML(s: Snap, rows: Row[]): string {
     };
     const entries = [...byTk.entries()];
     const shown = entries.slice(0, boardLimit);
-    const contentHtml = `<div class="milestone-list">${shown.map(renderMsCard).join('') || `<p class="empty">${esc(t('digestEmpty'))}</p>`}</div>` + (entries.length > boardLimit ? `<button type="button" class="more-btn" data-act="bmore">加载更多 (${entries.length - boardLimit})</button>` : '');
+    const emptyDigestMsg = !showDone && hiddenFeedCount > 0
+      ? `${esc(t('feedFold'))} ${hiddenFeedCount} ${esc(t('feedFoldTail'))}`
+      : esc(t('digestEmpty'));
+    const contentHtml = `<div class="milestone-list">${shown.map(renderMsCard).join('') || `<p class="empty">${emptyDigestMsg}</p>`}</div>` + (entries.length > boardLimit ? `<button type="button" class="more-btn" data-act="bmore">加载更多 (${entries.length - boardLimit})</button>` : '');
     return `<div><h2 class="sec-title">${esc(t('waterfall'))}</h2><div class="board-sub" style="margin-top:4px">${esc(subParts || '暂无交付记录')}</div></div>${switchBar}${stateFilterBar}${contentHtml}`;
   }
 
@@ -1129,13 +1141,16 @@ function render(): void {
 
 async function loadDetail(id: string): Promise<void> {
   if (!id) return;
+  const viewWs = last?.workspace_id || selectedWorkspace || '';
   detailCache.set(id, { ...detailCache.get(id), loading: true, err: '' });
   render();
   try {
-    const res = await app.callServerTool({ name: 'hufu_ui_ticket_detail', arguments: { _ui_token: uiToken(), ticket_id: id, ...(selectedWorkspace ? { workspace: selectedWorkspace } : {}) } }) as ToolBody;
+    const res = await app.callServerTool({ name: 'hufu_ui_ticket_detail', arguments: { _ui_token: uiToken(), ticket_id: id, ...(viewWs ? { workspace: viewWs } : {}) } }) as ToolBody;
+    if (last?.workspace_id && viewWs && last.workspace_id !== viewWs) return;
     if (res.isError) detailCache.set(id, { loading: false, err: res.content?.[0]?.text || '加载失败' });
     else detailCache.set(id, { loading: false, data: (res.structuredContent ?? null) as DetailBody | null });
   } catch {
+    if (last?.workspace_id && viewWs && last.workspace_id !== viewWs) return;
     detailCache.set(id, { loading: false, err: '加载失败' });
   }
   render();
@@ -1368,16 +1383,20 @@ board.addEventListener('click', (ev: MouseEvent): void => {
 });
 
 void (async (): Promise<void> => {
+  let inputHadCwd = false;
   app.ontoolinput = (p): undefined => {
     const arg = (p as { arguments?: Record<string, unknown> } | undefined)?.arguments;
-    if (arg && typeof arg.cwd === 'string' && arg.cwd.trim()) lockedByConversation = true;
+    inputHadCwd = Boolean(arg && typeof arg.cwd === 'string' && arg.cwd.trim());
+    if (inputHadCwd) lockedByConversation = true;
     return undefined;
   };
   app.ontoolresult = (p: Parameters<NonNullable<App['ontoolresult']>>[0]): void => {
     const s = asSnap(p.structuredContent);
     if (!s) return;
-    if (!isGlobalSurface) lockedByConversation = true;
-    if (s.workspace_id) selectedWorkspace = s.workspace_id;
+    if (!isGlobalSurface && inputHadCwd && !s.unbound) {
+      lockedByConversation = true;
+      if (s.workspace_id) selectedWorkspace = s.workspace_id;
+    }
     accept(s);
     render();
     if (timer) { clearTimeout(timer); timer = undefined; }
