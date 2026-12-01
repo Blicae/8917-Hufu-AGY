@@ -1,4 +1,4 @@
-import { execFileSync, spawn, spawnSync } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -6,57 +6,17 @@ import { performance } from 'node:perf_hooks';
 import { StringDecoder } from 'node:string_decoder';
 import { fileURLToPath } from 'node:url';
 import { buildWorkerEnv, redactInlineDiff, redactSecrets } from './env.ts';
-import { envJson, parseVerdict, readJson, writeJsonAtomic } from './runner-io.ts';
+import { addModelFlag, diffCap, dispatchCommandMark, envJson, executorPreset, formatInlinePrompt, hasDispatchMark, launchedModel, parseVerdict, quotaFromStderrTail, readJson, readPidFile, readProcessCommand, resolvedThinking, tailSummary, textField, thinkingFromArgs, writeJsonAtomic } from './runner-shared.ts';
 import { extractCliUsage } from './token-ledger.ts';
 import { isSha40, normalizeFamilyName, type DispatchObservation, type DispatchRequest, type ExecutorSpec } from './types.ts';
 
 type StateFile = { req: DispatchRequest; spec: ExecutorSpec; started_at: string };
 
-const PRESETS: Record<string, ExecutorSpec> = {
-  claude: { command: 'claude', args: ['-p', '--output-format', 'text', '--dangerously-skip-permissions'], review_args: ['-p', '--output-format', 'text', '--permission-mode', 'plan'], family: 'claude', prompt_mode: 'stdin' },
-  codex: { command: 'codex', args: ['exec', '--dangerously-bypass-approvals-and-sandbox', '--ephemeral', '-'], review_args: process.platform === 'win32' ? ['exec', '--ephemeral', '-'] : ['exec', '--sandbox', 'read-only', '--ephemeral', '-'], review_diff_mode: 'inline', family: 'openai', prompt_mode: 'stdin' },
-  gemini: { command: 'gemini', args: ['--yolo'], review_args: [], review_diff_mode: 'inline', family: 'gemini', prompt_mode: 'stdin' },
-  grok: { command: 'grok', args: ['--prompt-file', '{prompt_file}', '--cwd', '{worktree}', '--no-memory', '--no-subagents', '--disable-web-search', '--always-approve'], review_args: ['--prompt-file', '{prompt_file}', '--cwd', '{worktree}', '--no-memory', '--no-subagents', '--disable-web-search', '--tools', 'Read,Grep,Glob', '--disallowed-tools', 'Write', '--always-approve'], family: 'grok', prompt_mode: 'file' },
-  pi: { command: 'pi', args: ['-p', '--no-session', '--no-mcp', '--no-skills', '--no-approve', '@{prompt_file}'], review_args: ['-p', '--no-session', '--no-mcp', '--no-skills', '--no-approve', '--tools', 'read,grep,find,ls', '@{prompt_file}'], family: 'pi', prompt_mode: 'file' },
-};
-const QUOTA_RE = /\b429\b|rate[-_ ]?limit|quota exceeded|too many requests|usage limit/i;
-const QUOTA_TAIL_CHARS = 2048;
-const DIFF_LINE_RE = /^(?:diff --git\b|index [0-9a-f]{7,}|@@ |\\ No newline at end of file|--- |\+\+\+ |[+-]{3}\s|[+-])/;
-const ASSERT_LINE_RE = /^(?:not ok\b|ok \d+\b|#|AssertionError\b|assert(?:ion)?(?:[.:\s]|$)|Expected\b|Received\b|actual:|expected:|operator:|Traceback\b|FAILED\b|pytest\b|vitest\b|jest\b)/i;
-const CLI_HEAD_RE = /^(?:fatal|error|exception|api error|http error)\b|^(?:HTTP\/\d+(?:\.\d+)?\s+429\b|HTTP\s+429\b|429\b)|^(?:quota exceeded|too many requests|usage limit(?: reached)?|rate[-_ ]?limit(?: exceeded)?)[.!]?$/i;
 const MAX_MEM = 262144, MAX_LOG = 2 * 1024 * 1024;
 const capTail = (cur: string, add: string, limit = MAX_MEM) => {
   const next = cur + add;
   return next.length > limit ? next.slice(-limit) : next;
 };
-
-function readPidFile(file: string): number | null {
-  try { const n = Number(fs.readFileSync(file, 'utf8').trim()); return Number.isInteger(n) && n > 0 ? n : null; } catch { return null; }
-}
-
-function dispatchMark(id: string): string {
-  return `hufu-dispatch:${id.replace(/[^A-Za-z0-9._-]/g, '_')}`;
-}
-
-function readProcessCommand(pid: number): string | null {
-  try {
-    if (process.platform === 'win32') {
-      const run = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', `(Get-CimInstance Win32_Process -Filter "ProcessId=${Number(pid)}").CommandLine`], { shell: false, windowsHide: true, encoding: 'utf8', timeout: 4000 });
-      if (run.error || run.status !== 0) return null;
-      return (run.stdout || '').replace(/\r/g, '').trim() || null;
-    }
-    if (fs.existsSync(`/proc/${pid}/cmdline`)) return fs.readFileSync(`/proc/${pid}/cmdline`).toString('utf8').replace(/\0/g, ' ').trim() || null;
-    const run = spawnSync('ps', ['-p', String(pid), '-o', 'command='], { shell: false, windowsHide: true, encoding: 'utf8', timeout: 4000 });
-    if (run.error || run.status !== 0) return null;
-    return (run.stdout || '').trim() || null;
-  } catch { return null; }
-}
-
-function hasDispatchMark(command: string, marks: readonly string[]): boolean {
-  const norm = (s: string) => s.replace(/\\/g, '/').toLowerCase();
-  const hay = norm(command);
-  return marks.map((m) => norm(m)).filter(Boolean).some((m) => hay.includes(m));
-}
 
 function isAlive(pid: number | null | undefined, group = false): boolean {
   if (!pid || !Number.isInteger(pid) || pid <= 0) return false;
@@ -103,8 +63,7 @@ function killPid(pid: number | null | undefined, group = false): void {
 function resolveSpec(executor: string): ExecutorSpec | null {
   const custom = envJson<Record<string, ExecutorSpec>>('HUFU_RUNNER_EXECUTORS_JSON');
   if (custom?.[executor]?.command) return custom[executor]!;
-  const lo = executor.toLowerCase();
-  return PRESETS[lo] ?? null;
+  return executorPreset(executor, process.platform);
 }
 
 function familyOfSpec(executor: string, spec: ExecutorSpec): string {
@@ -164,143 +123,19 @@ function gitHead(worktree: string): string | null {
   } catch { return null; }
 }
 
-function textField(v: unknown): string {
-  return typeof v === 'string' ? v.trim() : '';
-}
-
-/** 与 `{thinking}` 替换使用同一档位：请求优先，其次执行器配置。 */
-function resolvedThinking(req: DispatchRequest, spec: ExecutorSpec): string {
-  return textField(req.thinking) || textField(spec.thinking);
-}
-
-function modelFromArgs(args: readonly string[]): string {
-  for (let i = 0; i < args.length; i++) {
-    const a = args[i] ?? '';
-    if (a === '--') break;
-    if ((a === '--model' || a === '-m') && args[i + 1]) {
-      const next = args[i + 1]!.trim();
-      if (next && !next.startsWith('-') && !next.includes('{')) return next;
-    }
-    const eq = /^--model=(.*)$/.exec(a);
-    const inline = eq?.[1]?.trim() ?? '';
-    if (inline && !inline.includes('{')) return inline;
-  }
-  return '';
-}
-
-function hasModelFlag(args: readonly string[]): boolean {
-  for (const a of args) {
-    if (a === '--') break;
-    if (a === '--model' || a === '-m' || a.startsWith('--model=')) return true;
-  }
-  return false;
-}
-
-/** 回执模型取最终 argv，不采用请求里未进入启动参数的 model。 */
-function launchedModel(args: readonly string[], raw: readonly string[], specModel: string): string {
-  const flagged = modelFromArgs(args);
-  if (flagged) return flagged;
-  if (specModel && raw.some((x) => x.includes('{model}'))) return specModel;
-  return '';
-}
-
-function thinkingFromArgs(args: readonly string[]): string {
-  for (let i = 0; i < args.length; i++) {
-    const a = args[i] ?? '';
-    if (a === '--') break;
-    if ((a === '--effort' || a === '--reasoning-effort' || a === '--thinking') && args[i + 1]) {
-      const next = args[i + 1]!.trim();
-      if (next && !next.startsWith('-') && !next.includes('{')) return next;
-    }
-    const eq = /^--(?:effort|reasoning-effort|thinking)=(.*)$/.exec(a);
-    const inline = eq?.[1]?.trim() ?? '';
-    if (inline && !inline.includes('{')) return inline;
-    if ((a === '-c' || a === '--config') && args[i + 1]) {
-      const m = /^model_reasoning_effort\s*=\s*["']?([^"'\s]+)["']?$/i.exec(args[i + 1]!.trim());
-      if (m?.[1] && !m[1].includes('{')) return m[1];
-    }
-  }
-  return '';
-}
-
-function launchedThinking(args: readonly string[], raw: readonly string[], req: DispatchRequest, spec: ExecutorSpec): string {
-  const flagged = thinkingFromArgs(args);
-  if (flagged) return flagged;
-  return resolvedThinking(req, spec);
-}
-
-function isQuotaNoiseLine(raw: string): boolean {
-  if (!raw || raw[0] === ' ' || raw[0] === '\t') return true;
-  const s = raw.trim();
-  return !s || DIFF_LINE_RE.test(s) || ASSERT_LINE_RE.test(s);
-}
-
-function protocolQuota(line: string): boolean {
-  if (!line.startsWith('{') || !line.endsWith('}')) return false;
-  try {
-    const obj = JSON.parse(line) as unknown;
-    if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return false;
-    const rec = obj as Record<string, unknown>;
-    const err = rec.error;
-    const errObj = err && typeof err === 'object' && !Array.isArray(err) ? err as Record<string, unknown> : null;
-    const status = rec.status ?? rec.status_code ?? rec.code ?? errObj?.status ?? errObj?.code ?? errObj?.status_code;
-    const isErr = rec.type === 'error' || rec.is_error === true || err != null || status === 429 || status === '429';
-    return Boolean(isErr) && QUOTA_RE.test(line);
-  } catch {
-    return false;
-  }
-}
-
-/** 非 0 退出只看 stderr 末段 2KB：CLI 错误头或协议 JSON 尾，跳过断言与 diff 上下文。 */
-function quotaFromStderrTail(stderr: string): boolean {
-  if (!stderr) return false;
-  let tail = stderr.length > QUOTA_TAIL_CHARS ? stderr.slice(-QUOTA_TAIL_CHARS) : stderr;
-  if (stderr.length > QUOTA_TAIL_CHARS) {
-    const nl = tail.indexOf('\n');
-    if (nl >= 0) tail = tail.slice(nl + 1);
-  }
-  const kept: string[] = [];
-  for (const raw of tail.split(/\r?\n/)) {
-    if (!raw.trim() || isQuotaNoiseLine(raw)) continue;
-    kept.push(raw.trim());
-  }
-  for (let i = kept.length - 1; i >= 0; i--) {
-    const ln = kept[i]!;
-    if (ln.startsWith('{') && ln.endsWith('}')) {
-      if (protocolQuota(ln)) return true;
-      break;
-    }
-  }
-  return kept.some((ln) => CLI_HEAD_RE.test(ln) && QUOTA_RE.test(ln));
-}
-
 function cmdSpawn(spec: ExecutorSpec, req: DispatchRequest, promptText: string): { bin: string; args: string[]; stdinText: string | null; modelVersion: string; thinkingTier: string } {
   const raw = req.role === 'review' && Array.isArray(spec.review_args) ? spec.review_args : (spec.args ?? []);
   const specModel = textField(spec.model);
-  const templateThinking = resolvedThinking(req, spec);
+  const templateThinking = resolvedThinking(req.thinking, spec.thinking);
   const args = expandArgs(raw, req, specModel, templateThinking);
-  if (specModel && !raw.some((x) => x.includes('{model}')) && !hasModelFlag(args)) {
-    const pos = args.findIndex((a, i) => a === '--' || (a === '-' && i === args.length - 1));
-    args.splice(pos >= 0 ? pos : args.length, 0, '--model', specModel);
-  }
+  addModelFlag(args, raw, specModel);
   const modelVersion = launchedModel(args, raw, specModel);
-  const thinkingTier = launchedThinking(args, raw, req, spec);
+  const thinkingTier = thinkingFromArgs(args) || templateThinking;
   const mode = spec.prompt_mode === 'file' ? 'file' : 'stdin';
   let stdinText: string | null = null;
   if (mode === 'file') { if (!raw.some((x) => x.includes('{prompt_file}'))) args.push(req.prompt_path); }
   else stdinText = promptText;
   return { ...resolveBin(spec.command, args), stdinText, modelVersion, thinkingTier };
-}
-
-/** 仅在有界尾窗上执行脱敏，再取 1200 字尾部，既防切掉前缀漏密又防百万字节拖慢耗时。 */
-function tailSummary(text: string): string {
-  let slice = text.length > 8192 ? text.slice(-8192) : text;
-  if (text.length > 8192) {
-    const nl = slice.indexOf('\n');
-    slice = nl >= 0 && nl < 4096 ? slice.slice(nl + 1) : text.slice(-4096);
-  }
-  const clean = redactInlineDiff(redactSecrets(slice).text).trim();
-  return clean.length > 1200 ? clean.slice(-1200) : clean;
 }
 
 const ANSI_RE = /\x1b\[[0-9;]*[A-Za-z]/g;
@@ -464,7 +299,7 @@ function handleStart(reqFile: string): number {
   writeJsonAtomic(req.receipt_path, started);
   const workerEnv: NodeJS.ProcessEnv = { ...process.env };
   if (spec.env && Object.keys(spec.env).length) workerEnv.HUFU_SPEC_ENV_JSON = JSON.stringify(spec.env);
-  const worker = spawn(process.execPath, [fileURLToPath(import.meta.url), 'worker', '--state', statePath, '--mark', dispatchMark(req.dispatch_id)], { detached: true, stdio: 'ignore', windowsHide: true, shell: false, env: workerEnv });
+  const worker = spawn(process.execPath, [fileURLToPath(import.meta.url), 'worker', '--state', statePath, '--mark', dispatchCommandMark(req.dispatch_id)], { detached: true, stdio: 'ignore', windowsHide: true, shell: false, env: workerEnv });
   if (worker.pid) fs.writeFileSync(path.join(runDir, 'worker.pid'), String(worker.pid), 'utf8');
   worker.unref();
   process.stdout.write(JSON.stringify(started));
@@ -509,7 +344,7 @@ function handleCancel(reqFile: string): number {
   const workerPid = runDir ? readPidFile(path.join(runDir, 'worker.pid')) : null;
   const childPid = runDir ? readPidFile(path.join(runDir, 'child.pid')) : null;
   if (runDir) writeJsonAtomic(path.join(runDir, 'cancel.flag'), { cancelled_at: new Date().toISOString() });
-  const marks = [dispatchMark(id), path.join(runDir, 'state.json')];
+  const marks = [dispatchCommandMark(id), path.join(runDir, 'state.json')];
   let remote: 'dead' | 'unknown' = 'dead';
   if (isAlive(workerPid)) {
     const cmd = readProcessCommand(workerPid!);
@@ -560,8 +395,7 @@ async function handleWorker(statePath: string): Promise<number> {
       return 0;
     }
     const diffRange = `${req.base_sha}..${req.head_sha}`;
-    const rawCap = Number(spec.review_diff_max_bytes);
-    const capBytes = Number.isFinite(rawCap) ? Math.min(524_288, Math.max(1024, Math.floor(rawCap))) : 122_880;
+    const capBytes = diffCap(spec);
     const gitDiffSync = (gArgs: string[]) => execFileSync('git', ['-C', req.worktree, ...gArgs], { encoding: 'utf8', shell: false, windowsHide: true, maxBuffer: 4 * 1024 * 1024, env: { ...process.env, GIT_TERMINAL_PROMPT: '0' }, stdio: ['ignore', 'pipe', 'pipe'] });
     let statOut = '', diffOut = '';
     try {
@@ -573,20 +407,7 @@ async function handleWorker(statePath: string): Promise<number> {
       writeJsonAtomic(req.receipt_path, { schema_version: 1, dispatch_id: req.dispatch_id, remote: 'dead', kind: 'error', error_code: 'SPAWN_FAIL', summary: `inline review git diff failed: ${msg}` } satisfies DispatchObservation);
       return 0;
     }
-    const fence = '```';
-    const blocks: string[] = [];
-    const safeStat = redactInlineDiff(statOut.trim());
-    if (safeStat) blocks.push(`### diff --stat\n${fence}text\n${safeStat.slice(0, 4000)}\n${fence}`);
-    const safeDiff = redactInlineDiff(diffOut);
-    const rawBuf = Buffer.from(safeDiff, 'utf8');
-    let clipped = safeDiff;
-    if (rawBuf.length > capBytes) {
-      let end = capBytes;
-      while (end > 0 && (rawBuf[end]! & 0xc0) === 0x80) end -= 1;
-      clipped = `${rawBuf.subarray(0, end).toString('utf8')}\n... [diff truncated at ${capBytes} bytes]`;
-    }
-    blocks.push(clipped.trim() ? `### diff\n${fence}diff\n${clipped.trim()}\n${fence}` : `(empty diff for ${diffRange})`);
-    promptText = `${redactInlineDiff(promptText).trimEnd()}\n\n## Inline Diff (read-only reference)\n\n${blocks.join('\n\n')}\n`;
+    promptText = formatInlinePrompt(promptText, statOut, diffOut, diffRange, capBytes);
     if (spec.prompt_mode === 'file') {
       const inlinePath = path.join(runDir, 'prompt-inline.md');
       fs.writeFileSync(inlinePath, promptText, 'utf8');

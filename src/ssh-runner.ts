@@ -4,9 +4,11 @@ import path from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
 import { fileURLToPath } from 'node:url';
 import { redactInlineDiff, redactSecrets } from './env.ts';
-import { envJson, parseVerdict, readJson, writeJsonAtomic } from './runner-io.ts';
+import { addModelFlag, diffCap, envJson, executorPreset, formatInlinePrompt, launchedModel, parseVerdict, quotaFromStderrTail, readJson, resolvedThinking, tailSummary, textField, thinkingFromArgs, writeJsonAtomic } from './runner-shared.ts';
 import { extractCliUsage } from './token-ledger.ts';
 import { resolveExecutorFamily, type DispatchObservation, type ExecutorSpec, type SshHostSpec } from './types.ts';
+
+export { quotaFromStderrTail } from './runner-shared.ts';
 
 export type SshExecFn = (
   bin: string,
@@ -24,20 +26,6 @@ const VALID_OPS = new Set(['start', 'status', 'cancel', 'inspect', 'merge-base',
 /** 两条 git diff 并行，各 15s。SSH 预算盖住查询和回传，并给随后的启动留下余量。 */
 const INLINE_DIFF_SSH_TIMEOUT_MS = 26_000;
 const REMOTE_BOOT = `python3 -u -c "import json,sys;getattr(sys.stdout,'reconfigure',lambda **k:None)(encoding='utf-8');p=json.loads(sys.stdin.buffer.read().decode('utf-8'));exec(p['script'],{'__name__':'__main__','_P':p})"`;
-
-const PRESETS: Record<string, ExecutorSpec> = {
-  claude: { command: 'claude', args: ['-p', '--output-format', 'text', '--dangerously-skip-permissions'], review_args: ['-p', '--output-format', 'text', '--permission-mode', 'plan'], family: 'claude', prompt_mode: 'stdin' },
-  codex: { command: 'codex', args: ['exec', '--dangerously-bypass-approvals-and-sandbox', '--ephemeral', '-'], review_args: ['exec', '--sandbox', 'read-only', '--ephemeral', '-'], review_diff_mode: 'inline', family: 'openai', prompt_mode: 'stdin' },
-  gemini: { command: 'gemini', args: ['--yolo'], review_args: [], review_diff_mode: 'inline', family: 'gemini', prompt_mode: 'stdin' },
-  grok: { command: 'grok', args: ['--prompt-file', '{prompt_file}', '--cwd', '{worktree}', '--no-memory', '--no-subagents', '--disable-web-search', '--always-approve'], review_args: ['--prompt-file', '{prompt_file}', '--cwd', '{worktree}', '--no-memory', '--no-subagents', '--disable-web-search', '--tools', 'Read,Grep,Glob', '--disallowed-tools', 'Write', '--always-approve'], family: 'grok', prompt_mode: 'file' },
-  pi: { command: 'pi', args: ['-p', '--no-session', '--no-mcp', '--no-skills', '--no-approve', '@{prompt_file}'], review_args: ['-p', '--no-session', '--no-mcp', '--no-skills', '--no-approve', '--tools', 'read,grep,find,ls', '@{prompt_file}'], family: 'pi', prompt_mode: 'file' },
-};
-
-const QUOTA_RE = /\b429\b|rate[-_ ]?limit|quota exceeded|too many requests|usage limit/i;
-const QUOTA_TAIL_CHARS = 2048;
-const DIFF_LINE_RE = /^(?:diff --git\b|index [0-9a-f]{7,}|@@ |\\ No newline at end of file|--- |\+\+\+ |[+-]{3}\s|[+-])/;
-const ASSERT_LINE_RE = /^(?:not ok\b|ok \d+\b|#|AssertionError\b|assert(?:ion)?(?:[.:\s]|$)|Expected\b|Received\b|actual:|expected:|operator:|Traceback\b|FAILED\b|pytest\b|vitest\b|jest\b)/i;
-const CLI_HEAD_RE = /^(?:fatal|error|exception|api error|http error)\b|^(?:HTTP\/\d+(?:\.\d+)?\s+429\b|HTTP\s+429\b|429\b)|^(?:quota exceeded|too many requests|usage limit(?: reached)?|rate[-_ ]?limit(?: exceeded)?)[.!]?$/i;
 
 export interface RemoteRawResult {
   hufu_raw_result?: boolean;
@@ -99,67 +87,17 @@ function loadFinalizeJs(): string {
   return text;
 }
 
-function textField(v: unknown): string {
-  return typeof v === 'string' ? v.trim() : '';
-}
-
 function resolveSpec(executor: string, hostCfg: SshHostSpec, runnerEnv: SshRunnerEnv): ExecutorSpec | null {
   const hostSpec = hostCfg.executors?.[executor];
   if (hostSpec?.command) return hostSpec;
   const custom = runnerEnv.executors?.[executor];
   if (custom?.command) return custom;
-  return PRESETS[executor.toLowerCase()] ?? null;
-}
-
-function resolvedThinking(req: Record<string, unknown>, spec: ExecutorSpec, hostThinking?: string): string {
-  return textField(req.thinking) || textField(spec.thinking) || textField(hostThinking);
-}
-
-function modelFromArgs(args: readonly string[]): string {
-  for (let i = 0; i < args.length; i++) {
-    const a = args[i] ?? '';
-    if (a === '--') break;
-    if ((a === '--model' || a === '-m') && args[i + 1]) {
-      const next = args[i + 1]!.trim();
-      if (next && !next.startsWith('-') && !next.includes('{')) return next;
-    }
-    const eq = /^--model=(.*)$/.exec(a);
-    const inline = eq?.[1]?.trim() ?? '';
-    if (inline && !inline.includes('{')) return inline;
-  }
-  return '';
-}
-
-function hasModelFlag(args: readonly string[]): boolean {
-  for (const a of args) {
-    if (a === '--') break;
-    if (a === '--model' || a === '-m' || a.startsWith('--model=')) return true;
-  }
-  return false;
-}
-
-function thinkingFromArgs(args: readonly string[]): string {
-  for (let i = 0; i < args.length; i++) {
-    const a = args[i] ?? '';
-    if (a === '--') break;
-    if ((a === '--effort' || a === '--reasoning-effort' || a === '--thinking') && args[i + 1]) {
-      const next = args[i + 1]!.trim();
-      if (next && !next.startsWith('-') && !next.includes('{')) return next;
-    }
-    const eq = /^--(?:effort|reasoning-effort|thinking)=(.*)$/.exec(a);
-    const inline = eq?.[1]?.trim() ?? '';
-    if (inline && !inline.includes('{')) return inline;
-    if ((a === '-c' || a === '--config') && args[i + 1]) {
-      const m = /^model_reasoning_effort\s*=\s*["']?([^"'\s]+)["']?$/i.exec(args[i + 1]!.trim());
-      if (m?.[1] && !m[1].includes('{')) return m[1];
-    }
-  }
-  return '';
+  return executorPreset(executor);
 }
 
 function expandArgs(raw: readonly string[], req: Record<string, unknown>, spec: ExecutorSpec, hostThinking?: string): string[] {
   const model = textField(spec.model);
-  const thinking = resolvedThinking(req, spec, hostThinking);
+  const thinking = resolvedThinking(req.thinking, spec.thinking, hostThinking);
   const map: Record<string, string> = {
     '{prompt_file}': '{prompt_file}',
     '{worktree}': String(req.worktree ?? ''),
@@ -171,25 +109,8 @@ function expandArgs(raw: readonly string[], req: Record<string, unknown>, spec: 
     '{thinking}': thinking,
   };
   const out = raw.map((a) => Object.entries(map).reduce((s, [k, v]) => s.split(k).join(v), a));
-  if (model && !raw.some((x) => x.includes('{model}')) && !hasModelFlag(out)) {
-    const pos = out.findIndex((a, i) => a === '--' || (a === '-' && i === out.length - 1));
-    out.splice(pos >= 0 ? pos : out.length, 0, '--model', model);
-  }
+  addModelFlag(out, raw, model);
   return out;
-}
-
-function launchedModel(args: readonly string[], raw: readonly string[], specModel: string): string {
-  const flagged = modelFromArgs(args);
-  if (flagged) return flagged;
-  if (specModel && raw.some((x) => x.includes('{model}'))) return specModel;
-  return '';
-}
-
-function launchedThinking(args: readonly string[], raw: readonly string[], req: Record<string, unknown>, spec: ExecutorSpec, hostThinking?: string): string {
-  const flagged = thinkingFromArgs(args);
-  if (flagged) return flagged;
-  if (raw.some((x) => x.includes('{thinking}'))) return resolvedThinking(req, spec, hostThinking);
-  return textField(req.thinking) || textField(spec.thinking);
 }
 
 export function buildLaunch(req: Record<string, unknown>, spec: ExecutorSpec, hostThinking: string | undefined, family: string): Record<string, unknown> {
@@ -198,7 +119,9 @@ export function buildLaunch(req: Record<string, unknown>, spec: ExecutorSpec, ho
   const args = expandArgs(raw, req, spec, hostThinking);
   if (mode === 'file' && !raw.some((x) => x.includes('{prompt_file}'))) args.push('{prompt_file}');
   const modelVersion = launchedModel(args, raw, textField(spec.model));
-  const thinkingTier = launchedThinking(args, raw, req, spec, hostThinking);
+  const thinkingTier = thinkingFromArgs(args) || resolvedThinking(
+    req.thinking, spec.thinking, raw.some((x) => x.includes('{thinking}')) ? hostThinking : undefined,
+  );
   const timeoutMs = [req.timeout_ms, spec.timeout_ms].find((v) => typeof v === 'number' && Number.isFinite(v));
   const launch: Record<string, unknown> = {
     argv: [spec.command, ...args],
@@ -211,93 +134,19 @@ export function buildLaunch(req: Record<string, unknown>, spec: ExecutorSpec, ho
   return launch;
 }
 
-function isQuotaNoiseLine(raw: string): boolean {
-  if (!raw || raw[0] === ' ' || raw[0] === '\t') return true;
-  const s = raw.trim();
-  return !s || DIFF_LINE_RE.test(s) || ASSERT_LINE_RE.test(s);
-}
-
-function protocolQuota(line: string): boolean {
-  if (!line.startsWith('{') || !line.endsWith('}')) return false;
-  try {
-    const obj = JSON.parse(line) as unknown;
-    if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return false;
-    const rec = obj as Record<string, unknown>;
-    const err = rec.error;
-    const errObj = err && typeof err === 'object' && !Array.isArray(err) ? err as Record<string, unknown> : null;
-    const status = rec.status ?? rec.status_code ?? rec.code ?? errObj?.status ?? errObj?.code ?? errObj?.status_code;
-    const isErr = rec.type === 'error' || rec.is_error === true || err != null || status === 429 || status === '429';
-    return Boolean(isErr) && QUOTA_RE.test(line);
-  } catch {
-    return false;
-  }
-}
-
-/** 非 0 退出只看 stderr 末段 2KB：CLI 错误头或协议 JSON 尾，跳过断言与 diff 上下文。 */
-export function quotaFromStderrTail(stderr: string): boolean {
-  if (!stderr) return false;
-  let tail = stderr.length > QUOTA_TAIL_CHARS ? stderr.slice(-QUOTA_TAIL_CHARS) : stderr;
-  if (stderr.length > QUOTA_TAIL_CHARS) {
-    const nl = tail.indexOf('\n');
-    if (nl >= 0) tail = tail.slice(nl + 1);
-  }
-  const kept: string[] = [];
-  for (const raw of tail.split(/\r?\n/)) {
-    if (!raw.trim() || isQuotaNoiseLine(raw)) continue;
-    kept.push(raw.trim());
-  }
-  for (let i = kept.length - 1; i >= 0; i--) {
-    const ln = kept[i]!;
-    if (ln.startsWith('{') && ln.endsWith('}')) {
-      if (protocolQuota(ln)) return true;
-      break;
-    }
-  }
-  return kept.some((ln) => CLI_HEAD_RE.test(ln) && QUOTA_RE.test(ln));
-}
-
-function tailSummary(text: string): string {
-  let slice = text.length > 8192 ? text.slice(-8192) : text;
-  if (text.length > 8192) {
-    const nl = slice.indexOf('\n');
-    slice = nl >= 0 && nl < 4096 ? slice.slice(nl + 1) : text.slice(-4096);
-  }
-  const clean = redactSecrets(redactInlineDiff(slice)).text.trim();
-  return clean.length > 1200 ? clean.slice(-1200) : clean;
-}
-
-function diffCap(spec: ExecutorSpec): number {
-  const raw = Number(spec.review_diff_max_bytes);
-  return Number.isFinite(raw) ? Math.min(524_288, Math.max(1024, Math.floor(raw))) : 122_880;
-}
-
 /** env.ts 的标记是 [REDACTED_SECRET]；远端 inline 提示沿用既有 [REDACTED] 契约。 */
 function remoteDiffText(text: string): string {
   return redactInlineDiff(text).replaceAll('[REDACTED_SECRET]', '[REDACTED]');
 }
 
-function clipUtf8(buf: Buffer, capBytes: number): string {
-  let end = Math.min(capBytes, buf.length);
-  while (end > 0 && end < buf.length && (buf[end]! & 0xc0) === 0x80) end -= 1;
-  return buf.subarray(0, end).toString('utf8');
-}
-
 export function buildInlinePrompt(prompt: string, stat: string, diff: string, range: string, capBytes: number): string {
-  const fence = '```';
-  const blocks: string[] = [];
-  const safeStat = remoteDiffText(stat.trim());
-  if (safeStat) blocks.push(`### diff --stat\n${fence}text\n${safeStat.slice(0, 4000)}\n${fence}`);
-  let safeDiff = remoteDiffText(diff);
-  const buf = Buffer.from(safeDiff, 'utf8');
-  if (buf.length > capBytes) safeDiff = `${clipUtf8(buf, capBytes)}\n... [diff truncated at ${capBytes} bytes]`;
-  blocks.push(safeDiff.trim() ? `### diff\n${fence}diff\n${safeDiff.trim()}\n${fence}` : `(empty diff for ${range})`);
-  return `${remoteDiffText(prompt).trimEnd()}\n\n## Inline Diff (read-only reference)\n\n${blocks.join('\n\n')}\n`;
+  return formatInlinePrompt(prompt, stat, diff, range, capBytes, remoteDiffText);
 }
 
 /** 把哑 worker 的原始 stdout/stderr 收成派发回执。脱敏、429、Verdict、Token 只走 TS 真源。 */
 export function finalizeRawResult(raw: RemoteRawResult): DispatchObservation {
   const did = String(raw.dispatch_id ?? '');
-  const summary = tailSummary(raw.combined || '') || (raw.exit_code === 0 ? 'completed' : `exit ${raw.exit_code ?? 'error'}`);
+  const summary = tailSummary(raw.combined || '', (s) => redactSecrets(redactInlineDiff(s)).text) || (raw.exit_code === 0 ? 'completed' : `exit ${raw.exit_code ?? 'error'}`);
   const extracted = extractCliUsage(raw.combined || '', { cli: textField(raw.executor), family: textField(raw.family) });
   const usage = extracted.usage ?? undefined;
   const base: DispatchObservation = { schema_version: 1, dispatch_id: did, remote: 'dead' };

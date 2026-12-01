@@ -1,4 +1,4 @@
-import { spawn, spawnSync } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -6,8 +6,10 @@ import { fileURLToPath } from 'node:url';
 import { probeLocalHost } from './admission.ts';
 import { buildRemoteRunnerEnv, buildWorkerEnv } from './env.ts';
 import { isSha40, isValidTrackerProject, SHA40_RE, type DispatchObservation, type DispatchRequest, type ExecutorSpec, type HostHealthSnapshot, type HufuConfig, type MrDetail, type RemoveWorktreeResult, type RunnerAdapter, type Sha40, type TrackerSnapshot, type WorktreeInspection } from './types.ts';
+import { codexReviewArgs, dispatchCommandMark, hasDispatchMark, PRESETS, readPidFile, readProcessCommand } from './runner-shared.ts';
 import { remoteHost } from './workspace.ts';
 export { buildWorkerEnv } from './env.ts';
+export { CODEX_REVIEW_ARGS_POSIX, CODEX_REVIEW_ARGS_WINDOWS, codexReviewArgs, dispatchCommandMark } from './runner-shared.ts';
 const CI_MAP: Record<string, TrackerSnapshot['ci_state']> = { created: 'pending', pending: 'pending', waiting_for_resource: 'pending', preparing: 'pending', scheduled: 'pending', manual: 'pending', running: 'running', success: 'success', failed: 'failed', canceled: 'failed', cancelled: 'failed' };
 const LOCK_RE = /EPERM|EBUSY|EACCES|being used|Permission denied|resource busy|cannot access/i;
 const KINDS = new Set(['started', 'ask', 'done', 'error']), CODES = new Set(['QUOTA_FREEZE', 'SPAWN_FAIL', 'UNSUPPORTED', 'CANCEL_UNKNOWN', 'INFRA_TIMEOUT', 'INFRA_SLOTS_FULL', 'INFRA_MAX_TURNS']);
@@ -19,17 +21,8 @@ export interface AdapterDeps {
   readProcessCommand?: (pid: number) => string | null;
   probePid?: (pid: number) => boolean | 'unknown';
 }
-/** Windows 默认不强加 `--sandbox read-only`（会撞 ACL Error 5），也不默改用户显式配置为无沙箱。 */
-export const CODEX_REVIEW_ARGS_POSIX = ['exec', '--sandbox', 'read-only', '--ephemeral', '-'] as const;
-export const CODEX_REVIEW_ARGS_WINDOWS = ['exec', '--ephemeral', '-'] as const;
-const CODEX_PRESET_BASE: ExecutorSpec = {
-  command: 'codex', args: ['exec', '--dangerously-bypass-approvals-and-sandbox', '--ephemeral', '-'],
-  review_diff_mode: 'inline', family: 'openai', prompt_mode: 'stdin',
-};
-export function codexReviewArgs(platform: string = process.platform): string[] {
-  const args: readonly string[] = platform === 'win32' ? CODEX_REVIEW_ARGS_WINDOWS : CODEX_REVIEW_ARGS_POSIX;
-  return [...args];
-}
+const { review_args: _posixReviewArgs, ...codexPreset } = PRESETS.codex;
+const CODEX_PRESET_BASE = { ...codexPreset, args: [...codexPreset.args] };
 /** 仅在 Windows 上缺省补齐默认 Codex 审查参数；用户显式配置的 review_args 原样保留。 */
 export function withDefaultCodexReview(executors: Record<string, ExecutorSpec> | undefined, platform: string = process.platform): Record<string, ExecutorSpec> | undefined {
   if (platform !== 'win32') return executors;
@@ -40,22 +33,16 @@ export function withDefaultCodexReview(executors: Record<string, ExecutorSpec> |
   return executors;
 }
 export interface PidMarkProbe { role: 'worker' | 'child'; alive: boolean | 'unknown'; command: string | null }
-export function dispatchCommandMark(dispatchId: string): string {
-  return `hufu-dispatch:${dispatchId.replace(/[^A-Za-z0-9._-]/g, '_')}`;
-}
 export function commandMarksFor(dispatchId: string, receiptPath: string): string[] {
   return [dispatchCommandMark(dispatchId), path.join(path.dirname(receiptPath), 'state.json')];
 }
 /** 命令行含标记才算活着。Worker 复用而 child 仍可能存活时保守判 unknown，避免误判已死。 */
 export function judgeMarkedLiveness(marks: readonly string[], probes: readonly PidMarkProbe[]): 'alive' | 'dead' | 'unknown' {
-  const norm = (s: string) => s.replace(/\\/g, '/').toLowerCase();
-  const needles = marks.map((m) => norm(m)).filter(Boolean);
-  const hasMark = (command: string) => { const hay = norm(command); return needles.some((m) => hay.includes(m)); };
   let matched = false, reuse = false, childMaybeAlive = false;
   for (const p of probes) {
     if (p.role === 'child' && p.alive !== false) childMaybeAlive = true;
     if (p.alive !== true || p.command == null) continue;
-    if (hasMark(p.command)) matched = true;
+    if (hasDispatchMark(p.command, marks)) matched = true;
     else if (p.role === 'worker') reuse = true;
   }
   if (matched) return 'alive';
@@ -63,25 +50,9 @@ export function judgeMarkedLiveness(marks: readonly string[], probes: readonly P
   if (reuse) return 'dead';
   return 'unknown';
 }
-function readPidFile(file: string): number | null {
-  try { const n = Number(fs.readFileSync(file, 'utf8').trim()); return Number.isInteger(n) && n > 0 ? n : null; } catch { return null; }
-}
 function defaultProbePid(pid: number): boolean | 'unknown' {
   if (!Number.isInteger(pid) || pid <= 0) return false;
   try { process.kill(pid, 0); return true; } catch (e) { return (e as NodeJS.ErrnoException).code === 'ESRCH' ? false : 'unknown'; }
-}
-function defaultReadProcessCommand(pid: number): string | null {
-  try {
-    if (process.platform === 'win32') {
-      const run = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', `(Get-CimInstance Win32_Process -Filter "ProcessId=${Number(pid)}").CommandLine`], { shell: false, windowsHide: true, encoding: 'utf8', timeout: 4000 });
-      if (run.error || run.status !== 0) return null;
-      return (run.stdout || '').replace(/\r/g, '').trim() || null;
-    }
-    if (fs.existsSync(`/proc/${pid}/cmdline`)) return fs.readFileSync(`/proc/${pid}/cmdline`).toString('utf8').replace(/\0/g, ' ').trim() || null;
-    const run = spawnSync('ps', ['-p', String(pid), '-o', 'command='], { shell: false, windowsHide: true, encoding: 'utf8', timeout: 4000 });
-    if (run.error || run.status !== 0) return null;
-    return (run.stdout || '').trim() || null;
-  } catch { return null; }
 }
 const shaOf = (v: unknown): Sha40 | null => (isSha40(v) ? v : null), parseJson = (t: string): any => { try { return JSON.parse(t); } catch { return undefined; } };
 export function parseGlabMrOutput(jsonText: string, targetTip?: string): TrackerSnapshot {
@@ -236,7 +207,7 @@ export class LocalRunnerAdapter implements RunnerAdapter {
   private readonly platform: NodeJS.Platform; private readonly readProcessCommand: (pid: number) => string | null; private readonly probePid: (pid: number) => boolean | 'unknown';
   constructor(cfg: HufuConfig, deps: AdapterDeps = {}) {
     this.cfg = cfg; this.exec = deps.exec ?? defaultExec; this.timeoutMs = deps.timeoutMs; this.baseEnv = deps.baseEnv ?? {}; this.repoDir = deps.repoDir ?? process.cwd();
-    this.platform = deps.platform ?? process.platform; this.readProcessCommand = deps.readProcessCommand ?? defaultReadProcessCommand; this.probePid = deps.probePid ?? defaultProbePid;
+    this.platform = deps.platform ?? process.platform; this.readProcessCommand = deps.readProcessCommand ?? readProcessCommand; this.probePid = deps.probePid ?? defaultProbePid;
   }
   private wEnv() { return buildWorkerEnv({ ...process.env, ...this.baseEnv }); }
   private gitReadEnv() { return { ...process.env, ...this.baseEnv, GIT_TERMINAL_PROMPT: '0' }; }

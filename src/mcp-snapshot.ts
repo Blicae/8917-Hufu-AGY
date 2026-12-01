@@ -902,7 +902,7 @@ export function boardSummary(c: Ctx, args: Record<string, any>, workspaces: Work
     s.cards.length ? `待处理卡=${s.cards.slice(0, 5).map((x) => `${x.id}(${x.ticket_id}:${x.kind})`).join('; ')}` : '',
   ].filter(Boolean).join('\n');
   const { bulletin_total: _bulletinTotal, bulletin_today: _bulletinToday, scorecard_by_host: _scorecardByHost, ...boardSnap } = s;
-  const body = args.compact === true ? { workspace_id: s.workspace_id, state_version: s.state_version, repo: s.repo, target_branch: s.target_branch, ...(safeCfgMeta ? { config_meta: safeCfgMeta } : {}), plan: s.plan, release: s.release, waves: s.waves, tracks: s.tracks, cards: s.cards, ready: s.ready, gc_queue: s.gc_queue, guard: s.guard, auto_merge: s.auto_merge, gc_auto_delete: s.gc_auto_delete } : boardSnap;
+  const body = args.compact === true ? { workspace_id: s.workspace_id, state_version: s.state_version, repo: s.repo, target_branch: s.target_branch, ...(safeCfgMeta ? { config_meta: safeCfgMeta } : {}), plan: s.plan, release: s.release, waves: s.waves, tracks: s.tracks, cards: s.cards, ready: s.ready, flying: s.flying, gc_queue: s.gc_queue, guard: s.guard, auto_merge: s.auto_merge, gc_auto_delete: s.gc_auto_delete } : boardSnap;
   return okRes(body, brief);
 }
 

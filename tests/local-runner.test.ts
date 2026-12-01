@@ -999,13 +999,15 @@ console.log('VERDICT: PASS');
     const obsBad = await poll('d-in-bad', recBad);
     assert.equal(obsBad.error_code, 'SPAWN_FAIL');
 
+    const sharedSrc = fs.readFileSync(path.join(process.cwd(), 'src', 'runner-shared.ts'), 'utf8');
     const localSrc = fs.readFileSync(path.join(process.cwd(), 'src', 'local-runner.ts'), 'utf8');
     const sshSrc = fs.readFileSync(path.join(process.cwd(), 'src', 'ssh-runner.ts'), 'utf8');
+    assert.match(sharedSrc, /--dangerously-bypass-approvals-and-sandbox/);
+    assert.match(sharedSrc, /--ephemeral/);
+    assert.match(sharedSrc, /--dangerously-skip-permissions/);
+    assert.match(sharedSrc, /@\{prompt_file\}/);
     for (const src of [localSrc, sshSrc]) {
-      assert.match(src, /--dangerously-bypass-approvals-and-sandbox/);
-      assert.match(src, /--ephemeral/);
-      assert.match(src, /--dangerously-skip-permissions/);
-      assert.match(src, /@\{prompt_file\}/);
+      assert.match(src, /executorPreset/);
       assert.match(src, /review_diff_mode.*inline/);
     }
   } finally {

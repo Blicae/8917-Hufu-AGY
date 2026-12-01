@@ -34,6 +34,13 @@ function gitReadEnv(): NodeJS.ProcessEnv {
   return env;
 }
 
+function verifyRunEnv(): NodeJS.ProcessEnv {
+  const env = gitReadEnv();
+  delete env.HUFU_WORKER;
+  delete env.HUFU_DISABLE_HOOKS;
+  return env;
+}
+
 type VerifyResult = { ok: true } | { ok: false; argv: string[]; output: string };
 
 async function runOneVerify(t: TicketRecord, argv: string[]): Promise<VerifyResult> {
@@ -43,7 +50,7 @@ async function runOneVerify(t: TicketRecord, argv: string[]): Promise<VerifyResu
   try {
     return await new Promise<VerifyResult>((resolve) => {
       const child = spawn(bin, argv.slice(1), {
-        cwd: t.worktree, shell: false, windowsHide: true, env: gitReadEnv(), stdio: ['ignore', 'pipe', 'pipe'],
+        cwd: t.worktree, shell: false, windowsHide: true, env: verifyRunEnv(), stdio: ['ignore', 'pipe', 'pipe'],
       });
       const maxBuffer = 1024 * 1024;
       let failure = '';

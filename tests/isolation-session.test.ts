@@ -166,7 +166,11 @@ test('mcp: plugin-dir launch never hijacks to workspace_bindings[0], promotes ex
     runner: { command: 'builtin', target_host: 'local', coding_executors: ['codex'], review_executors: ['claude'] },
   }));
 
-  const env: NodeJS.ProcessEnv = { ...process.env, HUFU_USER_CONFIG: userCfgPath, HUFU_APP_HTML: path.join(process.cwd(), 'dist', 'app.html'), HUFU_SKIP_BOOT_RECONCILE: '1' };
+  const localHtml = path.join(process.cwd(), 'dist', 'app.html');
+  const commonRaw = git(process.cwd(), ['rev-parse', '--git-common-dir']);
+  const mainRepoHtml = path.join(path.dirname(path.resolve(process.cwd(), commonRaw)), 'dist', 'app.html');
+  const appHtml = fs.existsSync(localHtml) ? localHtml : mainRepoHtml;
+  const env: NodeJS.ProcessEnv = { ...process.env, HUFU_USER_CONFIG: userCfgPath, HUFU_APP_HTML: appHtml, HUFU_SKIP_BOOT_RECONCILE: '1' };
   delete env.HUFU_CWD;
   delete env.HUFU_DB_PATH;
   delete env.HUFU_CONFIG;

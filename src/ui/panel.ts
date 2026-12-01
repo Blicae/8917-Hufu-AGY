@@ -485,7 +485,9 @@ function syncChrome(rows: Row[]): void {
 function accept(snap: Snap): void {
   const first = !booted;
   const prevWs = last.workspace_id;
-  last = snap;
+  const sameWs = Boolean(prevWs && snap.workspace_id && prevWs === snap.workspace_id);
+  const isPartial = snap.bulletin === undefined && snap.scorecard === undefined && !snap.unbound;
+  last = sameWs && isPartial ? { ...last, ...snap } : snap;
   lastSyncIso = snap.synced_at || new Date().toISOString();
   if (prevWs && snap.workspace_id && prevWs !== snap.workspace_id) {
     detailCache.clear(); openTasks.clear(); openGates.clear(); openMrFiles.clear(); openMs.clear(); openStream.clear(); openDims.clear();
@@ -493,7 +495,7 @@ function accept(snap: Snap): void {
     docPreview = null;
     docSeq += 1;
   }
-  if (first) { seenSeq = bulletinMax(snap); booted = true; }
+  if (first && !isPartial) { seenSeq = bulletinMax(snap); booted = true; }
 }
 
 function parseCardOptions(c: Card): string[] {
@@ -1400,7 +1402,8 @@ void (async (): Promise<void> => {
     accept(s);
     render();
     if (timer) { clearTimeout(timer); timer = undefined; }
-    arm();
+    if (s.bulletin === undefined && !s.unbound) void poll();
+    else arm();
   };
   app.onhostcontextchanged = (ctx: Parameters<NonNullable<App['onhostcontextchanged']>>[0]): void => { applyCtx(ctx); if (connected) { readCaps(); render(); } };
   await app.connect();

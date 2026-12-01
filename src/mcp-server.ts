@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { listUserWorkspaceHints, loadConfig, type WorkspaceSummary } from './types.ts';
@@ -34,8 +35,32 @@ const TOOLS = [
 ];
 const uriToDir = (u: unknown): string | null => { if (typeof u !== 'string' || !u) return null; try { return u.startsWith('file:') ? fileURLToPath(u) : path.resolve(u); } catch { return null; } };
 
+function loadOrCreateUiToken(): string {
+  const envTok = process.env.HUFU_UI_TOKEN?.trim();
+  if (envTok && /^[0-9a-f]{32}$/i.test(envTok)) return envTok.toLowerCase();
+  const userCfg = process.env.HUFU_USER_CONFIG?.trim();
+  const tokenFile = userCfg
+    ? path.join(path.dirname(path.resolve(userCfg)), `${path.basename(userCfg)}.ui-token`)
+    : path.join(os.homedir(), '.hufu', 'ui-token');
+  try {
+    const st = fs.lstatSync(tokenFile);
+    if (st.isFile() && !st.isSymbolicLink()) {
+      const existing = fs.readFileSync(tokenFile, 'utf8').trim();
+      if (/^[0-9a-f]{32}$/i.test(existing)) return existing.toLowerCase();
+    }
+  } catch {}
+  const fresh = crypto.randomBytes(16).toString('hex');
+  try {
+    fs.mkdirSync(path.dirname(tokenFile), { recursive: true, mode: 0o700 });
+    const tmp = `${tokenFile}.tmp.${process.pid}.${Date.now()}`;
+    fs.writeFileSync(tmp, `${fresh}\n`, { mode: 0o600 });
+    fs.renameSync(tmp, tokenFile);
+  } catch {}
+  return fresh;
+}
+
 async function main(): Promise<void> {
-  const uiToken = crypto.randomBytes(16).toString('hex');
+  const uiToken = loadOrCreateUiToken();
   const pinnedRoot = process.env.HUFU_CWD ? resolveWorkspace(process.env.HUFU_CWD).worktreeRoot : null;
   const ctxPool = new Map<string, Ctx>(), idToRoot = new Map<string, string>();
   const holder = { cur: openCtx(process.env.HUFU_CWD || process.cwd(), uiToken) };

@@ -765,10 +765,8 @@ export class EngineRouting {
   }
   private skillList(raw: string | null | undefined): string[] {
     if (!raw?.trim()) return [];
-    try {
-      const v = JSON.parse(raw) as unknown;
-      return Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string' && x.trim() !== '') : [];
-    } catch { return []; }
+    try { const v = JSON.parse(raw) as unknown; return Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string' && x.trim() !== '') : []; }
+    catch { return []; }
   }
   /** 技能只作按需参考，不要求每张小票跑完整仪式。 */
   private guidance(t: TicketRecord, role: 'impl' | 'review'): string {
