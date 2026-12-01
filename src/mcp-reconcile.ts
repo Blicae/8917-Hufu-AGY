@@ -355,7 +355,7 @@ function schedulePacedKick(c: Ctx, ids: string[], paceMs: number): void {
         void ensureFreshHostHealth(c, tk.host).then(() => {
           if (c.stale) return;
           const cur = c.store.getTicket(head);
-          if (!cur || cur.state !== 'queued' || c.store.hasInflight(head)) {
+          if (!cur || cur.state !== 'queued' || c.store.hasInflight(head) || c.engine.isStopIntentLive(head)) {
             clearKickPending(c, head);
             if (tail.length) step(tail);
             return;
@@ -565,6 +565,36 @@ function consumableTerminal(obs: { remote?: string; kind?: string; review?: { he
   if (obs.kind === 'done' || obs.kind === 'error' || obs.kind === 'ask') return true;
   return obs.kind === 'started' && isSha40(obs.review?.head_sha);
 }
+async function maybeSyncDepBase(c: Ctx, t: TicketRecord): Promise<boolean> {
+  if (!depsOf(t).length || t.hops !== 0 || t.state !== 'queued' || !t.worktree || !t.branch || !t.target_branch) return false;
+  if (c.engine.isStopIntentLive(t.id) || c.store.worktreeBusy(t.worktree, t.host)) return false;
+  if (!c.adapter.resolveRef || !c.adapter.ensureWorktree) return false;
+  const refDir = resolveRefDirFor(c, t.host);
+  let latestTip = await c.adapter.resolveRef(t.host, refDir, t.target_branch).catch(() => null);
+  if (c.cfg.tracker.kind !== 'local' && !t.target_branch.startsWith('origin/')) {
+    const remoteTip = await c.adapter.resolveRef(t.host, refDir, `origin/${t.target_branch}`).catch(() => null);
+    if (isSha40(remoteTip) && (!isSha40(latestTip) || (remoteTip !== latestTip && c.adapter.isAncestor && await c.adapter.isAncestor(t.host, t.worktree, latestTip, remoteTip).catch(() => false)))) {
+      latestTip = remoteTip;
+    }
+  }
+  if (!isSha40(latestTip) || latestTip === t.base_sha) return false;
+  const ew = await c.adapter.ensureWorktree(t.host, t.worktree, t.branch, latestTip, t.base_sha).catch((e): { ok: boolean; worktree: string; synced?: boolean; error?: string } => ({ ok: false, worktree: t.worktree, error: (e as Error).message }));
+  if (ew.ok && ew.synced) {
+    return c.store.tx(() => {
+      const cur = c.store.getTicket(t.id);
+      if (!cur || cur.base_sha !== t.base_sha) return false;
+      const oldBase = cur.base_sha;
+      cur.base_sha = latestTip!;
+      c.store.saveTicket(cur);
+      c.store.audit(t.id, 'base_synced', `${oldBase.slice(0, 8)}->${latestTip!.slice(0, 8)}`, null, { old_base_sha: oldBase, base_sha: latestTip });
+      return true;
+    });
+  }
+  if (!ew.ok) {
+    skipAuditDedup(c, t.id, t.revision, 'base_sync_skip', ew.error || 'sync_failed');
+  }
+  return false;
+}
 export async function syncInflight(c: Ctx): Promise<void> {
   if (c.stale) return;
   if (c.syncing) {
@@ -636,6 +666,7 @@ export async function syncInflight(c: Ctx): Promise<void> {
       if (count > 0) startedByHost.set(host, (startedByHost.get(host) ?? 0) + count);
     };
     for (const t of c.store.listTickets()) {
+      if (c.engine.isStopIntentLive(t.id)) continue;
       const maxConc = admissionCfgFor(c, t.host)?.max_concurrency;
       if (t.state === 'reviewing' && !open.has(t.id) && !c.store.hasInflight(t.id) && !c.store.worktreeBusy(t.worktree, t.host, t.id)) {
         const left = hostBudgetLeft(t.host, 'review');
@@ -667,10 +698,12 @@ export async function syncInflight(c: Ctx): Promise<void> {
         const siblings = t.review_group ? reviewSiblingHints(c, t) : undefined;
         const br = await c.engine.beginReviews(t.id, Math.min(needRev, left), maxConc, siblings);
         if (br.ok && br.executors?.length) markStartedHost(t.host, br.executors.length);
-        if (br.ok || br.reason === 'clean_commit' || br.reason === 'all_reviewers_frozen') changed = true;
+        if (br.reason === 'clean_commit_nudge') { changed = true; c.syncQueued = true; }
+        else if (br.ok || br.reason === 'clean_commit' || br.reason === 'all_reviewers_frozen') changed = true;
       } else if (ev === 'append' || ev === 'retry_in_place' || kp != null || ev === 'review_verdict' || ev === 'review_void' || ev === 'decide_card' || (ev === 'start_fail' && t.start_fails < c.engine.maxStart) || (ev === 'quota_freeze' && !isRevFreeze && quotaCanRetryNow(c, t, false)) || (t.hops > 0 && pend.length > 0 && (ev !== 'quota_freeze' || quotaCanRetryNow(c, t, false)))) {
         if (kp?.not_before_ms && Date.now() < kp.not_before_ms && ev !== 'append' && ev !== 'retry_in_place' && ev !== 'decide_card') continue;
         if (hostBudgetLeft(t.host, 'impl') <= 0) continue;
+        if (deps.length && t.hops === 0 && await maybeSyncDepBase(c, t)) changed = true;
         const rk = await c.engine.kick(t.id, kp?.executor ?? undefined, maxConc);
         if (kp != null) {
           const after = c.store.getTicket(t.id);
@@ -683,6 +716,7 @@ export async function syncInflight(c: Ctx): Promise<void> {
         if (depEv === 'dep_wait' || depEv === 'dep_unlocked') {
           if (depEv === 'dep_wait') c.store.audit(t.id, 'dep_unlocked', deps.join(','));
           if (hostBudgetLeft(t.host, 'impl') <= 0) continue;
+          if (await maybeSyncDepBase(c, t)) changed = true;
           const rk = await c.engine.kick(t.id, undefined, maxConc);
           if (rk.ok) markStartedHost(t.host);
           if (rk.ok || rk.reason) changed = true;
@@ -712,7 +746,7 @@ export async function syncInflight(c: Ctx): Promise<void> {
       const liveCfg = liveAuthorizedConfig(c, 'auto_merge');
       if (c.stale || !liveCfg) break;
       const t = c.store.getTicket(row.id);
-      if (!t || t.state !== 'ready_to_merge' || blocked.has(t.id)) continue;
+      if (!t || t.state !== 'ready_to_merge' || blocked.has(t.id) || c.engine.isStopIntentLive(t.id)) continue;
       if (!autoMergeEvidenceOk(c, t, liveCfg)) { if (skipAuditDedup(c, t.id, t.revision, 'auto_merge_skip', 'review_evidence')) changed = true; continue; }
       try {
         const eng = c.engine, engCfg = c.cfg;
@@ -723,7 +757,7 @@ export async function syncInflight(c: Ctx): Promise<void> {
     if (c.adapter.isAncestor) {
       const indAt = c.indirectProbeAt ?? (c.indirectProbeAt = new Map());
       for (const row of c.store.listTickets()) {
-        if (c.stale || DONE.has(row.state) || RECONCILE_FLYING.has(row.state)) continue;
+        if (c.stale || DONE.has(row.state) || RECONCILE_FLYING.has(row.state) || c.engine.isStopIntentLive(row.id)) continue;
         const sha = row.reviewed_sha || row.head_sha;
         if (!isSha40(sha) || sha === row.base_sha || !row.worktree) continue;
         if (Date.now() - (indAt.get(row.id) ?? 0) < 60000) continue;

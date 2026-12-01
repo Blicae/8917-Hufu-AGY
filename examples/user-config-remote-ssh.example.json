@@ -26,11 +26,6 @@
               "PATH": "/home/user/.local/bin:/usr/local/bin:/usr/bin:/bin",
               "PI_CODING_AGENT_DIR": "/home/user/.pi/agent",
               "CODEX_HOME": "/home/user/.codex"
-            },
-            "admission": {
-              "max_concurrency": 2,
-              "burst_step": 1,
-              "pace_interval_ms": 8000
             }
           }
         }

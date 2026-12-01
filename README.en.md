@@ -1,14 +1,21 @@
+<div align="center">
+
+<img src="./assets/logo.png" width="88" alt="hufu-AGY logo" />
+
 # hufu-AGY (Hufu)
 
-**English** | [简体中文](./README.md)
+**Zero-Dependency Headless Multi-Agent Orchestration Plugin for Antigravity Desktop (macOS / Windows)**
+
+**English** · [简体中文](./README.md)
 
 [![CI](https://github.com/Blicae/hufu-AGY/actions/workflows/ci.yml/badge.svg)](https://github.com/Blicae/hufu-AGY/actions/workflows/ci.yml)
 [![Node.js >= 24](https://img.shields.io/badge/node-%3E%3D24.0.0-339933)](https://nodejs.org/)
 [![Zero Runtime Dependencies](https://img.shields.io/badge/runtime%20deps-0-blue)](./package.json)
 [![License: MIT](https://img.shields.io/badge/license-MIT-yellow)](./LICENSE)
 
-> **A zero-dependency headless multi-agent orchestration plugin for Antigravity Desktop (macOS / Windows).** Remote Linux workers run through the built-in headless SSH runner.  
-> Keep your main chat session clean as a strategic advisor while delegating parallel worktree coding, CI checks, cross-family 40-char `HEAD SHA` reviews, merge gates, and safe worktree cleanup to a control plane with no resident port. While the panel is open it polls with adaptive throttling; GitLab, GitHub, and SSH calls stay on strict cooldowns, and a hidden tab pauses polling.
+</div>
+
+> **Keep your main chat session clean as a strategic advisor.** Delegate parallel worktree coding, verification gates, cross-family 40-char `HEAD SHA` code review, merge checks, and safe worktree cleanup to a zero-port control plane. Remote Linux workers execute via the built-in SSH runner; panels adapt polling throttling while open and pause when hidden, keeping GitLab, GitHub, and SSH calls within strict cooldowns.
 
 ---
 
@@ -25,6 +32,7 @@
   - **Split Budgets & 8-Gate Worktree GC**: Separates start failures, review rework limits (default max 2), and hop fuses; verifies cleanliness, branch identity, and stash state before removing worktrees.
 - **Read-Only Warm-Paper Dashboard (MCP Apps `ui://hufu/panel`)**: warm-paper and warm-dark themes, four read-only tabs (总览 / 战报 / 评分 / 策略: overview, reports, scorecard, policy), a version mark in the header, and adaptive near-real-time refresh while the panel is open. Hidden tabs pause polling. Merge and cleanup still require trusted `workflow.auto_merge` / `gc.auto_delete` or an explicit confirmation.
 - **Multi-Workspace Isolation & Dual-Surface Dashboard (0.2.10)**: maintains an isolated context pool per repository root so each project reads and writes its own `<git-common-dir>/hufu/hufu.sqlite`, automatically tracks `roots/list_changed`, locks conversation-scoped side panes (`aux_pane`) strictly to the active project, and shows a compact read-only workspace switcher in the left global plugin sidebar.
+- **Zero-Token Watch, Orchestration Guards & Self-Check (0.2.11)**: emits ready-to-run `node dist/hooks.mjs watch --cwd <repo>` (`watch_cmd`) for zero-token wakeup; enforces `allowed_files` scope/wave collision guards, `verify_commands` pre-review checks with cross-process locking, and `review_group` coordination; auto-syncs untouched `depends_on` worktree bases on unlock, provides 1-shot `clean_commit` auto-nudge recovery and atomic `stop_intent` cancellation; separates stateless `remote-worker.py`, 5-CLI `token-ledger`, and `npm run doctor`.
 - **Live Model Scorecard & Telemetry**: Tracks reliability, low-rework rate, review quality, and efficiency by model version + reasoning effort, separating infra timeouts/rate-limits from model quality.
 
 ---
@@ -44,7 +52,7 @@ npm ci
 npm run install:plugin
 ```
 
-`npm run install:plugin` builds the standalone bundles and syncs all 12 verified plugin files into `~/.gemini/config/plugins/hufu-agy/` (override with `--dest <dir>` or `HUFU_PLUGIN_DIR`, with SHA256 verification). To update later:
+`npm run install:plugin` builds the standalone bundles and syncs all 13 verified plugin files into `~/.gemini/config/plugins/hufu-agy/` (override with `--dest <dir>` or `HUFU_PLUGIN_DIR`, with SHA256 verification). To update later:
 
 ```bash
 git pull && npm ci && npm run install:plugin
@@ -112,8 +120,19 @@ Submit with slim `hufu_submit_ticket` (title + branch) or one-shot `hufu_submit_
 
 ---
 
+## Environment Self-Check
+
+```bash
+npm run doctor
+npm run --silent doctor -- --json
+npm run doctor -- --cwd <repo> --offline
+```
+
+`npm run doctor` checks Node.js 24 (`node:sqlite`), `git`, four-layer config loading, local coding executors and the active review pool, SSH target & required host fields, Windows `shell: false` spawn rules (`.cmd` npm shims / `.exe` / `.mjs`), and installed plugin parity (`13/13` files). Pass `--offline` to run offline without probing SSH or trackers. See [docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md) for the module boundary map.
+
 ## Documentation
 
+- [Architecture Map (0.2.11)](./docs/ARCHITECTURE.md)
 - [Runner & Telemetry Protocol](./docs/RUNNER-PROTOCOL.md)
 - [Advisor Rules](./rules/AGENTS.md)
 - [Repo Config Example](./examples/config.example.json), [User Config Example](./examples/user-config.example.json), [Local Example](./examples/user-config-local.example.json) & [Remote SSH Example](./examples/user-config-remote-ssh.example.json)

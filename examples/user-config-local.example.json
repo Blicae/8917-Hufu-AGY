@@ -9,11 +9,6 @@
         "target_host": "local",
         "hosts": ["local"],
         "worktrees_root": "/abs/path/to/local-worktrees",
-        "admission": {
-          "max_concurrency": 2,
-          "burst_step": 1,
-          "pace_interval_ms": 8000
-        },
         "coding_executors": ["claude", "codex"],
         "review_executors": ["codex", "claude", "gemini"]
       },

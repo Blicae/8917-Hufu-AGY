@@ -4070,3 +4070,106 @@ if (op === 'start') {
     try { fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); } catch {}
   }
 });
+
+test('depends_on unlock auto-syncs untouched downstream worktree and base_sha when main advances', async () => {
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'hufu-dep-sync-')));
+  const repo = path.join(root, 'repo');
+  const dbDir = path.join(root, 'db');
+  const mockBin = path.join(root, 'mock-coder.mjs');
+  const userCfgPath = path.join(root, 'user.json');
+  fs.mkdirSync(repo, { recursive: true });
+  fs.mkdirSync(dbDir, { recursive: true });
+  git(repo, ['init', '-b', 'main']);
+  git(repo, ['config', 'user.email', 'runner@example.com']);
+  git(repo, ['config', 'user.name', 'runner']);
+  fs.writeFileSync(path.join(repo, 'init.txt'), 'v1\n');
+  git(repo, ['add', 'init.txt']);
+  git(repo, ['commit', '-m', 'init']);
+  const base1 = git(repo, ['rev-parse', 'HEAD']);
+  fs.writeFileSync(mockBin, 'process.exit(0);\n');
+  fs.mkdirSync(path.join(repo, '.hufu'), { recursive: true });
+  fs.writeFileSync(path.join(repo, '.hufu', 'config.json'), JSON.stringify({
+    schema_version: 1,
+    tracker: { kind: 'local', cli: 'glab', project: '', target_branch: 'main' },
+    workflow: { review_mode: 'none', review_executors: [], auto_merge: false },
+    runner: {
+      command: 'builtin',
+      args: [],
+      target_host: 'local',
+      coding_executors: ['claude'],
+      review_executors: [],
+    },
+  }));
+  fs.writeFileSync(userCfgPath, JSON.stringify({
+    schema_version: 1,
+    runner: {
+      executors: {
+        claude: { command: process.execPath, args: [mockBin], family: 'claude', prompt_mode: 'stdin' },
+      },
+    },
+  }));
+
+  const dbPath = path.join(dbDir, 'hufu.sqlite');
+  const client = new McpClient(path.join(process.cwd(), 'dist', 'mcp-server.mjs'), {
+    ...process.env,
+    HUFU_CWD: repo,
+    HUFU_DB_PATH: dbPath,
+    HUFU_USER_CONFIG: userCfgPath,
+    HUFU_APP_HTML: path.join(process.cwd(), 'dist', 'app.html'),
+    HUFU_SKIP_BOOT_RECONCILE: '1',
+  });
+  try {
+    await client.request('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'dep-sync', version: '1.0' } });
+    const html = (await client.request('resources/read', { uri: 'ui://hufu/panel' })).result.contents[0].text as string;
+    const uiToken = html.match(/__HUFU_UI_TOKEN__="([0-9a-f]+)"/)![1]!;
+
+    const wave = await client.request('tools/call', {
+      name: 'hufu_submit_wave',
+      arguments: {
+        wave: 1,
+        kick: true,
+        tickets: [
+          { id: 'T-DEP-UP', title: 'up' },
+          { id: 'T-DEP-DOWN', title: 'down', depends_on: ['T-DEP-UP'] },
+        ],
+      },
+    });
+    assert.equal(wave.result.isError ?? false, false, JSON.stringify(wave.result));
+    const downWt = (wave.result.structuredContent.tickets as Array<{ id: string; worktree: string }>).find((x) => x.id === 'T-DEP-DOWN')!.worktree;
+    assert.equal(git(downWt, ['rev-parse', 'HEAD']), base1);
+
+    // Wait for T-DEP-UP mock-coder to finish before closing, then advance main and mark T-DEP-UP merged
+    for (let i = 0; i < 20; i += 1) {
+      await client.request('tools/call', { name: 'hufu_ui_poll', arguments: { _ui_token: uiToken, force: true } });
+      const upDet = (await client.request('tools/call', { name: 'hufu_ui_ticket_detail', arguments: { _ui_token: uiToken, ticket_id: 'T-DEP-UP' } })).result.structuredContent;
+      if (upDet.ticket.state !== 'launching' && upDet.ticket.state !== 'running') break;
+      await new Promise((r) => setTimeout(r, 80));
+    }
+    fs.writeFileSync(path.join(repo, 'up.txt'), 'from-up\n');
+    git(repo, ['add', 'up.txt']);
+    git(repo, ['commit', '-m', 'up merged']);
+    const base2 = git(repo, ['rev-parse', 'HEAD']);
+    const closedUp = await client.request('tools/call', { name: 'hufu_close_ticket', arguments: { ticket_id: 'T-DEP-UP', resolution: 'indirect_merged', reason: 'merged up' } });
+    assert.equal(closedUp.result.isError ?? false, false, JSON.stringify(closedUp.result));
+
+    let unlocked = false;
+    for (let i = 0; i < 20; i += 1) {
+      await client.request('tools/call', { name: 'hufu_ui_poll', arguments: { _ui_token: uiToken, force: true } });
+      const why = await client.request('tools/call', { name: 'hufu_why', arguments: { ticket_id: 'T-DEP-DOWN' } });
+      const events = why.result.structuredContent.events as Array<{ event_type: string }>;
+      if (events.some((e) => e.event_type === 'base_synced') && events.some((e) => e.event_type === 'claim_worktree')) {
+        unlocked = true;
+        break;
+      }
+      await new Promise((r) => setTimeout(r, 80));
+    }
+    assert.equal(unlocked, true);
+    assert.equal(git(downWt, ['rev-parse', 'HEAD']), base2);
+    const det = (await client.request('tools/call', { name: 'hufu_ui_ticket_detail', arguments: { _ui_token: uiToken, ticket_id: 'T-DEP-DOWN' } })).result.structuredContent;
+    assert.equal(det.ticket.base_sha, base2);
+  } finally {
+    await client.close();
+    await new Promise((r) => setTimeout(r, 150));
+    try { fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); } catch {}
+  }
+});

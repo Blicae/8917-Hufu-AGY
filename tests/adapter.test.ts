@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -396,4 +397,95 @@ test('judgeMarkedLiveness returns unknown when worker PID is recycled while chil
     { role: 'worker', alive: true, command: 'node other-process.js' },
     { role: 'child', alive: false, command: null },
   ]), 'dead');
+});
+
+test('local ensureWorktree syncFromSha fast-forwards untouched worktrees and rejects moved/dirty/diverged trees', async () => {
+  const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'hufu-sync-wt-')));
+  const repo = path.join(dir, 'repo');
+  const wt = path.join(dir, 'wt-dep');
+  const git = (cwd: string, args: string[]) => execFileSync('git', ['-c', 'safe.directory=*', '-c', 'commit.gpgsign=false', ...args], {
+    cwd, encoding: 'utf8', shell: false, windowsHide: true,
+  }).trim();
+  try {
+    fs.mkdirSync(repo, { recursive: true });
+    git(repo, ['init', '-b', 'main']);
+    git(repo, ['config', 'user.email', 'runner@example.com']);
+    git(repo, ['config', 'user.name', 'runner']);
+    fs.writeFileSync(path.join(repo, 'a.txt'), 'v1\n');
+    git(repo, ['add', 'a.txt']);
+    git(repo, ['commit', '-m', 'c1']);
+    const base1 = git(repo, ['rev-parse', 'HEAD']);
+
+    const ad = createAdapter(cfg(), { repoDir: repo });
+    assert.ok(ad.ensureWorktree);
+    const created = await ad.ensureWorktree!('local', wt, 'feat/dep', base1);
+    assert.equal(created.ok, true);
+    assert.equal(created.created, true);
+
+    // Advance main to base2
+    fs.writeFileSync(path.join(repo, 'b.txt'), 'v2\n');
+    git(repo, ['add', 'b.txt']);
+    git(repo, ['commit', '-m', 'c2']);
+    const base2 = git(repo, ['rev-parse', 'HEAD']);
+
+    // Dirty worktree refuses sync
+    fs.writeFileSync(path.join(wt, 'untracked.txt'), 'dirty\n');
+    const dirtySync = await ad.ensureWorktree!('local', wt, 'feat/dep', base2, base1);
+    assert.equal(dirtySync.ok, false);
+    assert.equal(dirtySync.error, 'worktree_dirty');
+    fs.unlinkSync(path.join(wt, 'untracked.txt'));
+
+    // Untouched clean worktree fast-forwards cleanly
+    const synced = await ad.ensureWorktree!('local', wt, 'feat/dep', base2, base1);
+    assert.equal(synced.ok, true);
+    assert.equal(synced.synced, true);
+    assert.equal(git(wt, ['rev-parse', 'HEAD']), base2);
+
+    // Worktree with own commit refuses sync as worktree_head_moved
+    fs.writeFileSync(path.join(wt, 'own.txt'), 'own\n');
+    git(wt, ['add', 'own.txt']);
+    git(wt, ['commit', '-m', 'own']);
+    const moved = await ad.ensureWorktree!('local', wt, 'feat/dep', base2, base1);
+    assert.equal(moved.ok, false);
+    assert.equal(moved.error, 'worktree_head_moved');
+
+    // Non-ancestor target refuses sync
+    git(repo, ['checkout', '--orphan', 'orphan']);
+    git(repo, ['reset', '--hard']);
+    fs.writeFileSync(path.join(repo, 'o.txt'), 'orphan\n');
+    git(repo, ['add', 'o.txt']);
+    git(repo, ['commit', '-m', 'orphan']);
+    const orphanSha = git(repo, ['rev-parse', 'HEAD']);
+    git(repo, ['checkout', 'main']);
+    const wt2 = path.join(dir, 'wt-dep-2');
+    assert.equal((await ad.ensureWorktree!('local', wt2, 'feat/dep2', base1)).ok, true);
+    const notAnc = await ad.ensureWorktree!('local', wt2, 'feat/dep2', orphanSha, base1);
+    assert.equal(notAnc.ok, false);
+    assert.equal(notAnc.error, 'base_not_ancestor');
+
+    // Ignored local file matching upstream newly-added path refuses sync instead of overwriting
+    fs.writeFileSync(path.join(repo, '.git', 'info', 'exclude'), 'ignored.env\n');
+    fs.writeFileSync(path.join(wt2, 'ignored.env'), 'keep-local-secret\n');
+    fs.writeFileSync(path.join(repo, 'ignored.env'), 'upstream-tracked\n');
+    git(repo, ['add', '-f', 'ignored.env']);
+    git(repo, ['commit', '-m', 'add ignored.env']);
+    const base3 = git(repo, ['rev-parse', 'HEAD']);
+    const ignConflict = await ad.ensureWorktree!('local', wt2, 'feat/dep2', base3, base1);
+    assert.equal(ignConflict.ok, false);
+    assert.equal(ignConflict.error, 'worktree_ignored_conflict');
+    assert.equal(fs.readFileSync(path.join(wt2, 'ignored.env'), 'utf8'), 'keep-local-secret\n');
+
+    // Rename (R) into an ignored file path also triggers worktree_ignored_conflict via --no-renames
+    fs.writeFileSync(path.join(repo, '.git', 'info', 'exclude'), 'ignored.env\nrenamed-ignored.txt\n');
+    fs.writeFileSync(path.join(wt2, 'renamed-ignored.txt'), 'keep-rename-secret\n');
+    git(repo, ['mv', 'a.txt', 'renamed-ignored.txt']);
+    git(repo, ['commit', '-m', 'rename a.txt']);
+    const base4 = git(repo, ['rev-parse', 'HEAD']);
+    const renConflict = await ad.ensureWorktree!('local', wt2, 'feat/dep2', base4, base1);
+    assert.equal(renConflict.ok, false);
+    assert.equal(renConflict.error, 'worktree_ignored_conflict');
+    assert.equal(fs.readFileSync(path.join(wt2, 'renamed-ignored.txt'), 'utf8'), 'keep-rename-secret\n');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+  }
 });

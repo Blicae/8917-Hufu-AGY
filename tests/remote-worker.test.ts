@@ -596,6 +596,60 @@ print(json.dumps(ns['read_json'](rdir / 'state.json')['launch']['argv']))
     for (const leak of ['tokLine1_abcdef123456', 'tokLine2_continuationSecret99', 'first_secret_123456', 'second_line_secret88']) {
       assert.equal((multiSummary.summary ?? '').includes(leak), false, `leaked ${leak} in ${multiSummary.summary}`);
     }
+
+    // 5. remote handle_ensure_worktree sync_from_sha fast-forwards untouched tree and guards dirty/moved trees
+    const wtSync = path.join(tmp, 'wt-sync');
+    const localPyExec = async (_bin: string, args: string[], opts: { stdinText?: string; timeoutMs?: number }) => {
+      const remoteCmd = args.at(-1) ?? '';
+      const matched = remoteCmd.match(/-c\s+"([^"]+)"/);
+      assert.ok(matched?.[1]);
+      return defaultSshExec(py, ['-u', '-c', matched[1]], opts);
+    };
+    const syncRepo = path.join(tmp, 'sync-repo');
+    fs.mkdirSync(syncRepo, { recursive: true });
+    git(syncRepo, ['init', '-b', 'main']);
+    git(syncRepo, ['config', 'user.email', 'runner@example.com']);
+    git(syncRepo, ['config', 'user.name', 'runner']);
+    fs.writeFileSync(path.join(syncRepo, 'a.txt'), '1\n');
+    git(syncRepo, ['add', 'a.txt']);
+    git(syncRepo, ['commit', '-m', 'c1']);
+    const sha1 = git(syncRepo, ['rev-parse', 'HEAD']);
+    const syncHost = { sshHosts: { 'gpu-box': { ssh_host: 'compute.example.internal', runs_dir: runs, repo_dir: syncRepo, worktrees_root: tmp } } };
+    const mk = await runSshOp('ensure-worktree', { host: 'gpu-box', worktree: wtSync, branch: 'feat/r-sync', base_sha: sha1 }, syncHost, localPyExec);
+    assert.equal((mk.out as { ok: boolean }).ok, true);
+    fs.writeFileSync(path.join(syncRepo, 'b.txt'), '2\n');
+    git(syncRepo, ['add', 'b.txt']);
+    git(syncRepo, ['commit', '-m', 'c2']);
+    const sha2 = git(syncRepo, ['rev-parse', 'HEAD']);
+    fs.writeFileSync(path.join(wtSync, 'dirty.tmp'), 'x\n');
+    const dirtyRemote = await runSshOp('ensure-worktree', { host: 'gpu-box', worktree: wtSync, branch: 'feat/r-sync', base_sha: sha2, sync_from_sha: sha1 }, syncHost, localPyExec);
+    assert.equal((dirtyRemote.out as { ok: boolean; error?: string }).error, 'worktree_dirty');
+    fs.unlinkSync(path.join(wtSync, 'dirty.tmp'));
+    const okRemote = await runSshOp('ensure-worktree', { host: 'gpu-box', worktree: wtSync, branch: 'feat/r-sync', base_sha: sha2, sync_from_sha: sha1 }, syncHost, localPyExec);
+    assert.equal((okRemote.out as { ok: boolean; synced?: boolean }).ok, true);
+    assert.equal((okRemote.out as { ok: boolean; synced?: boolean }).synced, true);
+    assert.equal(git(wtSync, ['rev-parse', 'HEAD']), sha2);
+
+    fs.writeFileSync(path.join(syncRepo, '.git', 'info', 'exclude'), 'local-ignored.txt\n');
+    fs.writeFileSync(path.join(wtSync, 'local-ignored.txt'), 'preserve-me\n');
+    fs.writeFileSync(path.join(syncRepo, 'local-ignored.txt'), 'upstream\n');
+    git(syncRepo, ['add', '-f', 'local-ignored.txt']);
+    git(syncRepo, ['commit', '-m', 'add ignored']);
+    const sha3 = git(syncRepo, ['rev-parse', 'HEAD']);
+    const ignRemote = await runSshOp('ensure-worktree', { host: 'gpu-box', worktree: wtSync, branch: 'feat/r-sync', base_sha: sha3, sync_from_sha: sha2 }, syncHost, localPyExec);
+    assert.equal((ignRemote.out as { ok: boolean; error?: string }).ok, false);
+    assert.equal((ignRemote.out as { ok: boolean; error?: string }).error, 'worktree_ignored_conflict');
+    assert.equal(fs.readFileSync(path.join(wtSync, 'local-ignored.txt'), 'utf8'), 'preserve-me\n');
+
+    fs.writeFileSync(path.join(syncRepo, '.git', 'info', 'exclude'), 'local-ignored.txt\nren-ignored.txt\n');
+    fs.writeFileSync(path.join(wtSync, 'ren-ignored.txt'), 'preserve-ren\n');
+    git(syncRepo, ['mv', 'a.txt', 'ren-ignored.txt']);
+    git(syncRepo, ['commit', '-m', 'rename a.txt']);
+    const sha4 = git(syncRepo, ['rev-parse', 'HEAD']);
+    const renRemote = await runSshOp('ensure-worktree', { host: 'gpu-box', worktree: wtSync, branch: 'feat/r-sync', base_sha: sha4, sync_from_sha: sha2 }, syncHost, localPyExec);
+    assert.equal((renRemote.out as { ok: boolean; error?: string }).ok, false);
+    assert.equal((renRemote.out as { ok: boolean; error?: string }).error, 'worktree_ignored_conflict');
+    assert.equal(fs.readFileSync(path.join(wtSync, 'ren-ignored.txt'), 'utf8'), 'preserve-ren\n');
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }

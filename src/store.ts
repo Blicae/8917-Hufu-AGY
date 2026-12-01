@@ -162,7 +162,7 @@ CREATE TABLE IF NOT EXISTS audit_log (seq INTEGER PRIMARY KEY AUTOINCREMENT, tic
   claimWorktreeDispatch(ticketId: string, d: DispatchRecord, authorFamily?: string, maxHostInFlight?: number | null): boolean {
     return this.tx(() => {
       const t = this.getTicket(ticketId);
-      if (!t || this.isWorktreeProtected(t.worktree, t.host) || t.state !== 'queued') return false;
+      if (!t || this.isStopIntentLive(ticketId) || this.isWorktreeProtected(t.worktree, t.host) || t.state !== 'queued') return false;
       if (maxHostInFlight != null && this.hostActiveCount(t.host) >= maxHostInFlight) return false;
       t.state = 'launching'; if (authorFamily) t.author_family = authorFamily;
       this.saveTicket(t); this.insertDispatch(d); this.audit(ticketId, 'claim_worktree', d.dispatch_id, d.dispatch_id);
@@ -193,7 +193,7 @@ CREATE TABLE IF NOT EXISTS audit_log (seq INTEGER PRIMARY KEY AUTOINCREMENT, tic
   claimBranchMerge(ticketId: string, expectedRev?: number, expectedSha?: string): boolean {
     return this.tx(() => {
       const t = this.getTicket(ticketId);
-      if (!t || t.state !== 'ready_to_merge') return false;
+      if (!t || t.state !== 'ready_to_merge' || this.isStopIntentLive(ticketId)) return false;
       if ((expectedRev !== undefined && t.revision !== expectedRev) || (expectedSha !== undefined && t.reviewed_sha !== expectedSha)) return false;
       const other = this.db.prepare(`SELECT id FROM tickets WHERE target_branch=? AND state='merging' AND id!=?`).get(t.target_branch, ticketId) as { id: string } | undefined;
       if (other) return false;
@@ -303,6 +303,18 @@ CREATE TABLE IF NOT EXISTS audit_log (seq INTEGER PRIMARY KEY AUTOINCREMENT, tic
         return true;
       } catch { return false; }
     });
+  }
+  isProcessLockLive(raw: unknown): boolean {
+    if (!raw || typeof raw !== 'object') return false;
+    const lock = raw as { pid?: unknown; expires_at?: unknown };
+    const pid = Number(lock.pid);
+    const expiresAt = Number(lock.expires_at);
+    if (!Number.isInteger(pid) || pid <= 0 || !Number.isFinite(expiresAt) || expiresAt <= Date.now()) return false;
+    try { process.kill(pid, 0); return true; } catch (e) { return (e as NodeJS.ErrnoException).code === 'EPERM'; }
+  }
+  stopIntentKey(ticketId: string): string { return `stop_intent:${ticketId}`; }
+  isStopIntentLive(ticketId: string): boolean {
+    return this.isProcessLockLive(this.getMetaJson(this.stopIntentKey(ticketId)));
   }
   setWorktreeQuarantine(host: string, worktree: string, branch: string, ttlMs = 90_000): void {
     const wt = normWtKey(worktree);

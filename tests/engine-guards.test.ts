@@ -7,6 +7,7 @@ import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import { HufuEngine, extractReviewSeverity } from '../src/engine.ts';
 import { redactCommandArgv, redactTicketForView } from '../src/env.ts';
+import { decideCardAction } from '../src/mcp-cards.ts';
 import { HufuStore } from '../src/store.ts';
 import { fileMatchesAllowed, normalizeRepoPath, normalizeTicketSpec, type DispatchRecord, type RunnerAdapter, type TicketRecord, type WorkflowConfig } from '../src/types.ts';
 
@@ -490,5 +491,323 @@ test('review_cap and review_stuck cards include head, branch, worktree, excerpt,
     assert.equal(stuck!.body.includes('approve_override'), false);
     assert.deepEqual(JSON.parse(stuck!.options_json ?? '[]'), ['retry_review', 'stop']);
     assert.equal(store.getTicket('stuck')!.state, 'waiting_human');
+  } finally { close(store, dir); }
+});
+
+test('clean_commit auto-nudges dirty worktree once, escalates with takeover card, and guidance requires git commit', async () => {
+  const dir = tmp();
+  const store = new HufuStore(path.join(dir, 'hufu.sqlite'));
+  let inspRes = { clean: false, head_sha: HEAD, stash_count: 0, extra_ignored: [] as string[], status_text: ` M src/a.ts\n?? ${TOKEN}.tmp`, missing: false };
+  let capturedPrompt = '';
+  const ad: RunnerAdapter = {
+    async start(req) {
+      capturedPrompt = fs.readFileSync(req.prompt_path, 'utf8');
+      return { schema_version: 1, dispatch_id: req.dispatch_id, remote: 'alive', kind: 'started' };
+    },
+    async status(id) { return { schema_version: 1, dispatch_id: id, remote: 'alive' }; },
+    async cancel() { return { remote: 'dead' }; },
+    async probeTracker() { return { schema_version: 1, project: 'p', iid: 1, url: 'u', state: 'opened', source_sha: null, result_sha: null, target_tip: null, ci_state: 'unknown', ci_head_sha: null }; },
+    async inspectWorktree() { return inspRes; },
+    async removeWorktreeSafe() { return { removed: true }; },
+    async mergeMr() { return { merged: false }; },
+    async checkMergeBase() { return { merge_base: BASE, is_ancestor: true }; },
+  };
+  const engine = new HufuEngine(store, ad, { project: 'p', families: FAMILIES, workflow: SINGLE, maxHops: 4 });
+  try {
+    store.putTicket(ticket({ id: 't-guide', worktree: '/wt/guide', branch: 'feat/guide' }));
+    assert.equal((await engine.kick('t-guide', 'coder-a')).ok, true);
+    assert.match(capturedPrompt, /git add.*git commit|git commit/);
+
+    store.putTicket(ticket({ id: 't-cc', worktree: '/wt/cc', branch: 'feat/cc', hops: 1, revision: 1, state: 'queued' }));
+    store.insertDispatch({
+      dispatch_id: 'cc-impl-1', ticket_id: 't-cc', revision: 1, role: 'impl', executor: 'coder-a', family: 'minimax', host: 'local',
+      state: 'done', remote_handle: null, exit_code: 0, error_code: null, retry_after_at: null,
+      receipt_path: path.join(dir, 'cc-1.json'), created_at: store.now(), finished_at: store.now(),
+    });
+
+    // 1st dirty exit on revision 1 auto-nudges once and stays queued
+    const r1 = await engine.beginReviews('t-cc');
+    assert.deepEqual(r1, { ok: false, reason: 'clean_commit_nudge' });
+    const after1 = store.getTicket('t-cc')!;
+    assert.equal(after1.state, 'queued');
+    assert.ok((JSON.parse(after1.pending_input_json) as string[]).some((x) => x.startsWith('clean_commit_nudge:')));
+    const rej1 = store.why('t-cc').find((e) => e.event_type === 'gate_reject' && e.summary === 'clean_commit');
+    assert.equal(rej1?.dispatch_id, 'cc-impl-1');
+    assert.equal(store.why('t-cc').filter((e) => e.event_type === 'clean_commit_nudge').length, 1);
+
+    // Calling beginReviews before nudge worker runs stays blocked as stale_or_busy (#5)
+    assert.deepEqual(await engine.beginReviews('t-cc'), { ok: false, reason: 'stale_or_busy' });
+
+    // Simulate nudge kick finishing while worktree stays dirty -> 2nd dirty exit escalates to takeover card
+    const nudgedKick = await engine.kick('t-cc', 'coder-a');
+    assert.equal(nudgedKick.ok, true);
+    await engine.ingest({ schema_version: 1, dispatch_id: nudgedKick.dispatch_id!, remote: 'dead', kind: 'done', summary: 'still dirty' });
+
+    const r2 = await engine.beginReviews('t-cc');
+    assert.deepEqual(r2, { ok: false, reason: 'clean_commit' });
+    assert.equal(store.getTicket('t-cc')!.state, 'waiting_human');
+    const card = store.listOpenCards().find((c) => c.id === 'card:t-cc:clean_commit:1');
+    assert.ok(card);
+    assert.equal(card!.body.includes(TOKEN), false);
+    assert.match(card!.body, /REDACTED_SECRET/);
+    assert.deepEqual(JSON.parse(card!.options_json ?? '[]'), ['retry_impl', 'stop']);
+
+    // Deciding retry_impl bumps revision and re-queues with nudge instruction
+    const dec = decideCardAction(store, card!.id, 'retry_impl');
+    assert.equal(dec.ok, true);
+    const afterDec = store.getTicket('t-cc')!;
+    assert.equal(afterDec.state, 'queued');
+    assert.equal(afterDec.revision, 2);
+
+    // Clean worktree at base_sha (no new commits) skips nudge and goes directly to takeover card
+    inspRes = { clean: true, head_sha: BASE, stash_count: 0, extra_ignored: [], status_text: '', missing: false };
+    store.putTicket(ticket({ id: 't-no-commit', worktree: '/wt/nc', branch: 'feat/nc', hops: 1, revision: 1, state: 'queued' }));
+    const r3 = await engine.beginReviews('t-no-commit');
+    assert.deepEqual(r3, { ok: false, reason: 'clean_commit' });
+    assert.equal(store.getTicket('t-no-commit')!.state, 'waiting_human');
+    assert.ok(store.listOpenCards().some((c) => c.id === 'card:t-no-commit:clean_commit:1'));
+  } finally { close(store, dir); }
+});
+
+test('stop_intent persisted before async cancel blocks concurrent kick, beginReviews, and late ingest', async () => {
+  const dir = tmp();
+  const store = new HufuStore(path.join(dir, 'hufu.sqlite'));
+  let releaseCancel!: () => void;
+  const cancelGate = new Promise<void>((resolve) => { releaseCancel = resolve; });
+  let startCount = 0;
+  const ad: RunnerAdapter = {
+    async start(req) {
+      startCount += 1;
+      return { schema_version: 1, dispatch_id: req.dispatch_id, remote: 'alive', kind: 'started' };
+    },
+    async status(id) { return { schema_version: 1, dispatch_id: id, remote: 'alive' }; },
+    async cancel() { await cancelGate; return { remote: 'dead' }; },
+    async probeTracker() { return { schema_version: 1, project: 'p', iid: 1, url: 'u', state: 'opened', source_sha: null, result_sha: null, target_tip: null, ci_state: 'unknown', ci_head_sha: null }; },
+    async inspectWorktree() { return { clean: true, head_sha: HEAD, stash_count: 0, extra_ignored: [], status_text: '' }; },
+    async removeWorktreeSafe() { return { removed: true }; },
+    async mergeMr() { return { merged: false }; },
+    async checkMergeBase() { return { merge_base: BASE, is_ancestor: true }; },
+  };
+  const engine = new HufuEngine(store, ad, { project: 'p', families: FAMILIES, workflow: SINGLE });
+  try {
+    store.putTicket(ticket({ id: 't-race-stop', state: 'running', worktree: '/wt/rs', branch: 'feat/rs' }));
+    store.insertDispatch({
+      dispatch_id: 'rs-d-1', ticket_id: 't-race-stop', revision: 1, role: 'impl', executor: 'coder-a', family: 'minimax', host: 'local',
+      state: 'running', remote_handle: null, exit_code: null, error_code: null, retry_after_at: null,
+      receipt_path: path.join(dir, 'rs-1.json'), created_at: store.now(), finished_at: null,
+    });
+
+    const stopP = engine.stopTicket('t-race-stop');
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(engine.isStopIntentLive('t-race-stop'), true);
+
+    // Force ticket state check paths while stop_intent is held across async cancel:
+    assert.deepEqual(await engine.kick('t-race-stop', 'coder-a'), { ok: false, reason: 'stopping' });
+    // Even direct queued dispatch/review attempts must reject while stop_intent is live
+    store.tx(() => { const t = store.getTicket('t-race-stop')!; t.state = 'queued'; store.saveTicket(t); });
+    assert.deepEqual(await engine.beginReviews('t-race-stop'), { ok: false, reason: 'stopping' });
+    // Even direct ingest of a late completion must cancel the dispatch and avoid promoting to queued/impl_done
+    await engine.ingest({ schema_version: 1, dispatch_id: 'rs-d-1', remote: 'dead', kind: 'done', head_sha: HEAD2, summary: 'late' });
+    assert.equal(store.dispatch('rs-d-1')?.state, 'cancelled');
+    assert.equal(store.why('t-race-stop').some((e) => e.event_type === 'impl_done'), false);
+    assert.equal(startCount, 0);
+
+    releaseCancel();
+    const finalT = await stopP;
+    assert.equal(finalT.state, 'stopped');
+    assert.equal(engine.isStopIntentLive('t-race-stop'), false);
+    assert.equal(store.inflight().length, 0);
+  } finally { close(store, dir); }
+});
+
+test('R2 regressions: multi-family review union, concurrent clean_commit nudge, unstarted kick stop, settled cancel, and merge stop guard', async () => {
+  const dir = tmp();
+  const store = new HufuStore(path.join(dir, 'hufu.sqlite'));
+  let inspectCalls = 0;
+  let releaseInspect!: () => void;
+  let holdInspect = false;
+  let inspectGate = Promise.resolve();
+  let releaseMergeCheck!: () => void;
+  let holdMergeCheck = false;
+  let cancelRemote: 'dead' | 'unknown' = 'dead';
+  let releaseCancel2!: () => void;
+  let holdCancel2 = false;
+  let starts = 0;
+  let merges = 0;
+  let inspDirty = false;
+
+  const ad: RunnerAdapter = {
+    async start(req) { starts += 1; return { schema_version: 1, dispatch_id: req.dispatch_id, remote: 'alive', kind: 'started' }; },
+    async status(id) { return { schema_version: 1, dispatch_id: id, remote: 'alive' }; },
+    async cancel() {
+      if (holdCancel2) await new Promise<void>((r) => { releaseCancel2 = r; });
+      return { remote: cancelRemote };
+    },
+    async probeTracker() { return { schema_version: 1, project: 'p', iid: 1, url: 'u', state: 'opened', source_sha: null, result_sha: null, target_tip: null, ci_state: 'unknown', ci_head_sha: null }; },
+    async inspectWorktree() {
+      inspectCalls += 1;
+      if (holdInspect) await inspectGate;
+      if (holdMergeCheck) await new Promise<void>((r) => { releaseMergeCheck = r; });
+      return { clean: !inspDirty, head_sha: HEAD, stash_count: 0, extra_ignored: [], status_text: inspDirty ? ' M dirty.ts' : '' };
+    },
+    async removeWorktreeSafe() { return { removed: true }; },
+    async mergeMr() { merges += 1; return { merged: true }; },
+    async mergeLocal() { merges += 1; return { merged: true }; },
+    async checkMergeBase() { return { merge_base: BASE, is_ancestor: true }; },
+  };
+  const engine = new HufuEngine(store, ad, {
+    project: 'p',
+    trackerKind: 'local',
+    codingExecutors: ['codex', 'claude'],
+    reviewExecutors: ['codex', 'claude', 'gemini'],
+    families: FAMILIES,
+    workflow: { review_mode: 'dual', review_executors: ['codex', 'claude', 'gemini'], auto_detect_skills: false, enabled_skills: [], extra_instructions: [] },
+  });
+
+  try {
+    // 1. Multi-family impl dispatches block all contributing author families from reviewing (#4)
+    store.putTicket(ticket({ id: 't-mf', state: 'queued', hops: 2, author_family: 'claude', worktree: '/wt/mf' }));
+    store.insertDispatch({
+      dispatch_id: 'mf-impl-1', ticket_id: 't-mf', revision: 1, role: 'impl', executor: 'codex', family: 'openai', host: 'local',
+      state: 'done', remote_handle: null, exit_code: 0, error_code: null, retry_after_at: null,
+      receipt_path: path.join(dir, 'mf-1.json'), created_at: store.now(), finished_at: store.now(),
+    });
+    store.insertDispatch({
+      dispatch_id: 'mf-impl-2', ticket_id: 't-mf', revision: 1, role: 'impl', executor: 'claude', family: 'claude', host: 'local',
+      state: 'done', remote_handle: null, exit_code: 0, error_code: null, retry_after_at: null,
+      receipt_path: path.join(dir, 'mf-2.json'), created_at: store.now(), finished_at: store.now(),
+    });
+    const mfRev = await engine.beginReviews('t-mf');
+    assert.equal(mfRev.ok, false);
+    assert.equal(mfRev.reason, 'self_review'); // only gemini left for dual mode; neither codex nor claude eligible!
+
+    // 2. Concurrent beginReviews on dirty worktree only nudges once and does not open takeover card prematurely (#5)
+    store.tx(() => {
+      const cardRow = store.getTicket('t-mf')!;
+      cardRow.state = 'queued'; cardRow.revision = 2; cardRow.hops = 1;
+      store.saveTicket(cardRow);
+    });
+    inspDirty = true;
+    holdInspect = true;
+    let relA!: () => void;
+    inspectGate = new Promise<void>((r) => { relA = r; });
+    const b1 = engine.beginReviews('t-mf');
+    const b2 = engine.beginReviews('t-mf');
+    while (inspectCalls < 2) await new Promise((r) => setTimeout(r, 5));
+    relA();
+    const [res1, res2] = await Promise.all([b1, b2]);
+    assert.deepEqual([res1.reason, res2.reason].sort(), ['clean_commit_nudge', 'stale_or_busy']);
+    assert.equal(store.getTicket('t-mf')!.state, 'queued');
+    assert.equal(store.listOpenCards().some((c) => c.id.includes(':clean_commit:')), false);
+    holdInspect = false;
+    inspDirty = false;
+
+    // 3. kick() interrupted by stopTicket() while inspectWorktree is suspended never starts worker (#6)
+    holdInspect = true;
+    inspectGate = new Promise<void>((r) => { releaseInspect = r; });
+    store.putTicket(ticket({ id: 't-unstart', state: 'queued', worktree: '/wt/unstart', branch: 'feat/unstart' }));
+    const kickP = engine.kick('t-unstart', 'codex');
+    await new Promise((r) => setTimeout(r, 15));
+    const stpUnstart = await engine.stopTicket('t-unstart');
+    assert.equal(stpUnstart.state, 'stopped');
+    releaseInspect();
+    const kickRes = await kickP;
+    assert.equal(kickRes.ok, false);
+    assert.equal(kickRes.reason, 'stopping');
+    assert.equal(starts, 0);
+    holdInspect = false;
+
+    // 4. cancel returns unknown after late dead ingest still settles stopTicket to stopped (#7)
+    store.putTicket(ticket({ id: 't-late-dead', state: 'running', worktree: '/wt/ld', branch: 'feat/ld' }));
+    store.insertDispatch({
+      dispatch_id: 'ld-1', ticket_id: 't-late-dead', revision: 1, role: 'impl', executor: 'codex', family: 'openai', host: 'local',
+      state: 'running', remote_handle: null, exit_code: null, error_code: null, retry_after_at: null,
+      receipt_path: path.join(dir, 'ld-1.json'), created_at: store.now(), finished_at: null,
+    });
+    holdCancel2 = true;
+    cancelRemote = 'unknown';
+    const stopLdP = engine.stopTicket('t-late-dead');
+    await new Promise((r) => setTimeout(r, 15));
+    await engine.ingest({ schema_version: 1, dispatch_id: 'ld-1', remote: 'dead', kind: 'done', head_sha: HEAD2, summary: 'finished right as stopped' });
+    releaseCancel2();
+    const stoppedLd = await stopLdP;
+    assert.equal(stoppedLd.state, 'stopped');
+    assert.equal(store.listOpenCards().some((c) => c.ticket_id === 't-late-dead'), false);
+    assert.equal(store.inflight().length, 0);
+    holdCancel2 = false;
+    cancelRemote = 'dead';
+
+    // 5. approveMerge racing stopTicket aborts atomically in claimBranchMerge (#8)
+    store.putTicket(ticket({ id: 't-merge-stop', state: 'ready_to_merge', head_sha: HEAD, reviewed_sha: HEAD, worktree: '/wt/ms', branch: 'feat/ms' }));
+    holdMergeCheck = true;
+    const mergeP = engine.approveMerge('t-merge-stop', { revision: 1, sha: HEAD });
+    await new Promise((r) => setTimeout(r, 15));
+    const stopMs = await engine.stopTicket('t-merge-stop');
+    assert.equal(stopMs.state, 'stopped');
+    releaseMergeCheck();
+    const mergeRes = await mergeP;
+    assert.equal(mergeRes.ok, false);
+    assert.equal(merges, 0);
+    assert.equal(store.getTicket('t-merge-stop')!.state, 'stopped');
+    holdMergeCheck = false;
+
+    // 6. Stale dirty beginReviews snapshot after hops incremented returns stale_or_busy instead of popping clean_commit card
+    store.putTicket(ticket({ id: 't-stale-hops', state: 'queued', revision: 1, hops: 1, worktree: '/wt/sh', branch: 'feat/sh' }));
+    inspDirty = true;
+    holdInspect = true;
+    inspectGate = new Promise<void>((r) => { releaseInspect = r; });
+    const staleRevP = engine.beginReviews('t-stale-hops');
+    await new Promise((r) => setTimeout(r, 15));
+    store.tx(() => {
+      const tk = store.getTicket('t-stale-hops')!;
+      tk.hops = 2;
+      store.saveTicket(tk);
+    });
+    releaseInspect();
+    assert.deepEqual(await staleRevP, { ok: false, reason: 'stale_or_busy' });
+    assert.equal(store.getTicket('t-stale-hops')!.state, 'queued');
+    assert.equal(store.listOpenCards().some((c) => c.ticket_id === 't-stale-hops'), false);
+    holdInspect = false;
+    inspDirty = false;
+
+    // 7. Synthetic status dead when cancel returns unknown (without settled dispatch) still locks cancel_uncertain (#7)
+    let cancelCalls = 0;
+    const dir2 = tmp();
+    const store2 = new HufuStore(path.join(dir2, 'hufu.sqlite'));
+    const ad2: RunnerAdapter = {
+      async start(req) {
+        await new Promise((r) => setTimeout(r, 30));
+        // Even if stopTicket arrived right after unstarted was deleted and before start resolved:
+        return { schema_version: 1, dispatch_id: req.dispatch_id, remote: 'alive', kind: 'started' };
+      },
+      async status(id) { return { schema_version: 1, dispatch_id: id, remote: 'dead', kind: 'error', summary: 'synthetic dead' }; },
+      async cancel() { cancelCalls += 1; return { remote: 'unknown' }; },
+      async probeTracker() { return { schema_version: 1, project: 'p', iid: 1, url: 'u', state: 'opened', source_sha: null, result_sha: null, target_tip: null, ci_state: 'unknown', ci_head_sha: null }; },
+      async inspectWorktree() { return { clean: true, head_sha: HEAD, stash_count: 0, extra_ignored: [], status_text: '' }; },
+      async removeWorktreeSafe() { return { removed: true }; },
+      async mergeMr() { return { merged: false }; },
+      async checkMergeBase() { return { merge_base: BASE, is_ancestor: true }; },
+    };
+    const engine2 = new HufuEngine(store2, ad2, { project: 'p', families: FAMILIES, workflow: SINGLE });
+    try {
+      store2.putTicket(ticket({ id: 't-syn', state: 'running', worktree: '/wt/syn', branch: 'feat/syn' }));
+      store2.insertDispatch({
+        dispatch_id: 'syn-1', ticket_id: 't-syn', revision: 1, role: 'impl', executor: 'codex', family: 'openai', host: 'local',
+        state: 'running', remote_handle: null, exit_code: null, error_code: null, retry_after_at: null,
+        receipt_path: path.join(dir2, 'syn-1.json'), created_at: store2.now(), finished_at: null,
+      });
+      const stSyn = await engine2.stopTicket('t-syn');
+      assert.equal(stSyn.state, 'cancel_uncertain');
+
+      // Post-start alive after stopTicket cancels the worker immediately instead of leaving orphan running (#6)
+      store2.putTicket(ticket({ id: 't-post-stop', state: 'queued', worktree: '/wt/ps', branch: 'feat/ps' }));
+      const kp2 = engine2.kick('t-post-stop', 'codex');
+      await new Promise((r) => setTimeout(r, 15));
+      store2.tx(() => { const tk = store2.getTicket('t-post-stop')!; tk.state = 'stopped'; store2.saveTicket(tk); });
+      const resPost = await kp2;
+      assert.equal(resPost.ok, false);
+      assert.equal(resPost.reason, 'stopping');
+      assert.ok(cancelCalls >= 2);
+    } finally { close(store2, dir2); }
   } finally { close(store, dir); }
 });

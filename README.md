@@ -1,14 +1,21 @@
+<div align="center">
+
+<img src="./assets/logo.png" width="88" alt="hufu-AGY logo" />
+
 # hufu-AGY（虎符）
 
-[English](./README.en.md) | **简体中文**
+**面向 Antigravity 桌面端（macOS / Windows）的零依赖无头多 Agent 研发编排插件**
+
+**简体中文** · [English](./README.en.md)
 
 [![CI](https://github.com/Blicae/hufu-AGY/actions/workflows/ci.yml/badge.svg)](https://github.com/Blicae/hufu-AGY/actions/workflows/ci.yml)
 [![Node.js >= 24](https://img.shields.io/badge/node-%3E%3D24.0.0-339933)](https://nodejs.org/)
 [![Zero Runtime Dependencies](https://img.shields.io/badge/runtime%20deps-0-blue)](./package.json)
 [![License: MIT](https://img.shields.io/badge/license-MIT-yellow)](./LICENSE)
 
-> **面向 Antigravity 桌面端（macOS / Windows）的无头多 Agent 研发编排插件。** 远端 Linux 算力由内置 SSH Runner 无头执行。  
-> 让主对话窗保持干净的「战略参谋」，把多波次并行编码、CI 核验、异家族 40 位 `HEAD SHA` 代码审查、安全合入与 worktree 清理下沉到无常驻端口的控制面：面板打开时按活跃状态自适应节流轮询，GitLab / GitHub / SSH 严格冷却限流，隐藏标签页自动暂停。
+</div>
+
+> **让主对话窗保持干净的「战略参谋」。** 把多波次并行编码、CI 核验、异家族 40 位 `HEAD SHA` 代码审查、安全合入与 worktree 清理下沉到无常驻端口的控制面：远端 Linux 算力由内置 SSH Runner 无头执行，面板打开时按活跃状态自适应节流轮询，GitLab / GitHub / SSH 严格冷却限流，隐藏标签页自动暂停。
 
 ---
 
@@ -25,6 +32,7 @@
   - **双预算熔断 + 8 门禁清理**：分离起派故障、审查返修（默认 2 轮封顶）与总跳数熔断；worktree 清理前执行 8 项干净度/分支/未提交/越权目录校验。
 - **暖纸 / 暖暗双主题纯只读四页签看板（MCP Apps `ui://hufu/panel`）**：总览 / 战报 / 评分 / 策略，顶栏带版本标识；面板打开时按活跃状态自适应节流刷新，隐藏标签页自动暂停。合入与清理严格走受信任配置预授权（`workflow.auto_merge` / `gc.auto_delete`）或显式确认。
 - **多工作区物理隔离与双面看板（0.2.10）**：MCP 控制面按项目根目录维护独立上下文池，每个仓库各自读写自己的 `<git-common-dir>/hufu/hufu.sqlite`，响应 `roots/list_changed` 自动跟随；对话内打开的右侧面板严格锁定当前项目，从左侧全局插件栏打开的总看板则在顶栏提供紧凑只读项目切换器。
+- **零 Token 唤醒、编排护栏与环境体检（0.2.11）**：派发后自动给出 `node dist/hooks.mjs watch --cwd <repo>`（零 Token 后台事件唤醒）；支持 `allowed_files` 越界与同波写冲突守卫、`verify_commands` 审前本地验证与跨进程锁、`review_group` 批次协调，以及依赖解锁基线自动对齐、`clean_commit` 一次性自动补提交回捞与 `stop_intent` 停止保护；提供无状态远端 `remote-worker.py`、5-CLI `token-ledger` 与 `npm run doctor` 自检。
 - **模型实战评分卡与额度水位**：按「模型版本 + 思考档位」持续聚合最近 7 日可靠性、少返工、质量与效率得分（基建超时/满槽/限流自动剥离不误扣模型分），并可选接入外部额度遥测脚本。
 
 ---
@@ -44,7 +52,7 @@ npm ci
 npm run install:plugin
 ```
 
-`npm run install:plugin` 会自动执行构建并将全部 12 个插件交付文件同步到 `~/.gemini/config/plugins/hufu-agy/`（可通过 `--dest <目录>` 或环境变量 `HUFU_PLUGIN_DIR` 自定义目标，并做 SHA256 一致性校验）。后续随仓库更新只需执行：
+`npm run install:plugin` 会自动执行构建并将全部 13 个插件交付文件同步到 `~/.gemini/config/plugins/hufu-agy/`（可通过 `--dest <目录>` 或环境变量 `HUFU_PLUGIN_DIR` 自定义目标，并做 SHA256 一致性校验）。后续随仓库更新只需执行：
 
 ```bash
 git pull && npm ci && npm run install:plugin

@@ -189,8 +189,8 @@ export function detectCapabilities(cwd: string, cfg: HufuConfig): CapabilityItem
 function bLevel(ev: string, summary: string): BulletinEntry['level'] {
   if ((ev === 'gc' && summary === 'done') || ev === 'gc_self_healed') return 'ok';
   if (ev.includes('fail') || ev.includes('error') || ev === 'fuse' || ev === 'cancel_uncertain' || summary.includes(':fail')) return 'err';
-  if (ev === 'merged' || ev === 'reconcile_merge' || ev === 'reconcile_indirect_merge' || ev === 'reconcile_manual' || ev === 'manual_close' || ev === 'ready' || ev === 'impl_done' || ev === 'dep_unlocked' || summary.includes(':pass')) return 'ok';
-  if (ev === 'dep_wait' || ev === 'quota_freeze' || ev === 'review_void' || ev === 'gate_reject' || ev === 'self_review' || ev.startsWith('gc')) return 'warn';
+  if (ev === 'merged' || ev === 'reconcile_merge' || ev === 'reconcile_indirect_merge' || ev === 'reconcile_manual' || ev === 'manual_close' || ev === 'ready' || ev === 'impl_done' || ev === 'dep_unlocked' || ev === 'base_synced' || summary.includes(':pass')) return 'ok';
+  if (ev === 'dep_wait' || ev === 'quota_freeze' || ev === 'review_void' || ev === 'gate_reject' || ev === 'clean_commit_nudge' || ev === 'base_sync_skip' || ev === 'self_review' || ev.startsWith('gc')) return 'warn';
   return 'info';
 }
 function payloadSummary(payload: string): string {
@@ -230,6 +230,8 @@ function evLabel(ev: string, sum: string): string {
   if (ev === 'ask') return '待拍板';
   if (ev === 'decide_card') return '已解卡';
   if (ev === 'dep_unlocked') return '依赖解锁';
+  if (ev === 'base_synced') return '基线已同步';
+  if (ev === 'base_sync_skip') return '基线同步跳过';
   if (ev === 'dep_wait') return '等待前置';
   if (ev === 'append') return '追加需求';
   if (ev === 'stop') return '已停止';
@@ -237,6 +239,8 @@ function evLabel(ev: string, sum: string): string {
   if (ev === 'review_error') return '复核异常';
   if (ev === 'review_void') return '复核作废';
   if (ev === 'gate_reject') return '门禁驳回';
+  if (ev === 'clean_commit_nudge') return '自动补提交提醒';
+  if (ev === 'retry_impl') return '重试补提交';
   if (ev === 'self_review') return '缺异族审查';
   if (ev === 'auto_merge_skip') return '暂缓合入';
   if (ev === 'auto_gc_skip') return '暂缓清理';
@@ -731,10 +735,10 @@ const redactJsonText = (raw: string): string => {
 export const redactEvents = (rows: ReturnType<HufuStore['why']>) => rows.map((e) => ({ ...e, summary: redactViewText(e.summary), payload_json: redactJsonText(e.payload_json) }));
 
 const WHY_LABEL: Record<string, string> = {
-  upsert: '提交', dep_wait: '等待依赖', dep_unlocked: '依赖已满足', impl_done: '编码完成', review_bound: '进入审查',
+  upsert: '提交', dep_wait: '等待依赖', dep_unlocked: '依赖已满足', base_synced: '基线已同步', base_sync_skip: '基线同步跳过', impl_done: '编码完成', review_bound: '进入审查',
   review_verdict: '审查结论', review_void: '审查作废', review_group_wait: '等待同组编码', ready: '待合并',
   scope_violation: '越界', verify_failed: '校验失败', quota_freeze: '额度冻结', start_fail: '启动失败',
-  append: '追加需求', gate_reject: '门禁拒绝', reconcile_merge: '已核销合入', reconcile_indirect_merge: '间接合入',
+  append: '追加需求', gate_reject: '门禁拒绝', clean_commit_nudge: '补提交提醒', retry_impl: '重试编码', reconcile_merge: '已核销合入', reconcile_indirect_merge: '间接合入',
   manual_close: '手动收口', decide_card: '卡片裁决', retry_in_place: '原地重试', stop: '停止',
 };
 /** 审计链的短时间线。已脱敏、只保留最近若干条，并限制总长度。 */

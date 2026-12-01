@@ -1012,6 +1012,11 @@ def handle_ensure_worktree(payload: dict) -> dict:
     raw_wt = str(req.get("worktree") or "").strip()
     branch = str(req.get("branch") or "")
     base_sha = str(req.get("base_sha") or "").strip()
+    sync_from_sha = req.get("sync_from_sha")
+    if sync_from_sha is not None:
+        sync_from_sha = str(sync_from_sha).strip()
+        if not SHA40_RE.fullmatch(sync_from_sha):
+            return {"ok": False, "worktree": raw_wt, "error": "invalid sync_from_sha"}
     parent = _allowed_worktrees_root(host_cfg if isinstance(host_cfg, dict) else {})
     if not raw_wt:
         return {"ok": False, "worktree": raw_wt, "error": "missing worktree"}
@@ -1039,6 +1044,35 @@ def handle_ensure_worktree(payload: dict) -> dict:
     if wt_path.exists():
         hit = next((e for e in entries if e[0] == wt_res), None)
         if hit and (not hit[1]) and hit[2] == branch:
+            if sync_from_sha and sync_from_sha != base_sha:
+                head_r = _git(["git", "-C", str(wt_res), "rev-parse", "--verify", "HEAD"], capture_output=True, text=True)
+                if head_r.returncode != 0 or (head_r.stdout or "").strip() != sync_from_sha:
+                    return {"ok": False, "worktree": str(wt_res), "error": "worktree_head_moved"}
+                st_r = _git(["git", "-C", str(wt_res), "status", "--porcelain"], capture_output=True, text=True)
+                if st_r.returncode != 0 or (st_r.stdout or "").strip() != "":
+                    return {"ok": False, "worktree": str(wt_res), "error": "worktree_dirty"}
+                anc_r = _git(["git", "-C", str(wt_res), "merge-base", "--is-ancestor", sync_from_sha, base_sha], capture_output=True, text=True)
+                if anc_r.returncode != 0:
+                    return {"ok": False, "worktree": str(wt_res), "error": "base_not_ancestor"}
+                added_r = _git(["git", "-C", str(wt_res), "diff", "--no-renames", "--name-only", "-z", "--diff-filter=A", f"{sync_from_sha}..{base_sha}"], capture_output=True, text=True)
+                if added_r.returncode != 0:
+                    return {"ok": False, "worktree": str(wt_res), "error": "diff_check_failed"}
+                for rel in [x for x in (added_r.stdout or "").split("\0") if x]:
+                    if not _strictly_inside(wt_res / rel, wt_res):
+                        return {"ok": False, "worktree": str(wt_res), "error": "worktree_ignored_conflict"}
+                    cur_p = wt_res
+                    segs = [s for s in rel.split("/") if s]
+                    for idx, seg in enumerate(segs):
+                        cur_p = cur_p / seg
+                        if cur_p.exists() and (idx == len(segs) - 1 or not cur_p.is_dir()):
+                            return {"ok": False, "worktree": str(wt_res), "error": "worktree_ignored_conflict"}
+                ff_r = _git(["git", "-C", str(wt_res), "merge", "--ff-only", base_sha], capture_output=True, text=True)
+                if ff_r.returncode != 0:
+                    return {"ok": False, "worktree": str(wt_res), "error": "ff_merge_failed"}
+                after_r = _git(["git", "-C", str(wt_res), "rev-parse", "--verify", "HEAD"], capture_output=True, text=True)
+                if after_r.returncode != 0 or (after_r.stdout or "").strip() != base_sha:
+                    return {"ok": False, "worktree": str(wt_res), "error": "ff_merge_failed"}
+                return {"ok": True, "worktree": str(wt_res), "created": False, "branch_created": False, "synced": True}
             return {"ok": True, "worktree": str(wt_res), "created": False, "branch_created": False}
         return {"ok": False, "worktree": str(wt_res), "error": "existing path conflict"}
     try:

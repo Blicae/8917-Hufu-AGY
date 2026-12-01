@@ -25,11 +25,15 @@ description: Guide users through scanning local headless agent CLIs, probing opt
    - `admission` 省略即使用内置安全默认（`host_probe` + Paced Burst）；严禁把私有主机名、凭据、私钥或个人路径写入开源项目仓的 `.hufu/config.json`。
 
 3. **再配（安全双层落盘，先展示 diff 再写入）**：
-   - **受信任用户层**（`~/.hufu/config.json`）：存放 `profiles`、`workspace_bindings`、`trusted_workspaces`、`runner.command`、`runner.ssh_hosts`、`runner.executors`、`telemetry.command` 与默认 `hosts`；
+   - **受信任用户层**（`~/.hufu/config.json`）：存放 `profiles`、`workspace_bindings`、`trusted_workspaces`、`runner.command`、`runner.ssh_hosts`、`runner.executors`、`telemetry.command` 与默认 `hosts`；若需覆写自定义 `executors`（例如固定模型或接入国产模型），推荐沿用一致的无审批 + 流式参数以打通实时观测与 `token-ledger`：
+     - `codex`：在 `args` 与 `review_args` 中包含 `--dangerously-bypass-approvals-and-sandbox --json --ephemeral -`；
+     - `grok`：包含 `--always-approve --output-format streaming-json`（审查侧加 `--tools Read,Grep,Glob --disallowed-tools Write`）；
+     - 国产模型经 `pi` 调度（MiniMax / GLM / Kimi 等）：包含 `-p --no-session --no-mcp --no-skills --no-approve`（审查侧加 `--tools read,grep,find,ls`）。
    - **仓库声明层**（`<repo>/.hufu/config.json`）：仅存放可入库共享的 `workflow.review_mode`、`budgets`（`max_review_fails` 上限固定 `<= 2`）与 `hooks`；本机个人授权（`workflow.auto_merge` / `gc.auto_delete`）覆盖写入未跟踪 `.hufu/config.local.json` 并确保 `.hufu/` 在 `.gitignore` 中。
-   - **默认值继承**：写入用户层或仓库层时，省略 `gc.allowed_ignored_dirs` 与 `hooks.handoff.max_bytes` 即跟随插件当前默认；只需追加忽略目录时写 `gc.extra_allowed_ignored_dirs`。
+   - **默认值继承**：写入用户层或仓库层时，省略 `admission`、`gc.allowed_ignored_dirs` 与 `hooks.handoff.max_bytes` 即跟随插件当前校准默认值；只需追加忽略目录时写 `gc.extra_allowed_ignored_dirs`。
 
 4. **收尾自检（一轮通检）**：
+   - 运行 `npm run --silent doctor -- --cwd "<repo>" --offline --json` 验证 Node.js 24、Git、配置分层、本机/SSH 执行器可达性、Windows `.cmd` 启动合规性与已安装插件一致性（`13/13`）；
    - 调用 `hufu_board_summary({ cwd: "<repo>", compact: true })` 验证以下 4 项：
      1. `config_meta.sources` 包含预期的 `~/.hufu/config.json` 与仓内 `.hufu/config.json`，无非预期 `warnings` 或剥离告警；
      2. `executors.coding` 与 `executors.review` 至少存在跨家族组合；

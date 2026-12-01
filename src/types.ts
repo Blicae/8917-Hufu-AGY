@@ -138,7 +138,7 @@ export interface RunnerAdapter {
   detectTracker?(cwd: string): Promise<'gitlab' | 'github' | 'local'>;
   resolveRef?(host: string, worktree: string, ref: string): Promise<Sha40 | null>;
   hostProbe?(host: string): Promise<HostHealthSnapshot | null>;
-  ensureWorktree?(host: string, worktree: string, branch: string, baseSha: string): Promise<{ ok: boolean; worktree: string; created?: boolean; branch_created?: boolean; error?: string }>;
+  ensureWorktree?(host: string, worktree: string, branch: string, baseSha: string, syncFromSha?: string): Promise<{ ok: boolean; worktree: string; created?: boolean; branch_created?: boolean; synced?: boolean; error?: string }>;
   mergeMr?(project: string, iid: number, expectedSha: Sha40, guard?: () => boolean): Promise<{ merged: boolean; error?: string }>;
   mergeLocal?(host: string, worktree: string, branch: string, targetBranch: string, expectedSha: Sha40, guard?: () => boolean): Promise<{ merged: boolean; error?: string }>;
   isAncestor?(host: string, worktree: string, sha: Sha40, targetRef: string): Promise<boolean>;

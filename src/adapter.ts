@@ -365,10 +365,11 @@ export class LocalRunnerAdapter implements RunnerAdapter {
       return asHealth(host, parseJson(run.stdout));
     } catch { return null; }
   }
-  async ensureWorktree(host: string, worktree: string, branch: string, baseSha: string): Promise<{ ok: boolean; worktree: string; created?: boolean; branch_created?: boolean; error?: string }> {
+  async ensureWorktree(host: string, worktree: string, branch: string, baseSha: string, syncFromSha?: string): Promise<{ ok: boolean; worktree: string; created?: boolean; branch_created?: boolean; synced?: boolean; error?: string }> {
     if (BAD_BRANCH.test(branch) || !SHA40_RE.test(baseSha)) return { ok: false, worktree, error: 'invalid branch or base_sha' };
+    if (syncFromSha !== undefined && !SHA40_RE.test(syncFromSha)) return { ok: false, worktree, error: 'invalid sync_from_sha' };
     if (host !== 'local') {
-      const run = await this.runner('ensure-worktree', { host, worktree, branch, base_sha: baseSha });
+      const run = await this.runner('ensure-worktree', { host, worktree, branch, base_sha: baseSha, ...(syncFromSha ? { sync_from_sha: syncFromSha } : {}) });
       if (run.timedOut || run.code !== 0) return { ok: false, worktree, error: (run.stderr || run.stdout || 'runner failed').trim().slice(0, 400) || 'runner failed' };
       const doc = parseJson(run.stdout) as Record<string, unknown> | undefined;
       if (!doc || typeof doc !== 'object') return { ok: false, worktree, error: 'invalid response' };
@@ -377,6 +378,7 @@ export class LocalRunnerAdapter implements RunnerAdapter {
         worktree: typeof doc.worktree === 'string' && doc.worktree ? doc.worktree : worktree,
         ...(typeof doc.created === 'boolean' ? { created: doc.created } : {}),
         ...(typeof doc.branch_created === 'boolean' ? { branch_created: doc.branch_created } : {}),
+        ...(typeof doc.synced === 'boolean' ? { synced: doc.synced } : {}),
         ...(typeof doc.error === 'string' && doc.error ? { error: doc.error } : {}),
       };
     }
@@ -386,7 +388,39 @@ export class LocalRunnerAdapter implements RunnerAdapter {
     const entry = wtList.code === 0 ? parseWtEntry(wtList.stdout, resolved) : { registered: false, isMain: false, branch: null };
     if (entry.isMain) return { ok: false, worktree, error: 'refuses main repo root' };
     if (fs.existsSync(resolved)) {
-      if (entry.registered && !entry.isMain && entry.branch === branch) return { ok: true, worktree: resolved, created: false, branch_created: false };
+      if (entry.registered && !entry.isMain && entry.branch === branch) {
+        if (syncFromSha && syncFromSha !== baseSha) {
+          const headRes = await this.exec('git', ['-C', resolved, 'rev-parse', '--verify', 'HEAD'], { env: this.wEnv(), timeoutMs: this.timeoutMs });
+          if (headRes.code !== 0 || headRes.stdout.trim() !== syncFromSha) return { ok: false, worktree: resolved, error: 'worktree_head_moved' };
+          const stRes = await this.exec('git', ['-C', resolved, 'status', '--porcelain'], { env: this.wEnv(), timeoutMs: this.timeoutMs });
+          if (stRes.code !== 0 || stRes.stdout.trim() !== '') return { ok: false, worktree: resolved, error: 'worktree_dirty' };
+          const ancRes = await this.exec('git', ['-C', resolved, 'merge-base', '--is-ancestor', syncFromSha, baseSha], { env: this.wEnv(), timeoutMs: this.timeoutMs });
+          if (ancRes.code !== 0) return { ok: false, worktree: resolved, error: 'base_not_ancestor' };
+          const addedRes = await this.exec('git', ['-C', resolved, 'diff', '--no-renames', '--name-only', '-z', '--diff-filter=A', `${syncFromSha}..${baseSha}`], { env: this.wEnv(), timeoutMs: this.timeoutMs });
+          if (addedRes.code !== 0) return { ok: false, worktree: resolved, error: 'diff_check_failed' };
+          const resolvedReal = fs.realpathSync(resolved);
+          for (const rel of addedRes.stdout.split('\0').filter(Boolean)) {
+            const absTarget = path.resolve(resolvedReal, rel);
+            if (!absTarget.startsWith(resolvedReal + path.sep) && absTarget !== resolvedReal) {
+              return { ok: false, worktree: resolved, error: 'worktree_ignored_conflict' };
+            }
+            let curPath = resolvedReal;
+            const segs = rel.split('/').filter(Boolean);
+            for (let idx = 0; idx < segs.length; idx += 1) {
+              curPath = path.join(curPath, segs[idx]!);
+              if (fs.existsSync(curPath) && (idx === segs.length - 1 || !fs.statSync(curPath).isDirectory())) {
+                return { ok: false, worktree: resolved, error: 'worktree_ignored_conflict' };
+              }
+            }
+          }
+          const ffRes = await this.exec('git', ['-C', resolved, 'merge', '--ff-only', baseSha], { env: this.wEnv(), timeoutMs: this.timeoutMs });
+          if (ffRes.code !== 0) return { ok: false, worktree: resolved, error: 'ff_merge_failed' };
+          const afterRes = await this.exec('git', ['-C', resolved, 'rev-parse', '--verify', 'HEAD'], { env: this.wEnv(), timeoutMs: this.timeoutMs });
+          if (afterRes.code !== 0 || afterRes.stdout.trim() !== baseSha) return { ok: false, worktree: resolved, error: 'ff_merge_failed' };
+          return { ok: true, worktree: resolved, created: false, branch_created: false, synced: true };
+        }
+        return { ok: true, worktree: resolved, created: false, branch_created: false };
+      }
       return { ok: false, worktree, error: 'existing path conflict' };
     }
     fs.mkdirSync(path.dirname(resolved), { recursive: true });

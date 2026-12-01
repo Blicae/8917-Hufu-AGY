@@ -35,8 +35,10 @@ export function decideCardAction(store: HufuStore, cardId: string, decision: str
   if (meta?.kind === 'cancel_uncertain' && !CANCEL_OK.has(decision) && !cuStop) return { ok: false, err: 'cancel_uncertain requires confirmed_dead or confirmed_dead_stop after verifying remote exited' };
   const isRevCap = Boolean(meta && /^card:.+:review_cap:\d+$/.test(cardId));
   const isRevStuck = Boolean(meta && /^card:.+:review_stuck:\d+$/.test(cardId));
+  const isCleanCommit = Boolean(meta && /^card:.+:clean_commit:\d+$/.test(cardId));
   if (isRevCap && decision !== 'approve_override' && decision !== 'retry_review' && decision !== 'stop') return { ok: false, err: 'review_cap card requires approve_override, retry_review, or stop' };
   if (isRevStuck && decision !== 'retry_review' && decision !== 'stop') return { ok: false, err: 'review_stuck card requires retry_review or stop' };
+  if (isCleanCommit && decision !== 'retry_impl' && decision !== 'stop') return { ok: false, err: 'clean_commit card requires retry_impl or stop' };
   const curTicket = meta ? store.getTicket(meta.ticket_id) : undefined;
   if (curTicket?.state === 'cancel_uncertain' && meta?.kind !== 'cancel_uncertain') return { ok: false, err: 'ticket locked in cancel_uncertain; decide cancel_uncertain card first' };
   if (meta?.kind === 'cancel_uncertain') {
@@ -50,6 +52,9 @@ export function decideCardAction(store: HufuStore, cardId: string, decision: str
     }
     const revFly = (store.db.prepare(`SELECT COUNT(*) c FROM dispatches WHERE ticket_id=? AND role='review' AND finished_at IS NULL`).get(meta.ticket_id) as { c: number | bigint }).c;
     if (Number(revFly) > 0) return { ok: false, err: 'sibling review cancel in progress; retry shortly' };
+  }
+  if (isCleanCommit && meta && decision === 'retry_impl' && curTicket && curTicket.hops >= Math.max(1, maxHops)) {
+    return { ok: false, err: 'max_hops budget exhausted; choose stop' };
   }
   const ok = store.decideCard(cardId, decision, () => {
     const t = meta ? store.getTicket(meta.ticket_id) : undefined;
@@ -88,6 +93,26 @@ export function decideCardAction(store: HufuStore, cardId: string, decision: str
       t.state = 'queued';
       store.saveTicket(t);
       store.audit(t.id, 'retry_review', cardId);
+      return;
+    }
+    if (isCleanCommit) {
+      if (t.state !== 'waiting_human' || store.hasInflight(t.id)) return false;
+      if (decision === 'retry_impl' && t.hops >= Math.max(1, maxHops)) return false;
+      t.revision += 1;
+      if (decision === 'stop') {
+        t.state = 'stopped';
+        store.saveTicket(t);
+        store.audit(t.id, 'stop', 'card_stop', null, { card_id: cardId });
+        return;
+      }
+      const arr = JSON.parse(t.pending_input_json || '[]') as string[];
+      if (!arr.some((x) => typeof x === 'string' && x.startsWith('clean_commit_nudge:'))) {
+        arr.push('clean_commit_nudge: 请检查 git status 并执行 git add / git commit 提交当前改动（如未完成请先补齐并验证）。');
+      }
+      t.pending_input_json = JSON.stringify(arr);
+      t.state = 'queued';
+      store.saveTicket(t);
+      store.audit(t.id, 'retry_impl', cardId);
       return;
     }
     if (meta?.kind === 'cancel_uncertain') {

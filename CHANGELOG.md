@@ -31,14 +31,21 @@
 - **控制面拆分、卫生门禁与看板打磨（[mcp-server.ts](./src/mcp-server.ts)、[mcp-cards.ts](./src/mcp-cards.ts)、[panel.ts](./src/ui/panel.ts)、[admission.ts](./src/admission.ts)、[hygiene.test.ts](./tests/hygiene.test.ts)）**：
   - 将 `mcp-server.ts` 模块化拆分为 `mcp-snapshot.ts`、`mcp-cards.ts`、`mcp-reconcile.ts` 并强化控制面响应与命令参数的展示期脱敏；
   - 校准实测 headless CLI 内存准入基线、打磨只读看板自适应紧凑水位，并将 `tests/hygiene.test.ts` 升级为覆盖 `src/` 与 `scripts/` 的递归静态卫生检查。
+- **依赖基线对齐、未提交自救与停止竞态加固（[adapter.ts](./src/adapter.ts)、[remote-worker.py](./src/remote-worker.py)、[engine.ts](./src/engine.ts)、[store.ts](./src/store.ts)、[mcp-reconcile.ts](./src/mcp-reconcile.ts)、[mcp-cards.ts](./src/mcp-cards.ts)）**：
+  - `depends_on` 依赖解锁后对尚未动手且干净的下游 worktree 自动执行安全 fast-forward 对齐最新基线（支持远端 tracker `origin/<target_branch>` 探测，并前置 `--no-renames` 新增/重命名路径碰撞检测防止覆盖本地忽略文件，审计记录 `base_synced`）；
+  - 强化编码阶段提交硬约束；工作树存在未提交改动时在同修订内提供一次自动补提交提醒（`clean_commit_nudge`），仍失败则生成带状态摘要与 `retry_impl` / `stop` 的 `clean_commit` 接管卡片，且全量汇总历史所有已完工 `impl` 家族确保跨家族审查隔离；
+  - `stopTicket` 与 `answerCard` 停止分支在异步取消前先持久化跨进程 `stop_intent` 锁，并在起派、审查、合入认领（`claimBranchMerge`）及 `adapter.start` 返回前后做事务级核验，关闭停止/重入竞态窗口。
+- **引导规范统一与开源首页打磨（[SKILL.md](./skills/hufu-setup/SKILL.md)、[README.md](./README.md)、[README.en.md](./README.en.md)）**：
+  - 移除示例用户配置中的过时硬编码 `admission` 覆盖，在 `hufu-setup` 补充 Codex `--json` / Grok `streaming-json` / `pi` 无审批参数推荐与 `npm run doctor` 自检步骤；
+  - 更新中英文首页 Hero 视觉、补充 `0.2.11` 核心特性与 `13` 文件插件清单校验说明。
 
 ### 验证
 
 - `npm run typecheck` 通过（`tsc --noEmit`）
 - `npm run build` 通过（`dist/mcp-server.mjs`、`dist/hooks.mjs`、`dist/local-runner.mjs`、`dist/ssh-runner.mjs`、`dist/remote-worker.py`、`dist/app.html`）
-- `npm test` 全部通过（`199/199` 用例全绿、0 失败 0 跳过）
-- `npm run loc` 通过（`src/` 合计 `12,198` 行；`package.json` 运行时 `dependencies` 为 `{}`）
-- `npm run doctor -- --offline --json` 返回 `ok: true`
+- `npm test` 全部通过（`204/204` 用例全绿、0 失败 0 跳过）
+- `npm run loc` 通过（`src/` 合计 `12,457` 行；`package.json` 运行时 `dependencies` 为 `{}`）
+- `npm run install:plugin` 与 `npm run doctor -- --offline --json` 返回 `ok: true`（已安装插件 `13/13` 一致）
 
 ## [0.2.10] - 2026-11-30
 
