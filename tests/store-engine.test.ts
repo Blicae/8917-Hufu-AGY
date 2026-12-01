@@ -751,9 +751,9 @@ test('scorecardHistory aggregates two real days inside a 7-day local window at t
   const today = days[6]!;
   assert.equal(today.live, true);
   assert.equal(today.runs, 3);
-  assert.equal(today.avg, 57.3);
+  assert.equal(today.avg, 56.6);
   assert.equal(today.first_pass, 33.3);
-  assert.deepEqual(today.models[0], { id: 'rev', executor: 'rev', legacy: true, intercepts: 1, passes: 0, role: '独立复核', score: 100, delta: 9, rel: 35, low_rev: 25, quality: 25, eff: 15, runs: 1, rework: 0, avg_dur_s: 180, model_version: null, thinking: null, first_pass_rate: 100, final_pass_rate: 100, infra_fails: 0, infra_rate: 0, host: 'local', infra_breakdown: inf0 });
+  assert.deepEqual(today.models[0], { id: 'rev', executor: 'rev', legacy: true, intercepts: 1, passes: 0, role: '独立复核', score: 97.9, delta: 6.9, rel: 35, low_rev: 25, quality: 25, eff: 12.9, runs: 1, rework: 0, avg_dur_s: 180, model_version: null, thinking: null, first_pass_rate: 100, final_pass_rate: 100, infra_fails: 0, infra_rate: 0, host: 'local', infra_breakdown: inf0 });
   assert.deepEqual(today.models[1], { id: 'both', executor: 'both', legacy: true, intercepts: 0, passes: 0, role: '编码 · 复核', score: 36, delta: 0, rel: 17.5, low_rev: 0, quality: 12.5, eff: 6, runs: 2, rework: 2, avg_dur_s: 960, model_version: null, thinking: null, first_pass_rate: 0, final_pass_rate: 50, infra_fails: 0, infra_rate: 0, host: 'local', infra_breakdown: inf0 });
 
   // Bug 1 + Bug 2 + 0.1.5 regression: R1 fail does not penalize R2 pass or double-penalize impl quality; review fail scores 100% quality; failed ticket still loses quality

@@ -3480,7 +3480,7 @@ test('mcp submit persists specs, rejects bad verify argv, guards wave file colli
     assert.equal(spec.result.structuredContent.watch_cmd, watch);
     assert.equal(spec.result.structuredContent.kicked, null);
     const specWhy = await call('hufu_why', { ticket_id: 'T-SPEC' });
-    assert.equal(specWhy.result.content[0].text, specWhy.result.structuredContent.summary);
+    assert.equal(specWhy.result.content[0].text, `【虎符 · 因果】\n${specWhy.result.structuredContent.summary}`);
     assert.match(specWhy.result.structuredContent.summary, /T-SPEC \[queued\]/);
     assert.match(specWhy.result.structuredContent.summary, /提交\(upsert\)/);
 
@@ -3621,7 +3621,7 @@ test('mcp submit persists specs, rejects bad verify argv, guards wave file colli
 
     const why0 = await call('hufu_why', { ticket_id: 'T-NO-SUCH' });
     assert.equal(why0.result.structuredContent.summary, '尚无审计事件');
-    assert.equal(why0.result.content[0].text, '尚无审计事件');
+    assert.equal(why0.result.content[0].text, '【虎符 · 因果】\n尚无审计事件');
     assert.equal(why0.result.structuredContent.events.length, 0);
 
     const whyTicket = await call('hufu_submit_ticket', item('T-WHY', { title: 'readable why' }));
@@ -3635,7 +3635,7 @@ test('mcp submit persists specs, rejects bad verify argv, guards wave file colli
     const why = await call('hufu_why', { ticket_id: 'T-WHY' });
     const summary = why.result.structuredContent.summary as string;
     assert.equal(typeof summary, 'string');
-    assert.equal(why.result.content[0].text, summary);
+    assert.equal(why.result.content[0].text, `【虎符 · 因果】\n${summary}`);
     assert.match(summary, /T-WHY \[queued\] 「readable why」/);
     assert.match(summary, /追加需求\(append\): \[REDACTED_SECRET\]/);
     assert.match(summary, /（仅最近 10 条）/);
@@ -3683,7 +3683,7 @@ test('mcp submit persists specs, rejects bad verify argv, guards wave file colli
     assert.equal(closedSecret.result.isError ?? false, false, errText(closedSecret));
     assert.equal(JSON.stringify(closedSecret.result).includes(argvSecret), false);
     const whySecret = await call('hufu_why', { ticket_id: 'T-SECRET' });
-    assert.equal(whySecret.result.content[0].text, whySecret.result.structuredContent.summary);
+    assert.equal(whySecret.result.content[0].text, `【虎符 · 因果】\n${whySecret.result.structuredContent.summary}`);
     assert.match(whySecret.result.structuredContent.summary, /PASSWORD=\[REDACTED_SECRET\]/);
     assert.equal(JSON.stringify(whySecret.result).includes(titleSecret), false);
     assert.equal(JSON.stringify(whySecret.result).includes(argvSecret), false);

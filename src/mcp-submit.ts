@@ -3,9 +3,11 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { HufuStore } from './store.ts';
-import { assertSha40, fileMatchesAllowed, isSha40, normalizeRepoPath, normalizeReviewGroup, normalizeTicketSpec, type SessionPolicy, type TicketRecord, type TicketSpec, type TrackerSnapshot } from './types.ts';
+import { assertSha40, fileMatchesAllowed, isSha40, isStreamId, normalizeRepoPath, normalizeReviewGroup, normalizeTicketSpec, streamIdFromTags, type SessionPolicy, type TicketRecord, type TicketSpec, type TrackerSnapshot } from './types.ts';
 import { isInsideReal, isSelfPluginDir, normFsPath, resolveWorkspace } from './workspace.ts';
 import { type Ctx, DONE, admissionCfgFor, admissionFor, clearKickPending, depsOf, ensureFreshHostHealth, errRes, getKickPending, okRes, presentTicket, setKickPending, setKickPendingDirect, strArr } from './mcp-snapshot.ts';
+
+const submitRes = (data: unknown) => okRes(data, `【虎符 · 派单】\n${JSON.stringify(data)}`);
 
 function withSubmitLock<T>(c: Ctx, fn: (owner: string, lockAtMs: number) => Promise<T>): Promise<T> {
   const prev = c.submitTail ?? Promise.resolve();
@@ -174,6 +176,9 @@ async function prepareTicketInput(c: Ctx, item: Record<string, any>, fallback: {
   if (!deps) return { err: 'invalid_depends_on' } as const;
   if (!skills) return { err: 'invalid_skills' } as const;
   if (!tags) return { err: 'invalid_tags' } as const;
+  const stream = item.stream_id;
+  if (stream != null && !isStreamId(stream)) return { err: 'invalid_stream_id' } as const;
+  const stream_id = stream === undefined ? streamIdFromTags(tags) : stream;
   if (item.tips != null && typeof item.tips !== 'string') return { err: 'invalid_tips' } as const;
   const spec = parseSubmitSpec(item);
   if ('err' in spec) return { err: spec.err } as const;
@@ -229,7 +234,7 @@ async function prepareTicketInput(c: Ctx, item: Record<string, any>, fallback: {
     head_sha: null, reviewed_sha: null, author_family: item.author_family ? String(item.author_family) : null,
     mr_iid: item.mr_iid != null ? Number(item.mr_iid) : null, mr_url: item.mr_url ? String(item.mr_url) : null,
     start_fails: 0, review_fails: 0, hops: 0, pending_input_json: '[]', updated_at: c.store.now(),
-    wave, depends_on_json: JSON.stringify(deps), skills_json: JSON.stringify(skills), tags_json: JSON.stringify(tags),
+    wave, stream_id, depends_on_json: JSON.stringify(deps), skills_json: JSON.stringify(skills), tags_json: JSON.stringify(tags),
     tips: item.tips != null ? String(item.tips) : null,
     ...(spec.allowed_files.length ? { allowed_files: spec.allowed_files } : {}),
     ...(spec.verify_commands.length ? { verify_commands: spec.verify_commands } : {}),
@@ -386,7 +391,7 @@ export async function runSubmitTicket(c: Ctx, args: Record<string, any>, flag: {
     flag.mutated = true;
     const watch_cmd = watchCommand(c.cwd);
     const blocked_by = deps.filter((dep) => c.store.getTicket(dep)?.state !== 'merged');
-    if (args.kick === true && blocked_by.length) { c.store.audit(record.id, 'dep_wait', blocked_by.join(',')); return okRes({ ticket: presentTicket(c.store.getTicket(record.id)), kicked: { ok: false, reason: 'blocked_by_deps' }, blocked_by, watch_cmd }); }
+    if (args.kick === true && blocked_by.length) { c.store.audit(record.id, 'dep_wait', blocked_by.join(',')); return submitRes({ ticket: presentTicket(c.store.getTicket(record.id)), kicked: { ok: false, reason: 'blocked_by_deps' }, blocked_by, watch_cmd }); }
     let kicked: { ok: boolean; reason?: string; dispatch_id?: string } | null = null;
     if (args.kick === true) {
       setKickPending(c, record.id, executor);
@@ -403,7 +408,7 @@ export async function runSubmitTicket(c: Ctx, args: Record<string, any>, flag: {
         kicked = { ok: false, reason: `admission_${adm.zone}:${adm.reason}` };
       }
     }
-    return okRes({ ticket: presentTicket(c.store.getTicket(record.id)), kicked, blocked_by, watch_cmd });
+    return submitRes({ ticket: presentTicket(c.store.getTicket(record.id)), kicked, blocked_by, watch_cmd });
   });
 }
 
@@ -536,7 +541,7 @@ export async function runSubmitWave(c: Ctx, args: Record<string, any>, flag: { m
         }
       }
     }
-    return okRes({
+    return submitRes({
       tickets: prepped.map((p) => presentTicket(c.store.getTicket(p.record.id))),
       kicked,
       queued_for_pace: queuedForPace,

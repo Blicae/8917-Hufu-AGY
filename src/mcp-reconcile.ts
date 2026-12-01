@@ -4,7 +4,8 @@ import { executorFreezeKey, type ReviewSiblingHint } from './engine.ts';
 import { toObs } from './adapter.ts';
 import { redactSecrets } from './hooks.ts';
 import type { HufuStore } from './store.ts';
-import { isSha40, type SessionPolicy, type TicketRecord, type TrackerSnapshot } from './types.ts';
+import { appendLedgerEntry } from './token-ledger.ts';
+import { isSha40, type DispatchObservation, type SessionPolicy, type TicketRecord, type TrackerSnapshot } from './types.ts';
 import { resolveRefDirFor, sameWorktree } from './mcp-submit.ts';
 import { decideCardAction } from './mcp-cards.ts';
 import { type Ctx, DONE, admissionCfgFor, admissionFor, autoMergeEvidenceOk, clearKickPending, depsOf, enter, errRes, getKickPending, leave, liveAuthorizedConfig, maybeReloadConfig, okRes, oneLine, presentTicket, probeCached, probeIdentityOf, refreshHostHealth, repoOriginHost, sameTarget, setKickPending, strArr, writeStateMd } from './mcp-snapshot.ts';
@@ -312,6 +313,32 @@ async function maybeSyncDepBase(c: Ctx, t: TicketRecord): Promise<boolean> {
   }
   return false;
 }
+async function ingestTerminal(c: Ctx, obs: DispatchObservation): Promise<void> {
+  try { await c.engine.ingest(obs); }
+  finally {
+    try {
+      const row = c.store.dispatch(obs.dispatch_id);
+      if (row?.finished_at) {
+        const file = path.join(c.store.dbDir, 'usage-ledger.jsonl');
+        const key = `usage_ledger:${row.dispatch_id}`;
+        // 两个 MCP 进程可能同时拿到同一条在飞记录。只有一个进程能领取写入权。
+        if (c.store.db.prepare('INSERT OR IGNORE INTO meta(key,value) VALUES (?,?)').run(key, JSON.stringify(row.finished_at)).changes) {
+          try {
+            appendLedgerEntry(file, {
+              ts: row.finished_at, repo: c.project || path.basename(c.cwd), host: row.host,
+              ticket_id: row.ticket_id, dispatch_id: row.dispatch_id, role: row.role,
+              executor: row.executor, family: row.family, state: row.state,
+              model_version: row.model_version ?? null, thinking: row.thinking ?? null,
+              duration_ms: row.duration_ms ?? null, input_tokens: row.input_tokens ?? null,
+              output_tokens: row.output_tokens ?? null, cache_read_tokens: row.cache_read_tokens ?? null,
+            });
+          } catch { c.store.db.prepare('DELETE FROM meta WHERE key=?').run(key); }
+        }
+      }
+    } catch { /* SQLite 已完成终态，账本失败不阻塞对账。 */ }
+  }
+}
+
 export async function syncInflight(c: Ctx): Promise<void> {
   if (c.stale) return;
   if (c.syncing) {
@@ -338,7 +365,7 @@ export async function syncInflight(c: Ctx): Promise<void> {
           const obs = row?.schema_version === 1 ? toObs(d.dispatch_id, raw, 'unknown') : undefined;
           if (obs && consumableTerminal(obs)) {
             if (workerConfirmedGone(d.receipt_path)) {
-              await c.engine.ingest(obs); changed = true; handled = true;
+              await ingestTerminal(c, obs); changed = true; handled = true;
             } else {
               sawDiskTerminal = true;
             }
@@ -355,7 +382,7 @@ export async function syncInflight(c: Ctx): Promise<void> {
           } else if (obs.remote === 'unknown') {
             c.engine.noteLivenessUnknown(d, obs);
           } else if (consumableTerminal(obs) && (workerConfirmedGone(d.receipt_path) || obs.summary?.startsWith('pid reused:'))) {
-            await c.engine.ingest(obs); changed = true;
+            await ingestTerminal(c, obs); changed = true;
           }
         }
       }

@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync, type SQLInputValue } from 'node:sqlite';
-import { normalizeTicketSpec, type AuditRecord, type CardRecord, type DispatchRecord, type ExecutorLiveStatus, type GcRecord, type GcState, type ModelScoreDay, type ModelScoreItem, type TicketRecord } from './types.ts';
+import { isStreamId, normalizeTicketSpec, streamIdFromTags, type AuditRecord, type CardRecord, type DispatchRecord, type ExecutorLiveStatus, type GcRecord, type GcState, type ModelScoreDay, type ModelScoreItem, type TicketRecord } from './types.ts';
 import { isSelfPluginDir, nearestReal, normWtKey, pathHash, resolveWorkspace } from './workspace.ts';
 
 const PROTECTED_STATES = ['launching', 'running', 'reviewing', 'merging', 'waiting_human', 'cancel_uncertain'] as const;
@@ -46,6 +46,10 @@ export function resolveDbPath(dbPath?: string, cwd = process.cwd()): string {
   return path.join(os.homedir(), '.hufu', 'w', pathHash(cwd), 'hufu.sqlite');
 }
 
+function streamIdFromTagsJson(json?: string): string | null {
+  try { return streamIdFromTags(JSON.parse(json ?? '[]')); } catch { return null; }
+}
+
 export class HufuStore {
   db: DatabaseSync;
   readonly dbDir: string;
@@ -77,6 +81,16 @@ CREATE TABLE IF NOT EXISTS audit_log (seq INTEGER PRIMARY KEY AUTOINCREMENT, tic
       this.ensureColumn('tickets', cols, 'allowed_files', 'TEXT');
       this.ensureColumn('tickets', cols, 'verify_commands', 'TEXT');
       this.ensureColumn('tickets', cols, 'review_group', 'TEXT');
+      const hadStreamId = cols.has('stream_id');
+      this.ensureColumn('tickets', cols, 'stream_id', 'TEXT');
+      if (!hadStreamId) {
+        const update = this.db.prepare(`UPDATE tickets SET stream_id=? WHERE id=?`);
+        const tagged = this.db.prepare(`SELECT id,tags_json FROM tickets WHERE tags_json<>'[]'`).all() as Array<{ id: string; tags_json: string }>;
+        for (const { id, tags_json } of tagged) {
+          const stream = streamIdFromTagsJson(tags_json);
+          if (stream !== null) update.run(stream, id);
+        }
+      }
       const dCols = new Set((this.db.prepare(`PRAGMA table_info(dispatches)`).all() as Array<{ name: string }>).map((c) => c.name));
       this.ensureColumn('dispatches', dCols, 'model_version', 'TEXT');
       this.ensureColumn('dispatches', dCols, 'thinking', 'TEXT');
@@ -120,6 +134,7 @@ CREATE TABLE IF NOT EXISTS audit_log (seq INTEGER PRIMARY KEY AUTOINCREMENT, tic
     if (spec.verify_commands.length) out.verify_commands = spec.verify_commands;
     else delete out.verify_commands;
     out.review_group = spec.review_group;
+    out.stream_id = isStreamId(row.stream_id) ? row.stream_id : null;
     return out;
   }
   getTicket(id: string): TicketRecord | undefined { return this.hydrateTicket(this.db.prepare(`SELECT * FROM tickets WHERE id=?`).get(id) as Record<string, unknown> | undefined); }
@@ -128,10 +143,11 @@ CREATE TABLE IF NOT EXISTS audit_log (seq INTEGER PRIMARY KEY AUTOINCREMENT, tic
   listGc(): GcRecord[] { return this.db.prepare(`SELECT * FROM gc_queue WHERE state!='done' ORDER BY updated_at DESC`).all() as unknown as GcRecord[]; }
   saveTicket(t: TicketRecord): void {
     const spec = normalizeTicketSpec(t);
-    const row = { wave: t.wave ?? 1, depends_on_json: t.depends_on_json ?? '[]', skills_json: t.skills_json ?? '[]', tags_json: t.tags_json ?? '[]', tips: t.tips ?? null, ...t, allowed_files: spec.allowed_files.length ? JSON.stringify(spec.allowed_files) : null, verify_commands: spec.verify_commands.length ? JSON.stringify(spec.verify_commands) : null, review_group: spec.review_group, updated_at: this.now() };
-    this.db.prepare(`INSERT INTO tickets(id,title,state,revision,host,worktree,branch,target_branch,base_sha,head_sha,reviewed_sha,author_family,mr_iid,mr_url,start_fails,review_fails,hops,pending_input_json,updated_at,wave,depends_on_json,skills_json,tags_json,tips,allowed_files,verify_commands,review_group)
-      VALUES(@id,@title,@state,@revision,@host,@worktree,@branch,@target_branch,@base_sha,@head_sha,@reviewed_sha,@author_family,@mr_iid,@mr_url,@start_fails,@review_fails,@hops,@pending_input_json,@updated_at,@wave,@depends_on_json,@skills_json,@tags_json,@tips,@allowed_files,@verify_commands,@review_group)
-      ON CONFLICT(id) DO UPDATE SET title=excluded.title,state=excluded.state,revision=excluded.revision,host=excluded.host,worktree=excluded.worktree,branch=excluded.branch,target_branch=excluded.target_branch,base_sha=excluded.base_sha,head_sha=excluded.head_sha,reviewed_sha=excluded.reviewed_sha,author_family=excluded.author_family,mr_iid=excluded.mr_iid,mr_url=excluded.mr_url,start_fails=excluded.start_fails,review_fails=excluded.review_fails,hops=excluded.hops,pending_input_json=excluded.pending_input_json,updated_at=excluded.updated_at,wave=excluded.wave,depends_on_json=excluded.depends_on_json,skills_json=excluded.skills_json,tags_json=excluded.tags_json,tips=excluded.tips,allowed_files=excluded.allowed_files,verify_commands=excluded.verify_commands,review_group=excluded.review_group`).run(asP(row));
+    const stream_id = t.stream_id === undefined ? streamIdFromTagsJson(t.tags_json) : isStreamId(t.stream_id) ? t.stream_id : null;
+    const row = { wave: t.wave ?? 1, depends_on_json: t.depends_on_json ?? '[]', skills_json: t.skills_json ?? '[]', tags_json: t.tags_json ?? '[]', tips: t.tips ?? null, ...t, stream_id, allowed_files: spec.allowed_files.length ? JSON.stringify(spec.allowed_files) : null, verify_commands: spec.verify_commands.length ? JSON.stringify(spec.verify_commands) : null, review_group: spec.review_group, updated_at: this.now() };
+    this.db.prepare(`INSERT INTO tickets(id,title,state,revision,host,worktree,branch,target_branch,base_sha,head_sha,reviewed_sha,author_family,mr_iid,mr_url,start_fails,review_fails,hops,pending_input_json,updated_at,wave,depends_on_json,skills_json,tags_json,tips,allowed_files,verify_commands,review_group,stream_id)
+      VALUES(@id,@title,@state,@revision,@host,@worktree,@branch,@target_branch,@base_sha,@head_sha,@reviewed_sha,@author_family,@mr_iid,@mr_url,@start_fails,@review_fails,@hops,@pending_input_json,@updated_at,@wave,@depends_on_json,@skills_json,@tags_json,@tips,@allowed_files,@verify_commands,@review_group,@stream_id)
+      ON CONFLICT(id) DO UPDATE SET title=excluded.title,state=excluded.state,revision=excluded.revision,host=excluded.host,worktree=excluded.worktree,branch=excluded.branch,target_branch=excluded.target_branch,base_sha=excluded.base_sha,head_sha=excluded.head_sha,reviewed_sha=excluded.reviewed_sha,author_family=excluded.author_family,mr_iid=excluded.mr_iid,mr_url=excluded.mr_url,start_fails=excluded.start_fails,review_fails=excluded.review_fails,hops=excluded.hops,pending_input_json=excluded.pending_input_json,updated_at=excluded.updated_at,wave=excluded.wave,depends_on_json=excluded.depends_on_json,skills_json=excluded.skills_json,tags_json=excluded.tags_json,tips=excluded.tips,allowed_files=excluded.allowed_files,verify_commands=excluded.verify_commands,review_group=excluded.review_group,stream_id=excluded.stream_id`).run(asP(row));
   }
   putTicket(t: TicketRecord): TicketRecord { return this.tx(() => { this.saveTicket(t); this.audit(t.id, 'upsert', t.state); return t; }); }
   /** 与 putTicket 相同的 upsert，返回读回后的规范化票据。 */
@@ -615,6 +631,7 @@ CREATE TABLE IF NOT EXISTS audit_log (seq INTEGER PRIMARY KEY AUTOINCREMENT, tic
         ? (r.state === 'pass' || r.state === 'fail' || r.state === 'ask') && !verdictInvalidIds.has(r.dispatch_id) && !overturned(r)
         : !badErr && !zero && !unreviewed && !askMid && !roundIncomplete && ((!multiUnrecovered && !penalized) || rehabbed);
       if (good) a.quality += 1;
+      // 每行只累计本次派发的耗时，旧回执用该派发自己的起止时间兜底。
       const dur = r.duration_ms == null ? (Date.parse(r.finished_at) - Date.parse(r.created_at)) / 1000 : Number(r.duration_ms) / 1000;
       if (Number.isFinite(dur) && dur >= 0) a.dur.push(dur);
     }
@@ -638,7 +655,8 @@ CREATE TABLE IF NOT EXISTS audit_log (seq INTEGER PRIMARY KEY AUTOINCREMENT, tic
           eff = 12;
           if (a.dur.length) {
             avg_dur_s = round1(a.dur.reduce((s, x) => s + x, 0) / a.dur.length);
-            eff = avg_dur_s <= 180 ? 15 : avg_dur_s >= 900 ? 6 : round1(15 - (avg_dur_s - 180) * 9 / 720);
+            const [fast, slow] = a.review > 0 && a.impl === 0 ? [90, 480] : [180, 900];
+            eff = avg_dur_s <= fast ? 15 : avg_dur_s >= slow ? 6 : round1(15 - (avg_dur_s - fast) * 9 / (slow - fast));
           }
           score = round1(rel + low_rev + quality + eff);
           const before = prev.get(bKey);
