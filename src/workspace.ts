@@ -121,3 +121,42 @@ export function resolveWorkspace(cwd: string): WorkspaceInfo {
   }
   return { normCwd, worktreeRoot: nonGitRoot, gitMainRoot: null, gitCommonDir: null, isLinkedWorktree: false, worktreeKey: pathHash(nonGitRoot), isGit: false };
 }
+
+export function clipUtf8(buf: Buffer, max = 2048, over = buf.length > max, note = '\n…[已截断：STATE.md 超过 2KB]'): string {
+  if (!over) return buf.toString('utf8');
+  const noteBytes = Buffer.byteLength(note, 'utf8'), limit = Math.max(0, max - noteBytes);
+  let end = Math.min(buf.length, limit);
+  while (end > 0 && end < buf.length && (buf[end]! & 0xc0) === 0x80) end--;
+  return buf.subarray(0, end).toString('utf8') + note;
+}
+
+export type SafeFileResult = { kind: 'ok'; buf: Buffer; size: number; mtimeMs: number } | { kind: 'missing' } | { kind: 'unsafe' };
+export function inspectSafeFile(cwd: string, file: string, maxRead: number): SafeFileResult {
+  try {
+    const dir = path.dirname(file);
+    let dst: fs.Stats;
+    try {
+      dst = fs.lstatSync(dir);
+      if (!dst.isDirectory() || !isInsideReal(cwd, dir)) return { kind: 'unsafe' };
+    } catch (e: unknown) {
+      return (e as NodeJS.ErrnoException)?.code === 'ENOENT' ? { kind: 'missing' } : { kind: 'unsafe' };
+    }
+    let st: fs.Stats;
+    try { st = fs.lstatSync(file); } catch (e: unknown) {
+      return (e as NodeJS.ErrnoException)?.code === 'ENOENT' ? { kind: 'missing' } : { kind: 'unsafe' };
+    }
+    if (!st.isFile() || !isInsideReal(cwd, file)) return { kind: 'unsafe' };
+    const fd = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0));
+    try {
+      const dst2 = fs.lstatSync(dir);
+      if (!dst2.isDirectory() || !isInsideReal(cwd, dir)) return { kind: 'unsafe' };
+      if ((dst.ino !== 0 && dst2.ino !== dst.ino) || (dst.dev !== 0 && dst2.dev !== dst.dev)) return { kind: 'unsafe' };
+      const fst = fs.fstatSync(fd);
+      if (!fst.isFile() || !isInsideReal(cwd, file)) return { kind: 'unsafe' };
+      if ((st.ino !== 0 && fst.ino !== st.ino) || (st.dev !== 0 && fst.dev !== st.dev)) return { kind: 'unsafe' };
+      const buf = Buffer.allocUnsafe(Math.min(fst.size, maxRead));
+      const n = fs.readSync(fd, buf, 0, buf.length, 0);
+      return { kind: 'ok', buf: buf.subarray(0, n), size: fst.size, mtimeMs: fst.mtimeMs };
+    } finally { fs.closeSync(fd); }
+  } catch { return { kind: 'unsafe' }; }
+}
