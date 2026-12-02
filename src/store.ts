@@ -2,26 +2,13 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync, type SQLInputValue } from 'node:sqlite';
-import { isStreamId, normalizeTicketSpec, streamIdFromTags, type AuditRecord, type CardRecord, type DispatchRecord, type ExecutorLiveStatus, type GcRecord, type GcState, type ModelScoreDay, type ModelScoreItem, type TicketRecord } from './types.ts';
+import { isStreamId, normalizeTicketSpec, streamIdFromTags, type AuditRecord, type CardRecord, type DispatchRecord, type ExecutorLiveStatus, type GcRecord, type GcState, type ModelScoreDay, type TicketRecord } from './types.ts';
+import { localDayKey, localDayStartMs, scorecardHistory as scorecardDays, tzOff, type TokenPricing } from './scorecard.ts';
 import { isSelfPluginDir, nearestReal, normWtKey, pathHash, resolveWorkspace } from './workspace.ts';
 
 const PROTECTED_STATES = ['launching', 'running', 'reviewing', 'merging', 'waiting_human', 'cancel_uncertain'] as const;
 const PROTECTED_SQL = `(${PROTECTED_STATES.map((s) => `'${s}'`).join(',')})`;
 const asP = (row: object) => row as Record<string, SQLInputValue>;
-const SHA_RE = /^[0-9a-f]{40}$/;
-const isHead = (v: unknown): v is string => typeof v === 'string' && SHA_RE.test(v);
-/** 分钟，加到 UTC 上得到本地墙钟。UTC+8 为 480，与 JS getTimezoneOffset 符号相反。 */
-function tzOff(now: Date, tzOffsetMin?: number): number {
-  return tzOffsetMin ?? -now.getTimezoneOffset();
-}
-function localDayKey(ms: number, offMin: number): string {
-  return new Date(ms + offMin * 60_000).toISOString().slice(0, 10);
-}
-function localDayStartMs(key: string, offMin: number): number {
-  const parts = key.split('-');
-  const y = Number(parts[0]), m = Number(parts[1]), d = Number(parts[2]);
-  return Date.UTC(y, m - 1, d) - offMin * 60_000;
-}
 function fnv1a(text: string): string {
   let h = 0x811c9dc5;
   for (let i = 0; i < text.length; i++) {
@@ -67,13 +54,13 @@ export class HufuStore {
       }
       this.db.exec(`CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 INSERT OR IGNORE INTO meta(key,value) VALUES ('schema_version','5');
-CREATE TABLE IF NOT EXISTS tickets (id TEXT PRIMARY KEY, title TEXT NOT NULL, state TEXT NOT NULL, revision INTEGER NOT NULL, host TEXT NOT NULL, worktree TEXT NOT NULL, branch TEXT NOT NULL, target_branch TEXT NOT NULL, base_sha TEXT NOT NULL, head_sha TEXT, reviewed_sha TEXT, author_family TEXT, mr_iid INTEGER, mr_url TEXT, start_fails INTEGER NOT NULL, review_fails INTEGER NOT NULL, hops INTEGER NOT NULL, pending_input_json TEXT NOT NULL, updated_at TEXT NOT NULL, wave INTEGER NOT NULL DEFAULT 1, depends_on_json TEXT NOT NULL DEFAULT '[]', skills_json TEXT NOT NULL DEFAULT '[]', tags_json TEXT NOT NULL DEFAULT '[]', tips TEXT, allowed_files TEXT, verify_commands TEXT, review_group TEXT);
+CREATE TABLE IF NOT EXISTS tickets (id TEXT PRIMARY KEY, title TEXT NOT NULL, state TEXT NOT NULL, revision INTEGER NOT NULL, host TEXT NOT NULL, worktree TEXT NOT NULL, branch TEXT NOT NULL, target_branch TEXT NOT NULL, base_sha TEXT NOT NULL, head_sha TEXT, reviewed_sha TEXT, author_family TEXT, mr_iid INTEGER, mr_url TEXT, start_fails INTEGER NOT NULL, review_fails INTEGER NOT NULL, hops INTEGER NOT NULL, pending_input_json TEXT NOT NULL, updated_at TEXT NOT NULL, wave INTEGER NOT NULL DEFAULT 1, depends_on_json TEXT NOT NULL DEFAULT '[]', skills_json TEXT NOT NULL DEFAULT '[]', tags_json TEXT NOT NULL DEFAULT '[]', tips TEXT, allowed_files TEXT, verify_commands TEXT, review_group TEXT, timeout_seconds INTEGER);
 CREATE TABLE IF NOT EXISTS dispatches (dispatch_id TEXT PRIMARY KEY, ticket_id TEXT NOT NULL, revision INTEGER NOT NULL, role TEXT NOT NULL, executor TEXT NOT NULL, family TEXT NOT NULL, host TEXT NOT NULL, state TEXT NOT NULL, remote_handle TEXT, exit_code INTEGER, error_code TEXT, retry_after_at TEXT, receipt_path TEXT NOT NULL, created_at TEXT NOT NULL, finished_at TEXT, model_version TEXT, thinking TEXT, head_sha TEXT, input_tokens INTEGER, output_tokens INTEGER, cache_read_tokens INTEGER, duration_ms INTEGER, live_activity TEXT, run_id TEXT, parent_dispatch_id TEXT, target_dispatch_id TEXT);
 CREATE TABLE IF NOT EXISTS cards (id TEXT PRIMARY KEY, ticket_id TEXT NOT NULL, expected_revision INTEGER NOT NULL, kind TEXT NOT NULL, title TEXT NOT NULL, body TEXT NOT NULL, options_json TEXT, decision TEXT, decided_at TEXT);
 CREATE TABLE IF NOT EXISTS gc_queue (ticket_id TEXT PRIMARY KEY, host TEXT NOT NULL, worktree TEXT NOT NULL, branch TEXT NOT NULL, state TEXT NOT NULL, reason TEXT, attempts INTEGER NOT NULL, updated_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS audit_log (seq INTEGER PRIMARY KEY AUTOINCREMENT, ticket_id TEXT NOT NULL, dispatch_id TEXT, event_type TEXT NOT NULL, summary TEXT NOT NULL, payload_json TEXT NOT NULL, created_at TEXT NOT NULL);`);
       const cols = new Set((this.db.prepare(`PRAGMA table_info(tickets)`).all() as Array<{ name: string }>).map((c) => c.name));
-      for (const [n, d] of [['wave', 'INTEGER NOT NULL DEFAULT 1'], ['depends_on_json', `TEXT NOT NULL DEFAULT '[]'`], ['skills_json', `TEXT NOT NULL DEFAULT '[]'`], ['tags_json', `TEXT NOT NULL DEFAULT '[]'`], ['tips', 'TEXT'], ['allowed_files', 'TEXT'], ['verify_commands', 'TEXT'], ['review_group', 'TEXT']] as const) this.ensureColumn('tickets', cols, n, d);
+      for (const [n, d] of [['wave', 'INTEGER NOT NULL DEFAULT 1'], ['depends_on_json', `TEXT NOT NULL DEFAULT '[]'`], ['skills_json', `TEXT NOT NULL DEFAULT '[]'`], ['tags_json', `TEXT NOT NULL DEFAULT '[]'`], ['tips', 'TEXT'], ['allowed_files', 'TEXT'], ['verify_commands', 'TEXT'], ['review_group', 'TEXT'], ['timeout_seconds', 'INTEGER']] as const) this.ensureColumn('tickets', cols, n, d);
       const hadStreamId = cols.has('stream_id');
       this.ensureColumn('tickets', cols, 'stream_id', 'TEXT');
       if (!hadStreamId) {
@@ -116,6 +103,7 @@ CREATE TABLE IF NOT EXISTS audit_log (seq INTEGER PRIMARY KEY AUTOINCREMENT, tic
     if (spec.verify_commands.length) out.verify_commands = spec.verify_commands;
     else delete out.verify_commands;
     out.review_group = spec.review_group;
+    out.timeout_seconds = spec.timeout_seconds ?? null;
     out.stream_id = isStreamId(row.stream_id) ? row.stream_id : null;
     return out;
   }
@@ -126,10 +114,10 @@ CREATE TABLE IF NOT EXISTS audit_log (seq INTEGER PRIMARY KEY AUTOINCREMENT, tic
   saveTicket(t: TicketRecord): void {
     const spec = normalizeTicketSpec(t);
     const stream_id = t.stream_id === undefined ? streamIdFromTagsJson(t.tags_json) : isStreamId(t.stream_id) ? t.stream_id : null;
-    const row = { wave: t.wave ?? 1, depends_on_json: t.depends_on_json ?? '[]', skills_json: t.skills_json ?? '[]', tags_json: t.tags_json ?? '[]', tips: t.tips ?? null, ...t, stream_id, allowed_files: spec.allowed_files.length ? JSON.stringify(spec.allowed_files) : null, verify_commands: spec.verify_commands.length ? JSON.stringify(spec.verify_commands) : null, review_group: spec.review_group, updated_at: this.now() };
-    this.db.prepare(`INSERT INTO tickets(id,title,state,revision,host,worktree,branch,target_branch,base_sha,head_sha,reviewed_sha,author_family,mr_iid,mr_url,start_fails,review_fails,hops,pending_input_json,updated_at,wave,depends_on_json,skills_json,tags_json,tips,allowed_files,verify_commands,review_group,stream_id)
-      VALUES(@id,@title,@state,@revision,@host,@worktree,@branch,@target_branch,@base_sha,@head_sha,@reviewed_sha,@author_family,@mr_iid,@mr_url,@start_fails,@review_fails,@hops,@pending_input_json,@updated_at,@wave,@depends_on_json,@skills_json,@tags_json,@tips,@allowed_files,@verify_commands,@review_group,@stream_id)
-      ON CONFLICT(id) DO UPDATE SET title=excluded.title,state=excluded.state,revision=excluded.revision,host=excluded.host,worktree=excluded.worktree,branch=excluded.branch,target_branch=excluded.target_branch,base_sha=excluded.base_sha,head_sha=excluded.head_sha,reviewed_sha=excluded.reviewed_sha,author_family=excluded.author_family,mr_iid=excluded.mr_iid,mr_url=excluded.mr_url,start_fails=excluded.start_fails,review_fails=excluded.review_fails,hops=excluded.hops,pending_input_json=excluded.pending_input_json,updated_at=excluded.updated_at,wave=excluded.wave,depends_on_json=excluded.depends_on_json,skills_json=excluded.skills_json,tags_json=excluded.tags_json,tips=excluded.tips,allowed_files=excluded.allowed_files,verify_commands=excluded.verify_commands,review_group=excluded.review_group,stream_id=excluded.stream_id`).run(asP(row));
+    const row = { wave: t.wave ?? 1, depends_on_json: t.depends_on_json ?? '[]', skills_json: t.skills_json ?? '[]', tags_json: t.tags_json ?? '[]', tips: t.tips ?? null, ...t, stream_id, allowed_files: spec.allowed_files.length ? JSON.stringify(spec.allowed_files) : null, verify_commands: spec.verify_commands.length ? JSON.stringify(spec.verify_commands) : null, review_group: spec.review_group, timeout_seconds: spec.timeout_seconds ?? null, updated_at: this.now() };
+    this.db.prepare(`INSERT INTO tickets(id,title,state,revision,host,worktree,branch,target_branch,base_sha,head_sha,reviewed_sha,author_family,mr_iid,mr_url,start_fails,review_fails,hops,pending_input_json,updated_at,wave,depends_on_json,skills_json,tags_json,tips,allowed_files,verify_commands,review_group,stream_id,timeout_seconds)
+      VALUES(@id,@title,@state,@revision,@host,@worktree,@branch,@target_branch,@base_sha,@head_sha,@reviewed_sha,@author_family,@mr_iid,@mr_url,@start_fails,@review_fails,@hops,@pending_input_json,@updated_at,@wave,@depends_on_json,@skills_json,@tags_json,@tips,@allowed_files,@verify_commands,@review_group,@stream_id,@timeout_seconds)
+      ON CONFLICT(id) DO UPDATE SET title=excluded.title,state=excluded.state,revision=excluded.revision,host=excluded.host,worktree=excluded.worktree,branch=excluded.branch,target_branch=excluded.target_branch,base_sha=excluded.base_sha,head_sha=excluded.head_sha,reviewed_sha=excluded.reviewed_sha,author_family=excluded.author_family,mr_iid=excluded.mr_iid,mr_url=excluded.mr_url,start_fails=excluded.start_fails,review_fails=excluded.review_fails,hops=excluded.hops,pending_input_json=excluded.pending_input_json,updated_at=excluded.updated_at,wave=excluded.wave,depends_on_json=excluded.depends_on_json,skills_json=excluded.skills_json,tags_json=excluded.tags_json,tips=excluded.tips,allowed_files=excluded.allowed_files,verify_commands=excluded.verify_commands,review_group=excluded.review_group,stream_id=excluded.stream_id,timeout_seconds=excluded.timeout_seconds`).run(asP(row));
   }
   putTicket(t: TicketRecord): TicketRecord { return this.tx(() => { this.saveTicket(t); this.audit(t.id, 'upsert', t.state); return t; }); }
   /** 与 putTicket 相同的 upsert，返回读回后的规范化票据。 */
@@ -369,265 +357,8 @@ CREATE TABLE IF NOT EXISTS audit_log (seq INTEGER PRIMARY KEY AUTOINCREMENT, tic
     const json = JSON.stringify(value ?? null);
     this.tx(() => { this.db.prepare(`INSERT INTO meta(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value`).run(key, json); });
   }
-  /** 按本地自然日聚合。权重保持可靠 35、低返工 25、复核质量 25、效率 15。基建只认结构化 error_code。 */
-  scorecardHistory(days = 7, nowDate = new Date(), opts?: { host?: string; tzOffsetMin?: number }): ModelScoreDay[] {
-    const n = Math.max(0, Math.floor(days));
-    const off = tzOff(nowDate, opts?.tzOffsetMin);
-    const endKey = localDayKey(nowDate.getTime(), off);
-    const endStart = localDayStartMs(endKey, off);
-    const startMs = endStart - (n - 1) * 86_400_000;
-    const endExMs = endStart + 86_400_000;
-    const hostFilter = opts?.host && opts.host !== 'all' ? opts.host : null;
-    const round1 = (x: number) => Math.round(x * 10) / 10;
-    const startIso = new Date(startMs).toISOString(), endExIso = new Date(endExMs).toISOString();
-    type Row = { dispatch_id: string; ticket_id: string; revision: number; role: string; executor: string; state: string; error_code: string | null; created_at: string; finished_at: string; model_version: string | null; thinking: string | null; head_sha: string | null; duration_ms: number | null; host: string };
-    const hostSql = hostFilter ? ' AND host=?' : '';
-    const hostArgs = hostFilter ? [hostFilter] : [];
-    const rows: Row[] = n ? this.db.prepare(`SELECT dispatch_id, ticket_id, revision, role, executor, state, error_code, created_at, finished_at, model_version, thinking, head_sha, duration_ms, host
-      FROM dispatches WHERE finished_at IS NOT NULL AND state!='cancelled' AND finished_at>=? AND finished_at<?${hostSql}`).all(startIso, endExIso, ...hostArgs) as Row[] : [];
-    const implSeq = new Map<string, string[]>();
-    for (const x of this.db.prepare(`SELECT ticket_id, revision, created_at FROM dispatches WHERE role='impl' ORDER BY created_at`).all() as Array<{ ticket_id: string; revision: number; created_at: string }>) {
-      const k = `${x.ticket_id}:${x.revision}`, list = implSeq.get(k) ?? [];
-      list.push(x.created_at); implSeq.set(k, list);
-    }
-    const failHeads = new Map<string, Array<{ head: string | null; ts: string }>>();
-    const reviewHeads = new Map<string, Set<string>>();
-    const completedRev = new Set<string>();
-    const verdictInvalidIds = new Set<string>();
-    const verdictHead = new Map<string, string>();
-    const cleanCommitTickets = new Set<string>();
-    const cleanCommitDispatches = new Set<string>();
-    type Override = { ticket: string; head: string | null; preRevs: number[] };
-    const overrides: Override[] = [];
-    const revRevsByHead = new Map<string, Set<number>>();
-    const rehabDispatchIds = new Set<string>();
-    const addHead = (k: string, head: string) => {
-      const set = reviewHeads.get(k) ?? new Set<string>();
-      set.add(head); reviewHeads.set(k, set);
-    };
-    const ticketState = new Map<string, { state: string; rev: number; base: string }>();
-    for (const tk of this.db.prepare(`SELECT id, state, revision, base_sha FROM tickets`).all() as Array<{ id: string; state: string; revision: number; base_sha: string }>) ticketState.set(tk.id, { state: tk.state, rev: tk.revision, base: tk.base_sha });
-    type Pay = { head?: unknown; head_sha?: unknown; target_head_sha?: unknown; verdict_invalid?: unknown; revision?: unknown; pre_revision?: unknown; executors?: unknown };
-    const boundExecs = new Map<string, string[]>();
-    for (const a of this.db.prepare(`SELECT a.ticket_id, a.dispatch_id, a.event_type, a.summary, a.payload_json, a.created_at, rd.revision AS rev FROM audit_log a LEFT JOIN dispatches rd ON rd.dispatch_id=a.dispatch_id WHERE a.event_type IN ('review_verdict','gate_reject','owner_override','review_error','review_bound')`).all() as Array<{ ticket_id: string; dispatch_id: string | null; event_type: string; summary: string; payload_json: string; created_at: string; rev: number | null }>) {
-      let p: Pay = {};
-      try { p = JSON.parse(a.payload_json) as Pay; } catch { /* 坏载荷不参与计分 */ }
-      const rev = a.rev;
-      const k = rev == null ? '' : `${a.ticket_id}:${rev}`;
-      if (a.event_type === 'review_verdict' && rev != null) {
-        completedRev.add(k);
-        if (isHead(p.head)) {
-          addHead(k, p.head);
-          if (a.dispatch_id) verdictHead.set(a.dispatch_id, p.head);
-          const rset = revRevsByHead.get(`${a.ticket_id}:${p.head}`) ?? new Set<number>();
-          rset.add(rev); revRevsByHead.set(`${a.ticket_id}:${p.head}`, rset);
-        }
-        if (a.summary.includes(':fail')) {
-          const list = failHeads.get(k) ?? [];
-          list.push({ head: isHead(p.head) ? p.head : null, ts: a.created_at }); failHeads.set(k, list);
-        }
-        if (a.dispatch_id && p.verdict_invalid === true) verdictInvalidIds.add(a.dispatch_id);
-      } else if (a.event_type === 'review_error' && a.dispatch_id && p.verdict_invalid === true) {
-        verdictInvalidIds.add(a.dispatch_id);
-      } else if (a.event_type === 'gate_reject' && a.summary === 'clean_commit') {
-        cleanCommitTickets.add(a.ticket_id);
-        if (a.dispatch_id) cleanCommitDispatches.add(a.dispatch_id);
-      } else if (a.event_type === 'owner_override') {
-        const head = isHead(a.summary) ? a.summary : isHead(p.head) ? p.head : isHead(p.head_sha) ? p.head_sha : isHead(p.target_head_sha) ? p.target_head_sha : null;
-        const preRevs: number[] = [];
-        if (typeof p.pre_revision === 'number' && Number.isFinite(p.pre_revision)) preRevs.push(p.pre_revision);
-        if (typeof p.revision === 'number' && Number.isFinite(p.revision)) preRevs.push(p.revision - 1);
-        overrides.push({ ticket: a.ticket_id, head, preRevs });
-      } else if (a.event_type === 'review_bound') {
-        const head = isHead(p.head_sha) ? p.head_sha : isHead(p.head) ? p.head : null;
-        const execs = Array.isArray(p.executors) ? p.executors.filter((x): x is string => typeof x === 'string' && x.length > 0) : [];
-        if (head && execs.length) boundExecs.set(`${a.ticket_id}:${head}`, execs);
-      }
-    }
-    const infraOf = (r: { error_code: string | null; state: string }): 'timeout' | 'slots' | 'turns' | 'quota' | 'spawn' | null => {
-      if (r.error_code === 'QUOTA_FREEZE' || r.state === 'quota') return 'quota';
-      if (r.error_code === 'INFRA_SLOTS_FULL') return 'slots';
-      if (r.error_code === 'SPAWN_FAIL') return 'spawn';
-      if (r.error_code === 'INFRA_TIMEOUT' || r.error_code === 'CANCEL_UNKNOWN' || r.state === 'unknown') return 'timeout';
-      return null;
-    };
-    type Seat = { inflight: boolean; latestRid: number; latestState: string | null };
-    const seats = new Map<string, Map<string, Seat>>();
-    const headSeats = new Map<string, Map<string, Seat>>();
-    const touchSeat = (bucket: Map<string, Seat>, executor: string, rid: number, state: string, finishedAt: string | null): void => {
-      const seat = bucket.get(executor) ?? { inflight: false, latestRid: -1, latestState: null };
-      if (!finishedAt) seat.inflight = true;
-      else if (rid >= seat.latestRid) { seat.latestRid = rid; seat.latestState = state; }
-      bucket.set(executor, seat);
-    };
-    for (const r of this.db.prepare(`SELECT rowid AS rid, dispatch_id, ticket_id, revision, executor, state, error_code, finished_at, head_sha, target_dispatch_id FROM dispatches WHERE role='review'`).all() as Array<{ rid: number; dispatch_id: string; ticket_id: string; revision: number; executor: string; state: string; error_code: string | null; finished_at: string | null; head_sha: string | null; target_dispatch_id: string | null }>) {
-      const vHead = verdictHead.get(r.dispatch_id) ?? (isHead(r.head_sha) ? r.head_sha : null);
-      if (r.target_dispatch_id && overrides.some((o) => o.ticket === r.ticket_id && (o.head ? o.head === vHead : o.preRevs.includes(r.revision)))) {
-        rehabDispatchIds.add(r.target_dispatch_id);
-      }
-      if (r.state === 'cancelled' || infraOf(r)) continue;
-      const k = `${r.ticket_id}:${r.revision}`;
-      const bucket = seats.get(k) ?? new Map<string, Seat>();
-      touchSeat(bucket, r.executor, r.rid, r.state, r.finished_at);
-      if (r.finished_at && (r.state === 'pass' || r.state === 'fail' || r.state === 'ask')) {
-        completedRev.add(k);
-        if (isHead(r.head_sha)) addHead(k, r.head_sha);
-      }
-      seats.set(k, bucket);
-      if (vHead) {
-        const hk = `${k}:${vHead}`;
-        const hb = headSeats.get(hk) ?? new Map<string, Seat>();
-        touchSeat(hb, r.executor, r.rid, r.state, r.finished_at);
-        if (isHead(vHead)) addHead(k, vHead);
-        headSeats.set(hk, hb);
-      }
-    }
-    const recoveredRev = new Set<string>();
-    for (const [k, bucket] of seats) {
-      if (bucket.size <= 1) continue;
-      let allPass = true;
-      for (const seat of bucket.values()) {
-        if (seat.inflight || seat.latestState !== 'pass') { allPass = false; break; }
-      }
-      if (allPass) recoveredRev.add(k);
-    }
-    for (const r of rows) {
-      const k = `${r.ticket_id}:${r.revision}`;
-      if ((seats.get(k)?.size ?? 0) > 1) continue;
-      const tk = ticketState.get(r.ticket_id);
-      if ((r.role === 'review' && r.state === 'pass') || ((tk?.state === 'ready_to_merge' || tk?.state === 'merged') && r.revision === tk.rev)) recoveredRev.add(k);
-    }
-    const implFailed = (r: Row): boolean => {
-      const k = `${r.ticket_id}:${r.revision}`, fails = failHeads.get(k);
-      if (!fails?.length) return false;
-      if (r.head_sha) return fails.some((f) => f.head === r.head_sha);
-      const nextAt = (implSeq.get(k) ?? []).find((t) => t > r.created_at) ?? '9999';
-      return fails.some((f) => f.ts >= r.finished_at && f.ts < nextAt);
-    };
-    const rehabOf = (r: Row): boolean => {
-      if (r.role !== 'impl') return false;
-      if (rehabDispatchIds.has(r.dispatch_id)) return true;
-      for (const o of overrides) {
-        if (o.ticket !== r.ticket_id) continue;
-        if (o.head) {
-          if (r.head_sha && o.head === r.head_sha) return true;
-          if (!isHead(r.head_sha) && (o.preRevs.includes(r.revision) || (revRevsByHead.get(`${r.ticket_id}:${o.head}`)?.has(r.revision) ?? false))) return true;
-          continue;
-        }
-        if (o.preRevs.includes(r.revision)) return true;
-      }
-      return false;
-    };
-    const overturned = (r: Row): boolean => {
-      if (r.role !== 'review' || r.state !== 'fail') return false;
-      const vHead = verdictHead.get(r.dispatch_id) ?? (isHead(r.head_sha) ? r.head_sha : null);
-      for (const o of overrides) {
-        if (o.ticket !== r.ticket_id) continue;
-        if (o.head) {
-          if (vHead && o.head === vHead) return true;
-          continue;
-        }
-        if (o.preRevs.includes(r.revision)) return true;
-      }
-      return false;
-    };
-    type Agg = { exec: string; host: string; label: string; legacy: boolean; mv: string | null; th: string | null; impl: number; review: number; total: number; reliable: number; rework: number; quality: number; intercepts: number; passes: number; dur: number[]; infra: { timeout: number; slots: number; turns: number; quota: number; spawn: number } };
-    const byDay = new Map<string, Map<string, Agg>>();
-    const dayLabels = new Map<string, Map<string, Set<string>>>();
-    const accepted = new Set(['ready_to_merge', 'merged', 'merging']);
-    for (const r of rows) {
-      const finMs = Date.parse(r.finished_at);
-      const day = Number.isFinite(finMs) ? localDayKey(finMs, off) : String(r.finished_at).slice(0, 10);
-      let bucket = byDay.get(day);
-      if (!bucket) { bucket = new Map(); byDay.set(day, bucket); }
-      const mv = r.model_version?.trim() || null, th = r.thinking?.trim() || null;
-      const baseLabel = mv ? (th ? `${mv} · ${th}` : mv) : (th ? `${r.executor} · ${th}` : r.executor);
-      const host = r.host || 'local';
-      const bKey = `${host}\0${r.executor}\0${baseLabel}`;
-      let dl = dayLabels.get(day); if (!dl) { dl = new Map(); dayLabels.set(day, dl); }
-      const exSet = dl.get(baseLabel) ?? new Set<string>(); exSet.add(r.executor); dl.set(baseLabel, exSet);
-      let a = bucket.get(bKey);
-      if (!a) { a = { exec: r.executor, host, label: baseLabel, legacy: !mv, mv, th, impl: 0, review: 0, total: 0, reliable: 0, rework: 0, quality: 0, intercepts: 0, passes: 0, dur: [], infra: { timeout: 0, slots: 0, turns: 0, quota: 0, spawn: 0 } }; bucket.set(bKey, a); }
-      if (r.role === 'review') a.review += 1; else a.impl += 1;
-      const inf = infraOf(r);
-      if (inf) { a.infra[inf] += 1; continue; }
-      a.total += 1;
-      if (r.state !== 'error' && r.state !== 'void' && r.state !== 'unknown') a.reliable += 1;
-      if (r.role === 'review') {
-        if (r.state === 'fail') a.intercepts += 1;
-        else if (r.state === 'pass') a.passes += 1;
-      }
-      const failed = r.role === 'impl' && implFailed(r);
-      const badErr = r.state === 'error' || r.state === 'void';
-      const rework = r.role === 'review' ? badErr : failed || badErr;
-      if (rework) a.rework += 1;
-      const k = `${r.ticket_id}:${r.revision}`, tk = ticketState.get(r.ticket_id), st = tk?.state;
-      const revFails = (failHeads.get(k) ?? []).length;
-      const rehabbed = rehabOf(r);
-      const sameBase = isHead(r.head_sha) && !!tk && r.head_sha === tk.base;
-      const zero = r.role === 'impl' && (cleanCommitDispatches.has(r.dispatch_id) || (cleanCommitTickets.has(r.ticket_id) && (!isHead(r.head_sha) || sameBase)) || (sameBase && st !== 'merged'));
-      const seen = isHead(r.head_sha) ? (reviewHeads.get(k)?.has(r.head_sha) ?? false) : completedRev.has(k);
-      const ticketAccepted = !!tk && r.revision === tk.rev && accepted.has(tk.state);
-      const unreviewed = r.role === 'impl' && !rehabbed && !ticketAccepted && !seen;
-      const askMid = r.role === 'impl' && r.state === 'ask';
-      const hk = isHead(r.head_sha) ? `${k}:${r.head_sha}` : '';
-      const headBucket = hk ? headSeats.get(hk) : undefined;
-      const headRecovered = headBucket ? [...headBucket.values()].every((s) => !s.inflight && s.latestState === 'pass') : recoveredRev.has(k);
-      const multiUnrecovered = headBucket && headBucket.size > 1
-        ? !headRecovered
-        : (seats.get(k)?.size ?? 0) > 1 && !recoveredRev.has(k);
-      const penalized = failed && (st === 'failed' || st === 'stopped' || (!headRecovered && revFails >= 2));
-      const expected = isHead(r.head_sha) ? boundExecs.get(`${r.ticket_id}:${r.head_sha}`) : undefined;
-      let roundIncomplete = false;
-      if (r.role === 'impl' && expected && expected.length > 1 && !rehabbed && !ticketAccepted) {
-        const passed = new Set<string>();
-        if (headBucket) for (const [ex, seat] of headBucket) if (!seat.inflight && seat.latestState === 'pass') passed.add(ex);
-        roundIncomplete = expected.some((ex) => !passed.has(ex));
-      }
-      const good = r.role === 'review'
-        ? (r.state === 'pass' || r.state === 'fail' || r.state === 'ask') && !verdictInvalidIds.has(r.dispatch_id) && !overturned(r)
-        : !badErr && !zero && !unreviewed && !askMid && !roundIncomplete && ((!multiUnrecovered && !penalized) || rehabbed);
-      if (good) a.quality += 1;
-      // 每行只累计本次派发的耗时，旧回执用该派发自己的起止时间兜底。
-      const dur = r.duration_ms == null ? (Date.parse(r.finished_at) - Date.parse(r.created_at)) / 1000 : Number(r.duration_ms) / 1000;
-      if (Number.isFinite(dur) && dur >= 0) a.dur.push(dur);
-    }
-    const out: ModelScoreDay[] = [];
-    const prev = new Map<string, number>();
-    for (let i = 0; i < n; i++) {
-      const key = localDayKey(endStart - (n - 1 - i) * 86_400_000, off), label = key.slice(5), live = i === n - 1, execs = byDay.get(key);
-      if (!execs?.size) { out.push({ key, label, live, avg: 0, runs: 0, first_pass: 0, models: [] }); continue; }
-      const models: ModelScoreItem[] = [];
-      let runs = 0, rework = 0, weighted = 0;
-      for (const [bKey, a] of execs) {
-        const dupExec = (dayLabels.get(key)?.get(a.label)?.size ?? 0) > 1;
-        const id = dupExec && !a.legacy ? `${a.label} · ${a.exec}` : a.label;
-        const infra_fails = a.infra.timeout + a.infra.slots + a.infra.turns + a.infra.quota + a.infra.spawn;
-        const infra_rate = round1(100 * infra_fails / Math.max(1, a.total + infra_fails));
-        let score = 0, rel = 0, low_rev = 0, quality = 0, eff = 0, avg_dur_s = 0, delta = 0, first_pass_rate = 0, final_pass_rate = 0;
-        if (a.total > 0) {
-          rel = round1(35 * (a.reliable / a.total));
-          low_rev = round1(25 * Math.max(0, 1 - a.rework / a.total));
-          quality = round1(25 * (a.quality / a.total));
-          eff = 12;
-          if (a.dur.length) {
-            avg_dur_s = round1(a.dur.reduce((s, x) => s + x, 0) / a.dur.length);
-            const [fast, slow] = a.review > 0 && a.impl === 0 ? [90, 480] : [180, 900];
-            eff = avg_dur_s <= fast ? 15 : avg_dur_s >= slow ? 6 : round1(15 - (avg_dur_s - fast) * 9 / (slow - fast));
-          }
-          score = round1(rel + low_rev + quality + eff);
-          const before = prev.get(bKey);
-          delta = before === undefined ? 0 : round1(score - before);
-          prev.set(bKey, score);
-          first_pass_rate = round1(100 * (a.total - a.rework) / a.total);
-          final_pass_rate = round1(100 * a.quality / a.total);
-          runs += a.total; rework += a.rework; weighted += score * a.total;
-        }
-        models.push({ id, executor: a.exec, legacy: a.legacy, intercepts: a.intercepts, passes: a.passes, role: a.impl && a.review ? '编码 · 复核' : a.review ? '独立复核' : '编码', score, delta, rel, low_rev, quality, eff, runs: a.total, rework: a.rework, avg_dur_s, host: a.host, model_version: a.mv, thinking: a.th, first_pass_rate, final_pass_rate, infra_fails, infra_rate, infra_breakdown: a.infra });
-      }
-      models.sort((x, y) => y.score - x.score || x.id.localeCompare(y.id));
-      out.push({ key, label, live, avg: runs ? round1(weighted / runs) : 0, runs, first_pass: runs ? round1(100 * (runs - rework) / runs) : 0, models });
-    }
-    return out;
+  /** 计分聚合的纯数学在 scorecard.ts；这里只保留读库入口。 */
+  scorecardHistory(days = 7, nowDate = new Date(), opts?: { host?: string; tzOffsetMin?: number; pricing?: TokenPricing | null }): ModelScoreDay[] {
+    return scorecardDays(this.db, days, nowDate, opts);
   }
 }

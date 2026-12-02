@@ -1,7 +1,56 @@
+import fs from 'node:fs';
+import path from 'node:path';
 import { redactSecrets } from './env.ts';
 import type { HufuStore } from './store.ts';
 import { isSha40, type CampaignPlan, type DispatchRecord, type Sha40, type TicketRecord, type WorkflowConfig } from './types.ts';
 import { redactAuditText } from './verify-gate.ts';
+
+/** 审计 `full_summary` 与回灌阻塞段共用的大上限，消除 1000/200 字多级截断。 */
+export const FULL_SUMMARY_MAX = 2400;
+const BLOCKER_RE = /\b(?:P0|P1|BLOCK)\b|阻断|必须修/;
+const VERDICT_LINE_RE = /^\s*VERDICT\s*:/i;
+/** runner 把审查正文写在这个文件名下，与 receipt.json 同目录。 */
+const SUMMARY_FILE = 'review-summary.md';
+
+/** 回执给的 summary_path 只有指向本次派发运行目录内的预期摘要文件时才可信。
+ *  目录内的符号链接 / junction 可以指向目录外，所以按解析后的真实路径判包含：目标必须仍是运行目录下的普通文件，否则返回 null（只回灌回执摘要）。 */
+export function trustedSummaryPath(summaryPath: string | null | undefined, receiptPath: string | null | undefined): string | null {
+  if (!summaryPath || !receiptPath || path.basename(summaryPath) !== SUMMARY_FILE) return null;
+  try {
+    const runDir = fs.realpathSync(path.dirname(receiptPath)), real = fs.realpathSync(path.resolve(summaryPath));
+    return path.dirname(real) === runDir && fs.statSync(real).isFile() ? real : null;
+  } catch { return null; }
+}
+
+/** 审查回灌。正文预算（maxChars 扣掉路径提示）按优先级整行分配：
+ *  ① 摘要文件里的完整阻塞段 ② 文件其余正文（原文顺序，没有显式标记时就是前序主体正文）③ 回执摘要里文件没有的行。
+ *  回执摘要只是同一份审查的尾部，放在最后，长回执不再挤掉文件开头的阻塞项；文件不可读时才只回灌回执摘要。 */
+export function extractReviewBlockers(text: string, summaryPath?: string | null, maxChars: number = FULL_SUMMARY_MAX): string {
+  const linesOf = (raw: string) => redactAuditText(raw).split(/\r?\n/).map((l) => l.replace(/\s+/g, ' ').trim()).filter((l) => l && !VERDICT_LINE_RE.test(l));
+  let file: string[] = [], hint = '';
+  if (summaryPath) {
+    try {
+      if (fs.existsSync(summaryPath)) {
+        const raw = fs.readFileSync(summaryPath, 'utf8');
+        if (raw.trim()) { file = linesOf(raw); hint = `（完整审查摘要：${summaryPath}）`; }
+      }
+    } catch { /* 摘要文件不可读则只回灌回执摘要 */ }
+  }
+  // 回执尾部首行是被截断的半句：它是文件里某一整行的后缀，同样不算新内容。
+  const lead = linesOf(text).filter((l) => !file.includes(l) && !file.some((f) => f.endsWith(l)));
+  const queue = [...file.filter((l) => BLOCKER_RE.test(l)), ...file.filter((l) => !BLOCKER_RE.test(l)), ...lead];
+  const budget = Math.max(0, maxChars - [...hint].length), out: string[] = [];
+  let used = 0;
+  for (const line of queue) {
+    const room = budget - used - (out.length ? 1 : 0);
+    if (room <= 0) break;
+    const chars = [...line];
+    out.push(chars.length > room ? chars.slice(0, room).join('') : line);
+    used += Math.min(chars.length, room) + (out.length > 1 ? 1 : 0);
+    if (chars.length > room) break;
+  }
+  return `${out.join(' ') || '未提供审查摘要'}${hint}`;
+}
 
 export type ReviewSiblingHint = { ticket_id: string; branch: string; head_sha?: string | null; verdict?: string | null; allowed_files?: string[] | null };
 export interface PromptHost { maxReview: number; workflow: WorkflowConfig; store: HufuStore }

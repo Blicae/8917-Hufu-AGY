@@ -7,6 +7,10 @@ export interface RankContext {
   ticketTimedOut?: ReadonlySet<string>;
   hostTimeouts?: Readonly<Record<string, { n: number; lastTimeoutAt?: string | null; lastSuccessAt?: string | null }>>;
   ticketState?: { start_fails?: number; review_fails?: number };
+  /** P-02 贝叶斯适配：执行器历史（raw ∈ [0,1]、runs）与先验均值；缺省不改变排序。 */
+  bayes?: Readonly<Record<string, { raw: number; runs: number }>>; priorMean?: number;
+  /** 探索扰动强度（0 为纯确定性）与可注入随机源。 */
+  epsilon?: number; rng?: () => number;
   now?: number;
 }
 export interface RankResult {
@@ -15,6 +19,16 @@ export interface RankResult {
 }
 const CAP_DEC = new Set(['DENY', 'BLOCK', 'FREEZE', 'EXHAUSTED']);
 const COOLDOWN_MS = 600_000;
+const BAYES_PRIOR_WEIGHT = 2;
+
+/** P-02 贝叶斯适配因子：小样本按 `(runs·raw + 2·prior)/(runs + 2)` 向先验收缩，再折成相对先验的乘子；
+ *  无历史（先验为 0）时恒为 1。`epsilon > 0` 才叠加 `±epsilon` 的 rng 探索扰动，默认 0 完全确定性且不调用 rng。 */
+export function applyBayesianFactor(raw: number, runs: number, priorMean: number, epsilon = 0, rng: () => number = Math.random): number {
+  const prior = Number.isFinite(priorMean) && priorMean > 0 ? priorMean : 0, n = Number.isFinite(runs) && runs > 0 ? runs : 0;
+  const shrunk = (n * (Number.isFinite(raw) ? raw : prior) + BAYES_PRIOR_WEIGHT * prior) / (n + BAYES_PRIOR_WEIGHT);
+  const noise = epsilon > 0 ? Math.max(0, 1 + epsilon * (2 * Math.min(1, Math.max(0, rng())) - 1)) : 1;
+  return (prior > 0 ? shrunk / prior : 1) * noise;
+}
 
 /** 票据标签覆盖 thinking。`thinking:<tier>` 优先于 `complexity:high|low`。 */
 export function parseTicketThinkingTag(tags: readonly string[]): string | undefined {
@@ -60,7 +74,7 @@ function hostPenalty(ex: string, ctx: RankContext, now: number): { pen: number; 
   const cool = now - lastT < COOLDOWN_MS;
   return { pen: row.n, cool, untilMs: cool ? lastT + COOLDOWN_MS : null };
 }
-type Cand = { ex: string; idx: number; prio: number; tagHits: number; effPressure: number; effTier: number; base: number; timedOut: boolean; cool: boolean; untilMs: number | null };
+type Cand = { ex: string; idx: number; prio: number; tagHits: number; effPressure: number; pressure: number; bayes: number; effTier: number; base: number; timedOut: boolean; cool: boolean; untilMs: number | null };
 
 /** 纯排序：梯队、注水压力、并发上限、同票超时与主机冷却。调用方负责查库。 */
 export function rankCandidates(role: 'impl' | 'review', rawPool: readonly string[], ctx: RankContext, executors: Record<string, ExecutorSpec> | undefined, routing: RoutingConfig, tel: TelemetrySnapshot | null, family: (ex: string) => string, isFrozen: (ex: string) => boolean): RankResult {
@@ -98,7 +112,7 @@ export function rankCandidates(role: 'impl' | 'review', rawPool: readonly string
     const effPressure = raw > 0 ? (raw / (1 + 0.35 * inFlight)) / (1 + pen) : raw;
     const prio = ex === ctx.pin ? 3 : (!timedOut && ex === ctx.boost ? 2 : 0);
     const tagHits = (spec?.tags ?? []).reduce((n, tg) => n + (tagSet.has(tg.toLowerCase()) ? 1 : 0), 0);
-    rows.push({ ex, idx, prio, tagHits, effPressure, effTier: (timedOut ? 10 : base) + (pen > 0 ? 1 : 0), base, timedOut, cool, untilMs });
+    rows.push({ ex, idx, prio, tagHits, effPressure, pressure: effPressure, bayes: 1, effTier: (timedOut ? 10 : base) + (pen > 0 ? 1 : 0), base, timedOut, cool, untilMs });
   });
   const cooling = ctx.ignoreCooldown ? [] : rows.filter((r) => r.cool && r.ex !== ctx.pin);
   const cooldownUntil = cooling.length
@@ -126,6 +140,9 @@ export function rankCandidates(role: 'impl' | 'review', rawPool: readonly string
     if (!r.timedOut) r.effTier = 3 + (r.effTier - r.base);
     return true;
   });
-  eligible.sort((a, b) => (b.prio - a.prio) || (a.effTier - b.effTier) || (b.tagHits - a.tagHits) || (b.effPressure - a.effPressure) || (a.idx - b.idx));
+  // P-02 乘子只缩放同梯队内的注水压力，不跨梯队、不碰 pin/boost；先按稳定顺序逐个取随机数再排序，保证比较器一致。
+  // 没有遥测时压力恒为 0，乘子再作为压力相平时的决胜项，历史评分才会真正影响排序；无历史且 epsilon 为 0 时全员为 1，等价于原排序。
+  for (const r of eligible) { r.bayes = applyBayesianFactor(ctx.bayes?.[r.ex]?.raw ?? 0, ctx.bayes?.[r.ex]?.runs ?? 0, ctx.priorMean ?? 0, ctx.epsilon ?? 0, ctx.rng ?? Math.random); r.pressure = r.effPressure * r.bayes; }
+  eligible.sort((a, b) => (b.prio - a.prio) || (a.effTier - b.effTier) || (b.tagHits - a.tagHits) || (b.pressure - a.pressure) || (b.bayes - a.bayes) || (a.idx - b.idx));
   return { ordered: eligible.map((x) => x.ex), telCapped, frozen, skips, concurrencyCapped, cooldownUntil };
 }
