@@ -12,12 +12,15 @@ import { HufuEngine } from './engine.ts';
 import { createAdapter } from './adapter.ts';
 import { inspectHandoff, readSessionHealth, redactSecrets } from './hooks.ts';
 import { isInsideReal, normFsPath, normWtKey, pathHash, resolveWorkspace } from './workspace.ts';
-import { NOISE_LIST, REASON_CN, boardPresentation, bulletinOf, computeTodayWorkload, okRes, oneLine, redactEvents, redactViewText, writeStateDocument } from './mcp-bulletin.ts';
-import { detectRepoTracker, isTrackerBinding, syncBoundTrackerIssuesBestEffort, syncPlanTracker, trackerProjectForAdapter } from './tracker-sync.ts';
+import { NOISE_LIST, REASON_CN, boardPresentation, bulletinOf, computeTodayWorkload, okRes, oneLine, readDocPreview, redactEvents, redactViewText, writeStateDocument } from './mcp-bulletin.ts';
+import { detectRepoTracker, syncBoundTrackerIssuesBestEffort, trackerProjectForAdapter } from './tracker-sync.ts';
+import { collectBuiltinOrcaTelemetry } from './orca-telemetry.ts';
+import { listGoldenSlots } from './slots.ts';
 
 export { docPreviewRel, formatWhy, okRes, oneLine, presentTicket, readDocPreview, redactEvents } from './mcp-bulletin.ts';
+export { setCampaign } from './mcp-submit.ts';
 
-const redactWorkflowForView = (workflow: HufuConfig['workflow']) => ({
+export const redactWorkflowForView = (workflow: HufuConfig['workflow']) => ({
   ...redactWorkflowCommands(workflow), auto_publish_mr: Boolean(workflow?.auto_publish_mr),
 });
 
@@ -43,7 +46,7 @@ const MODES = new Set(['standard', 'matt', 'single', 'dual', 'none']);
 const PCT: Record<string, number> = { queued: 10, launching: 22, running: 48, reviewing: 72, merging: 88, waiting_human: 60, cancel_uncertain: 60, ready_to_merge: 92, merged: 100, stopped: 100, failed: 100 };
 
 type HostHealthEntry = { snap: HostHealthSnapshot | null; at: number; pending?: boolean };
-export type Ctx = { cwd: string; managedTicketWorktree: boolean; cfg: HufuConfig; cfgPath: string; cfgSig: string; project: string; detectedTracker: ReturnType<typeof detectRepoTracker>; maxBytes: number; targetBranch: string; targetHost: string; uiToken: string; sessionId: string; store: HufuStore; adapter: RunnerAdapter; engine: HufuEngine; ops: number; stale: boolean; stateVersion: number; autopilotScope?: ReadonlySet<string> | null; autopilotParked?: Set<string>; autopilotDeadlineMs?: number; trackers429: Map<string, Recent429Tracker>; waveTimers: Set<ReturnType<typeof setTimeout>>; hostHealthMap: Map<string, HostHealthEntry>; submitTail?: Promise<void>; syncing?: boolean; syncQueued?: boolean; syncPromise?: Promise<void> | null; originHostMemo?: string; originUrlMemo?: string; telemetryCache?: TelemetrySnapshot | null; telemetryAt?: number; telemetryPending?: boolean; probeIdentity?: string; probeCache?: Map<string, { snap: TrackerSnapshot; at: number }>; probePending?: Set<string>; detailCache?: Map<string, { detail: MrDetail | null; at: number }>; mrLookupAt?: Map<string, { mark: string; at: number }>; cuProbeAt?: Map<string, number>; indirectProbeAt?: Map<string, number>; gcHealAt?: Map<string, number>; lastProbe?: Map<string, number>; liveStamp?: Map<string, number>; scorecardCache?: { sig: string; days: ModelScoreDay[]; byHost: Record<string, ModelScoreDay[]> } };
+export type Ctx = { cwd: string; managedTicketWorktree: boolean; cfg: HufuConfig; cfgPath: string; cfgSig: string; project: string; detectedTracker: ReturnType<typeof detectRepoTracker>; maxBytes: number; targetBranch: string; targetHost: string; uiToken: string; sessionId: string; store: HufuStore; adapter: RunnerAdapter; engine: HufuEngine; ops: number; stale: boolean; stateVersion: number; autopilotScope?: ReadonlySet<string> | null; autopilotParked?: Set<string>; autopilotDeadlineMs?: number; trackers429: Map<string, Recent429Tracker>; waveTimers: Set<ReturnType<typeof setTimeout>>; hostHealthMap: Map<string, HostHealthEntry>; submitTail?: Promise<void>; syncing?: boolean; syncQueued?: boolean; syncPromise?: Promise<void> | null; originHostMemo?: string; originUrlMemo?: string; telemetryCache?: TelemetrySnapshot | null; telemetryAt?: number; telemetryPending?: boolean; probeIdentity?: string; probeCache?: Map<string, { snap: TrackerSnapshot; at: number }>; probePending?: Set<string>; detailCache?: Map<string, { detail: MrDetail | null; at: number }>; mrLookupAt?: Map<string, { mark: string; at: number }>; cuProbeAt?: Map<string, number>; indirectProbeAt?: Map<string, number>; gcHealAt?: Map<string, number>; lastProbe?: Map<string, number>; liveStamp?: Map<string, number>; scorecardCache?: { sig: string; days: ModelScoreDay[]; byHost: Record<string, ModelScoreDay[]> }; builtinTelemetry?: typeof collectBuiltinOrcaTelemetry; docCache?: { key: string; value: StateDocSummary | null }; capsuleCache?: { key: string; value: CapsuleDigest[] } };
 
 export function maybeReloadConfig(c: Ctx): boolean {
   const sig = configSignature(c.cwd);
@@ -193,14 +196,12 @@ export function readPanelHtml(_cwd: string, uiToken: string): string {
 }
 const numOrNull = (v: unknown): number | null => (typeof v === 'number' && Number.isFinite(v) ? v : typeof v === 'string' && v.trim() !== '' && Number.isFinite(Number(v)) ? Number(v) : null);
 const strOr = (v: unknown, fallback = ''): string => (typeof v === 'string' ? v : fallback);
+/** 外部 `telemetry.command` 的快照格式（snapshot_meta + pools）。内置 Orca 走 orca-telemetry.ts，不经此处。 */
 function parseTelemetry(text: string): TelemetrySnapshot | null {
   let raw: unknown;
   try { raw = JSON.parse(text); } catch { return null; }
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
-  const obj = raw as Record<string, unknown>;
-  const meta = obj.snapshot_meta && typeof obj.snapshot_meta === 'object' && !Array.isArray(obj.snapshot_meta) ? (obj.snapshot_meta as Record<string, unknown>) : {};
-  const poolsIn = obj.pools && typeof obj.pools === 'object' && !Array.isArray(obj.pools) ? (obj.pools as Record<string, unknown>) : {};
-  const pools: Record<string, TelemetryPool> = {};
+  const obj = raw as Record<string, unknown>, meta = asObj(obj.snapshot_meta), poolsIn = asObj(obj.pools), pools: Record<string, TelemetryPool> = {};
   for (const [k, rawPool] of Object.entries(poolsIn)) {
     if (!rawPool || typeof rawPool !== 'object' || Array.isArray(rawPool)) continue;
     const v = rawPool as Record<string, unknown>;
@@ -210,21 +211,17 @@ function parseTelemetry(text: string): TelemetrySnapshot | null {
     if (typeof v.reason === 'string') row.reason = v.reason;
     pools[k] = row;
   }
-  return {
-    source: strOr(meta.source) || strOr(obj.source) || 'telemetry',
-    stale: meta.stale === true || (meta.stale === undefined && obj.stale === true),
-    checked_at: strOr(obj.checked_at) || strOr(obj.checked_at_bj) || new Date().toISOString(),
-    pools,
-  };
+  return { source: strOr(meta.source) || strOr(obj.source) || 'telemetry', stale: meta.stale === true || (meta.stale === undefined && obj.stale === true), checked_at: strOr(obj.checked_at) || strOr(obj.checked_at_bj) || new Date().toISOString(), pools };
 }
 function finishTelemetry(c: Ctx, snap: TelemetrySnapshot | null): void {
   c.telemetryPending = false;
   c.telemetryAt = Date.now();
   c.telemetryCache = snap;
 }
+/** 只有显式 `telemetry.command === 'builtin'` 才启用内置 Orca；未配置或 `mode === 'off'` 时连 command 都不解析，绝不拉起外部 `orca`。 */
 function resolveTelemetryCmd(c: Ctx): { command: string; args: string[]; ttl_ms: number } | null {
   const t = c.cfg.telemetry;
-  return t?.command && t.mode !== 'off' ? t : null;
+  return t?.command === 'builtin' && t.mode !== 'off' ? t : t?.command && t.mode !== 'off' ? t : null;
 }
 function refreshTelemetry(c: Ctx): void {
   if (c.telemetryPending) return;
@@ -236,6 +233,7 @@ function refreshTelemetry(c: Ctx): void {
   const run = () => {
     const liveTel = resolveTelemetryCmd(c);
     if (!liveTel?.command) { finishTelemetry(c, null); return; }
+    if (liveTel.command === 'builtin') { void (c.builtinTelemetry ?? collectBuiltinOrcaTelemetry)(c.cfg).then((snap) => finishTelemetry(c, snap), () => finishTelemetry(c, null)); return; }
     try {
       const child = execFile(liveTel.command, liveTel.args, { shell: false, timeout: 10000, windowsHide: true, encoding: 'utf8', env: buildRemoteRunnerEnv(process.env) }, (err, stdout) => {
         if (err) { finishTelemetry(c, null); return; }
@@ -248,6 +246,41 @@ function refreshTelemetry(c: Ctx): void {
   };
   const t = setTimeout(run, 50);
   t.unref?.();
+}
+export type StateDocSummary = { text: string; lines: string[]; bytes: number; truncated: boolean; version: number | null };
+/** 去噪折叠后的 STATE.md 摘要（Wave 1 公告栏已滤掉例行进度）。文件缺失或路径不安全返回 null，绝不阻塞 poll；按 mtime/长度缓存。 */
+function stateDocSummaryOf(c: Ctx): StateDocSummary | null {
+  try {
+    const file = path.join(c.cwd, '.hufu', 'STATE.md'), st = fs.lstatSync(file);
+    const key = `${st.mtimeMs}:${st.size}`;
+    if (c.docCache?.key !== key) {
+      const doc = readDocPreview(c.cwd, '.hufu/STATE.md');
+      const text = doc.text.trim();
+      // 首行的版本注释是给钩子游标看的，不进摘要。
+      c.docCache = { key, value: { text, lines: text.split(/\r?\n/).filter((line) => line && !line.startsWith('<!--')), bytes: doc.bytes, truncated: doc.truncated, version: Number(text.match(/<!-- hufu:v=(\d+)/)?.[1]) || null } };
+    }
+    return c.docCache.value;
+  } catch { return null; }
+}
+export type CapsuleDigest = { capsule_id: string; stack_bucket: string | null; summary: string; bytes: number; updated_at: string };
+/** 只读摘录 `~/.hufu/capsules/*.json`。目录不存在返回 []，不抛错、不建目录；按目录 mtime 缓存，poll 不重复读盘。 */
+function capsuleDigests(c: Ctx): CapsuleDigest[] {
+  try {
+    const dir = path.join(os.homedir(), '.hufu', 'capsules'), st = fs.statSync(dir), key = `${st.mtimeMs}`;
+    if (c.capsuleCache?.key === key) return c.capsuleCache.value;
+    const out: CapsuleDigest[] = [];
+    for (const ent of fs.readdirSync(dir, { withFileTypes: true }).slice(0, 200)) {
+      if (!ent.isFile() || !ent.name.endsWith('.json') || ent.name.length > 120) continue;
+      try {
+        const file = path.join(dir, ent.name), fst = fs.statSync(file);
+        if (!fst.isFile() || fst.size > 65_536) continue;
+        const raw = asObj(JSON.parse(fs.readFileSync(file, 'utf8')));
+        out.push({ capsule_id: oneLine(String(raw.capsule_id ?? ent.name), 80), stack_bucket: typeof raw.stack_bucket === 'string' ? oneLine(raw.stack_bucket, 40) : null, summary: redactViewText(oneLine(String(raw.summary ?? ''), 200)), bytes: fst.size, updated_at: fst.mtime.toISOString() });
+      } catch { /* 一个坏胶囊不拖累其余。 */ }
+    }
+    c.capsuleCache = { key, value: out.sort((x, y) => y.updated_at.localeCompare(x.updated_at)).slice(0, 50) };
+    return c.capsuleCache.value;
+  } catch { return []; }
 }
 const TRACK_RANK: Record<string, number> = { merged: 7, merging: 6, ready_to_merge: 5, reviewing: 4, running: 4, launching: 4, queued: 3, waiting_human: 2, cancel_uncertain: 1, failed: 0, stopped: 0 };
 const trackKeyOf = (t: TicketRecord): string => t.mr_iid != null ? `mr:${t.mr_iid}` : (t.branch?.trim() ? `h:${t.host || 'local'}:w${t.wave ?? 1}:br:${t.branch.trim()}` : `id:${t.id}`);
@@ -295,7 +328,7 @@ function cachedScoreBundle(c: Ctx, hosts: string[]): { days: ModelScoreDay[]; by
   c.scorecardCache = { sig, days, byHost };
   return { days, byHost };
 }
-const isAutoMergeActive = (cfg: HufuConfig): boolean => cfg.workflow?.auto_merge === true && cfg.workflow?.review_mode !== 'none';
+export const isAutoMergeActive = (cfg: HufuConfig): boolean => cfg.workflow?.auto_merge === true && cfg.workflow?.review_mode !== 'none';
 function computeMergeGate(c: Ctx, t: TicketRecord, tr: TrackerSnapshot | null = t.mr_iid != null ? probeCached(c, t.mr_iid) : null): MergeGateView {
   const auto = isAutoMergeActive(c.cfg), originHost = c.originHostMemo ?? (c.originHostMemo = repoOriginHost(c.cwd)), isLoc = c.cfg.tracker.kind === 'local' || (c.cfg.tracker.kind === 'auto' && !originHost && !c.project);
   const evOk = autoMergeEvidenceOk(c, t, c.cfg), mrBound = isLoc || (t.mr_iid != null && (!tr || tr.state === 'opened'));
@@ -546,7 +579,7 @@ export function snapshot(c: Ctx, workspaces: WorkspaceSummary[] = []) {
     autopilot = { ...rest, status: running && !live ? 'stale' : apRaw.status, active: live, ...(rest.summary ? { summary: redactViewText(rest.summary) } : {}) };
   }
   c.stateVersion = Math.max(c.stateVersion, Number(c.store.getMetaJson<number>('state_version') ?? 0));
-  return { workspace_id: pathHash(c.cwd), workspaces, state_version: c.stateVersion, synced_at: new Date().toISOString(), server_version: SERVER_VERSION, repo: path.basename(c.cwd) || c.project || 'hufu', target_branch: c.targetBranch, tracker_kind: c.cfg.tracker.kind, detected_tracker: c.detectedTracker, today_workload: computeTodayWorkload(c.store, tickets), workflow: redactWorkflowForView(c.cfg.workflow), routing: c.cfg.routing, config_meta: c.cfg.config_meta, capabilities: detectCapabilities(c.cwd, c.cfg), bulletin: bulletins, bulletin_total: bulletinCounts.total, bulletin_today: bulletinCounts.today, cards, ready, flying, gc_queue, done, waves, streams: summarizeStreams(plan, tickets), tracks, plan, autopilot, release: c.store.getMetaJson('release_state'), policy: c.store.getMetaJson(`session_policy:${c.sessionId}`) ?? c.store.getMetaJson('session_policy:active'), executors: { coding: c.cfg.runner.coding_executors, review: c.engine.reviewPool, pools: executor_pools }, busy_executors: busyExecutors, host_health: liveHostSnapshot(c, c.targetHost || 'local'), guard: computeGuard(c, tickets), scorecard: scored.days, scorecard_by_host: scored.byHost, telemetry: c.telemetryCache ?? null, auto_merge: isAutoMergeActive(c.cfg), gc_auto_delete: Boolean(c.cfg.gc.auto_delete) };
+  return { workspace_id: pathHash(c.cwd), workspaces, state_version: c.stateVersion, synced_at: new Date().toISOString(), server_version: SERVER_VERSION, repo: path.basename(c.cwd) || c.project || 'hufu', target_branch: c.targetBranch, tracker_kind: c.cfg.tracker.kind, detected_tracker: c.detectedTracker, today_workload: computeTodayWorkload(c.store, tickets), workflow: redactWorkflowForView(c.cfg.workflow), routing: c.cfg.routing, config_meta: c.cfg.config_meta, capabilities: detectCapabilities(c.cwd, c.cfg), bulletin: bulletins, bulletin_total: bulletinCounts.total, bulletin_today: bulletinCounts.today, cards, ready, flying, gc_queue, done, waves, streams: summarizeStreams(plan, tickets), tracks, plan, autopilot, release: c.store.getMetaJson('release_state'), policy: c.store.getMetaJson(`session_policy:${c.sessionId}`) ?? c.store.getMetaJson('session_policy:active'), executors: { coding: c.cfg.runner.coding_executors, review: c.engine.reviewPool, pools: executor_pools }, busy_executors: busyExecutors, host_health: liveHostSnapshot(c, c.targetHost || 'local'), guard: computeGuard(c, tickets), scorecard: scored.days, scorecard_by_host: scored.byHost, telemetry: c.telemetryCache ?? null, auto_merge: isAutoMergeActive(c.cfg), gc_auto_delete: Boolean(c.cfg.gc.auto_delete), state_doc: stateDocSummaryOf(c), slots: listGoldenSlots().map(({ id, label, summary, review_mode, max_parallel, overflow_to_ssh }) => ({ id, label, summary, review_mode, max_parallel, overflow_to_ssh })), capsules: capsuleDigests(c) };
 }
 export function isExternalAutopilotLive(store: HufuStore): boolean {
   const st = store.getMetaJson<AutopilotState>('autopilot_state');
@@ -636,6 +669,7 @@ export function unboundSnapshot(workspaces: WorkspaceSummary[] = []) {
     cards: [], ready: [], flying: [], gc_queue: [], done: [], waves: [], streams: [] as StreamSummary[], tracks: [],
     plan: null, autopilot: null, release: null, policy: null, executors: { coding: [], review: [], pools: {} }, busy_executors: {},
     host_health: null, guard: null, scorecard: [], scorecard_by_host: {}, telemetry: null, auto_merge: false, gc_auto_delete: false,
+    state_doc: null, slots: [], capsules: [] as CapsuleDigest[],
   };
 }
 
@@ -674,92 +708,4 @@ export async function ticketDetail(c: Ctx, args: Record<string, any>) {
   const events = redactEvents(c.store.why(id).slice(-40));
   const tr = t.mr_iid != null ? probeCached(c, t.mr_iid) : null;
   return okRes({ ticket: redactTicketForView(t), merge_gate: t.state === 'ready_to_merge' ? computeMergeGate(c, t, tr) : null, dispatches, events, mr_detail });
-}
-
-export function setCampaign(c: Ctx, args: Record<string, any>, flag: { mutated: boolean }) {
-  const objOrNull = (v: unknown, label: string): Record<string, unknown> | null => {
-    if (v === null) return null;
-    if (v && typeof v === 'object' && !Array.isArray(v)) return v as Record<string, unknown>;
-    throw new Error(`invalid_${label}`);
-  };
-  const codingAllow = new Set([...c.cfg.runner.coding_executors, ...c.cfg.runner.review_executors]);
-  const reviewAllow = new Set([...c.engine.reviewPool, ...c.cfg.runner.review_executors]);
-  const checkPin = (val: unknown, allow: Set<string>): string | null | undefined => {
-    if (val === undefined) return undefined;
-    if (val === null) return null;
-    if (typeof val !== 'string') throw new Error('invalid_policy');
-    const s = val.trim();
-    if (!s || !/^[a-zA-Z0-9._-]+$/.test(s) || !allow.has(s)) throw new Error('invalid_policy');
-    return s;
-  };
-  const checkOptStr = (val: unknown, label: string): string | undefined => {
-    if (val === undefined) return undefined;
-    if (typeof val !== 'string') throw new Error(`invalid_${label}`);
-    return val;
-  };
-  let plan: Record<string, unknown> | null | undefined, release: Record<string, unknown> | null | undefined, policy: SessionPolicy | null | undefined;
-  try {
-    if ('plan' in args) plan = objOrNull(args.plan, 'plan');
-    if ('release' in args) release = objOrNull(args.release, 'release');
-    if ('policy' in args) {
-      const pObj = objOrNull(args.policy, 'policy');
-      if (pObj === null) policy = null;
-      else {
-        policy = {
-          ...(pObj.coding_pin !== undefined ? { coding_pin: checkPin(pObj.coding_pin, codingAllow) ?? null } : {}),
-          ...(pObj.review_pin !== undefined ? { review_pin: checkPin(pObj.review_pin, reviewAllow) ?? null } : {}),
-          ...(pObj.coding_boost !== undefined ? { coding_boost: checkOptStr(pObj.coding_boost, 'policy') } : {}),
-          ...(pObj.review_boost !== undefined ? { review_boost: checkOptStr(pObj.review_boost, 'policy') } : {}),
-          ...(pObj.note !== undefined ? { note: checkOptStr(pObj.note, 'policy') } : {}),
-          session_id: c.sessionId,
-        };
-      }
-    }
-  } catch (e) { return errRes((e as Error).message); }
-  if ([args, asObj(args.workflow), asObj(plan?.workflow)].some((obj) => 'auto_publish_mr' in obj) || args.auto_merge !== undefined || args.auto_delete !== undefined) return errRes('forbidden: automatic actions require trusted config');
-  if (plan) {
-    const ap = plan.autopilot && typeof plan.autopilot === 'object' ? plan.autopilot as Record<string, unknown> : null;
-    if ('auto_publish_mr' in plan || 'auto_merge' in plan || 'auto_gc' in plan || 'auto_delete' in plan || 'final_verify_commands' in plan || (ap && ('auto_publish_mr' in ap || 'auto_merge' in ap || 'auto_gc' in ap || 'auto_delete' in ap || 'final_verify_commands' in ap))) {
-      return errRes('forbidden: autopilot permissions and commands require trusted config');
-    }
-    if (plan.ticket_ids !== undefined && !strArr(plan.ticket_ids)) return errRes('invalid_plan');
-  }
-  if (args.enabled_skills !== undefined && !strArr(args.enabled_skills)) return errRes('invalid_enabled_skills');
-  if (args.sync_remote !== undefined && typeof args.sync_remote !== 'boolean') return errRes('invalid_sync_remote');
-  const binding = plan?.tracker_binding;
-  if (binding != null && !isTrackerBinding(binding)) return errRes('invalid_tracker_binding');
-  let binding_prompt_hint: string | undefined;
-  if (plan) {
-    maybeReloadConfig(c);
-    const detected = c.detectedTracker;
-    if (args.sync_remote === true && binding && binding.mode !== 'local_only') {
-      try { plan = { ...plan, tracker_binding: syncPlanTracker(detected, plan as unknown as CampaignPlan) }; }
-      catch (e) { return errRes((e as Error).message); }
-    } else if (binding == null && detected.kind !== 'local') {
-      binding_prompt_hint = `检测到远端仓库 ${detected.kind}:${detected.project}，开跑前请向用户显性确认绑定模式（bound_plan / bound_mr / local_only）`;
-    }
-  }
-  if (plan !== undefined) c.store.setMetaJson('campaign_plan', plan);
-  if (args.sync_remote === true && plan?.tracker_binding) {
-    const ids = strArr(plan.ticket_ids);
-    syncBoundTrackerIssuesBestEffort(c.store, c.cwd, c.cfg, 'upsert', ids ? c.store.listTickets().filter((t) => ids.includes(t.id)) : undefined);
-  }
-  if (release !== undefined) c.store.setMetaJson('release_state', release);
-  if (policy !== undefined) { c.store.setMetaJson(`session_policy:${c.sessionId}`, policy); c.store.setMetaJson('session_policy:active', policy); }
-  if (args.enabled_skills !== undefined) {
-    const dir = path.join(c.cwd, '.hufu'), file = path.join(dir, 'config.json');
-    if (fs.existsSync(dir) && fs.lstatSync(dir).isSymbolicLink()) return errRes('unsafe_config_path: symlinked .hufu');
-    fs.mkdirSync(dir, { recursive: true });
-    const rootReal = normFsPath(fs.realpathSync(c.cwd)), dirReal = normFsPath(fs.realpathSync(dir));
-    if (dirReal !== rootReal && !dirReal.startsWith(`${rootReal}${path.sep}`)) return errRes('unsafe_config_path: .hufu escapes workspace');
-    if (fs.existsSync(file) && fs.lstatSync(file).isSymbolicLink()) return errRes('unsafe_config_path: symlinked config.json');
-    const raw = fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, 'utf8')) as Record<string, any> : { schema_version: 1 };
-    raw.workflow = { ...asObj(raw.workflow), enabled_skills: [...args.enabled_skills] };
-    const tmpFile = path.join(dir, `config.json.tmp.${process.pid}.${Date.now()}`);
-    fs.writeFileSync(tmpFile, `${JSON.stringify(raw, null, 2)}\n`);
-    fs.renameSync(tmpFile, file);
-    maybeReloadConfig(c);
-  }
-  flag.mutated = true;
-  return okRes({ ...(binding_prompt_hint ? { binding_prompt_hint } : {}), plan: c.store.getMetaJson('campaign_plan'), release: c.store.getMetaJson('release_state'), policy: c.store.getMetaJson(`session_policy:${c.sessionId}`), auto_merge: isAutoMergeActive(c.cfg), gc_auto_delete: Boolean(c.cfg.gc.auto_delete), workflow: redactWorkflowForView(c.cfg.workflow) });
 }

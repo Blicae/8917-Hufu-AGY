@@ -434,3 +434,56 @@ test('linking shared deps adds /<name> to info/exclude when .gitignore only has 
   assert.equal((await remote.inspectWorktree('remote', wt2)).clean, true);
   if (process.platform !== 'win32') assert.equal(fs.existsSync(path.join(wt2, 'node_modules', 'pkg', 'index.js')), true);
 });
+test('branch catch-up separates aligned, fast-forward and diverged on both runners and never force-pushes', async (t) => {
+  const { dir, git, base, commit } = repo(t);
+  const origin = path.join(tmp(t), 'origin.git');
+  git('init', '--bare', origin);
+  git('remote', 'add', 'origin', origin);
+  git('switch', '-c', 'feature');
+  git('push', '-q', 'origin', 'feature');
+  const remoteRef = (branch: string) => run('git', ['-C', origin, 'rev-parse', `refs/heads/${branch}`], dir);
+  const adapter = makeAdapter(dir, pythonSsh);
+  const outcome = async (...args: Parameters<typeof adapter.pushMrBranch>) => { const r = await adapter.pushMrBranch(...args); return r.ok ? `ok:${r.sync}` : r.code; };
+  // 远端已是 reviewed 提交：已一致，不推。
+  assert.deepEqual(await adapter.pushMrBranch('local', dir, 'feature', base), { ok: true, sync: 'aligned' });
+  fs.writeFileSync(path.join(dir, 'change.txt'), 'reviewed');
+  const head = commit('reviewed');
+  git('branch', 'fresh', head);
+  // 远端没有该分支：新建。
+  assert.deepEqual(await adapter.pushMrBranch('local', dir, 'fresh', head), { ok: true, sync: 'created' });
+  assert.equal(remoteRef('fresh'), head);
+  // 一个与 reviewed 提交分叉的远端头。
+  git('switch', '-q', '-c', 'other', base);
+  fs.writeFileSync(path.join(dir, 'other.txt'), 'other');
+  const other = commit('other');
+  git('switch', '-q', 'feature');
+  for (const host of ['local', 'remote']) {
+    // 远端头落后：同源可快进补推。
+    git('push', '-q', '-f', 'origin', `${base}:refs/heads/feature`);
+    assert.deepEqual(await adapter.pushMrBranch(host, dir, 'feature', head), { ok: true, sync: 'fast_forward' }, host);
+    assert.equal(remoteRef('feature'), head, host);
+    // 远端头分叉：不推、不强推，远端原样保留。
+    git('push', '-q', '-f', 'origin', `${other}:refs/heads/feature`);
+    assert.equal(await outcome(host, dir, 'feature', head), 'diverged', host);
+    assert.equal(remoteRef('feature'), other, host);
+  }
+  // 授权在推送前被撤销：不推。
+  git('push', '-q', '-f', 'origin', `${base}:refs/heads/feature`);
+  assert.equal(await outcome('local', dir, 'feature', head, () => false), 'auth_revoked');
+  assert.equal(remoteRef('feature'), base);
+  // 工作树落后于 reviewed 提交 / 不干净：不推。
+  git('reset', '-q', '--hard', base);
+  assert.equal(await outcome('local', dir, 'feature', head), 'head_mismatch');
+  git('reset', '-q', '--hard', head);
+  fs.writeFileSync(path.join(dir, 'dirty.txt'), 'dirty');
+  assert.equal(await outcome('local', dir, 'feature', head), 'dirty');
+  fs.rmSync(path.join(dir, 'dirty.txt'));
+  // 标准 pre-push 钩子照常生效，绝不 --no-verify。
+  const hook = path.join(dir, '.git', 'hooks', 'pre-push');
+  fs.writeFileSync(hook, '#!/bin/sh\nexit 1\n', { mode: 0o755 });
+  assert.equal(await outcome('local', dir, 'feature', head), 'hook_failed');
+  assert.equal(remoteRef('feature'), base);
+  fs.rmSync(hook);
+  assert.deepEqual(await adapter.pushMrBranch('local', dir, 'feature', head), { ok: true, sync: 'fast_forward' });
+  assert.equal(remoteRef('feature'), head);
+});

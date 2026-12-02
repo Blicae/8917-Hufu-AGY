@@ -5,13 +5,15 @@ import { toObs } from './adapter.ts';
 import { redactSecrets } from './hooks.ts';
 import type { HufuStore } from './store.ts';
 import { appendLedgerEntry } from './token-ledger.ts';
-import { reconcileReadyTicketMrs, scopedTickets, syncBoundTrackerIssuesBestEffort } from './tracker-sync.ts';
+import { autoMergeReadyTickets, bindMr, markClosed, markMerged, reconcileReadyTicketMrs } from './mr-autopublish.ts';
+import { scopedTickets, syncBoundTrackerIssuesBestEffort } from './tracker-sync.ts';
 import { isSha40, type AutopilotState, type DispatchObservation, type SessionPolicy, type TicketRecord, type TrackerSnapshot } from './types.ts';
 import { resolveRefDirFor, sameWorktree } from './mcp-submit.ts';
 import { decideCardAction } from './mcp-cards.ts';
 import { type Ctx, DONE, admissionCfgFor, admissionFor, autoMergeEvidenceOk, clearKickPending, depsOf, enter, errRes, getKickPending, isExternalAutopilotLive, leave, liveAuthorizedConfig, maybeReloadConfig, okRes, oneLine, presentTicket, probeCached, probeIdentityOf, refreshHostHealth, repoOriginHost, sameTarget, setKickPending, strArr, writeStateMd } from './mcp-snapshot.ts';
 
 export { isExternalAutopilotLive };
+export { bindMr } from './mr-autopublish.ts';
 export { runSubmitTicket, runSubmitWave } from './mcp-submit.ts';
 
 function pendingOf(t: TicketRecord): string[] {
@@ -176,55 +178,6 @@ function reviewSiblingHints(c: Ctx, self: TicketRecord): ReviewSiblingHint[] {
     if (out.length >= 12) break;
   }
   return out;
-}
-
-function markMerged(store: HufuStore, cur: TicketRecord, auditEvent = 'reconcile_merge', detail = 'merged'): TicketRecord {
-  cur.state = 'merged';
-  store.saveTicket(cur);
-  store.db.prepare(`UPDATE cards SET decision='cancelled', decided_at=? WHERE ticket_id=? AND decision IS NULL AND kind!='cancel_uncertain'`).run(store.now(), cur.id);
-  store.putGc({ ticket_id: cur.id, host: cur.host, worktree: cur.worktree, branch: cur.branch, state: cur.worktree ? 'ready' : 'done', reason: cur.worktree ? null : 'no_worktree', attempts: 0, updated_at: store.now() });
-  store.audit(cur.id, auditEvent, detail, null, { revision: cur.revision, sha: cur.reviewed_sha || cur.head_sha, merged: true });
-  return cur;
-}
-function markClosed(store: HufuStore, cur: TicketRecord, resolution: 'indirect_merged' | 'stopped', reason: string, auditEvent: string): TicketRecord {
-  if (resolution === 'indirect_merged') return markMerged(store, cur, auditEvent, reason || `已间接合入 ${cur.target_branch}`);
-  cur.state = 'stopped';
-  store.saveTicket(cur);
-  store.db.prepare(`UPDATE cards SET decision='stopped', decided_at=? WHERE ticket_id=? AND decision IS NULL AND kind!='cancel_uncertain'`).run(store.now(), cur.id);
-  store.audit(cur.id, auditEvent, reason || 'manual_close', null, { summary: reason || '已手动收口停止' });
-  return cur;
-}
-export async function bindMr(c: Ctx, ticketId: string, mrIid: number, mrUrl?: string): Promise<{ ok: true; ticket: TicketRecord } | { ok: false; err: string }> {
-  const t = c.store.getTicket(ticketId);
-  if (!t) return { ok: false, err: 'missing_ticket' };
-  if (t.state === 'merging' || t.state === 'merged' || t.state === 'stopped' || t.state === 'cancel_uncertain') return { ok: false, err: `cannot bind mr in state ${t.state}` };
-  if (t.mr_iid != null && t.mr_iid !== mrIid) return { ok: false, err: 'mr_already_bound' };
-  if (!Number.isInteger(mrIid) || mrIid < 1) return { ok: false, err: 'invalid_mr_iid' };
-  const originHost = c.originHostMemo ?? (c.originHostMemo = repoOriginHost(c.cwd));
-  const isLoc = c.cfg.tracker.kind === 'local' || (c.cfg.tracker.kind === 'auto' && !c.project && !originHost);
-  if (isLoc || !c.project) return { ok: false, err: 'missing_project' };
-  const tr = await c.adapter.probeTracker(c.project, mrIid).catch(() => null);
-  if (!tr || (tr.state !== 'opened' && tr.state !== 'merged')) return { ok: false, err: 'mr_not_opened' };
-  if (tr.source_branch && tr.source_branch !== t.branch) return { ok: false, err: 'source_branch_mismatch' };
-  if (tr.target_branch && tr.target_branch !== t.target_branch) return { ok: false, err: 'target_branch_mismatch' };
-  if (tr.state === 'merged') {
-    const expSha = t.reviewed_sha || t.head_sha;
-    if (!isSha40(expSha) || tr.source_sha !== expSha) return { ok: false, err: 'merged_sha_mismatch' };
-  }
-  const url = (mrUrl || tr.url || '').trim();
-  if (!url) return { ok: false, err: 'missing_mr_url' };
-  const saved = c.store.tx(() => {
-    const cur = c.store.getTicket(ticketId);
-    if (!cur || cur.state === 'merging' || cur.state === 'merged' || cur.state === 'stopped' || cur.state === 'cancel_uncertain') return null;
-    if (cur.mr_iid != null && cur.mr_iid !== mrIid) return null;
-    const expSha = cur.reviewed_sha || cur.head_sha;
-    if (tr.state === 'merged' && (!isSha40(expSha) || tr.source_sha !== expSha)) return null;
-    cur.mr_iid = mrIid; cur.mr_url = url;
-    c.store.saveTicket(cur);
-    c.store.audit(ticketId, 'bind_mr', `#${mrIid}`, null, { mr_iid: mrIid, mr_url: url });
-    return tr.state === 'merged' ? markMerged(c.store, cur) : cur;
-  });
-  return saved ? { ok: true, ticket: saved } : { ok: false, err: 'bind_failed' };
 }
 
 function skipAuditDedup(c: Ctx, ticketId: string, revision: number, event: string, reason: string): boolean {
@@ -561,21 +514,7 @@ export async function syncInflight(c: Ctx, driver: 'mcp' | 'autopilot' = 'mcp'):
         if ((await reconcileTicketMerge(c, row, { mode: 'sync_tracker', tracker: tr })) === 'merged') changed = true;
       }
     }
-    const blocked = new Set(c.store.listOpenCards().map((x) => x.ticket_id));
-    for (const row of scopedTickets(c)) {
-      const liveCfg = liveAuthorizedConfig(c, 'auto_merge');
-      if (expired() || !liveCfg) break;
-      if (c.autopilotParked?.has(row.id)) continue;
-      const t = c.store.getTicket(row.id);
-      if (!t || t.state !== 'ready_to_merge' || blocked.has(t.id) || c.engine.isStopIntentLive(t.id)) continue;
-      if (t.review_group && reviewGroupInflight(c, t, blocked)) { if (skipAuditDedup(c, t.id, t.revision, 'auto_merge_skip', 'review_group_inflight')) changed = true; continue; }
-      if (!autoMergeEvidenceOk(c, t, liveCfg)) { if (skipAuditDedup(c, t.id, t.revision, 'auto_merge_skip', 'review_evidence')) changed = true; continue; }
-      try {
-        const eng = c.engine, engCfg = c.cfg;
-        const m = await eng.approveMerge(t.id, { revision: t.revision, sha: t.reviewed_sha ?? undefined }, () => { const live = liveAuthorizedConfig(c, 'auto_merge'); return Boolean(live && sameTarget(engCfg, live) && autoMergeEvidenceOk(c, c.store.getTicket(t.id) ?? t, live)); });
-        if (m.ok) changed = true; else if (skipAuditDedup(c, t.id, t.revision, 'auto_merge_skip', m.reason ?? 'merge_failed')) changed = true;
-      } catch (e) { if (skipAuditDedup(c, t.id, t.revision, 'auto_merge_skip', (e as Error).message || 'merge_failed')) changed = true; }
-    }
+    if (await autoMergeReadyTickets(c, { skipAuditDedup, expired, groupInflight: (t, blocked) => reviewGroupInflight(c, t, blocked) })) changed = true;
     if (c.adapter.isAncestor) {
       const indAt = c.indirectProbeAt ?? (c.indirectProbeAt = new Map());
       for (const row of scopedTickets(c)) {

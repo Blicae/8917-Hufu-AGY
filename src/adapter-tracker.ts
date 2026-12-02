@@ -62,6 +62,10 @@ export function parseWtEntry(porcelain: string, target: string): { registered: b
   return { registered: false, isMain: false, branch: null };
 }
 const HUFU_DIRTY_OK = /^\?\? \.hufu\/(?:(?:STATE|HANDOFF)\.md|handoffs\/[0-9a-f]{6,24}\.md|states\/[A-Za-z0-9._-]{1,48}\.md)$/;
+/** 分支同步回执：`aligned` 远端已是 reviewed 提交（未推）、`fast_forward` 同源快进补推、`created` 远端分支新建。 */
+export type PushBranchResult = { ok: true; sync: 'aligned' | 'fast_forward' | 'created' } | { ok: false; code: string; error?: string; guidance?: string };
+const NON_FAST_FORWARD = /non-fast-forward|fetch first|stale info/i;
+const DIVERGED: Extract<PushBranchResult, { ok: false }> = { ok: false, code: 'diverged', error: 'remote branch is not an ancestor of the reviewed SHA', guidance: '远端分支与审查提交已分叉：请在工作树 rebase 后重新走审查，或手工处理远端分支后调用 hufu_bind_mr。' };
 
 /** Tracker/MR 操作所需的执行底座，由 LocalRunnerAdapter 提供；方法体原样迁入，调用链不变。 */
 export abstract class TrackerOps {
@@ -169,6 +173,65 @@ export abstract class TrackerOps {
     const message = diagnostics.join('\n').trim() || stdout.trim();
     return refused ? `pre-push hook declined${message ? `\n${message}` : ''}` : message;
   }
+  private pushFailureResult(pushError: string): PushBranchResult {
+    const error = redactRunnerText(pushError).slice(0, 500);
+    if (/pre-push|hook declined/i.test(pushError)) return { ok: false, code: 'hook_failed', error };
+    if (/permission (?:to .* )?denied|authentication failed|could not read username/i.test(pushError)) {
+      return { ok: false, code: 'push_auth', error, guidance: '运行 doctor 或 hufu-setup 配置执行主机的 Git 推送权限，或手工推送后调用 hufu_bind_mr。' };
+    }
+    return NON_FAST_FORWARD.test(pushError) ? { ...DIVERGED, error } : { ok: false, code: 'failed', error };
+  }
+  /** 标准推送 `refs/heads/<branch>`（绝不 --force / --no-verify）。本机直推，远端交给执行底座的 publish-branch。 */
+  private async pushReviewedBranch(host: string, worktree: string, branch: string, expectedSha: Sha40, guard?: () => boolean): Promise<{ pushed: true } | { pushed: false; result: PushBranchResult }> {
+    const env: NodeJS.ProcessEnv = this.gitReadEnv(), ref = `refs/heads/${branch}`;
+    delete env.HUFU_WORKER;
+    delete env.HUFU_DISABLE_HOOKS;
+    if (host === 'local') {
+      const source = await this.exec('git', ['-C', worktree, 'rev-parse', '--verify', ref], { env, timeoutMs: this.timeoutMs });
+      if (source.code !== 0 || source.stdout.trim() !== expectedSha) return { pushed: false, result: { ok: false, code: 'head_mismatch', error: 'branch differs from reviewed SHA' } };
+    }
+    if (guard && !guard()) return { pushed: false, result: { ok: false, code: 'auth_revoked' } };
+    if (host !== 'local') {
+      const r = await this.runner('publish-branch', { host, worktree, branch, expected_sha: expectedSha });
+      const pushed = r.timedOut ? null : parseJson(r.stdout);
+      if (r.code === 0 && (pushed?.code === 'dirty' || pushed?.code === 'head_mismatch')) return { pushed: false, result: { ok: false, code: pushed.code, error: pushed.error } };
+      if (r.code === 0 && pushed?.ok === true) return { pushed: true };
+      return { pushed: false, result: this.pushFailureResult(String(pushed?.error || r.stderr || (r.timedOut ? 'remote git push timed out' : 'remote git push failed'))) };
+    }
+    const r = await this.exec('git', ['-C', worktree, 'push', '-u', 'origin', `${ref}:${ref}`], { env: { ...env, GIT_TRACE2_EVENT: '2' }, timeoutMs: this.timeoutMs ?? 120_000 });
+    return r.code === 0 ? { pushed: true } : { pushed: false, result: this.pushFailureResult(this.pushFailure(r.stderr, r.stdout) || (r.timedOut ? 'git push timed out' : 'git push failed')) };
+  }
+  /** 落后 MR 补推：把远端分支同步到已审查提交。已一致则不推；远端头不是 reviewed 祖先即分叉冲突，绝不强推。 */
+  async pushMrBranch(host: string, worktree: string, branch: string, expectedSha: Sha40, guard?: () => boolean): Promise<PushBranchResult> {
+    const revoked = { ok: false, code: 'auth_revoked' } as const;
+    if (BAD_BRANCH.test(branch) || !isSha40(expectedSha)) return { ok: false, code: 'failed', error: 'invalid branch or expected_sha' };
+    if (guard && !guard()) return revoked;
+    const view = await this.inspectWorktree(host, worktree);
+    if (!view.clean) return { ok: false, code: 'dirty', error: 'worktree is not clean' };
+    if (view.head_sha !== expectedSha) return { ok: false, code: 'head_mismatch', error: 'worktree HEAD differs from reviewed SHA' };
+    if (host !== 'local') {
+      const remote = await this.pushReviewedBranch(host, worktree, branch, expectedSha, guard);
+      return remote.pushed ? { ok: true, sync: 'fast_forward' } : remote.result;
+    }
+    const env: NodeJS.ProcessEnv = this.gitReadEnv(), ref = `refs/heads/${branch}`;
+    delete env.HUFU_WORKER;
+    delete env.HUFU_DISABLE_HOOKS;
+    const git = (args: string[]) => this.exec('git', ['-C', worktree, ...args], { env, timeoutMs: this.timeoutMs });
+    const source = await git(['rev-parse', '--verify', ref]);
+    if (source.code !== 0 || source.stdout.trim() !== expectedSha) return { ok: false, code: 'head_mismatch', error: 'branch differs from reviewed SHA' };
+    const remote = await git(['ls-remote', '--exit-code', 'origin', ref]);
+    const remoteSha = remote.code === 0 ? shaOf(remote.stdout.trim().split(/\s+/)[0]) : remote.code === 2 ? null : undefined;
+    if (remoteSha === undefined) return { ok: false, code: 'failed', error: redactRunnerText(remote.stderr || 'git ls-remote failed').slice(0, 500) };
+    if (remoteSha === expectedSha) return { ok: true, sync: 'aligned' };
+    // 远端头本地可见却不是 reviewed 的祖先：分叉。本地看不到该对象（他处推送）时交给标准推送让 git 裁决。
+    if (remoteSha && (await git(['cat-file', '-e', `${remoteSha}^{commit}`])).code === 0 && !(await this.isAncestor(host, worktree, remoteSha, expectedSha).catch(() => false))) return { ...DIVERGED };
+    const pushed = await this.pushReviewedBranch(host, worktree, branch, expectedSha, guard);
+    if (!pushed.pushed) return pushed.result;
+    const settled = await git(['ls-remote', '--exit-code', 'origin', ref]);
+    return settled.code === 0 && settled.stdout.trim().split(/\s+/)[0] === expectedSha
+      ? { ok: true, sync: remoteSha ? 'fast_forward' : 'created' }
+      : { ok: false, code: 'failed', error: 'remote branch did not settle on the reviewed SHA' };
+  }
   async publishMr(host: string, worktree: string, project: string, branch: string, targetBranch: string, expectedSha: Sha40, title: string, body: string, guard?: () => boolean): Promise<PublishMrResult> {
     const revoked = { ok: false, code: 'failed', error: 'auth_revoked' } as const;
     const kind = await this.detectTracker(this.repoDir);
@@ -180,32 +243,9 @@ export abstract class TrackerOps {
     const view = await this.inspectWorktree(host, worktree);
     if (!view.clean) return { ok: false, code: 'dirty', error: 'worktree is not clean' };
     if (view.head_sha !== expectedSha) return { ok: false, code: 'head_mismatch', error: 'worktree HEAD differs from reviewed SHA' };
-
-    let pushError = '';
-    if (host === 'local') {
-      const env: NodeJS.ProcessEnv = this.gitReadEnv(), ref = `refs/heads/${branch}`;
-      delete env.HUFU_WORKER;
-      delete env.HUFU_DISABLE_HOOKS;
-      const source = await this.exec('git', ['-C', worktree, 'rev-parse', '--verify', ref], { env, timeoutMs: this.timeoutMs });
-      if (source.code !== 0 || source.stdout.trim() !== expectedSha) return { ok: false, code: 'head_mismatch', error: 'branch differs from reviewed SHA' };
-      if (guard && !guard()) return revoked;
-      const r = await this.exec('git', ['-C', worktree, 'push', '-u', 'origin', `${ref}:${ref}`], { env: { ...env, GIT_TRACE2_EVENT: '2' }, timeoutMs: this.timeoutMs ?? 120_000 });
-      if (r.code !== 0) pushError = this.pushFailure(r.stderr, r.stdout) || (r.timedOut ? 'git push timed out' : 'git push failed');
-    } else {
-      if (guard && !guard()) return revoked;
-      const r = await this.runner('publish-branch', { host, worktree, branch, expected_sha: expectedSha });
-      const pushed = r.timedOut ? null : parseJson(r.stdout);
-      if (r.code === 0 && (pushed?.code === 'dirty' || pushed?.code === 'head_mismatch')) return { ok: false, code: pushed.code, error: pushed.error };
-      if (r.code !== 0 || pushed?.ok !== true) pushError = String(pushed?.error || r.stderr || (r.timedOut ? 'remote git push timed out' : 'remote git push failed'));
-    }
-    if (pushError) {
-      const error = redactRunnerText(pushError).slice(0, 500);
-      if (/pre-push|hook declined/i.test(pushError)) return { ok: false, code: 'hook_failed', error };
-      if (/permission (?:to .* )?denied|authentication failed|could not read username/i.test(pushError)) {
-        return { ok: false, code: 'push_auth', error, guidance: '运行 doctor 或 hufu-setup 配置执行主机的 Git 推送权限，或手工推送后调用 hufu_bind_mr。' };
-      }
-      return { ok: false, code: 'failed', error };
-    }
+    const push = await this.pushReviewedBranch(host, worktree, branch, expectedSha, guard);
+    // publishMr 的对外回执不扩码：分叉在首发语境下仍是普通失败。
+    if (!push.pushed) return push.result.ok ? push.result : { ...push.result, code: push.result.code === 'diverged' ? 'failed' : push.result.code } as PublishMrResult;
 
     const mrHeadMismatch = { ok: false, code: 'head_mismatch', error: 'merge request source differs from reviewed SHA' } as const;
     const find = async () => {

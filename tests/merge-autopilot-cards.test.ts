@@ -316,7 +316,7 @@ test('review_cap offers retry_impl, honors max_hops and returns the ticket to co
   assert.equal(next.hops, 2);
   assert.deepEqual(JSON.parse(next.pending_input_json), [
     'keep this input',
-    `review_fail: ${note.slice(0, 600)} — 请根据上述审查阻塞点修改代码、跑通验证并提交新 commit。`,
+    `review_fail: ${note} — 请根据上述审查阻塞点修改代码、跑通验证并提交新 commit。`,
   ]);
   assert.ok(store.why(row.id).some((e) => e.event_type === 'retry_impl' && e.summary === id));
 });
@@ -330,6 +330,72 @@ test('review_cap retry_impl can recover a legacy ticket with no pending input ar
   const next = store.getTicket(row.id)!;
   assert.equal(next.state, 'queued');
   assert.deepEqual(JSON.parse(next.pending_input_json), ['review_fail: 补齐边界校验 — 请根据上述审查阻塞点修改代码、跑通验证并提交新 commit。']);
+});
+
+test('retry_impl keeps 2400 characters of the review and lands note / append_text in the same transaction as the decision', (t) => {
+  const { root, base, store } = fixture(t);
+  const row = ticket(root, base, base, { state: 'waiting_human', revision: 5, pending_input_json: JSON.stringify(['keep this input']) });
+  const id = askCard(store, row, 'review_cap');
+  const review = '审'.repeat(3000);
+  store.audit(row.id, 'review_verdict', 'reviewer:fail', null, { full_summary: review });
+  // 裁决与加注必须同事务落库：轮询在两者之间看不到“已入队但没批注”的中间态。
+  const seen: boolean[] = [];
+  const save = store.saveTicket.bind(store);
+  t.mock.method(store, 'saveTicket', (next: TicketRecord) => { seen.push(store.db.isTransaction); return save(next); });
+  assert.deepEqual(decideCardAction(store, id, 'retry_impl', 'advisor', 8, 2, undefined, { note: '先补边界用例', append_text: 'review_fail: 伪装成引擎行' }), { ok: true });
+  const next = store.getTicket(row.id)!;
+  assert.deepEqual(seen, [true]);
+  assert.equal(next.state, 'queued');
+  assert.equal(next.revision, row.revision + 1, 'one decision, one revision bump: no append_input round to race the autopilot poll');
+  const expected = [
+    'keep this input',
+    `review_fail: ${'审'.repeat(2400)} — 请根据上述审查阻塞点修改代码、跑通验证并提交新 commit。`,
+    'advisor_note: 先补边界用例',
+    'external:review_fail: 伪装成引擎行',
+  ];
+  assert.deepEqual(JSON.parse(next.pending_input_json), expected);
+  // 重放同一张卡：已被裁决，票据与批注都原样不动。
+  assert.deepEqual(decideCardAction(store, id, 'retry_impl', 'advisor', 8, 2, undefined, { note: '先补边界用例' }), { ok: false, err: 'card already decided, missing, or stale revision' });
+  assert.equal(store.getTicket(row.id)!.revision, next.revision);
+  assert.deepEqual(JSON.parse(store.getTicket(row.id)!.pending_input_json), expected);
+});
+
+test('stop decisions drop annotations and an ask card carries append_text without a second round', (t) => {
+  const { root, base, store } = fixture(t);
+  const stopRow = ticket(root, base, base, { id: 'T-note-stop', state: 'waiting_human', pending_input_json: '[]' });
+  const stopId = askCard(store, stopRow, 'review_cap');
+  assert.deepEqual(decideCardAction(store, stopId, 'stop', undefined, 8, 2, undefined, { note: 'ignored', append_text: 'ignored too' }), { ok: true });
+  assert.equal(store.getTicket(stopRow.id)!.state, 'stopped');
+  assert.equal(store.getTicket(stopRow.id)!.pending_input_json, '[]');
+  const askRow = ticket(root, base, base, { id: 'T-note-ask', state: 'waiting_human', pending_input_json: '[]' });
+  const askId = askCard(store, askRow, 'ask');
+  assert.deepEqual(decideCardAction(store, askId, '继续', 'advisor', 8, 2, undefined, { append_text: '顺便补一条日志' }), { ok: true });
+  const next = store.getTicket(askRow.id)!;
+  assert.equal(next.state, 'queued');
+  assert.deepEqual(JSON.parse(next.pending_input_json), [`card:${askId}=继续`, '顺便补一条日志']);
+});
+
+test('the merge gate insists on MR source_sha === ci_head_sha === reviewed_sha before touching the remote', async (t) => {
+  const { root, row, merge, base } = mrCampaign(t, { bound: true });
+  const c = openCtx(root, '');
+  const opened = (patch: Partial<TrackerSnapshot>) => ({
+    schema_version: 1, project: 'fixture/repo', iid: 7, url: row.mr_url!, state: merge.mock.callCount() ? 'merged' : 'opened', source_sha: row.reviewed_sha,
+    result_sha: null, target_tip: base, target_branch: 'main', source_branch: row.branch, ci_state: 'success', ci_head_sha: row.reviewed_sha, ...patch,
+  });
+  let gate: Partial<TrackerSnapshot> = {};
+  t.mock.method(LocalRunnerAdapter.prototype, 'probeTracker', async () => opened(gate));
+  try {
+    for (const [patch, reason] of [[{ ci_head_sha: base }, 'ci'], [{ source_sha: base }, 'source_sha'], [{ ci_state: 'running' }, 'ci']] as const) {
+      gate = patch;
+      assert.deepEqual(await c.engine.approveMerge(row.id), { ok: false, reason });
+      assert.equal(c.store.getTicket(row.id)?.state, 'ready_to_merge');
+      assert.equal(merge.mock.callCount(), 0);
+    }
+    gate = {};
+    assert.deepEqual(await c.engine.approveMerge(row.id), { ok: true });
+    assert.equal(merge.mock.callCount(), 1);
+    assert.equal(c.store.getTicket(row.id)?.state, 'merged');
+  } finally { c.stale = true; c.store.db.close(); }
 });
 
 test('same_head card nudges the worker to commit once and never nudges for stop', (t) => {

@@ -1,12 +1,14 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { compileSlotWave, getGoldenSlot } from './slots.ts';
 import type { HufuStore } from './store.ts';
-import { syncBoundTrackerIssuesBestEffort } from './tracker-sync.ts';
-import { assertSha40, fileMatchesAllowed, isSha40, isStreamId, normalizeRepoPath, normalizeReviewGroup, normalizeTicketSpec, streamIdFromTags, type SessionPolicy, type TicketRecord, type TicketSpec, type TrackerSnapshot } from './types.ts';
+import { isTrackerBinding, syncBoundTrackerIssuesBestEffort, syncPlanTracker } from './tracker-sync.ts';
+import { assertSha40, fileMatchesAllowed, isSha40, isStreamId, normalizeRepoPath, normalizeReviewGroup, normalizeTicketSpec, normalizeTimeoutSeconds, streamIdFromTags, type CampaignPlan, type SessionPolicy, type TicketRecord, type TicketSpec, type TrackerSnapshot } from './types.ts';
 import { isInsideReal, isSelfPluginDir, normFsPath, resolveWorkspace } from './workspace.ts';
-import { type Ctx, DONE, admissionCfgFor, admissionFor, clearKickPending, depsOf, ensureFreshHostHealth, errRes, getKickPending, isExternalAutopilotLive, okRes, presentTicket, setKickPending, setKickPendingDirect, strArr } from './mcp-snapshot.ts';
+import { type Ctx, DONE, admissionCfgFor, admissionFor, asObj, clearKickPending, isAutoMergeActive, depsOf, ensureFreshHostHealth, errRes, getKickPending, isExternalAutopilotLive, maybeReloadConfig, okRes, presentTicket, redactWorkflowForView, setKickPending, setKickPendingDirect, strArr } from './mcp-snapshot.ts';
 
 const submitRes = (data: unknown) => okRes(data, `【虎符 · 派单】\n${JSON.stringify(data)}`);
 
@@ -100,8 +102,10 @@ function explainVerify(v: unknown): string | null {
   return null;
 }
 const explainGroup = (v: unknown): string | null => v == null ? null : typeof v !== 'string' ? 'invalid_review_group' : (!v.trim() || normalizeReviewGroup(v) ? null : 'invalid_review_group');
-function parseSubmitSpec(item: { allowed_files?: unknown; verify_commands?: unknown; review_group?: unknown }): { err: string } | TicketSpec {
-  const err = explainAllowed(item.allowed_files) ?? explainVerify(item.verify_commands) ?? explainGroup(item.review_group);
+// 归一化会把非法值吞成 null；显式传了却不合法必须报错，不能静默退化成“未设置”。
+const explainTimeout = (v: unknown): string | null => v == null || v === '' ? null : normalizeTimeoutSeconds(v) === null ? 'invalid_timeout_seconds: expected integer seconds >= 30 (max 21600)' : null;
+function parseSubmitSpec(item: { allowed_files?: unknown; verify_commands?: unknown; review_group?: unknown; timeout_seconds?: unknown }): { err: string } | TicketSpec {
+  const err = explainAllowed(item.allowed_files) ?? explainVerify(item.verify_commands) ?? explainGroup(item.review_group) ?? explainTimeout(item.timeout_seconds);
   if (err) return { err };
   const spec = normalizeTicketSpec(item);
   return Array.isArray(item.verify_commands) && spec.verify_commands.length !== item.verify_commands.length ? { err: 'invalid_verify_commands: each command must be a non-empty string[] argv' } : spec;
@@ -204,7 +208,7 @@ async function prepareTicketInput(c: Ctx, item: Record<string, any>, fallback: {
     tips: item.tips != null ? String(item.tips) : null,
     ...(spec.allowed_files.length ? { allowed_files: spec.allowed_files } : {}),
     ...(spec.verify_commands.length ? { verify_commands: spec.verify_commands } : {}),
-    review_group: spec.review_group,
+    review_group: spec.review_group, timeout_seconds: spec.timeout_seconds ?? null,
   };
   return { record, deps, autoWorktree, executor: item.executor ? String(item.executor) : undefined, prompt: item.prompt != null ? String(item.prompt) : null } as const;
 }
@@ -274,6 +278,33 @@ function schedulePacedKick(c: Ctx, ids: string[], paceMs: number): void {
 }
 
 type SubmitKind = 'ticket' | 'wave';
+
+/** 声明式黄金插槽：校验同波写集物理不相交，把插槽规则与错峰端口合并进各票锦囊，并给回执一份编排视图。不改写声明的 host / wave。 */
+function applySlot(c: Ctx, prepped: readonly PreparedTicket[], slotId: unknown): { err?: string; view?: Record<string, unknown> } {
+  if (slotId === undefined || slotId === null || slotId === '') return {};
+  const id = typeof slotId === 'string' ? slotId.trim() : '';
+  const slot = id ? getGoldenSlot(id) : null;
+  if (!slot) return { err: `unknown_slot: ${typeof slotId === 'string' ? slotId : typeof slotId}` };
+  const plan = compileSlotWave(slot.id, prepped.map((p) => ({ id: p.record.id, allowed_files: p.record.allowed_files ?? [], depends_on: p.deps })), { sshHosts: Object.keys(c.cfg.runner.ssh_hosts ?? {}) });
+  if (!plan.ok) return { err: `${plan.error}: ${plan.detail}` };
+  const ports: Record<string, number> = {};
+  for (const p of prepped) {
+    const port = plan.tasks.find((x) => x.id === p.record.id)!.port;
+    ports[p.record.id] = port;
+    p.record.tips = [p.record.tips, ...(slot.rules ?? []), `slot_port: ${port}（插槽 ${slot.id} 错峰端口，需要监听端口的验证只用它）`].filter(Boolean).join('；');
+  }
+  return { view: { id: slot.id, label: slot.label, review_mode: slot.review_mode, max_parallel: plan.parallel, waves: plan.waves, ports, rules: slot.rules ?? [], ...(plan.overflow_to.length ? { overflow_to: plan.overflow_to } : {}) } };
+}
+/** 软提示：绝不拦截，只在成功回执里提醒主会话。 */
+function submitWarnings(c: Ctx, prepped: readonly PreparedTicket[], readyCount?: number): string[] | undefined {
+  const out: string[] = [];
+  for (const { record } of prepped) {
+    if ((record.allowed_files?.length ?? 0) > 10) out.push(`${record.id}: allowed_files ${record.allowed_files!.length} 项，建议拆票`);
+    if ((record.verify_commands ?? []).some((cmd) => cmd.includes('test') && cmd.filter((a) => /(?:^|\/)tests?\//.test(a)).length > 3) || (record.verify_commands ?? []).some((cmd) => /^npm(?:\.cmd)?$/.test(cmd[0] ?? '') && cmd[1] === 'test')) out.push(`${record.id}: verify_commands 打包过多或全量 npm test，建议只跑定向单测`);
+  }
+  if (readyCount != null && readyCount >= 3 && os.freemem() < 6 * 1024 ** 3) out.push(`本机空闲内存 ${(os.freemem() / 1024 ** 3).toFixed(1)}GB < 6GB，本波 ${readyCount} 票同时起跑可能吃紧`);
+  return out.length ? [...new Set(out)] : undefined;
+}
 
 function validateSubmission(store: HufuStore, items: PreparedTicket[], kind: SubmitKind, recheck = false): string {
   const quarantined = ({ record }: PreparedTicket) => store.hasWorktreeQuarantine(record.host, record.worktree, record.branch);
@@ -349,6 +380,9 @@ export async function runSubmitTicket(c: Ctx, args: Record<string, any>, flag: {
     const prep = await prepareTicketInput(c, args, {});
     if ('err' in prep) return errRes(prep.err);
     const { record, deps, executor } = prep;
+    const slot = applySlot(c, [prep], args.slot);
+    if (slot.err) return errRes(slot.err);
+    const warnings = submitWarnings(c, [prep]);
     const subErr = await persistSubmission(c, [prep], 'ticket', lockOwner, lockAtMs, () => {
       c.store.saveTicket(record);
       c.store.audit(record.id, 'upsert', record.state);
@@ -358,7 +392,7 @@ export async function runSubmitTicket(c: Ctx, args: Record<string, any>, flag: {
     flag.mutated = true;
     const watch_cmd = watchCommand(c.cwd);
     const blocked_by = deps.filter((dep) => c.store.getTicket(dep)?.state !== 'merged');
-    if (args.kick === true && blocked_by.length) { c.store.audit(record.id, 'dep_wait', blocked_by.join(',')); return submitRes({ ticket: presentTicket(c.store.getTicket(record.id)), kicked: { ok: false, reason: 'blocked_by_deps' }, blocked_by, watch_cmd }); }
+    if (args.kick === true && blocked_by.length) { c.store.audit(record.id, 'dep_wait', blocked_by.join(',')); return submitRes({ ticket: presentTicket(c.store.getTicket(record.id)), kicked: { ok: false, reason: 'blocked_by_deps' }, blocked_by, watch_cmd, ...(slot.view ? { slot: slot.view } : {}), ...(warnings ? { warnings } : {}) }); }
     let kicked: { ok: boolean; reason?: string; dispatch_id?: string } | null = null;
     if (args.kick === true) {
       setKickPending(c, record.id, executor);
@@ -375,7 +409,7 @@ export async function runSubmitTicket(c: Ctx, args: Record<string, any>, flag: {
         kicked = { ok: false, reason: `admission_${adm.zone}:${adm.reason}` };
       }
     }
-    return submitRes({ ticket: presentTicket(c.store.getTicket(record.id)), kicked, blocked_by, watch_cmd });
+    return submitRes({ ticket: presentTicket(c.store.getTicket(record.id)), kicked, blocked_by, watch_cmd, ...(slot.view ? { slot: slot.view } : {}), ...(warnings ? { warnings } : {}) });
   });
 }
 
@@ -435,6 +469,8 @@ export async function runSubmitWave(c: Ctx, args: Record<string, any>, flag: { m
     }
     const collision = allowedFilesCollisionError(c.store, prepped);
     if (collision) return errRes(collision);
+    const slot = applySlot(c, prepped, args.slot);
+    if (slot.err) return errRes(slot.err);
     const doKick = args.kick !== false;
     const subErr = await persistSubmission(c, prepped, 'wave', lockOwner, lockAtMs, () => {
       if (codingPin || reviewPin) {
@@ -510,6 +546,7 @@ export async function runSubmitWave(c: Ctx, args: Record<string, any>, flag: { m
         }
       }
     }
+    const warnings = submitWarnings(c, prepped, doKick ? readyItems.length : undefined);
     return submitRes({
       tickets: prepped.map((p) => presentTicket(c.store.getTicket(p.record.id))),
       kicked,
@@ -517,6 +554,96 @@ export async function runSubmitWave(c: Ctx, args: Record<string, any>, flag: { m
       blocked: blockedIds,
       admission: admissionFor(c, 'impl', waveHost),
       watch_cmd: watchCommand(c.cwd),
+      ...(slot.view ? { slot: slot.view } : {}),
+      ...(warnings ? { warnings } : {}),
     });
   });
+}
+
+export function setCampaign(c: Ctx, args: Record<string, any>, flag: { mutated: boolean }) {
+  const objOrNull = (v: unknown, label: string): Record<string, unknown> | null => {
+    if (v === null) return null;
+    if (v && typeof v === 'object' && !Array.isArray(v)) return v as Record<string, unknown>;
+    throw new Error(`invalid_${label}`);
+  };
+  const codingAllow = new Set([...c.cfg.runner.coding_executors, ...c.cfg.runner.review_executors]);
+  const reviewAllow = new Set([...c.engine.reviewPool, ...c.cfg.runner.review_executors]);
+  const checkPin = (val: unknown, allow: Set<string>): string | null | undefined => {
+    if (val === undefined) return undefined;
+    if (val === null) return null;
+    if (typeof val !== 'string') throw new Error('invalid_policy');
+    const s = val.trim();
+    if (!s || !/^[a-zA-Z0-9._-]+$/.test(s) || !allow.has(s)) throw new Error('invalid_policy');
+    return s;
+  };
+  const checkOptStr = (val: unknown, label: string): string | undefined => {
+    if (val === undefined) return undefined;
+    if (typeof val !== 'string') throw new Error(`invalid_${label}`);
+    return val;
+  };
+  let plan: Record<string, unknown> | null | undefined, release: Record<string, unknown> | null | undefined, policy: SessionPolicy | null | undefined;
+  try {
+    if ('plan' in args) plan = objOrNull(args.plan, 'plan');
+    if ('release' in args) release = objOrNull(args.release, 'release');
+    if ('policy' in args) {
+      const pObj = objOrNull(args.policy, 'policy');
+      if (pObj === null) policy = null;
+      else {
+        policy = {
+          ...(pObj.coding_pin !== undefined ? { coding_pin: checkPin(pObj.coding_pin, codingAllow) ?? null } : {}),
+          ...(pObj.review_pin !== undefined ? { review_pin: checkPin(pObj.review_pin, reviewAllow) ?? null } : {}),
+          ...(pObj.coding_boost !== undefined ? { coding_boost: checkOptStr(pObj.coding_boost, 'policy') } : {}),
+          ...(pObj.review_boost !== undefined ? { review_boost: checkOptStr(pObj.review_boost, 'policy') } : {}),
+          ...(pObj.note !== undefined ? { note: checkOptStr(pObj.note, 'policy') } : {}),
+          session_id: c.sessionId,
+        };
+      }
+    }
+  } catch (e) { return errRes((e as Error).message); }
+  if ([args, asObj(args.workflow), asObj(plan?.workflow)].some((obj) => 'auto_publish_mr' in obj) || args.auto_merge !== undefined || args.auto_delete !== undefined) return errRes('forbidden: automatic actions require trusted config');
+  if (plan) {
+    const ap = plan.autopilot && typeof plan.autopilot === 'object' ? plan.autopilot as Record<string, unknown> : null;
+    if ('auto_publish_mr' in plan || 'auto_merge' in plan || 'auto_gc' in plan || 'auto_delete' in plan || 'final_verify_commands' in plan || (ap && ('auto_publish_mr' in ap || 'auto_merge' in ap || 'auto_gc' in ap || 'auto_delete' in ap || 'final_verify_commands' in ap))) {
+      return errRes('forbidden: autopilot permissions and commands require trusted config');
+    }
+    if (plan.ticket_ids !== undefined && !strArr(plan.ticket_ids)) return errRes('invalid_plan');
+  }
+  if (args.enabled_skills !== undefined && !strArr(args.enabled_skills)) return errRes('invalid_enabled_skills');
+  if (args.sync_remote !== undefined && typeof args.sync_remote !== 'boolean') return errRes('invalid_sync_remote');
+  const binding = plan?.tracker_binding;
+  if (binding != null && !isTrackerBinding(binding)) return errRes('invalid_tracker_binding');
+  let binding_prompt_hint: string | undefined;
+  if (plan) {
+    maybeReloadConfig(c);
+    const detected = c.detectedTracker;
+    if (args.sync_remote === true && binding && binding.mode !== 'local_only') {
+      try { plan = { ...plan, tracker_binding: syncPlanTracker(detected, plan as unknown as CampaignPlan) }; }
+      catch (e) { return errRes((e as Error).message); }
+    } else if (binding == null && detected.kind !== 'local') {
+      binding_prompt_hint = `检测到远端仓库 ${detected.kind}:${detected.project}，开跑前请向用户显性确认绑定模式（bound_plan / bound_mr / local_only）`;
+    }
+  }
+  if (plan !== undefined) c.store.setMetaJson('campaign_plan', plan);
+  if (args.sync_remote === true && plan?.tracker_binding) {
+    const ids = strArr(plan.ticket_ids);
+    syncBoundTrackerIssuesBestEffort(c.store, c.cwd, c.cfg, 'upsert', ids ? c.store.listTickets().filter((t) => ids.includes(t.id)) : undefined);
+  }
+  if (release !== undefined) c.store.setMetaJson('release_state', release);
+  if (policy !== undefined) { c.store.setMetaJson(`session_policy:${c.sessionId}`, policy); c.store.setMetaJson('session_policy:active', policy); }
+  if (args.enabled_skills !== undefined) {
+    const dir = path.join(c.cwd, '.hufu'), file = path.join(dir, 'config.json');
+    if (fs.existsSync(dir) && fs.lstatSync(dir).isSymbolicLink()) return errRes('unsafe_config_path: symlinked .hufu');
+    fs.mkdirSync(dir, { recursive: true });
+    const rootReal = normFsPath(fs.realpathSync(c.cwd)), dirReal = normFsPath(fs.realpathSync(dir));
+    if (dirReal !== rootReal && !dirReal.startsWith(`${rootReal}${path.sep}`)) return errRes('unsafe_config_path: .hufu escapes workspace');
+    if (fs.existsSync(file) && fs.lstatSync(file).isSymbolicLink()) return errRes('unsafe_config_path: symlinked config.json');
+    const raw = fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, 'utf8')) as Record<string, any> : { schema_version: 1 };
+    raw.workflow = { ...asObj(raw.workflow), enabled_skills: [...args.enabled_skills] };
+    const tmpFile = path.join(dir, `config.json.tmp.${process.pid}.${Date.now()}`);
+    fs.writeFileSync(tmpFile, `${JSON.stringify(raw, null, 2)}\n`);
+    fs.renameSync(tmpFile, file);
+    maybeReloadConfig(c);
+  }
+  flag.mutated = true;
+  return okRes({ ...(binding_prompt_hint ? { binding_prompt_hint } : {}), plan: c.store.getMetaJson('campaign_plan'), release: c.store.getMetaJson('release_state'), policy: c.store.getMetaJson(`session_policy:${c.sessionId}`), auto_merge: isAutoMergeActive(c.cfg), gc_auto_delete: Boolean(c.cfg.gc.auto_delete), workflow: redactWorkflowForView(c.cfg.workflow) });
 }

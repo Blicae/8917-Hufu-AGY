@@ -2,9 +2,9 @@ import { execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import path from 'node:path';
 import { oneLine, redactViewText } from './mcp-bulletin.ts';
-import { liveAuthorizedConfig, probeIdentityOf, sameTarget, type Ctx } from './mcp-snapshot.ts';
+import type { Ctx } from './mcp-snapshot.ts';
 import type { HufuStore } from './store.ts';
-import { isSha40, isStreamId, isValidTrackerProject, type CampaignPlan, type DetectedTracker, type HufuConfig, type PublishMrResult, type TicketRecord, type TrackerBinding } from './types.ts';
+import { isStreamId, isValidTrackerProject, type CampaignPlan, type DetectedTracker, type HufuConfig, type TicketRecord, type TrackerBinding } from './types.ts';
 import { remoteHost } from './workspace.ts';
 
 type ExecSync = (file: string, args: string[], options: {
@@ -133,7 +133,7 @@ function issueMilestone(kind: DetectedTracker['kind'], binding: TrackerBinding):
   return kind === 'gitlab' && binding.milestone?.trim() ? binding.milestone : '';
 }
 
-function ticketText(t: IssueTicket) {
+export function ticketText(t: IssueTicket) {
   const stream = isStreamId(t.stream_id) ? t.stream_id : null;
   return {
     title: `[${t.id}] ${oneLine(redactViewText(t.title), 160)}`.trimEnd(),
@@ -231,65 +231,4 @@ export function syncBoundTrackerIssuesBestEffort(store: HufuStore, cwd: string, 
 export function scopedTickets(c: Ctx): TicketRecord[] {
   const all = c.store.listTickets();
   return c.autopilotScope ? all.filter((t) => c.autopilotScope!.has(t.id)) : all;
-}
-
-type ReconcileMrHooks = {
-  bindMr: (c: Ctx, id: string, iid: number, url?: string) => Promise<{ ok: boolean }>;
-  skipAuditDedup: (c: Ctx, id: string, revision: number, event: string, reason: string) => boolean;
-  expired: () => boolean;
-};
-
-export async function reconcileReadyTicketMrs(c: Ctx, { bindMr, skipAuditDedup, expired }: ReconcileMrHooks): Promise<boolean> {
-  const adapter = c.adapter, cfg = c.cfg, project = trackerProjectForAdapter(cfg, c.detectedTracker);
-  if (!project || cfg.tracker.kind === 'local' || !adapter.findMrByBranch) return false;
-  const identity = probeIdentityOf(c), lookup = c.mrLookupAt ?? (c.mrLookupAt = new Map());
-  let changed = false;
-  for (const row of scopedTickets(c)) {
-    if (expired() || probeIdentityOf(c) !== identity) break;
-    if (row.mr_iid != null || (row.state !== 'ready_to_merge' && row.state !== 'queued')) {
-      lookup.delete(row.id);
-      continue;
-    }
-    const sha = row.reviewed_sha, mark = JSON.stringify([row.state, row.revision, sha]);
-    const last = lookup.get(row.id);
-    if (last?.mark === mark && Date.now() - last.at < 30_000) continue;
-    const matchesRow = () => {
-      const t = c.store.getTicket(row.id);
-      return t && t.mr_iid == null && t.state === row.state && t.revision === row.revision && t.reviewed_sha === sha &&
-        t.host === row.host && t.worktree === row.worktree && t.branch === row.branch && t.target_branch === row.target_branch;
-    };
-    const current = () => !expired() && c.adapter === adapter && probeIdentityOf(c) === identity && !c.store.isStopIntentLive(row.id) && matchesRow();
-    if (!current()) continue;
-    const hit = await adapter.findMrByBranch(project, row.branch, row.target_branch).catch(() => null);
-    if (!current()) continue;
-    if (hit?.iid) {
-      if ((await bindMr(c, row.id, hit.iid, hit.url)).ok) changed = true;
-      continue;
-    }
-    lookup.set(row.id, { mark, at: Date.now() });
-    if (row.state !== 'ready_to_merge' || !isSha40(sha) || !adapter.publishMr) continue;
-    const guard = () => {
-      const live = liveAuthorizedConfig(c, 'auto_publish_mr');
-      return Boolean(live && sameTarget(cfg, live) && current());
-    };
-    const key = `auto_publish_mr_attempt:${JSON.stringify([row.id, row.revision, sha])}`;
-    if (c.store.getMetaJson(key) || !guard()) continue;
-    // MCP 与 autopilot 共享库。先认领一次尝试，再在事务外调用执行器。
-    const claimed = c.store.tx(() => {
-      if (c.store.getMetaJson(key) || !matchesRow()) return false;
-      c.store.setMetaJson(key, true);
-      return true;
-    });
-    if (!claimed) continue;
-    const { title, body } = ticketText(row);
-    let res: PublishMrResult;
-    try { res = await adapter.publishMr(row.host, row.worktree, project, row.branch, row.target_branch, sha, title, body, guard); }
-    catch { res = { ok: false, code: 'failed' }; }
-    if (res.ok && res.iid && res.url) {
-      if (current()) await bindMr(c, row.id, res.iid, res.url);
-      c.store.audit(row.id, 'auto_publish_mr', `#${res.iid}`);
-      changed = true;
-    } else if (skipAuditDedup(c, row.id, row.revision, 'auto_publish_skip', oneLine(redactViewText(`${res.code || 'failed'}${res.guidance ? `: ${res.guidance}` : ''}`), 500))) changed = true;
-  }
-  return changed;
 }

@@ -1,0 +1,182 @@
+import { oneLine, redactViewText } from './mcp-bulletin.ts';
+import { autoMergeEvidenceOk, liveAuthorizedConfig, probeIdentityOf, repoOriginHost, sameTarget, type Ctx } from './mcp-snapshot.ts';
+import type { HufuStore } from './store.ts';
+import { scopedTickets, ticketText, trackerProjectForAdapter } from './tracker-sync.ts';
+import { TrackerOps, type PushBranchResult } from './adapter-tracker.ts';
+import { isSha40, type HufuConfig, type PublishMrResult, type TicketRecord } from './types.ts';
+
+/** MR 协作段单一出处：绑定、缺 MR 自动发布、落后 MR 补推、就绪票自动合入。推送权只认 `workflow.auto_publish_mr`，`auto_merge` 单开不授予。 */
+export type MrHooks = {
+  bindMr: typeof bindMr;
+  skipAuditDedup: (c: Ctx, id: string, revision: number, event: string, reason: string) => boolean;
+  expired: () => boolean;
+};
+
+export function markMerged(store: HufuStore, cur: TicketRecord, auditEvent = 'reconcile_merge', detail = 'merged'): TicketRecord {
+  cur.state = 'merged';
+  store.saveTicket(cur);
+  store.db.prepare(`UPDATE cards SET decision='cancelled', decided_at=? WHERE ticket_id=? AND decision IS NULL AND kind!='cancel_uncertain'`).run(store.now(), cur.id);
+  store.putGc({ ticket_id: cur.id, host: cur.host, worktree: cur.worktree, branch: cur.branch, state: cur.worktree ? 'ready' : 'done', reason: cur.worktree ? null : 'no_worktree', attempts: 0, updated_at: store.now() });
+  store.audit(cur.id, auditEvent, detail, null, { revision: cur.revision, sha: cur.reviewed_sha || cur.head_sha, merged: true });
+  return cur;
+}
+export function markClosed(store: HufuStore, cur: TicketRecord, resolution: 'indirect_merged' | 'stopped', reason: string, auditEvent: string): TicketRecord {
+  if (resolution === 'indirect_merged') return markMerged(store, cur, auditEvent, reason || `已间接合入 ${cur.target_branch}`);
+  cur.state = 'stopped';
+  store.saveTicket(cur);
+  store.db.prepare(`UPDATE cards SET decision='stopped', decided_at=? WHERE ticket_id=? AND decision IS NULL AND kind!='cancel_uncertain'`).run(store.now(), cur.id);
+  store.audit(cur.id, auditEvent, reason || 'manual_close', null, { summary: reason || '已手动收口停止' });
+  return cur;
+}
+const MR_FROZEN = new Set(['merging', 'merged', 'stopped', 'cancel_uncertain']);
+export async function bindMr(c: Ctx, ticketId: string, mrIid: number, mrUrl?: string): Promise<{ ok: true; ticket: TicketRecord } | { ok: false; err: string }> {
+  const t = c.store.getTicket(ticketId);
+  if (!t) return { ok: false, err: 'missing_ticket' };
+  if (MR_FROZEN.has(t.state)) return { ok: false, err: `cannot bind mr in state ${t.state}` };
+  if (t.mr_iid != null && t.mr_iid !== mrIid) return { ok: false, err: 'mr_already_bound' };
+  if (!Number.isInteger(mrIid) || mrIid < 1) return { ok: false, err: 'invalid_mr_iid' };
+  const originHost = c.originHostMemo ?? (c.originHostMemo = repoOriginHost(c.cwd));
+  const isLoc = c.cfg.tracker.kind === 'local' || (c.cfg.tracker.kind === 'auto' && !c.project && !originHost);
+  if (isLoc || !c.project) return { ok: false, err: 'missing_project' };
+  const tr = await c.adapter.probeTracker(c.project, mrIid).catch(() => null);
+  if (!tr || (tr.state !== 'opened' && tr.state !== 'merged')) return { ok: false, err: 'mr_not_opened' };
+  if (tr.source_branch && tr.source_branch !== t.branch) return { ok: false, err: 'source_branch_mismatch' };
+  if (tr.target_branch && tr.target_branch !== t.target_branch) return { ok: false, err: 'target_branch_mismatch' };
+  if (tr.state === 'merged') {
+    const expSha = t.reviewed_sha || t.head_sha;
+    if (!isSha40(expSha) || tr.source_sha !== expSha) return { ok: false, err: 'merged_sha_mismatch' };
+  }
+  const url = (mrUrl || tr.url || '').trim();
+  if (!url) return { ok: false, err: 'missing_mr_url' };
+  const saved = c.store.tx(() => {
+    const cur = c.store.getTicket(ticketId);
+    if (!cur || MR_FROZEN.has(cur.state)) return null;
+    if (cur.mr_iid != null && cur.mr_iid !== mrIid) return null;
+    const expSha = cur.reviewed_sha || cur.head_sha;
+    if (tr.state === 'merged' && (!isSha40(expSha) || tr.source_sha !== expSha)) return null;
+    cur.mr_iid = mrIid; cur.mr_url = url;
+    c.store.saveTicket(cur);
+    c.store.audit(ticketId, 'bind_mr', `#${mrIid}`, null, { mr_iid: mrIid, mr_url: url });
+    return tr.state === 'merged' ? markMerged(c.store, cur) : cur;
+  });
+  return saved ? { ok: true, ticket: saved } : { ok: false, err: 'bind_failed' };
+}
+
+/** 推送权复核：只读实时配置的 `auto_publish_mr`，且目标未漂移、票据仍停在调用方看到的版本。 */
+function pushAuthorized(c: Ctx, cfg: HufuConfig, current: () => unknown): () => boolean {
+  return () => {
+    const live = liveAuthorizedConfig(c, 'auto_publish_mr');
+    return Boolean(live && sameTarget(cfg, live) && current() === true);
+  };
+}
+
+/** 缺 MR 自动发布 + 落后 MR 补推。每张票每个 reviewed SHA 各认领一次尝试，认领在事务内、推送在事务外。 */
+export async function reconcileReadyTicketMrs(c: Ctx, { bindMr, skipAuditDedup, expired }: MrHooks): Promise<boolean> {
+  const adapter = c.adapter, cfg = c.cfg, project = trackerProjectForAdapter(cfg, c.detectedTracker);
+  if (!project || cfg.tracker.kind === 'local' || !adapter.findMrByBranch) return false;
+  const identity = probeIdentityOf(c), lookup = c.mrLookupAt ?? (c.mrLookupAt = new Map());
+  let changed = false;
+  for (const row of scopedTickets(c)) {
+    if (expired() || probeIdentityOf(c) !== identity) break;
+    const sha = row.reviewed_sha;
+    if (row.mr_iid != null) { await catchUpBehindMr(c, { skipAuditDedup, expired }, row, identity, project) && (changed = true); continue; }
+    if (row.state !== 'ready_to_merge' && row.state !== 'queued') { lookup.delete(row.id); continue; }
+    const mark = JSON.stringify([row.state, row.revision, sha]);
+    const last = lookup.get(row.id);
+    if (last?.mark === mark && Date.now() - last.at < 30_000) continue;
+    const matchesRow = () => {
+      const t = c.store.getTicket(row.id);
+      return t && t.mr_iid == null && t.state === row.state && t.revision === row.revision && t.reviewed_sha === sha &&
+        t.host === row.host && t.worktree === row.worktree && t.branch === row.branch && t.target_branch === row.target_branch;
+    };
+    const current = () => !expired() && c.adapter === adapter && probeIdentityOf(c) === identity && !c.store.isStopIntentLive(row.id) && matchesRow();
+    if (!current()) continue;
+    const hit = await adapter.findMrByBranch(project, row.branch, row.target_branch).catch(() => null);
+    if (!current()) continue;
+    if (hit?.iid) {
+      if ((await bindMr(c, row.id, hit.iid, hit.url)).ok) changed = true;
+      continue;
+    }
+    lookup.set(row.id, { mark, at: Date.now() });
+    if (row.state !== 'ready_to_merge' || !isSha40(sha) || !adapter.publishMr) continue;
+    const guard = pushAuthorized(c, cfg, current);
+    const key = `auto_publish_mr_attempt:${JSON.stringify([row.id, row.revision, sha])}`;
+    if (c.store.getMetaJson(key) || !guard()) continue;
+    // MCP 与 autopilot 共享库。先认领一次尝试，再在事务外调用执行器。
+    const claimed = c.store.tx(() => {
+      if (c.store.getMetaJson(key) || !matchesRow()) return false;
+      c.store.setMetaJson(key, true);
+      return true;
+    });
+    if (!claimed) continue;
+    const { title, body } = ticketText(row);
+    let res: PublishMrResult;
+    try { res = await adapter.publishMr(row.host, row.worktree, project, row.branch, row.target_branch, sha, title, body, guard); }
+    catch { res = { ok: false, code: 'failed' }; }
+    if (res.ok && res.iid && res.url) {
+      if (current()) await bindMr(c, row.id, res.iid, res.url);
+      c.store.audit(row.id, 'auto_publish_mr', `#${res.iid}`);
+      changed = true;
+    } else if (skipAuditDedup(c, row.id, row.revision, 'auto_publish_skip', oneLine(redactViewText(`${res.code || 'failed'}${res.guidance ? `: ${res.guidance}` : ''}`), 500))) changed = true;
+  }
+  return changed;
+}
+
+const catchupProbeAt = new WeakMap<Ctx, Map<string, { mark: string; at: number }>>();
+/** 落后 MR 补推：已绑定 MR 的 source_sha 落后于 reviewed_sha 时，重核 `auto_publish_mr` 授权后做一次标准快进推送。
+ *  工作树必须干净且 HEAD === reviewed_sha（由 pushMrBranch 核验）；远端已一致不推，分叉不强推。 */
+async function catchUpBehindMr(c: Ctx, hooks: Pick<MrHooks, 'skipAuditDedup' | 'expired'>, row: TicketRecord, identity: string, project: string): Promise<boolean> {
+  const adapter = c.adapter, sha = row.reviewed_sha, iid = row.mr_iid;
+  if (row.state !== 'ready_to_merge' || iid == null || !isSha40(sha) || !(adapter instanceof TrackerOps)) return false;
+  const marks = catchupProbeAt.get(c) ?? new Map<string, { mark: string; at: number }>();
+  catchupProbeAt.set(c, marks);
+  const mark = JSON.stringify([row.revision, sha, row.mr_iid]);
+  const last = marks.get(row.id);
+  if (last?.mark === mark && Date.now() - last.at < 30_000) return false;
+  const current = () => {
+    const t = c.store.getTicket(row.id);
+    return Boolean(t && !hooks.expired() && c.adapter === adapter && probeIdentityOf(c) === identity && !c.store.isStopIntentLive(row.id) && !c.store.hasInflight(row.id)
+      && t.state === 'ready_to_merge' && t.revision === row.revision && t.reviewed_sha === sha && t.mr_iid === iid && t.worktree === row.worktree && t.branch === row.branch);
+  };
+  if (!current()) return false;
+  marks.set(row.id, { mark, at: Date.now() });
+  const tr = await adapter.probeTracker(project, iid).catch(() => null);
+  if (!current() || tr?.state !== 'opened' || (tr.target_branch && tr.target_branch !== row.target_branch) || !isSha40(tr.source_sha) || tr.source_sha === sha) return false;
+  const cfg = c.cfg, guard = pushAuthorized(c, cfg, current), key = `auto_catchup_mr_attempt:${JSON.stringify([row.id, row.revision, sha, tr.source_sha])}`;
+  if (c.store.getMetaJson(key)) return false;
+  if (!guard()) return hooks.skipAuditDedup(c, row.id, row.revision, 'auto_publish_skip', 'behind_mr: auto_publish_mr is not authorized');
+  // 与缺 MR 发布共用认领纪律：认领在事务内，推送在事务外。
+  if (!(c.store.tx(() => { if (c.store.getMetaJson(key) || !current()) return false; c.store.setMetaJson(key, true); return true; }))) return false;
+  let res: PushBranchResult;
+  try { res = await adapter.pushMrBranch(row.host, row.worktree, row.branch, sha, guard); }
+  catch { res = { ok: false, code: 'failed' }; }
+  if (res.ok) {
+    c.store.audit(row.id, 'auto_publish_mr', `catch-up #${iid} ${res.sync} ${tr.source_sha.slice(0, 8)}->${sha.slice(0, 8)}`, null, { mr_iid: iid, from_sha: tr.source_sha, sha, sync: res.sync });
+    // 合入门禁的 15s 探测缓存仍指向旧头：作废后下一轮轮询按新提交重取 CI。
+    for (const k of [...(c.probeCache?.keys() ?? [])]) if (k.endsWith(`:${iid}`)) c.probeCache!.delete(k);
+    return true;
+  }
+  if (res.code === 'auth_revoked') return false;
+  return hooks.skipAuditDedup(c, row.id, row.revision, 'auto_publish_skip', oneLine(redactViewText(`${res.code || 'failed'}${res.error ? `: ${res.error}` : ''}`), 500));
+}
+
+/** 就绪票自动合入。三 SHA 对齐（MR source === ci_head === reviewed）由引擎门禁以实时探测裁决，这里只管同领域串行与审查凭证。 */
+export async function autoMergeReadyTickets(c: Ctx, hooks: Pick<MrHooks, 'skipAuditDedup' | 'expired'> & { groupInflight: (t: TicketRecord, blocked: Set<string>) => boolean }): Promise<boolean> {
+  const blocked = new Set(c.store.listOpenCards().map((x) => x.ticket_id));
+  let changed = false;
+  for (const row of scopedTickets(c)) {
+    const liveCfg = liveAuthorizedConfig(c, 'auto_merge');
+    if (hooks.expired() || !liveCfg) break;
+    if (c.autopilotParked?.has(row.id)) continue;
+    const t = c.store.getTicket(row.id);
+    if (!t || t.state !== 'ready_to_merge' || blocked.has(t.id) || c.engine.isStopIntentLive(t.id)) continue;
+    if (hooks.groupInflight(t, blocked)) { if (hooks.skipAuditDedup(c, t.id, t.revision, 'auto_merge_skip', 'review_group_inflight')) changed = true; continue; }
+    if (!autoMergeEvidenceOk(c, t, liveCfg)) { if (hooks.skipAuditDedup(c, t.id, t.revision, 'auto_merge_skip', 'review_evidence')) changed = true; continue; }
+    try {
+      const eng = c.engine, engCfg = c.cfg;
+      const m = await eng.approveMerge(t.id, { revision: t.revision, sha: t.reviewed_sha ?? undefined }, () => { const live = liveAuthorizedConfig(c, 'auto_merge'); return Boolean(live && sameTarget(engCfg, live) && autoMergeEvidenceOk(c, c.store.getTicket(t.id) ?? t, live)); });
+      if (m.ok) changed = true; else if (hooks.skipAuditDedup(c, t.id, t.revision, 'auto_merge_skip', m.reason ?? 'merge_failed')) changed = true;
+    } catch (e) { if (hooks.skipAuditDedup(c, t.id, t.revision, 'auto_merge_skip', (e as Error).message || 'merge_failed')) changed = true; }
+  }
+  return changed;
+}

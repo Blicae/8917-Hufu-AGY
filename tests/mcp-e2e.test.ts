@@ -13,6 +13,11 @@ function pkgVersion(): string {
   return (JSON.parse(fs.readFileSync(path.join(process.cwd(), 'package.json'), 'utf8')) as { version: string }).version;
 }
 
+/** macOS 的 os.tmpdir() 是 /var/... 软链，而 git / 引擎回报 /private/var/...：期望路径一律取 realpath，断言才两边一致。 */
+function tmpDir(prefix: string): string {
+  return fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), prefix)));
+}
+
 function git(cwd: string, args: string[]): string {
   const r = spawnSync('git', args, { cwd, encoding: 'utf8', shell: false, windowsHide: true });
   assert.equal(r.status, 0, `${args.join(' ')}\n${r.stderr}`);
@@ -78,7 +83,7 @@ class McpClient {
 }
 
 test('mcp-server enforces tool visibility, serves ui:// panel, and completes full merge+gc lifecycle', async () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'hufu-e2e-'));
+  const root = tmpDir('hufu-e2e-');
   const repo = path.join(root, 'repo'), wt = path.join(root, 'wt-e2e'), dataDir = path.join(root, 'data');
   fs.mkdirSync(repo, { recursive: true });
   fs.mkdirSync(dataDir, { recursive: true });
@@ -384,7 +389,7 @@ if (args[0] === 'mr' && args[1] === 'view') {
 });
 
 test('zero-seed full ticket lifecycle: submit(kick) -> code -> review fail -> rework -> dual pass -> approveMerge -> gc', async () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'hufu-zero-'));
+  const root = tmpDir('hufu-zero-');
   const bare = path.join(root, 'origin.git'), repo = path.join(root, 'repo'), wt = path.join(root, 'wt-zero');
   fs.mkdirSync(bare, { recursive: true });
   fs.mkdirSync(repo, { recursive: true });
@@ -564,7 +569,7 @@ if (req.role === 'impl') {
 });
 
 test('slow start is not killed by concurrent syncInflight status probes', async () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'hufu-race-'));
+  const root = tmpDir('hufu-race-');
   const repo = path.join(root, 'repo'), wt = path.join(root, 'wt-race');
   fs.mkdirSync(repo, { recursive: true });
   git(repo, ['init', '-b', 'main']);
@@ -649,7 +654,7 @@ if (op === 'start') {
 });
 
 test('plugin-dir launch refuses unbound remote submit, rebinds via cwd and MCP roots/list', async () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'hufu-bind-'));
+  const root = tmpDir('hufu-bind-');
   const pluginDir = path.join(root, 'plugin'), repo = path.join(root, 'target-repo'), repo2 = path.join(root, 'other-repo');
   for (const d of [pluginDir, repo, repo2]) fs.mkdirSync(d, { recursive: true });
   fs.writeFileSync(path.join(pluginDir, 'plugin.json'), '{"name":"hufu-agy"}');
@@ -816,7 +821,7 @@ test('plugin-dir launch refuses unbound remote submit, rebinds via cwd and MCP r
 });
 
 test('panel config, capability scan, wave deps, bulletin and STATE.md', async () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'hufu-wave-'));
+  const root = tmpDir('hufu-wave-');
   const repo = path.join(root, 'repo'), upWt = path.join(root, 'wt-up'), downWt = path.join(root, 'wt-down');
   fs.mkdirSync(repo, { recursive: true });
   git(repo, ['init', '-b', 'main']);
@@ -974,7 +979,7 @@ if (op === 'start') {
 });
 
 test('hufu_set_campaign records plan, release and pins; telemetry refresh stays off the poll path', async () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'hufu-camp-'));
+  const root = tmpDir('hufu-camp-');
   const repo = path.join(root, 'repo'), dataDir = path.join(root, 'data');
   fs.mkdirSync(repo, { recursive: true });
   fs.mkdirSync(dataDir, { recursive: true });
@@ -1093,7 +1098,7 @@ test('hufu_set_campaign records plan, release and pins; telemetry refresh stays 
 });
 
 test('preauthorized auto_merge and auto_delete merge the ready ticket and remove its worktree', async () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'hufu-auto-'));
+  const root = tmpDir('hufu-auto-');
   const repo = path.join(root, 'repo'), wt = path.join(root, 'wt-auto'), dataDir = path.join(root, 'data');
   fs.mkdirSync(repo, { recursive: true });
   fs.mkdirSync(dataDir, { recursive: true });
@@ -1193,7 +1198,7 @@ test('preauthorized auto_merge and auto_delete merge the ready ticket and remove
 });
 
 test('0.1.3 hot config reload, review_cap unlock, waves summary, and clean bulletin filtering', async () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'hufu-013-'));
+  const root = tmpDir('hufu-013-');
   const repo = path.join(root, 'repo'), wt = path.join(root, 'wt-hot'), dataDir = path.join(root, 'data');
   fs.mkdirSync(repo, { recursive: true });
   fs.mkdirSync(dataDir, { recursive: true });
@@ -1355,7 +1360,7 @@ test('0.1.3 hot config reload, review_cap unlock, waves summary, and clean bulle
 });
 
 test('0.1.4 bind_mr, 7-gate substate, confirmed_dead_stop, 0-byte sqlite cleanup, and APP-ONLY ticket_detail', async () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'hufu-014-'));
+  const root = tmpDir('hufu-014-');
   const repo = path.join(root, 'repo'), wt = path.join(root, 'wt');
   fs.mkdirSync(repo, { recursive: true });
   git(repo, ['init', '-b', 'main']);
@@ -1518,7 +1523,7 @@ if (args[0] === 'mr' && args[1] === 'view') {
 });
 
 test('0.2.3 telemetry explicit config (no legacy telemetry auto-scan), merged ghost reconciliation, dead CU auto-converge, and UI markers', async () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'hufu-015-'));
+  const root = tmpDir('hufu-015-');
   const repo = path.join(root, 'repo'), telDir = path.join(root, 'plug');
   fs.mkdirSync(repo, { recursive: true });
   fs.mkdirSync(telDir, { recursive: true });
@@ -1641,7 +1646,7 @@ if (op === 'status') {
 });
 
 test('0.2.1 exposes guard prior_debt, busy_executors, live_activity, wave_slots, and STATE.md debt line', async () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'hufu-021-'));
+  const root = tmpDir('hufu-021-');
   const repo = path.join(root, 'repo');
   fs.mkdirSync(path.join(repo, '.hufu'), { recursive: true });
   git(repo, ['init', '-b', 'main']);
@@ -1725,7 +1730,7 @@ test('0.2.1 exposes guard prior_debt, busy_executors, live_activity, wave_slots,
 });
 
 test('0.2.3 enforces review_mode=none auto_merge block and runner.hosts + ticket tags validation', async () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'hufu-023-'));
+  const root = tmpDir('hufu-023-');
   const repo = path.join(root, 'repo'), wt = path.join(root, 'wt-023');
   fs.mkdirSync(path.join(repo, '.hufu'), { recursive: true });
   git(repo, ['init', '-b', 'main']);
@@ -1799,7 +1804,7 @@ test('0.2.3 enforces review_mode=none auto_merge block and runner.hosts + ticket
 });
 
 test('0.2.4 hufu_reconcile, hufu_close_ticket, indirect merge auto-reconcile, release_state, stale-CI gate, and UI markers', async () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'hufu-024-'));
+  const root = tmpDir('hufu-024-');
   const repo = path.join(root, 'repo'), wt = path.join(root, 'wt-024');
   fs.mkdirSync(path.join(repo, '.hufu'), { recursive: true });
   git(repo, ['init', '-b', 'main']);
@@ -1930,7 +1935,7 @@ if (args[0] === 'mr' && args[1] === 'view') {
 });
 
 test('0.2.5 hufu_reconcile heals missing gc_blocked under auto_delete=false without touching disk worktrees, plus skip hint & compact config_meta', async () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'hufu-025-'));
+  const root = tmpDir('hufu-025-');
   const repo = path.join(root, 'repo'), wtHeal = path.join(root, 'wt-heal-gone'), wtKeep = path.join(root, 'wt-keep'), wtUnm = path.join(root, 'wt-unm');
   fs.mkdirSync(path.join(repo, '.hufu'), { recursive: true });
   git(repo, ['init', '-b', 'main']);
@@ -2039,7 +2044,7 @@ test('0.2.5 hufu_reconcile heals missing gc_blocked under auto_delete=false with
 });
 
 test('0.2.6 token_stale error, stopped split, include_terminal_non_merged, legacy 0.2.4 missing_worktree self-heal, DEF_DIRS & hufu_gc_prune', async () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'hufu-026-'));
+  const root = tmpDir('hufu-026-');
   const repo = path.join(root, 'repo'), wtStopMerged = path.join(root, 'wt-stop-merged'), wtLegacyGone = path.join(root, 'wt-legacy-gone'), wtDirty = path.join(root, 'wt-dirty'), wtActive = path.join(root, 'wt-active');
   fs.mkdirSync(path.join(repo, '.hufu'), { recursive: true });
   git(repo, ['init', '-b', 'main']);
@@ -2210,7 +2215,7 @@ function tmpNamesUnder(dir: string): string[] {
 }
 
 test('0.2.7 ver-pill and server_version are served, and readPanelHtml ignores cwd/dist/app.html', async () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'hufu-027-html-'));
+  const root = tmpDir('hufu-027-html-');
   const repo = path.join(root, 'repo');
   fs.mkdirSync(path.join(repo, '.hufu'), { recursive: true });
   fs.mkdirSync(path.join(repo, 'dist'), { recursive: true });
@@ -2261,7 +2266,7 @@ test('0.2.7 ver-pill and server_version are served, and readPanelHtml ignores cw
 });
 
 test('0.2.7 writeStateMd redacts secrets and refuses an external .hufu junction without leaving tmp files', async () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'hufu-027-state-'));
+  const root = tmpDir('hufu-027-state-');
   const repo = path.join(root, 'repo');
   const secret = 'sk-abcdefghijklmnopqrstuvwxyz012345';
   fs.mkdirSync(path.join(repo, '.hufu'), { recursive: true });
@@ -2330,7 +2335,7 @@ test('0.2.7 writeStateMd redacts secrets and refuses an external .hufu junction 
 });
 
 test('0.2.7 trusted extra_allowed_ignored_dirs merges and old allow-lists warn on config_meta', async () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'hufu-027-gc-'));
+  const root = tmpDir('hufu-027-gc-');
   const repo = path.join(root, 'repo');
   fs.mkdirSync(path.join(repo, '.hufu'), { recursive: true });
   git(repo, ['init', '-b', 'main']);
@@ -2393,7 +2398,7 @@ test('0.2.7 trusted extra_allowed_ignored_dirs merges and old allow-lists warn o
 });
 
 test('0.2.7 LSP accepts Content-Type before Content-Length and skips Content-Length 0', async () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'hufu-027-lsp-'));
+  const root = tmpDir('hufu-027-lsp-');
   const repo = path.join(root, 'repo');
   fs.mkdirSync(path.join(repo, '.hufu'), { recursive: true });
   git(repo, ['init', '-b', 'main']);
@@ -2436,7 +2441,7 @@ test('0.2.7 LSP accepts Content-Type before Content-Length and skips Content-Len
 });
 
 test('0.2.7 reconcile ignores zero-commit tickets on direct MR match and redacts secrets in MCP poll & detail responses', async () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'hufu-027-sec-'));
+  const root = tmpDir('hufu-027-sec-');
   const repo = path.join(root, 'repo');
   const wt = path.join(root, 'wt-zero');
   fs.mkdirSync(path.join(repo, '.hufu'), { recursive: true });
@@ -2510,7 +2515,7 @@ console.log(JSON.stringify({
 });
 
 test('0.2.8 slim submit, atomic wave DAG rejection, failed in-place retry, fast host_health poll, and host theme sync', async () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'hufu-028-e2e-'));
+  const root = tmpDir('hufu-028-e2e-');
   const repo = path.join(root, 'repo');
   fs.mkdirSync(path.join(repo, '.hufu'), { recursive: true });
   git(repo, ['init', '-b', 'main']);
@@ -2761,7 +2766,7 @@ test('0.2.8 slim submit, atomic wave DAG rejection, failed in-place retry, fast 
 });
 
 test('0.2.8 wave rejects per-item explicit missing target_branch even when wave defaulted to HEAD', async () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'hufu-trunk-wave-'));
+  const root = tmpDir('hufu-trunk-wave-');
   const repo = path.join(root, 'repo');
   const userCfgPath = path.join(root, 'user.json');
   const dbPath = path.join(root, 'hufu.sqlite');
@@ -2803,7 +2808,7 @@ test('0.2.8 wave rejects per-item explicit missing target_branch even when wave 
 
 test('0.2.9 review_cap approve_override verifies clean worktree, unlocks auto_merge, and example configs load cleanly', async () => {
   const prevUserCfg = process.env.HUFU_USER_CONFIG;
-  const tmpCfgRepo = fs.mkdtempSync(path.join(os.tmpdir(), 'hufu-ex-cfg-'));
+  const tmpCfgRepo = tmpDir('hufu-ex-cfg-');
   try {
     for (const [rel, expHost, expSsh] of [
       ['examples/user-config-local.example.json', 'local', false],
@@ -2828,7 +2833,7 @@ test('0.2.9 review_cap approve_override verifies clean worktree, unlocks auto_me
     try { fs.rmSync(tmpCfgRepo, { recursive: true, force: true }); } catch {}
   }
 
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'hufu-override-'));
+  const root = tmpDir('hufu-override-');
   const repo = path.join(root, 'repo');
   const wt = path.join(root, 'wt-ov');
   const userCfgPath = path.join(root, 'user.json');
@@ -2912,7 +2917,7 @@ test('0.2.9 review_cap approve_override verifies clean worktree, unlocks auto_me
 });
 
 test('0.2.10 multi-workspace isolation, workspace switcher poll, and roots/list_changed', async () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'hufu-multiws-'));
+  const root = tmpDir('hufu-multiws-');
   const pluginDir = path.join(root, 'plugin');
   const repoA = path.join(root, 'proj-alpha');
   const repoB = path.join(root, 'proj-beta');
@@ -3014,7 +3019,7 @@ test('doc preview whitelist, bulletin counts past 200, and adaptive guard fields
   assert.match(panelSrc, /hoFile\.startsWith\('\.hufu\/handoffs\/'\)/);
   assert.match(panelSrc, /prevWs !== snap\.workspace_id\) \{[\s\S]*?docPreview = null/);
 
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'hufu-t3-doc-'));
+  const root = tmpDir('hufu-t3-doc-');
   const repo = path.join(root, 'repo');
   const hufuDir = path.join(repo, '.hufu');
   fs.mkdirSync(path.join(hufuDir, 'handoffs'), { recursive: true });
@@ -3146,7 +3151,7 @@ test('doc preview whitelist, bulletin counts past 200, and adaptive guard fields
 });
 
 test('doc preview stays inside an already open workspace and ignores cwd', async () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'hufu-t3-wsdoc-'));
+  const root = tmpDir('hufu-t3-wsdoc-');
   const pluginDir = path.join(root, 'plugin');
   const repoB = path.join(root, 'repo-b');
   const poison = path.join(root, 'poison');
@@ -3192,7 +3197,7 @@ test('doc preview stays inside an already open workspace and ignores cwd', async
 });
 
 test('receipt ingest waits until the worker is gone and keeps a dead done receipt', async () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'hufu-t3-receipt-'));
+  const root = tmpDir('hufu-t3-receipt-');
   const repo = path.join(root, 'repo');
   fs.mkdirSync(repo, { recursive: true });
   git(repo, ['init', '-b', 'main']);
@@ -3264,7 +3269,7 @@ test('receipt ingest waits until the worker is gone and keeps a dead done receip
 });
 
 test('liveness_unknown + recycled-PID ingest, generic stop + cancel_uncertain stop retention, and review_stuck retry_review', async () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'hufu-w2b-liveness-'));
+  const root = tmpDir('hufu-w2b-liveness-');
   const repo = path.join(root, 'repo');
   fs.mkdirSync(repo, { recursive: true });
   git(repo, ['init', '-b', 'main']);
@@ -3405,7 +3410,7 @@ if (op === 'start') {
 });
 
 test('mcp submit persists specs, rejects bad verify argv, guards wave file collisions, and returns watch_cmd plus a readable why', async () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'hufu-w3spec-'));
+  const root = tmpDir('hufu-w3spec-');
   const repo = path.join(root, 'repo');
   fs.mkdirSync(repo, { recursive: true });
   git(repo, ['init', '-b', 'main']);
@@ -3695,7 +3700,7 @@ test('mcp submit persists specs, rejects bad verify argv, guards wave file colli
 });
 
 test('review_group holds while a coding peer is active and injects read-only sibling hints', async () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'hufu-w3rev-'));
+  const root = tmpDir('hufu-w3rev-');
   const repo = path.join(root, 'repo');
   const revWt = path.join(root, 'wt-rev');
   fs.mkdirSync(repo, { recursive: true });
@@ -3870,7 +3875,7 @@ if (op === 'start') {
 });
 
 test('watch wakes immediately for a ready ticket stored in a non-git workspace database', async () => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hufu-w3nongit-'));
+  const dir = tmpDir('hufu-w3nongit-');
   assert.equal(resolveWorkspace(dir).isGit, false, dir);
   const dbPath = resolveDbPath(undefined, dir);
   const store = new HufuStore(dbPath);
@@ -3913,7 +3918,7 @@ test('watch wakes immediately for a ready ticket stored in a non-git workspace d
 });
 
 test('W3-mcp-orchestration R2 regressions: frozen kick_pending peer unblocks group, presentTicket redacts title passwords, and rework sibling SHA updates', async () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'hufu-w3r2-'));
+  const root = tmpDir('hufu-w3r2-');
   const repo = path.join(root, 'repo');
   const sibWt = path.join(root, 'wt-sib');
   const revWt = path.join(root, 'wt-rev');
@@ -4072,7 +4077,7 @@ if (op === 'start') {
 });
 
 test('depends_on unlock auto-syncs untouched downstream worktree and base_sha when main advances', async () => {
-  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'hufu-dep-sync-')));
+  const root = tmpDir('hufu-dep-sync-');
   const repo = path.join(root, 'repo');
   const dbDir = path.join(root, 'db');
   const mockBin = path.join(root, 'mock-coder.mjs');
@@ -4172,4 +4177,68 @@ test('depends_on unlock auto-syncs untouched downstream worktree and base_sha wh
     await new Promise((r) => setTimeout(r, 150));
     try { fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); } catch {}
   }
+});
+
+test('hufu_answer_card lands retry_impl with note / append_text atomically and submit tools expose timeout_seconds and slot', async () => {
+  const root = tmpDir('hufu-note-');
+  const repo = path.join(root, 'repo');
+  fs.mkdirSync(repo, { recursive: true });
+  git(repo, ['init', '-b', 'main']);
+  git(repo, ['config', 'user.email', 'note@example.com']);
+  git(repo, ['config', 'user.name', 'note']);
+  fs.writeFileSync(path.join(repo, 'README.md'), 'note\n');
+  git(repo, ['add', 'README.md']);
+  git(repo, ['commit', '-m', 'init']);
+  const head = git(repo, ['rev-parse', 'HEAD']);
+  const dbPath = path.join(root, 'data', 'hufu.sqlite');
+  const seed = new HufuStore(dbPath);
+  // 依赖未合入：后台 syncInflight 不会在裁决后抢跑派发，断言看到的 revision 只来自这一次 answer_card。
+  seed.putTicket({
+    id: 'T-NOTE', title: 'note ticket', state: 'waiting_human', revision: 2, host: 'local', worktree: path.join(root, 'wt-note'),
+    branch: 'feat/note', target_branch: 'main', base_sha: head, head_sha: head, reviewed_sha: null, author_family: 'coder',
+    mr_iid: null, mr_url: null, start_fails: 0, review_fails: 1, hops: 1, pending_input_json: JSON.stringify(['keep this input']),
+    depends_on_json: JSON.stringify(['T-DEP']), updated_at: seed.now(),
+  });
+  seed.audit('T-NOTE', 'review_verdict', 'openai-rev:fail', null, { full_summary: '补齐边界校验'.repeat(110) });
+  seed.putCard({ id: 'card:T-NOTE:review_cap:2', ticket_id: 'T-NOTE', expected_revision: 2, kind: 'ask', title: '审查超限', body: 'cap', options_json: '["approve_override","retry_impl","retry_review","stop"]', decision: null, decided_at: null });
+  seed.db.close();
+
+  const serverScript = path.join(process.cwd(), 'dist', 'mcp-server.mjs');
+  const client = new McpClient(serverScript, {
+    ...process.env,
+    HUFU_CWD: repo,
+    HUFU_DB_PATH: dbPath,
+    HUFU_USER_CONFIG: path.join(root, 'user-config.json'),
+    HUFU_APP_HTML: path.join(process.cwd(), 'dist', 'app.html'),
+  });
+  fs.writeFileSync(path.join(root, 'user-config.json'), JSON.stringify({ version: 1, runner: { admission: { enabled: false } } }));
+  try {
+    await client.request('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'note', version: '1.0' } });
+    const tools = (await client.request('tools/list')).result.tools as Array<{ name: string; inputSchema: { properties: Record<string, unknown> } }>;
+    const schema = (name: string) => tools.find((x) => x.name === name)!.inputSchema.properties;
+    assert.deepEqual(Object.keys(schema('hufu_answer_card')).sort(), ['append_text', 'card_id', 'cwd', 'decision', 'note']);
+    assert.deepEqual(['slot', 'timeout_seconds'].filter((key) => !(key in schema('hufu_submit_ticket'))), []);
+    assert.ok('slot' in schema('hufu_submit_wave'));
+    assert.ok('timeout_seconds' in (schema('hufu_submit_wave').tickets as { items: { properties: Record<string, unknown> } }).items.properties);
+    const bad = await client.request('tools/call', { name: 'hufu_answer_card', arguments: { card_id: 'card:T-NOTE:review_cap:2', decision: 'retry_impl', note: 5 } });
+    assert.equal(bad.result.isError, true);
+    assert.match(bad.result.content[0].text, /invalid_note/);
+    const res = await client.request('tools/call', { name: 'hufu_answer_card', arguments: { card_id: 'card:T-NOTE:review_cap:2', decision: 'retry_impl', note: '先补边界用例', append_text: '顺便加一条日志' } });
+    assert.equal(res.result.isError ?? false, false, JSON.stringify(res.result));
+    assert.deepEqual(res.result.structuredContent, { decided: true, annotated: true });
+    const replay = await client.request('tools/call', { name: 'hufu_answer_card', arguments: { card_id: 'card:T-NOTE:review_cap:2', decision: 'retry_impl', note: '先补边界用例' } });
+    assert.equal(replay.result.isError, true, 'a replayed decision must be rejected instead of appending a second note');
+    const poll = await client.request('tools/call', { name: 'hufu_ui_poll', arguments: { _ui_token: '', force: true } });
+    assert.equal(poll.result.isError, true, 'app-only tools still require the ui token');
+    const read = new HufuStore(dbPath);
+    try {
+      const row = read.getTicket('T-NOTE')!;
+      assert.equal(row.state, 'queued');
+      assert.equal(row.revision, 3, 'exactly one revision bump');
+      const pending = JSON.parse(row.pending_input_json!) as string[];
+      assert.deepEqual(pending.filter((line) => !line.startsWith('review_fail:')), ['keep this input', 'advisor_note: 先补边界用例', '顺便加一条日志']);
+      assert.equal(pending.filter((line) => line.startsWith('review_fail:')).length, 1);
+      assert.equal(pending.find((line) => line.startsWith('review_fail:'))!.includes('补齐边界校验'.repeat(110)), true, 'the whole 770-char review reaches the next coding round');
+    } finally { read.db.close(); }
+  } finally { await client.close(); }
 });
