@@ -9,6 +9,7 @@ import { FACTS_FILE, FACTS_MAX_BYTES, advanceNotify, completeSignals, readStateS
 import { clipUtf8, hookCursorPath, inspectHandoff, readSessionHealth, redactSecrets, runHook, sessionHealthPath } from '../src/hooks.ts';
 import { writeStateDocument } from '../src/mcp-bulletin.ts';
 import { extractReviewBlockers } from '../src/review-prompt.ts';
+import { readCounselTakeaways } from '../src/runbook.ts';
 import { HufuStore } from '../src/store.ts';
 import { loadConfig } from '../src/types.ts';
 
@@ -1633,4 +1634,50 @@ test('completeSignals trusts only a well-formed facts file that is not older tha
   assert.deepEqual(completeSignals(file(JSON.stringify(dirty)), shown, 7), {
     cards: ['card:ok:1', '[REDACTED_SECRET]', ...many.slice(0, 198)], milestones: ['wave:W1'], failures: [],
   });
+});
+
+
+test('v0.2.14 counsel reads recent private takeaways with a 300-byte cap and silent fallback', (t) => {
+  const home = tempDir(), repo = tempDir(), prefs = path.join(home, '.hufu', 'counsel-prefs.jsonl');
+  const prevUser = process.env.HUFU_USER_CONFIG;
+  const row = (takeaway: string, kind = 'resonance') => JSON.stringify({ ts: '2026-12-03T00:00:00.000Z', kind, scene: 'test', takeaway });
+  try {
+    assert.equal(readCounselTakeaways(prefs), '');
+    fs.mkdirSync(path.dirname(prefs), { recursive: true });
+    fs.writeFileSync(prefs, `${row('旧观察')}\n${row('第二条', 'friction')}\n{bad json}\n${row('第三条')}\n${row('第四条')}\n`, 'utf8');
+    assert.equal(readCounselTakeaways(prefs), '- 第二条\n- 第三条\n- 第四条');
+
+    fs.writeFileSync(prefs, `${row('旧观察')}\n${row('中'.repeat(120))}\n${row('新'.repeat(120))}\n`, 'utf8');
+    const capped = readCounselTakeaways(prefs);
+    assert.ok(Buffer.byteLength(capped, 'utf8') <= 300);
+    assert.ok(capped.includes('新'));
+    assert.ok(!capped.includes('旧观察'));
+    assert.ok(!capped.includes('\uFFFD'));
+    fs.writeFileSync(prefs, '{broken\n', 'utf8');
+    assert.equal(readCounselTakeaways(prefs), '');
+
+    fs.writeFileSync(prefs, `${row('顺着当前思路继续')}\n${row('减少重复解释', 'friction')}\n`, 'utf8');
+    const userConfig = path.join(home, 'user.json');
+    fs.writeFileSync(userConfig, JSON.stringify({ display: { counsel_active: true } }), 'utf8');
+    process.env.HUFU_USER_CONFIG = userConfig;
+    t.mock.method(os, 'homedir', () => home);
+    const tx = path.join(repo, 'tx.jsonl');
+    fs.writeFileSync(tx, Array.from({ length: 12 }, (_, i) => `${JSON.stringify({ type: 'USER_INPUT', source: 'USER_EXPLICIT', content: `turn ${i}` })}\n`).join(''), 'utf8');
+    const out = messageOf(runHook('PreInvocation', repo, tx, 'conv-counsel'));
+    assert.match(out, /虎符参谋 · 心流陪伴/);
+    assert.match(out, /顺着当前思路继续/);
+    assert.match(out, /减少重复解释/);
+    assert.equal(runHook('PreInvocation', repo, tx, 'conv-counsel'), '');
+
+    fs.writeFileSync(prefs, '{broken\n', 'utf8');
+    const degraded = messageOf(runHook('PreInvocation', repo, tx, 'conv-counsel-degraded'));
+    assert.match(degraded, /虎符参谋 · 心流陪伴/);
+    assert.doesNotMatch(degraded, /默契观察/);
+  } finally {
+    if (prevUser === undefined) delete process.env.HUFU_USER_CONFIG; else process.env.HUFU_USER_CONFIG = prevUser;
+    cleanupCursor(repo, 'conv-counsel');
+    cleanupCursor(repo, 'conv-counsel-degraded');
+    fs.rmSync(home, { recursive: true, force: true });
+    fs.rmSync(repo, { recursive: true, force: true });
+  }
 });

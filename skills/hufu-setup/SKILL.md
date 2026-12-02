@@ -14,7 +14,7 @@ description: Guide users through installing Hufu, scanning native headless CLIs,
 - 检查本机已安装、已登录且支持无头模式的原生 CLI。`claude`、`codex`、`gemini`、`grok` 已有内置编码与审查预设，通常无需重写 `executors`；`zcode`、`mcode`、`kimi` 等其他原生 CLI 只有在确认其官方无头参数后才新增配置。
 - 仅列出 `~/.ssh/config` 中的主机别名，不读取私钥；检查是否已有 `~/.hufu/config.json`。
 - 识别 Git 仓库 / Linked Worktree / 非 Git 目录、`origin` 类型与现有 `.hufu/`。
-- 安装或更新插件时使用源码 `npm ci && npm run install:plugin`，或解压对应 Release 预构建包；完整交付清单为 13 个文件。
+- 安装或更新插件时使用源码 `npm ci && npm run install:plugin`，或解压对应 Release 预构建包；完整交付清单为 14 个文件。
 
 ### 2. 先探（用户确认后再执行）
 
@@ -39,12 +39,16 @@ ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=8 <ssh_host>
 
 ### 3. 再配（先展示 diff，再落盘）
 
+首次初始化只轻问一句：**是否沿用默认显示词表（夜巡 / 战报 / 兵书残页 / 灵感匣 / 虎符参谋 / 值守手册），或改成自己顺手的称呼？** 选择结果写入 `~/.hufu/config.json` 的 `display.terms`；沿用默认则无需额外填写。
+
 - **受信任用户层 `~/.hufu/config.json`**：保存 `profiles`、`workspace_bindings`、`trusted_workspaces`、`runner.executors`、`runner.ssh_hosts`、梯队、`telemetry` 和主机列表。参考 `examples/user-config-local.example.json`、`examples/user-config-remote-ssh.example.json` 与 `examples/user-config.example.json`。
 - **仓库声明层 `<repo>/.hufu/config.json`**：只放可共享的 `workflow.review_mode`、`budgets`、`hooks` 等声明。个人授权放未跟踪的 `.hufu/config.local.json`；不要把仓内误写的执行器、SSH、遥测命令或授权字段留在项目 Git。
 - **三梯队**：编码用 `coding_tiers.tier1` 主力注水、`tier2` 溢位补位、`escalation` 压轴救场；审查按当前实现配置 `review_tiers.tier1 / tier2`。梯队成员必须同时出现在对应执行器池中。
 - **内置额度遥测**：优先 `telemetry.command: "builtin"`。本机自动尝试 Orca；远端主机可按需配置通用 `runner.ssh_hosts.<host>.orca_command`（默认 `orca`）或 `quota_snapshot_path`（预脱敏快照的绝对路径）。只有自定义探针才需符合 `docs/RUNNER-PROTOCOL.md` 的 JSON 契约。
 - 省略 `admission`、`gc.allowed_ignored_dirs` 与 `hooks.handoff.max_bytes` 即继承安全默认；追加忽略目录使用 `gc.extra_allowed_ignored_dirs`。
 - `hooks.notify_mode: "milestone"` 让平时保持 0 字节静默，仅注入里程碑与真裁决，过程留在看板。
+- **参谋与显示偏好**：`display.counsel_active` 显式控制虎符参谋；`display.terms` 用 `autopilot / bulletin / capsules / sparks / counsel / runbook` 六个键覆盖默认称呼。`workflow.escalation_rounds` 默认 `1`，可配 `0/1/2`，分别表示不追加、追加 1 轮或最多 2 轮异族专家急诊 / 会审仲裁。
+- **零填表值守手册**：无需初始化表单；战报复盘时，只有用户对成熟、非高危习惯明确点头，才把它增量沉淀到本机私有的 `~/.hufu/runbook.json`。
 
 #### 审查参数必须与编码参数分离
 
@@ -61,13 +65,13 @@ ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=8 <ssh_host>
 node <plugin_dir>/dist/hooks.mjs doctor --cwd <repo> --offline --json
 ```
 
-需要联机核验 Tracker 时去掉 `--offline`。确认 Node 24、Git、配置分层、执行器可达性、Windows 启动合规性与插件 `13/13` 一致性均通过，再用 `hufu_board_summary({ cwd: "<repo>", compact: true })` 核对配置来源、跨家族执行器、主机健康与 Tracker。
+需要联机核验 Tracker 时去掉 `--offline`。确认 Node 24、Git、配置分层、执行器可达性、Windows 启动合规性与插件 `14/14` 一致性均通过，再用 `hufu_board_summary({ cwd: "<repo>", compact: true })` 核对配置来源、跨家族执行器、主机健康与 Tracker。
 
 虎符永久采用 **`State → Plan → Stream → Ticket`** 四级领域模型，横向以 **`Wave`** 表示执行节拍：State 是当前事实快照，Plan 是定案目标，Stream 是计划路线，Ticket 是最小执行单元，Wave 只组织先后与并行关系。可执行 Plan 持久化在 `<git-common-dir>/hufu/hufu.sqlite`，不是聊天附件。
 
 ## 二、老版本平滑升级（0.2.11–0.2.13 → 0.2.14+）
 
-1. **更新 13 个交付文件**：源码执行 `git pull && npm ci && npm run install:plugin`；预构建包则校验 SHA256 后覆盖安装。先运行 `node <plugin_dir>/dist/hooks.mjs doctor --cwd <repo> --json` 留下升级前基线。
+1. **更新 14 个交付文件**：源码执行 `git pull && npm ci && npm run install:plugin`；预构建包则校验 SHA256 后覆盖安装。先运行 `node <plugin_dir>/dist/hooks.mjs doctor --cwd <repo> --json` 留下升级前基线。
 2. **保留数据**：SQLite `schema_version=5` 会无损自动迁移，无需删库、重建 Plan 或清空 `runs/`；不要删除 `<git-common-dir>/hufu/`。
 3. **切换内置遥测**：把旧外部额度脚本的 `telemetry.command / args` 替换为 `command: "builtin"`、`args: []`，按需补齐通用 `orca_command` 或 `quota_snapshot_path`；自定义脚本不再是默认链路。
 4. **替换退役包装器**：把旧转调执行器迁到对应原生 CLI 的官方无头配置，分别核实 `args` 与只读 `review_args`；不要沿用包装器名称充当执行器预设。

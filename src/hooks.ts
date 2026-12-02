@@ -6,6 +6,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { DEFAULT_HANDOFF, loadConfig } from './config.ts';
 import { redactSecrets } from './env.ts';
+import { counselAnchor, DEFAULT_DISPLAY_TERMS } from './runbook.ts';
 import { bindSessionHealthReader, formatHandoffIndex, inspectHandoff, maybeHandoffPrompt, readFencedHandoff, shortConv, syncHandoffMtime } from './handoff.ts';
 import { FACTS_FILE, FACTS_MAX_BYTES, VER, advanceNotify, bulletinDelta, completeSignals, readStateSignals, renderMilestoneNotice, seedSignals, type NotifyCursor } from './hooks-notify.ts';
 import type { HandoffConfig, HufuConfig, NotifyMode } from './types.ts';
@@ -58,16 +59,17 @@ export type SessionHealth = {
   sessions?: Record<string, SessionHealthSlot>;
 };
 const DEFAULT_COMPACT_CEILING = 512000;
-function safeHooksCfg(cwd: string): HufuConfig['hooks'] & { notify_mode: NotifyMode; handoff: HandoffConfig; compaction_warn_count: number; contextCeiling: number | null } {
+function safeHooksCfg(cwd: string): HufuConfig['hooks'] & { notify_mode: NotifyMode; handoff: HandoffConfig; compaction_warn_count: number; contextCeiling: number | null; display: NonNullable<HufuConfig['display']> } {
   try {
-    const { hooks: h, config_meta: meta } = loadConfig(cwd), th = h.handoff?.context_token_threshold;
+    const { hooks: h, display, config_meta: meta } = loadConfig(cwd), th = h.handoff?.context_token_threshold;
     return {
+      display: display ?? { counsel_active: false, terms: { ...DEFAULT_DISPLAY_TERMS } },
       notify_mode: h.notify_mode ?? 'milestone',
       state_md_max_bytes: h.state_md_max_bytes || MAX, transcript_warn_bytes: h.transcript_warn_bytes || WARN,
       compaction_warn_count: h.compaction_warn_count || 4, handoff: { ...DEFAULT_HANDOFF, ...(h.handoff ?? {}) },
       contextCeiling: meta?.handoff_context_threshold_explicit && th !== undefined ? Math.floor(th) : null,
     };
-  } catch { return { notify_mode: 'milestone', state_md_max_bytes: MAX, transcript_warn_bytes: WARN, compaction_warn_count: 4, handoff: { ...DEFAULT_HANDOFF }, contextCeiling: null }; }
+  } catch { return { display: { counsel_active: false, terms: { ...DEFAULT_DISPLAY_TERMS } }, notify_mode: 'milestone', state_md_max_bytes: MAX, transcript_warn_bytes: WARN, compaction_warn_count: 4, handoff: { ...DEFAULT_HANDOFF }, contextCeiling: null }; }
 }
 const finiteToken = (v: unknown): number | null => (typeof v === 'number' && Number.isFinite(v) && v > 0 && v < 1e9 ? Math.floor(v) : null);
 function medianTokens(samples: number[]): number | null {
@@ -590,6 +592,7 @@ export function runHook(event: string, cwd: string, transcriptPath?: string, con
 
     if (event === 'PreInvocation') {
       const mustReanchor = Boolean(cur.pending_reanchor);
+      const companion = counselAnchor(cfg.display, mustReanchor, cur.user_turns ?? 0, newInput || (tx?.userTurns ?? 0) > 0 || !prev);
       const userMd = warnPrompt(cur, cfg, conversationId, water);
       const resumeRes = wantsResume && cfg.handoff.enabled ? readFencedHandoff(anchorRoot, cfg.handoff.max_bytes, conversationId, true, resumeOwner) : { block: '', over: false };
       // Board pushes key on structured signals tracked per window, never on the STATE.md version or
@@ -600,7 +603,7 @@ export function runHook(event: string, cwd: string, transcriptPath?: string, con
       const stateChanged = Boolean(stateText) && (!prev || prev.hash !== hash || (version > 0 && prev.version !== version));
       const board = cfg.notify_mode === 'quiet' ? '' : cfg.notify_mode === 'verbose' ? (stateChanged ? bulletinDelta(stateText) : '') : renderMilestoneNotice(delta);
       const checkpointTip = mustReanchor || cfg.notify_mode === 'quiet' ? '' : maybeHandoffPrompt(anchorRoot, ws, cfg, cur, conversationId, tx, Boolean(resumeRes.block), water.level);
-      if (!mustReanchor && !board && !userMd && !resumeRes.block && !checkpointTip) {
+      if (!mustReanchor && !board && !userMd && !resumeRes.block && !checkpointTip && !companion) {
         if (tx || prev || (conversationId && conversationId !== 'default')) {
           writeAtomicJson(hookCursorPath(anchorRoot, conversationId), cur);
           projectHealth(anchorRoot, conversationId, cur, water, promote);
@@ -623,12 +626,12 @@ export function runHook(event: string, cwd: string, transcriptPath?: string, con
             : (userMd ? '【虎符换窗提醒】检测到对话压缩，请留意下方会话健康提示。' : '');
         writeAtomicJson(hookCursorPath(anchorRoot, conversationId), cur);
         projectHealth(anchorRoot, conversationId, cur, water, promote);
-        const out = `${anchored}${slimTip}${ho.block}`.trimStart();
+        const out = `${anchored}${slimTip}${ho.block}${companion ? `\n\n${companion}` : ''}`.trimStart();
         return (out || userMd) ? inject(out || '【防偏移重锚】', userMd) : '';
       }
       writeAtomicJson(hookCursorPath(anchorRoot, conversationId), cur);
       projectHealth(anchorRoot, conversationId, cur, water, promote);
-      const out = [board, resumeRes.block.trimStart(), checkpointTip].filter(Boolean).join('\n\n') || '【虎符换窗提醒】请留意下方会话健康提示。';
+      const out = [board, resumeRes.block.trimStart(), checkpointTip, companion].filter(Boolean).join('\n\n') || '【虎符换窗提醒】请留意下方会话健康提示。';
       return inject(out, userMd);
     }
 

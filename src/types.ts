@@ -38,6 +38,7 @@ export type ReviewMode = 'standard' | 'matt' | 'single' | 'dual' | 'none';
 export interface WorkflowConfig {
   review_mode: ReviewMode; review_executors: string[];
   auto_detect_skills: boolean; enabled_skills: string[]; extra_instructions: string[];
+  escalation_rounds?: 0 | 1 | 2;
   auto_merge?: boolean; auto_publish_mr?: boolean; final_verify_commands?: string[][];
 }
 export type AutopilotStatus = 'running' | 'verifying' | 'completed' | 'partial_parked' | 'verify_failed' | 'timeout' | 'stalled' | 'stale';
@@ -268,6 +269,7 @@ export interface ConfigMeta {
   handoff_context_threshold_explicit?: boolean; ignored_untrusted: string[]; warnings: string[];
 }
 export interface GcConfig { auto_delete: boolean; allowed_ignored_dirs: string[]; extra_allowed_ignored_dirs?: string[]; exclude_ignored_dirs?: string[] }
+export interface DisplayConfig { counsel_active: boolean; terms: Record<string, string> }
 export interface WorkspaceSummary { id: string; name: string; target_branch?: string; active: number; attention: number; ready: number; current: boolean }
 export interface HufuConfig {
   schema_version: 1; tracker: { kind: TrackerKind; cli: string; project: string; target_branch: string };
@@ -275,6 +277,7 @@ export interface HufuConfig {
   workflow?: WorkflowConfig; routing?: RoutingConfig; telemetry?: TelemetryConfig;
   budgets: { max_start_fails: number; max_review_fails: number; max_hops: number };
   hooks: { state_md_max_bytes: number; transcript_warn_bytes: number; compaction_warn_count?: number; notify_mode?: NotifyMode; handoff?: HandoffConfig };
+  display?: DisplayConfig;
   gc: GcConfig; config_meta?: ConfigMeta;
 }
 
