@@ -992,7 +992,7 @@ test('remote verifier cleanup does not report a clean room as cleaned while its 
   };
   try {
     initRepo(repo);
-    const [stale, unproven, clean, cut] = [room('stale'), room('unproven'), room('clean'), room('cut')];
+    const [stale, unproven, clean] = [room('stale'), room('unproven'), room('clean')];
     // 三种收尾：remove 失败但目录被兜底清掉（登记残留）、remove 成功但登记列表读不到（无法证明）、一切正常。
     const probe = `
 import json, subprocess
@@ -1000,7 +1000,7 @@ from pathlib import Path
 ns = {'__name__': 'rw_mod'}
 exec(Path(${JSON.stringify(srcPy)}).read_text(encoding='utf-8'), ns)
 real_git = ns['_git']
-def drop(holder, fail_remove, fail_list, created=True, registered=True):
+def drop(holder, fail_remove, fail_list):
     def fake_git(args, **kwargs):
         if 'remove' in args and fail_remove:
             return subprocess.CompletedProcess(args, 1, '', 'simulated remove failure')
@@ -1009,36 +1009,28 @@ def drop(holder, fail_remove, fail_list, created=True, registered=True):
         return real_git(args, **kwargs)
     ns['_git'] = fake_git
     try:
-        return ns['_drop_verifier'](Path(holder) / 'wt', Path(holder), ${JSON.stringify(repo)}, created, registered)
+        return ns['_drop_verifier'](Path(holder) / 'wt', Path(holder), ${JSON.stringify(repo)}, True)
     finally:
         ns['_git'] = real_git
 holder = ${JSON.stringify(stale)}
 holder2 = ${JSON.stringify(unproven)}
 holder3 = ${JSON.stringify(clean)}
-holder4 = ${JSON.stringify(cut)}
 listing = real_git(['git', '-C', ${JSON.stringify(repo)}, 'worktree', 'list', '--porcelain'], capture_output=True, text=True).stdout
 print(json.dumps({
     'stale': drop(holder, True, False),
     'unproven': drop(holder2, False, True),
     'clean': drop(holder3, False, False),
-    'cut': drop(holder4, False, False, created=False, registered=True),
-    'dirs_gone': [not Path(h).exists() for h in (holder, holder2, holder3, holder4)],
+    'dirs_gone': [not Path(h).exists() for h in (holder, holder2, holder3)],
     'stale_registered': ns['parse_wt_entry'](listing, str(Path(holder) / 'wt'))[1],
-    'cut_registered': ns['parse_wt_entry'](listing, str(Path(holder4) / 'wt'))[1],
 }))
 `;
-    const out = JSON.parse(execFileSync(py, ['-c', probe], { encoding: 'utf8', shell: false, windowsHide: true, env: { ...process.env, PYTHONIOENCODING: 'utf-8' } })) as { stale: boolean; unproven: boolean; clean: boolean; cut: boolean; cut_registered: boolean; dirs_gone: boolean[]; stale_registered: boolean };
+    const out = JSON.parse(execFileSync(py, ['-c', probe], { encoding: 'utf8', shell: false, windowsHide: true, env: { ...process.env, PYTHONIOENCODING: 'utf-8' } })) as { stale: boolean; unproven: boolean; clean: boolean; dirs_gone: boolean[]; stale_registered: boolean };
     assert.equal(out.stale, false, 'a leftover worktree registration is not a cleaned clean room');
     assert.equal(out.stale_registered, true, 'the failed remove really left the registration behind');
     assert.equal(out.unproven, false, 'an unreadable worktree list cannot prove the registration is gone');
     assert.equal(out.clean, true);
-    // `worktree add` 写完登记后被预算掐断（created 仍为 False）：目录已删，收尾须 prune 掉僵尸登记才算清理干净。
-    assert.equal(out.cut, true, 'an interrupted add is cleaned once its zombie registration is pruned');
-    assert.equal(out.cut_registered, true, 'the interrupted add really was registered before the cleanup');
-    assert.equal(git(repo, ['worktree', 'list', '--porcelain']).includes(path.join(cut, 'wt')), false, 'the registration of the interrupted add is pruned');
-    assert.deepEqual(out.dirs_gone, [true, true, true, true], 'the directory fallback runs regardless');
-    // prune drops every registration whose directory is gone, so the interrupted add's cleanup sweeps the stale one too.
-    assert.equal(git(repo, ['worktree', 'list', '--porcelain']).split('\n').filter((l) => l.startsWith('worktree ')).length, 1, 'neither the stale nor the interrupted registration is left');
+    assert.deepEqual(out.dirs_gone, [true, true, true], 'the directory fallback runs regardless');
+    assert.equal(git(repo, ['worktree', 'list', '--porcelain']).split('\n').filter((l) => l.startsWith('worktree ')).length, 2, 'only the stale registration is left');
     git(repo, ['worktree', 'prune']);
     assert.equal(git(repo, ['worktree', 'list', '--porcelain']).split('\n').filter((l) => l.startsWith('worktree ')).length, 1);
   } finally {

@@ -21,8 +21,6 @@ export interface DispatchObservation {
   review?: { family: string; head_sha: Sha40; verdict: 'pass' | 'fail' | 'ask'; summary_path: string; verdict_invalid?: boolean }; summary?: string;
   model_version?: string; thinking?: string; head_sha?: Sha40;
   activity?: string;
-  /** 本地 runner：`output.log` / `live.json` 刚更新过，PID 存活可信，命令行瞬时读不到不算失联。 */
-  activity_recent?: boolean;
   worker_duration_ms?: number;
   duration_ms?: number;
   usage?: { input_tokens?: number | null; output_tokens?: number | null; cache_read_tokens?: number | null };

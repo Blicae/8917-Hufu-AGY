@@ -198,13 +198,6 @@ function handleStart(reqFile: string): number {
   return 0;
 }
 
-/** `output.log` / `live.json` 在窗口内更新过：worker 进程确实在干活（给状态观测附带，供命令行瞬时读不到时佐证存活）。 */
-export function recentRunActivity(runDir: string, windowMs = 120_000, now = Date.now()): boolean {
-  return ['output.log', 'live.json'].some((name) => {
-    try { return now - fs.statSync(path.join(runDir, name)).mtimeMs <= windowMs; } catch { return false; }
-  });
-}
-
 function handleStatus(reqFile: string): number {
   const req = readJson<{ dispatch_id?: string; receipt_path?: string }>(reqFile), id = req?.dispatch_id ?? '', rPath = req?.receipt_path ?? '';
   const runDir = rPath ? path.dirname(rPath) : '';
@@ -216,7 +209,7 @@ function handleStatus(reqFile: string): number {
   if (state && state.req?.dispatch_id === id && (isAlive(workerPidPath ? readPidFile(workerPidPath) : null) || isAlive(runDir ? readPidFile(path.join(runDir, 'child.pid')) : null) || (workerPidPath && !fs.existsSync(workerPidPath) && Date.now() - Date.parse(state.started_at || '') < 15_000))) {
     const live = runDir ? readJson<{ activity?: unknown }>(path.join(runDir, 'live.json')) : null;
     const activity = (typeof live?.activity === 'string' ? redactLiveLine(live.activity).slice(0, ACTIVITY_MAX) : '') || undefined;
-    process.stdout.write(JSON.stringify({ schema_version: 1, dispatch_id: id, remote: 'alive', kind: 'started', ...(activity ? { activity } : {}), ...(runDir && recentRunActivity(runDir) ? { activity_recent: true } : {}) } satisfies DispatchObservation));
+    process.stdout.write(JSON.stringify({ schema_version: 1, dispatch_id: id, remote: 'alive', kind: 'started', ...(activity ? { activity } : {}) } satisfies DispatchObservation));
     return 0;
   }
   const latest = rPath ? readJson<DispatchObservation>(rPath) : null;
