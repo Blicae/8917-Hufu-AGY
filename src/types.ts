@@ -37,7 +37,7 @@ export type ReviewMode = 'standard' | 'matt' | 'single' | 'dual' | 'none';
 export interface WorkflowConfig {
   review_mode: ReviewMode; review_executors: string[];
   auto_detect_skills: boolean; enabled_skills: string[]; extra_instructions: string[];
-  auto_merge?: boolean; final_verify_commands?: string[][];
+  auto_merge?: boolean; auto_publish_mr?: boolean; final_verify_commands?: string[][];
 }
 export type AutopilotStatus = 'running' | 'verifying' | 'completed' | 'partial_parked' | 'verify_failed' | 'timeout' | 'stalled' | 'stale';
 export interface AutopilotState {
@@ -145,6 +145,8 @@ export interface TrackerSnapshot {
 }
 export interface WorktreeInspection { clean: boolean; head_sha: Sha40 | null; stash_count: number; extra_ignored: string[]; status_text: string; missing?: boolean; }
 export interface RemoveWorktreeResult { removed: boolean; deferred?: boolean; error?: string; pending_drop?: { common: string; branch: string; head: Sha40 }; }
+export type PublishMrCode = 'hook_failed' | 'push_auth' | 'tracker_auth' | 'head_mismatch' | 'dirty' | 'unsupported' | 'failed';
+export interface PublishMrResult { ok: boolean; iid?: number; url?: string; code?: PublishMrCode; error?: string; guidance?: string }
 export interface RunnerAdapter {
   start(req: DispatchRequest): Promise<DispatchObservation>;
   status(dispatchId: string, host: string, receiptPath?: string): Promise<DispatchObservation>;
@@ -162,7 +164,9 @@ export interface RunnerAdapter {
   mergeLocal?(host: string, worktree: string, branch: string, targetBranch: string, expectedSha: Sha40, guard?: () => boolean): Promise<{ merged: boolean; error?: string }>;
   isAncestor?(host: string, worktree: string, sha: Sha40, targetRef: string): Promise<boolean>;
   checkMergeBase?(host: string, worktree: string, headSha: Sha40, targetTip: Sha40, mrIid?: number): Promise<{ merge_base: Sha40 | null; is_ancestor: boolean; mr_head_contains?: boolean }>;
+  changedFilesOverlap?(host: string, worktree: string, baseSha: Sha40, headA: Sha40, headB: Sha40): Promise<boolean | null>;
   findMrByBranch?(project: string, sourceBranch: string, targetBranch: string): Promise<{ iid: number; url: string; source_sha?: Sha40 | null; target_branch?: string | null } | null>;
+  publishMr?(host: string, worktree: string, project: string, branch: string, targetBranch: string, expectedSha: Sha40, title: string, body: string, guard?: () => boolean): Promise<PublishMrResult>;
   fetchMrDetail?(project: string, iid: number): Promise<MrDetail | null>;
 }
 export type TicketState = 'queued' | 'launching' | 'running' | 'reviewing' | 'ready_to_merge' | 'merging' | 'merged' | 'waiting_human' | 'stopped' | 'cancel_uncertain' | 'failed';
@@ -213,7 +217,7 @@ export interface ExecutorSpec {
 }
 export interface AdmissionConfig {
   enabled?: boolean; mem_reserve_gib?: number; est_mem_per_ticket_gib?: number; est_mem_per_review_gib?: number;
-  burst_step?: number; pace_interval_ms?: number; max_concurrency?: number | null;
+  burst_step?: number; pace_interval_ms?: number; max_concurrency?: number | null; max_review_concurrency?: number | null;
 }
 export interface HostHealthSnapshot {
   host: string; sampled_at: string; mem_total_gib: number; mem_avail_gib: number; mem_used_pct: number; cpu_cores: number;
@@ -242,7 +246,7 @@ export interface HufuConfig {
   gc: GcConfig; config_meta?: ConfigMeta;
 }
 
-export const DEFAULT_ALLOWED_IGNORED_DIRS = ['.venv', 'node_modules', '.direnv', '__pycache__', 'dist', '.pytest_cache', '.mypy_cache', '.ruff_cache', '.vitest', 'coverage', 'htmlcov'] as const;
+export const DEFAULT_ALLOWED_IGNORED_DIRS = ['.venv', 'node_modules', '.direnv', '__pycache__', 'dist', 'build', '.pytest_cache', '.mypy_cache', '.ruff_cache', '.vitest', 'coverage', '.coverage', 'htmlcov', '.eslintcache', 'test-results', 'playwright-report', '.cache', '.parcel-cache', '.husky', '.next', '.nuxt', '.turbo', 'out'] as const;
 export const DEF_DIRS: readonly string[] = DEFAULT_ALLOWED_IGNORED_DIRS;
 
 const PROJECT_RE = /^[A-Za-z0-9._-]+(?:\/[A-Za-z0-9._-]+)+$/;

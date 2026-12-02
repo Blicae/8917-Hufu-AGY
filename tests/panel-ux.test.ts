@@ -49,7 +49,7 @@ test('overview shows workload totals and a safely linkable milestone binding', (
   const snap: Snap = {
     today_workload: { merged_tickets: 3, dispatches: 7, input_tokens: 120, output_tokens: 40 },
     detected_tracker: { kind: 'github', project: 'example/panel' },
-    plan: { goal: '面板修复', tracker_binding: { mode: 'remote', milestone: '0.2.13', milestone_url: 'https://example.com/milestone/13?x=1&y=2' } },
+    plan: { goal: '面板修复', tracker_binding: { mode: 'bound_plan', milestone: '0.2.13', milestone_url: 'https://example.com/milestone/13?x=1&y=2' } },
   };
   const html = renderOverview(snap, null, true);
   assert.match(html, /今日工作量.*已合 3.*外模派发 7.*Token 入 120 \/ 出 40/);
