@@ -97,12 +97,6 @@ test('target tip advance requires zero changed-file overlap in both merge modes'
             return { merged: true };
           },
         });
-        // The sibling Runner ticket provides this adapter method after integration.
-        adapter.changedFilesOverlap ??= async (_host, wt, baseSha, headA, headB) => {
-          const files = (sha: string) => git(wt, 'diff', '--no-renames', '--name-only', '-z', baseSha, sha, '--').split('\0').filter(Boolean);
-          const a = new Set(files(headA));
-          return files(headB).some((file) => a.has(file));
-        };
         const row = ticket(worktree, base, head, { mr_iid: mode === 'local' ? null : 7 });
         store.putTicket(row);
         store.audit(row.id, 'review_bound', 'single', null, { head_sha: head, merge_base: reviewedBase, target_branch: 'main' });
