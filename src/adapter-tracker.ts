@@ -7,6 +7,8 @@ import type { RunResult, RunnerExec } from './adapter.ts';
 
 // Tracker 与 MR/合入操作：GitHub/GitLab 探针、MR 发布/合入、本地 tracker 合入，以及合入门禁依赖的 git 祖先关系查询。
 const CI_MAP: Record<string, TrackerSnapshot['ci_state']> = { created: 'pending', pending: 'pending', waiting_for_resource: 'pending', preparing: 'pending', scheduled: 'pending', manual: 'pending', running: 'running', success: 'success', failed: 'failed', canceled: 'failed', cancelled: 'failed' };
+/** probeTracker 的来源补充：源仓库路径与是否来自 fork；tracker 未回报时为 undefined / null。 */
+export type TrackerProbe = TrackerSnapshot & { source_project?: string | null; forked?: boolean };
 const shaOf = (v: unknown): Sha40 | null => (isSha40(v) ? v : null), parseJson = (t: string): any => { try { return JSON.parse(t); } catch { return undefined; } };
 export function parseGlabMrOutput(jsonText: string, targetTip?: string): TrackerSnapshot {
   const doc = parseJson(jsonText), pipe = doc?.head_pipeline ?? doc?.pipeline ?? {}, st = doc?.state;
@@ -109,7 +111,7 @@ export abstract class TrackerOps {
     }
     return null;
   }
-  async probeTracker(project: string, iid: number): Promise<TrackerSnapshot> {
+  async probeTracker(project: string, iid: number): Promise<TrackerProbe> {
     const kind = await this.detectTracker(this.repoDir);
     if (kind === 'local') return { schema_version: 1, kind: 'local', project, iid, url: '', state: 'unknown', source_sha: null, result_sha: null, target_tip: null, ci_state: 'unknown', ci_head_sha: null };
     if (kind === 'github') {

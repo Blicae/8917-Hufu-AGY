@@ -2,7 +2,7 @@ import { oneLine, redactViewText } from './mcp-bulletin.ts';
 import { autoMergeEvidenceOk, liveAuthorizedConfig, probeIdentityOf, repoOriginHost, sameTarget, type Ctx } from './mcp-snapshot.ts';
 import type { HufuStore } from './store.ts';
 import { scopedTickets, ticketText, trackerProjectForAdapter } from './tracker-sync.ts';
-import { TrackerOps, type PushBranchResult } from './adapter-tracker.ts';
+import { TrackerOps, type PushBranchResult, type TrackerProbe } from './adapter-tracker.ts';
 import { isSha40, type HufuConfig, type PublishMrResult, type TicketRecord } from './types.ts';
 
 /** MR 协作段单一出处：绑定、缺 MR 自动发布、落后 MR 补推、就绪票自动合入。推送权只认 `workflow.auto_publish_mr`，`auto_merge` 单开不授予。 */
@@ -142,8 +142,9 @@ async function catchUpBehindMr(c: Ctx, hooks: Pick<MrHooks, 'skipAuditDedup' | '
   marks.set(row.id, { mark, at: Date.now() });
   const tr = await adapter.probeTracker(project, iid).catch(() => null);
   if (!current() || tr?.state !== 'opened' || (tr.target_branch && tr.target_branch !== row.target_branch) || !isSha40(tr.source_sha) || tr.source_sha === sha) return false;
+  const probe = tr as TrackerProbe;
   // 推送只会更新 origin 上的票据分支：绑定 MR 必须确实以它为源，且不来自 fork，否则补推成了而 MR 仍落后。
-  const sourceErr = tr.source_branch == null ? 'source_branch_unknown' : tr.source_branch !== row.branch ? `source_branch_mismatch: ${tr.source_branch}` : tr.forked ? 'fork_source' : '';
+  const sourceErr = tr.source_branch == null ? 'source_branch_unknown' : tr.source_branch !== row.branch ? `source_branch_mismatch: ${tr.source_branch}` : probe.forked ? 'fork_source' : '';
   if (sourceErr) return hooks.skipAuditDedup(c, row.id, row.revision, 'auto_publish_skip', `behind_mr: ${sourceErr}`);
   const cfg = c.cfg, guard = pushAuthorized(c, cfg, current), key = `auto_catchup_mr_attempt:${JSON.stringify([row.id, row.revision, sha, tr.source_sha])}`;
   if (isClaimed(c.store, key)) return false;

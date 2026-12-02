@@ -6,6 +6,7 @@ import path from 'node:path';
 import test, { type TestContext } from 'node:test';
 import * as bulletin from '../src/mcp-bulletin.ts';
 import { evaluateAdmission } from '../src/admission.ts';
+import type { TrackerProbe } from '../src/adapter-tracker.ts';
 import { loadConfigWithSig } from '../src/config.ts';
 import { syncInflight } from '../src/mcp-reconcile.ts';
 import * as mrAutopublish from '../src/mr-autopublish.ts';
@@ -466,7 +467,7 @@ function auditingHooks(c: ReturnType<typeof openCtx>) {
     },
   };
 }
-async function catchUpFixture(t: TestContext, workflow: Record<string, unknown>, run: (f: { c: ReturnType<typeof openCtx>; pushes: string[]; hooks: ReturnType<typeof auditingHooks>; setOutcome: (next: { ok: true; sync: 'fast_forward' } | { ok: false; code: string; error?: string }) => void; remoteHeads: Map<number, string>; sourceOf: Map<number, Partial<TrackerSnapshot>>; pushed: Set<string> }) => Promise<void>) {
+async function catchUpFixture(t: TestContext, workflow: Record<string, unknown>, run: (f: { c: ReturnType<typeof openCtx>; pushes: string[]; hooks: ReturnType<typeof auditingHooks>; setOutcome: (next: { ok: true; sync: 'fast_forward' } | { ok: false; code: string; error?: string }) => void; remoteHeads: Map<number, string>; sourceOf: Map<number, Partial<TrackerProbe>>; pushed: Set<string> }) => Promise<void>) {
   const { dir, git, write } = trackerRepo(t);
   git('remote', 'add', 'origin', 'https://github.com/example/Hufu.git');
   write('user.json', { workflow });
@@ -477,7 +478,7 @@ async function catchUpFixture(t: TestContext, workflow: Record<string, unknown>,
     // 远端 MR 头：#8 已对齐 reviewed 提交，其余落后；成功的补推会把该分支的 MR 头推到 reviewed 提交。
     const remoteHeads = new Map<number, string>([[8, reviewedSha]]);
     // 绑定 MR 的源分支 / fork 标识：默认与同名票据分支一致，各用例按需覆盖。
-    const sourceOf = new Map<number, Partial<TrackerSnapshot>>([7, 8, 9].map((iid) => { const name = { 7: 'behind', 8: 'aligned', 9: 'diverged' }[iid]!; return [iid, { source_branch: `hufu/T-${name}` }]; }));
+    const sourceOf = new Map<number, Partial<TrackerProbe>>([7, 8, 9].map((iid) => { const name = { 7: 'behind', 8: 'aligned', 9: 'diverged' }[iid]!; return [iid, { source_branch: `hufu/T-${name}` }]; }));
     const pushed = new Set<string>();
     c.adapter.probeTracker = async (_project: string, iid: number) => ({
       schema_version: 1, project: github.project, kind: 'github', iid, url: `https://github.com/example/Hufu/pull/${iid}`,
