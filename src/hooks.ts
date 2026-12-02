@@ -1,7 +1,9 @@
+import { spawnSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { DEFAULT_HANDOFF, loadConfig } from './config.ts';
 import { redactSecrets } from './env.ts';
 import { bindSessionHealthReader, formatHandoffIndex, inspectHandoff, maybeHandoffPrompt, readFencedHandoff, shortConv, syncHandoffMtime } from './handoff.ts';
@@ -40,89 +42,45 @@ type HookBody = {
   parentConversationId?: string; parent_conversation_id?: string;
 };
 
-export type HookExtra = {
-  lastUserInput?: string; isSubagent?: boolean;
-};
-
+export type HookExtra = { lastUserInput?: string; isSubagent?: boolean };
 export type SessionHealthSlot = {
-  updated_at: string;
-  compactions: number;
-  reanchors: number;
-  transcript_bytes: number;
-  tx_bytes_since_compaction: number;
-  last_reanchor_at: string | null;
-  user_turns: number;
-  context_tokens: number | null;
-  observed_compact_tokens: number | null;
-  compact_threshold_source: 'observed' | 'config' | 'default';
-  context_level: 'ok' | 'warn' | 'critical';
-  context_ceiling: number;
-  handoff_mtime_ms: number;
-  last_handoff_turn: number;
-  last_handoff_tx_bytes: number;
-  pending_handoff: boolean;
+  updated_at: string; compactions: number; reanchors: number; transcript_bytes: number; tx_bytes_since_compaction: number;
+  last_reanchor_at: string | null; user_turns: number; context_tokens: number | null; observed_compact_tokens: number | null;
+  compact_threshold_source: 'observed' | 'config' | 'default'; context_level: 'ok' | 'warn' | 'critical'; context_ceiling: number;
+  handoff_mtime_ms: number; last_handoff_turn: number; last_handoff_tx_bytes: number; pending_handoff: boolean;
 };
-
 export type SessionHealth = {
-  active_conv?: string | null; compactions: number; reanchors: number;
-  transcript_bytes: number; tx_bytes_since_compaction?: number; last_reanchor_at: string | null;
-  user_turns?: number; context_tokens?: number | null;
-  observed_compact_tokens?: number | null;
-  compact_threshold_source?: 'observed' | 'config' | 'default';
-  context_level?: 'ok' | 'warn' | 'critical';
-  context_ceiling?: number;
-  handoff_mtime_ms?: number; last_handoff_turn?: number; last_handoff_tx_bytes?: number;
-  pending_handoff?: boolean;
+  active_conv?: string | null; compactions: number; reanchors: number; transcript_bytes: number; tx_bytes_since_compaction?: number;
+  last_reanchor_at: string | null; user_turns?: number; context_tokens?: number | null; observed_compact_tokens?: number | null;
+  compact_threshold_source?: 'observed' | 'config' | 'default'; context_level?: 'ok' | 'warn' | 'critical'; context_ceiling?: number;
+  handoff_mtime_ms?: number; last_handoff_turn?: number; last_handoff_tx_bytes?: number; pending_handoff?: boolean;
   recent_convs?: Array<{ conv: string; updated_at: string; compactions: number; turns: number }>;
   sessions?: Record<string, SessionHealthSlot>;
 };
-
 const DEFAULT_COMPACT_CEILING = 512000;
-
 function safeHooksCfg(cwd: string): HufuConfig['hooks'] & { handoff: HandoffConfig; compaction_warn_count: number; contextCeiling: number | null } {
   try {
-    const { hooks: h, config_meta: meta } = loadConfig(cwd);
-    const threshold = h.handoff?.context_token_threshold;
+    const { hooks: h, config_meta: meta } = loadConfig(cwd), th = h.handoff?.context_token_threshold;
     return {
-      state_md_max_bytes: h.state_md_max_bytes || MAX,
-      transcript_warn_bytes: h.transcript_warn_bytes || WARN,
-      compaction_warn_count: h.compaction_warn_count || 4,
-      handoff: { ...DEFAULT_HANDOFF, ...(h.handoff ?? {}) },
-      contextCeiling: meta?.handoff_context_threshold_explicit && threshold !== undefined ? Math.floor(threshold) : null,
+      state_md_max_bytes: h.state_md_max_bytes || MAX, transcript_warn_bytes: h.transcript_warn_bytes || WARN,
+      compaction_warn_count: h.compaction_warn_count || 4, handoff: { ...DEFAULT_HANDOFF, ...(h.handoff ?? {}) },
+      contextCeiling: meta?.handoff_context_threshold_explicit && th !== undefined ? Math.floor(th) : null,
     };
-  } catch {
-    return { state_md_max_bytes: MAX, transcript_warn_bytes: WARN, compaction_warn_count: 4, handoff: { ...DEFAULT_HANDOFF }, contextCeiling: null };
-  }
+  } catch { return { state_md_max_bytes: MAX, transcript_warn_bytes: WARN, compaction_warn_count: 4, handoff: { ...DEFAULT_HANDOFF }, contextCeiling: null }; }
 }
-
-function finiteToken(v: unknown): number | null {
-  return typeof v === 'number' && Number.isFinite(v) && v > 0 && v < 1e9 ? Math.floor(v) : null;
-}
-
+const finiteToken = (v: unknown): number | null => (typeof v === 'number' && Number.isFinite(v) && v > 0 && v < 1e9 ? Math.floor(v) : null);
 function medianTokens(samples: number[]): number | null {
-  const xs = samples.map((n) => finiteToken(n)).filter((n): n is number => n !== null).slice(-8).sort((a, b) => a - b);
+  const xs = samples.map(finiteToken).filter((n): n is number => n !== null).slice(-8).sort((a, b) => a - b);
   if (!xs.length) return null;
   const mid = Math.floor(xs.length / 2);
   return xs.length % 2 ? xs[mid]! : Math.round((xs[mid - 1]! + xs[mid]!) / 2);
 }
-
-type Water = {
-  observed: number | null;
-  source: 'observed' | 'config' | 'default';
-  ceiling: number;
-  ratio: number;
-  level: 'ok' | 'warn' | 'critical';
-};
-
+type Water = { observed: number | null; source: 'observed' | 'config' | 'default'; ceiling: number; ratio: number; level: 'ok' | 'warn' | 'critical' };
 function waterOf(cur: Cursor, cfg: ReturnType<typeof safeHooksCfg>): Water {
-  const observed = medianTokens(Array.isArray(cur.compact_samples) ? cur.compact_samples : []);
-  const explicit = cfg.contextCeiling;
+  const observed = medianTokens(Array.isArray(cur.compact_samples) ? cur.compact_samples : []), explicit = cfg.contextCeiling;
   const source: Water['source'] = observed ? 'observed' : explicit ? 'config' : 'default';
-  const ceiling = observed ?? explicit ?? DEFAULT_COMPACT_CEILING;
-  const tokens = finiteToken(cur.context_tokens) ?? 0;
-  const ratio = ceiling > 0 ? tokens / ceiling : 0;
-  const limit = cfg.compaction_warn_count || 6;
-  const level: Water['level'] = ratio >= 0.90 || (cur.compactions ?? 0) >= limit ? 'critical' : ratio >= 0.70 ? 'warn' : 'ok';
+  const ceiling = observed ?? explicit ?? DEFAULT_COMPACT_CEILING, ratio = ceiling > 0 ? (finiteToken(cur.context_tokens) ?? 0) / ceiling : 0;
+  const level: Water['level'] = ratio >= 0.90 || (cur.compactions ?? 0) >= (cfg.compaction_warn_count || 6) ? 'critical' : ratio >= 0.70 ? 'warn' : 'ok';
   return { observed, source, ceiling, ratio, level };
 }
 
@@ -285,22 +243,11 @@ function projectHealth(cwd: string, convId: string | undefined, c: Cursor, water
   const txBytes = c.tx_bytes ?? 0;
   const txSinceComp = Math.max(0, txBytes - (c.last_compaction_tx_bytes ?? 0));
   const slot: SessionHealthSlot = {
-    updated_at: nowIso,
-    compactions: c.compactions ?? 0,
-    reanchors: c.reanchors ?? 0,
-    transcript_bytes: txBytes,
-    tx_bytes_since_compaction: txSinceComp,
-    last_reanchor_at: c.last_reanchor_at ?? null,
-    user_turns: c.user_turns ?? 0,
-    context_tokens: c.context_tokens ?? null,
-    observed_compact_tokens: water.observed,
-    compact_threshold_source: water.source,
-    context_level: water.level,
-    context_ceiling: water.ceiling,
-    handoff_mtime_ms: c.handoff_mtime_ms ?? 0,
-    last_handoff_turn: c.last_handoff_turn ?? 0,
-    last_handoff_tx_bytes: c.last_handoff_tx_bytes ?? 0,
-    pending_handoff: (c.consecutive_unwritten ?? 0) > 0,
+    updated_at: nowIso, compactions: c.compactions ?? 0, reanchors: c.reanchors ?? 0, transcript_bytes: txBytes,
+    tx_bytes_since_compaction: txSinceComp, last_reanchor_at: c.last_reanchor_at ?? null, user_turns: c.user_turns ?? 0,
+    context_tokens: c.context_tokens ?? null, observed_compact_tokens: water.observed, compact_threshold_source: water.source,
+    context_level: water.level, context_ceiling: water.ceiling, handoff_mtime_ms: c.handoff_mtime_ms ?? 0,
+    last_handoff_turn: c.last_handoff_turn ?? 0, last_handoff_tx_bytes: c.last_handoff_tx_bytes ?? 0, pending_handoff: (c.consecutive_unwritten ?? 0) > 0,
   };
   writeAtomicJson(sessionSlotPath(hp, convKey), { conv: convKey, ...slot });
   try {
@@ -716,6 +663,12 @@ async function main(): Promise<void> {
   if (argv[0] === 'watch') {
     try { await runWatch(argv.slice(1)); } catch { /* standby watcher stays exit 0 */ }
     process.exit(0);
+  }
+  if (argv[0] === 'autopilot') {
+    const here = fileURLToPath(import.meta.url), ext = path.extname(here) || '.mjs';
+    const entry = path.join(path.dirname(here), `mcp-server${ext}`);
+    const r = spawnSync(process.execPath, [entry, 'autopilot', ...argv.slice(1)], { stdio: 'inherit', shell: false, windowsHide: true });
+    process.exit(r.status ?? 1);
   }
   if (process.env.HUFU_DISABLE_HOOKS === '1' || process.env.HUFU_WORKER === '1') return;
   const chunks: Buffer[] = [];

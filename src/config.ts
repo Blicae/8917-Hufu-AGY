@@ -2,7 +2,7 @@ import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { DEFAULT_ALLOWED_IGNORED_DIRS, isValidTrackerProject, type AdmissionConfig, type ExecutorSpec, type HandoffConfig, type HufuConfig, type ReviewMode, type SshHostSpec, type TelemetryConfig, type TrackerKind } from './types.ts';
+import { DEFAULT_ALLOWED_IGNORED_DIRS, isValidTrackerProject, normalizeVerifyCommands, type AdmissionConfig, type ExecutorSpec, type HandoffConfig, type HufuConfig, type ReviewMode, type SshHostSpec, type TelemetryConfig, type TrackerKind } from './types.ts';
 import { normFsPath, remoteHost, resolveWorkspace } from './workspace.ts';
 
 export const DEFAULT_HANDOFF: HandoffConfig = {
@@ -74,23 +74,15 @@ function absDir(v: unknown): string | undefined {
 }
 function parseAdmission(v: unknown): AdmissionConfig | undefined {
   if (!isObj(v)) return undefined;
-  const out: AdmissionConfig = {};
+  const out: AdmissionConfig = {}, r = finiteNum(v.mem_reserve_gib), pt = finiteNum(v.est_mem_per_ticket_gib), pr = finiteNum(v.est_mem_per_review_gib), b = finiteNum(v.burst_step), p = finiteNum(v.pace_interval_ms), mc = finiteNum(v.max_concurrency);
   if (typeof v.enabled === 'boolean') out.enabled = v.enabled;
-  const reserve = finiteNum(v.mem_reserve_gib);
-  if (reserve !== undefined && reserve >= 0) out.mem_reserve_gib = reserve;
-  const perTicket = finiteNum(v.est_mem_per_ticket_gib);
-  if (perTicket !== undefined && perTicket >= 0) out.est_mem_per_ticket_gib = perTicket;
-  const perReview = finiteNum(v.est_mem_per_review_gib);
-  if (perReview !== undefined && perReview >= 0) out.est_mem_per_review_gib = perReview;
-  const burst = finiteNum(v.burst_step);
-  if (burst !== undefined && burst >= 1) out.burst_step = Math.floor(burst);
-  const pace = finiteNum(v.pace_interval_ms);
-  if (pace !== undefined && pace >= 0) out.pace_interval_ms = Math.floor(pace);
+  if (r !== undefined && r >= 0) out.mem_reserve_gib = r;
+  if (pt !== undefined && pt >= 0) out.est_mem_per_ticket_gib = pt;
+  if (pr !== undefined && pr >= 0) out.est_mem_per_review_gib = pr;
+  if (b !== undefined && b >= 1) out.burst_step = Math.floor(b);
+  if (p !== undefined && p >= 0) out.pace_interval_ms = Math.floor(p);
   if (v.max_concurrency === null) out.max_concurrency = null;
-  else {
-    const maxConc = finiteNum(v.max_concurrency);
-    if (maxConc !== undefined && maxConc >= 1) out.max_concurrency = Math.floor(maxConc);
-  }
+  else if (mc !== undefined && mc >= 1) out.max_concurrency = Math.floor(mc);
   return Object.keys(out).length ? out : undefined;
 }
 const sshHostsMap = (v: unknown): Record<string, SshHostSpec> | undefined => {
@@ -99,53 +91,37 @@ const sshHostsMap = (v: unknown): Record<string, SshHostSpec> | undefined => {
   for (const [k, val] of Object.entries(v)) {
     const key = k.trim();
     if (!key || !isObj(val)) continue;
-    const ex = execMap(val.executors);
-    const args = strArr(val.ssh_args), pass = strArr(val.env_passthrough);
-    const env = strRec(val.env), wtRoot = absDir(val.worktrees_root), admission = parseAdmission(val.admission);
+    const ex = execMap(val.executors), args = strArr(val.ssh_args), pass = strArr(val.env_passthrough), env = strRec(val.env), wtRoot = absDir(val.worktrees_root), admission = parseAdmission(val.admission);
     out[key] = {
-      ...(typeof val.ssh_host === 'string' && val.ssh_host.trim() ? { ssh_host: val.ssh_host.trim() } : {}),
-      ...(args?.length ? { ssh_args: args } : {}),
-      ...(typeof val.repo_dir === 'string' && val.repo_dir.trim() ? { repo_dir: val.repo_dir.trim() } : {}),
-      ...(typeof val.runs_dir === 'string' && val.runs_dir.trim() ? { runs_dir: val.runs_dir.trim() } : {}),
-      ...(ex ? { executors: ex } : {}),
-      ...(typeof val.thinking === 'string' && val.thinking.trim() ? { thinking: val.thinking.trim() } : {}),
+      ...(typeof val.ssh_host === 'string' && val.ssh_host.trim() ? { ssh_host: val.ssh_host.trim() } : {}), ...(args?.length ? { ssh_args: args } : {}),
+      ...(typeof val.repo_dir === 'string' && val.repo_dir.trim() ? { repo_dir: val.repo_dir.trim() } : {}), ...(typeof val.runs_dir === 'string' && val.runs_dir.trim() ? { runs_dir: val.runs_dir.trim() } : {}),
+      ...(ex ? { executors: ex } : {}), ...(typeof val.thinking === 'string' && val.thinking.trim() ? { thinking: val.thinking.trim() } : {}),
       ...(typeof val.timeout_ms === 'number' && val.timeout_ms >= 1000 ? { timeout_ms: Math.floor(val.timeout_ms) } : {}),
       ...(typeof val.hard_timeout_ms === 'number' && Number.isFinite(val.hard_timeout_ms) && val.hard_timeout_ms >= 200 ? { hard_timeout_ms: Math.min(86_400_000, Math.floor(val.hard_timeout_ms)) } : {}),
       ...(typeof val.silence_ms === 'number' && Number.isFinite(val.silence_ms) && val.silence_ms >= 200 ? { silence_ms: Math.min(86_400_000, Math.floor(val.silence_ms)) } : {}),
       ...(typeof val.tail_grace_ms === 'number' && Number.isFinite(val.tail_grace_ms) && val.tail_grace_ms >= 200 ? { tail_grace_ms: Math.min(120_000, Math.floor(val.tail_grace_ms)) } : {}),
-      ...(pass?.length ? { env_passthrough: pass } : {}),
-      ...(env ? { env } : {}),
-      ...(wtRoot ? { worktrees_root: wtRoot } : {}),
-      ...(admission ? { admission } : {}),
+      ...(pass?.length ? { env_passthrough: pass } : {}), ...(env ? { env } : {}), ...(wtRoot ? { worktrees_root: wtRoot } : {}), ...(admission ? { admission } : {}),
     };
   }
   return Object.keys(out).length ? out : undefined;
 };
-
 const PROTO_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 const sanitizeJson = (v: unknown): any => {
   if (Array.isArray(v)) return v.map(sanitizeJson);
   if (!v || typeof v !== 'object') return v;
   const out: Record<string, any> = {};
-  for (const k of Object.keys(v)) {
-    if (PROTO_KEYS.has(k)) continue;
-    out[k] = sanitizeJson((v as Record<string, unknown>)[k]);
-  }
+  for (const k of Object.keys(v)) if (!PROTO_KEYS.has(k)) out[k] = sanitizeJson((v as Record<string, unknown>)[k]);
   return out;
 };
-
 function deepMerge(base: Record<string, any>, over: Record<string, any>): Record<string, any> {
   const out: Record<string, any> = {};
-  for (const [k, v] of Object.entries(base)) {
-    if (!PROTO_KEYS.has(k) && v !== undefined) out[k] = v;
-  }
+  for (const [k, v] of Object.entries(base)) if (!PROTO_KEYS.has(k) && v !== undefined) out[k] = v;
   for (const [k, v] of Object.entries(over)) {
     if (PROTO_KEYS.has(k) || !Object.hasOwn(over, k) || v === undefined) continue;
     out[k] = isObj(v) && isObj(out[k]) ? deepMerge(out[k], v) : Array.isArray(v) ? [...v] : v;
   }
   return out;
 }
-
 function readJsonLayer(file: string, warnings: string[]): Record<string, any> | null {
   try {
     if (!fs.existsSync(file) || !fs.lstatSync(file).isFile()) return null;
@@ -153,10 +129,7 @@ function readJsonLayer(file: string, warnings: string[]): Record<string, any> | 
     if (!isObj(parsed)) { warnings.push(`invalid_object:${path.basename(file)}`); return null; }
     if (parsed.schema_version !== undefined && parsed.schema_version !== 1) warnings.push(`schema_version:${String(parsed.schema_version)}`);
     return parsed;
-  } catch (e) {
-    warnings.push(`parse_error:${path.basename(file)}:${(e as Error).message}`);
-    return null;
-  }
+  } catch (e) { warnings.push(`parse_error:${path.basename(file)}:${(e as Error).message}`); return null; }
 }
 
 function originRemoteUrl(gitCommonDir: string | null): string {
@@ -221,66 +194,39 @@ function projectMatchesOrigin(project: string, originUrl: string): boolean {
 
 function strictDirNames(v: unknown): string[] {
   if (!Array.isArray(v)) return [];
-  const out: string[] = [];
-  const seen = new Set<string>();
+  const out: string[] = [], seen = new Set<string>();
   for (const x of v) {
-    if (typeof x !== 'string') continue;
-    const t = x.trim();
-    if (!t || t === '@defaults' || t === '.' || t === '..') continue;
-    if (t.includes('/') || t.includes('\\') || t.includes('..')) continue;
-    if (seen.has(t)) continue;
-    seen.add(t);
-    out.push(t);
+    const t = typeof x === 'string' ? x.trim() : '';
+    if (!t || t === '@defaults' || t === '.' || t === '..' || t.includes('/') || t.includes('\\') || t.includes('..') || seen.has(t)) continue;
+    seen.add(t); out.push(t);
   }
   return out;
 }
-
 function parseAllowedList(v: unknown): { list: string[]; hasDefaults: boolean } | null {
   if (!Array.isArray(v)) return null;
-  const list: string[] = [];
-  const seen = new Set<string>();
+  const list: string[] = [], seen = new Set<string>(), push = (d: string) => { if (!seen.has(d)) { seen.add(d); list.push(d); } };
   let hasDefaults = false;
-  const push = (d: string) => { if (!seen.has(d)) { seen.add(d); list.push(d); } };
   for (const x of v) {
-    if (typeof x !== 'string') continue;
-    const t = x.trim();
+    const t = typeof x === 'string' ? x.trim() : '';
     if (!t) continue;
-    if (t === '@defaults') {
-      hasDefaults = true;
-      for (const d of DEFAULT_ALLOWED_IGNORED_DIRS) push(d);
-      continue;
-    }
+    if (t === '@defaults') { hasDefaults = true; for (const d of DEFAULT_ALLOWED_IGNORED_DIRS) push(d); continue; }
     if (t === '.' || t === '..' || t.includes('/') || t.includes('\\') || t.includes('..')) continue;
     push(t);
   }
   return { list, hasDefaults };
 }
-
 function foldIgnoredDirs(layers: Array<Record<string, any> | null | undefined>): { allowed: string[]; extra: string[]; exclude: string[]; warning?: string } {
-  let base: string[] | undefined;
-  let sawExplicit = false;
-  let lastHadDefaults = false;
-  const extra: string[] = [];
-  const exclude: string[] = [];
-  const extraSeen = new Set<string>();
-  const excludeSeen = new Set<string>();
+  let base: string[] | undefined, sawExplicit = false, lastHadDefaults = false;
+  const extra: string[] = [], exclude: string[] = [], extraSeen = new Set<string>(), excludeSeen = new Set<string>();
   for (const layer of layers) {
     if (!layer || !isObj(layer.gc)) continue;
     const gc = layer.gc as Record<string, unknown>;
     if (Object.hasOwn(gc, 'allowed_ignored_dirs')) {
       const parsed = parseAllowedList(gc.allowed_ignored_dirs);
-      if (parsed) {
-        sawExplicit = true;
-        lastHadDefaults = parsed.hasDefaults;
-        base = parsed.list;
-      }
+      if (parsed) { sawExplicit = true; lastHadDefaults = parsed.hasDefaults; base = parsed.list; }
     }
-    if (Object.hasOwn(gc, 'extra_allowed_ignored_dirs')) {
-      for (const d of strictDirNames(gc.extra_allowed_ignored_dirs)) if (!extraSeen.has(d)) { extraSeen.add(d); extra.push(d); }
-    }
-    if (Object.hasOwn(gc, 'exclude_ignored_dirs')) {
-      for (const d of strictDirNames(gc.exclude_ignored_dirs)) if (!excludeSeen.has(d)) { excludeSeen.add(d); exclude.push(d); }
-    }
+    if (Object.hasOwn(gc, 'extra_allowed_ignored_dirs')) for (const d of strictDirNames(gc.extra_allowed_ignored_dirs)) if (!extraSeen.has(d)) { extraSeen.add(d); extra.push(d); }
+    if (Object.hasOwn(gc, 'exclude_ignored_dirs')) for (const d of strictDirNames(gc.exclude_ignored_dirs)) if (!excludeSeen.has(d)) { excludeSeen.add(d); exclude.push(d); }
   }
   const baseList = base ?? [...DEFAULT_ALLOWED_IGNORED_DIRS];
   let warning: string | undefined;
@@ -288,14 +234,8 @@ function foldIgnoredDirs(layers: Array<Record<string, any> | null | undefined>):
     const missing = DEFAULT_ALLOWED_IGNORED_DIRS.filter((d) => !base!.includes(d));
     if (missing.length) warning = `gc.allowed_ignored_dirs_shadows_defaults:missing=${missing.join(',')}`;
   }
-  const excludeSet = new Set(exclude);
-  const allowed: string[] = [];
-  const seen = new Set<string>();
-  for (const d of [...baseList, ...extra]) {
-    if (excludeSet.has(d) || seen.has(d)) continue;
-    seen.add(d);
-    allowed.push(d);
-  }
+  const excludeSet = new Set(exclude), allowed: string[] = [], seen = new Set<string>();
+  for (const d of [...baseList, ...extra]) if (!excludeSet.has(d) && !seen.has(d)) { seen.add(d); allowed.push(d); }
   return { allowed, extra, exclude, warning };
 }
 
@@ -339,6 +279,7 @@ function stripUntrusted(src: Record<string, any>, allowAuto: boolean, ignored: s
   }
   if (isObj(out.workflow)) {
     drop(out.workflow, 'extra_instructions', 'workflow.extra_instructions');
+    drop(out.workflow, 'final_verify_commands', 'workflow.final_verify_commands');
     if (!allowAuto) drop(out.workflow, 'auto_merge', 'workflow.auto_merge');
   }
   if (isObj(out.gc)) {
@@ -480,26 +421,18 @@ function readConfig(cwd: string) {
       schema_version: 1,
       tracker: { kind: tKind, cli: merged.tracker?.cli ?? 'auto', project: process.env.HUFU_TRACKER_PROJECT ?? merged.tracker?.project ?? '', target_branch: process.env.HUFU_TARGET_BRANCH ?? merged.tracker?.target_branch ?? 'main' },
       runner: {
-        command: cmd,
-        args: Array.isArray(merged.runner?.args) ? merged.runner.args : [],
-        target_host: targetHost,
-        ...(hosts ? { hosts } : {}),
-        ...(merged.runner?.local_fallback === true ? { local_fallback: true } : {}),
+        command: cmd, args: Array.isArray(merged.runner?.args) ? merged.runner.args : [], target_host: targetHost,
+        ...(hosts ? { hosts } : {}), ...(merged.runner?.local_fallback === true ? { local_fallback: true } : {}),
         ...(worktreesRoot ? { worktrees_root: worktreesRoot } : {}),
-        coding_executors: strArr(merged.runner?.coding_executors) ?? DEF_CODE,
-        review_executors: revExecs,
-        ...(executors ? { executors } : {}),
-        ...(sshHosts ? { ssh_hosts: sshHosts } : {}),
-        ...(families ? { families } : {}),
-        ...(admission ? { admission } : {}),
+        coding_executors: strArr(merged.runner?.coding_executors) ?? DEF_CODE, review_executors: revExecs,
+        ...(executors ? { executors } : {}), ...(sshHosts ? { ssh_hosts: sshHosts } : {}),
+        ...(families ? { families } : {}), ...(admission ? { admission } : {}),
       },
       workflow: {
-        review_mode: rMode,
-        review_executors: revPool,
-        auto_detect_skills: merged.workflow?.auto_detect_skills ?? true,
-        enabled_skills: strArr(merged.workflow?.enabled_skills) ?? [],
-        extra_instructions: strArr(merged.workflow?.extra_instructions) ?? [],
+        review_mode: rMode, review_executors: revPool, auto_detect_skills: merged.workflow?.auto_detect_skills ?? true,
+        enabled_skills: strArr(merged.workflow?.enabled_skills) ?? [], extra_instructions: strArr(merged.workflow?.extra_instructions) ?? [],
         auto_merge: merged.workflow?.auto_merge === true,
+        ...(normalizeVerifyCommands(merged.workflow?.final_verify_commands).length ? { final_verify_commands: normalizeVerifyCommands(merged.workflow?.final_verify_commands) } : {}),
       },
       routing: {
         strategy: rtRaw.strategy === 'static' ? 'static' : 'telemetry_aware',
@@ -519,9 +452,7 @@ function readConfig(cwd: string) {
         transcript_warn_bytes: Math.max(65536, Number(merged.hooks?.transcript_warn_bytes) || 2097152),
         compaction_warn_count: Math.max(1, Number(merged.hooks?.compaction_warn_count) || 4),
         handoff: {
-          enabled: merged.hooks?.handoff?.enabled !== false,
-          auto_init: merged.hooks?.handoff?.auto_init === true,
-          allow_worktree: merged.hooks?.handoff?.allow_worktree === true,
+          enabled: merged.hooks?.handoff?.enabled !== false, auto_init: merged.hooks?.handoff?.auto_init === true, allow_worktree: merged.hooks?.handoff?.allow_worktree === true,
           max_bytes: Math.min(8192, Math.max(512, Number(merged.hooks?.handoff?.max_bytes) || DEFAULT_HANDOFF.max_bytes)),
           delta_bytes: Math.max(16384, Number(merged.hooks?.handoff?.delta_bytes) || DEFAULT_HANDOFF.delta_bytes),
           min_turns: Math.max(1, Number(merged.hooks?.handoff?.min_turns) || DEFAULT_HANDOFF.min_turns),
@@ -530,13 +461,11 @@ function readConfig(cwd: string) {
         },
       },
       gc: {
-        auto_delete: merged.gc?.auto_delete === true,
-        allowed_ignored_dirs: gcFold.allowed,
-        ...(gcFold.extra.length ? { extra_allowed_ignored_dirs: gcFold.extra } : {}),
-        ...(gcFold.exclude.length ? { exclude_ignored_dirs: gcFold.exclude } : {}),
+        auto_delete: merged.gc?.auto_delete === true, allowed_ignored_dirs: gcFold.allowed,
+        ...(gcFold.extra.length ? { extra_allowed_ignored_dirs: gcFold.extra } : {}), ...(gcFold.exclude.length ? { exclude_ignored_dirs: gcFold.exclude } : {}),
       },
       config_meta: {
-        sources, active_profile: profName || null, ignored_untrusted: ignored, warnings,
+        sources, active_profile: profName || null, repo_trusted: repoTrusted, ignored_untrusted: ignored, warnings,
         ...(contextTokenThreshold !== undefined ? { handoff_context_threshold_explicit: true } : {}),
       },
     } satisfies HufuConfig,

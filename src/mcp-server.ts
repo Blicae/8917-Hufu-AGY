@@ -7,7 +7,8 @@ import { listUserWorkspaceHints, loadConfig, type WorkspaceSummary } from './typ
 import { isSelfPluginDir, normFsPath, pathHash, resolveWorkspace } from './workspace.ts';
 import { resolveDbPath } from './store.ts';
 import { verifyApproveOverride, verifyCancelDead, decideCardAction } from './mcp-cards.ts';
-import { bindMr, runCloseTicket, runGcPrune, runReconcile, runSubmitTicket, runSubmitWave, syncInflight } from './mcp-reconcile.ts';
+import { bindMr, isExternalAutopilotLive, runCloseTicket, runGcPrune, runReconcile, runSubmitTicket, runSubmitWave, syncInflight } from './mcp-reconcile.ts';
+import { runAutopilot } from './autopilot.ts';
 import { type Ctx, FLYING, SERVER_VERSION, admissionCfgFor, admissionFor, boardSummary, clearKickPending, depsOf, detectCapabilities, docPreviewRel, ensureFreshHostHealth, enter, errRes, formatWhy, leave, maybeReloadConfig, okRes, openCtx, presentTicket, readDocPreview, readPanelHtml, redactEvents, setCampaign, snapshot, ticketDetail, unboundBoardSummary, unboundSnapshot, writeStateMd } from './mcp-snapshot.ts';
 
 export { detectCapabilities };
@@ -94,7 +95,7 @@ async function main(): Promise<void> {
         next = openCtx(norm, uiToken);
         ctxPool.set(norm, next);
         idToRoot.set(pathHash(norm), norm);
-        if (process.env.HUFU_SKIP_BOOT_RECONCILE !== '1' && !isSelfPluginDir(norm)) {
+        if (process.env.HUFU_SKIP_BOOT_RECONCILE !== '1' && !isSelfPluginDir(norm) && !isExternalAutopilotLive(next.store)) {
           enter(next);
           try { await next.engine.reconcileOnBoot(); writeStateMd(next); } catch (e) { process.stderr.write(`[hufu] boot reconcile err: ${(e as Error).message}\n`); } finally { leave(next); }
         }
@@ -176,7 +177,7 @@ async function main(): Promise<void> {
     if (hits.length > 1) throw new Error('ambiguous_workspace: multiple active workspaces contain this card_id; pass cwd explicitly');
     return hits[0];
   };
-  if (process.env.HUFU_SKIP_BOOT_RECONCILE !== '1' && !isSelfPluginDir(holder.cur.cwd)) {
+  if (process.env.HUFU_SKIP_BOOT_RECONCILE !== '1' && !isSelfPluginDir(holder.cur.cwd) && !isExternalAutopilotLive(holder.cur.store)) {
     const c0 = enter(holder.cur);
     try { await c0.engine.reconcileOnBoot(); writeStateMd(c0); } catch (e) { process.stderr.write(`[hufu] boot reconcile err: ${(e as Error).message}\n`); } finally { leave(c0); }
   }
@@ -435,4 +436,7 @@ async function main(): Promise<void> {
     for (const ctx of ctxPool.values()) try { ctx.store.db.close(); } catch {}
   });
 }
-if (/(?:^|[\\/])mcp-server\.(?:ts|mjs|js)$/.test(process.argv[1] ?? '')) void main();
+if (/(?:^|[\\/])mcp-server\.(?:ts|mjs|js)$/.test(process.argv[1] ?? '')) {
+  if (process.argv[2] === 'autopilot') void runAutopilot(process.argv.slice(3)).then((code) => process.exit(code));
+  else void main();
+}

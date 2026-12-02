@@ -4,13 +4,9 @@ import path from 'node:path';
 import { redactInlineDiff, redactSecrets } from './env.ts';
 import type { ExecutorSpec } from './types.ts';
 
-/** Windows 默认不强加 `--sandbox read-only`（会撞 ACL Error 5），也不默改用户显式配置为无沙箱。 */
 export const CODEX_REVIEW_ARGS_POSIX = ['exec', '--sandbox', 'read-only', '--ephemeral', '-'] as const;
 export const CODEX_REVIEW_ARGS_WINDOWS = ['exec', '--ephemeral', '-'] as const;
-export function codexReviewArgs(platform: string = process.platform): string[] {
-  const args: readonly string[] = platform === 'win32' ? CODEX_REVIEW_ARGS_WINDOWS : CODEX_REVIEW_ARGS_POSIX;
-  return [...args];
-}
+export const codexReviewArgs = (platform: string = process.platform): string[] => [...(platform === 'win32' ? CODEX_REVIEW_ARGS_WINDOWS : CODEX_REVIEW_ARGS_POSIX)];
 
 export const PRESETS = {
   claude: { command: 'claude', args: ['-p', '--output-format', 'text', '--dangerously-skip-permissions'], review_args: ['-p', '--output-format', 'text', '--permission-mode', 'plan'], family: 'claude', prompt_mode: 'stdin' },
@@ -24,107 +20,67 @@ const CODEX_PRESET_WINDOWS = { ...PRESETS.codex, review_args: [...CODEX_REVIEW_A
 export function executorPreset(executor: string, platform?: string): ExecutorSpec | null {
   const name = executor.toLowerCase();
   if (!Object.hasOwn(PRESETS, name)) return null;
-  if (name === 'codex' && platform === 'win32') return CODEX_PRESET_WINDOWS;
-  return PRESETS[name as keyof typeof PRESETS];
+  return name === 'codex' && platform === 'win32' ? CODEX_PRESET_WINDOWS : PRESETS[name as keyof typeof PRESETS];
 }
 
-const QUOTA_RE = /\b429\b|rate[-_ ]?limit|quota exceeded|too many requests|usage limit/i;
-const QUOTA_TAIL_CHARS = 2048;
+const QUOTA_RE = /\b429\b|rate[-_ ]?limit|quota exceeded|too many requests|usage limit/i, QUOTA_TAIL_CHARS = 2048;
 const DIFF_LINE_RE = /^(?:diff --git\b|index [0-9a-f]{7,}|@@ |\\ No newline at end of file|--- |\+\+\+ |[+-]{3}\s|[+-])/;
 const ASSERT_LINE_RE = /^(?:not ok\b|ok \d+\b|#|AssertionError\b|assert(?:ion)?(?:[.:\s]|$)|Expected\b|Received\b|actual:|expected:|operator:|Traceback\b|FAILED\b|pytest\b|vitest\b|jest\b)/i;
 const CLI_HEAD_RE = /^(?:fatal|error|exception|api error|http error)\b|^(?:HTTP\/\d+(?:\.\d+)?\s+429\b|HTTP\s+429\b|429\b)|^(?:quota exceeded|too many requests|usage limit(?: reached)?|rate[-_ ]?limit(?: exceeded)?)[.!]?$/i;
-
-function isQuotaNoiseLine(raw: string): boolean {
-  if (!raw || raw[0] === ' ' || raw[0] === '\t') return true;
-  const s = raw.trim();
-  return !s || DIFF_LINE_RE.test(s) || ASSERT_LINE_RE.test(s);
-}
 
 function protocolQuota(line: string): boolean {
   if (!line.startsWith('{') || !line.endsWith('}')) return false;
   try {
     const obj = JSON.parse(line) as unknown;
     if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return false;
-    const rec = obj as Record<string, unknown>;
-    const err = rec.error;
+    const rec = obj as Record<string, unknown>, err = rec.error;
     const errObj = err && typeof err === 'object' && !Array.isArray(err) ? err as Record<string, unknown> : null;
     const status = rec.status ?? rec.status_code ?? rec.code ?? errObj?.status ?? errObj?.code ?? errObj?.status_code;
-    const isErr = rec.type === 'error' || rec.is_error === true || err != null || status === 429 || status === '429';
-    return Boolean(isErr) && QUOTA_RE.test(line);
-  } catch {
-    return false;
-  }
+    return Boolean(rec.type === 'error' || rec.is_error === true || err != null || status === 429 || status === '429') && QUOTA_RE.test(line);
+  } catch { return false; }
 }
 
-/** 非 0 退出只看 stderr 末段 2KB：CLI 错误头或协议 JSON 尾，跳过断言与 diff 上下文。 */
 export function quotaFromStderrTail(stderr: string): boolean {
   if (!stderr) return false;
   let tail = stderr.length > QUOTA_TAIL_CHARS ? stderr.slice(-QUOTA_TAIL_CHARS) : stderr;
-  if (stderr.length > QUOTA_TAIL_CHARS) {
-    const nl = tail.indexOf('\n');
-    if (nl >= 0) tail = tail.slice(nl + 1);
-  }
-  const kept: string[] = [];
-  for (const raw of tail.split(/\r?\n/)) {
-    if (!raw.trim() || isQuotaNoiseLine(raw)) continue;
-    kept.push(raw.trim());
-  }
+  if (stderr.length > QUOTA_TAIL_CHARS) { const nl = tail.indexOf('\n'); if (nl >= 0) tail = tail.slice(nl + 1); }
+  const kept = tail.split(/\r?\n/).filter((raw) => raw && raw[0] !== ' ' && raw[0] !== '\t' && raw.trim() && !DIFF_LINE_RE.test(raw.trim()) && !ASSERT_LINE_RE.test(raw.trim())).map((r) => r.trim());
   for (let i = kept.length - 1; i >= 0; i--) {
     const ln = kept[i]!;
-    if (ln.startsWith('{') && ln.endsWith('}')) {
-      if (protocolQuota(ln)) return true;
-      break;
-    }
+    if (ln.startsWith('{') && ln.endsWith('}')) { if (protocolQuota(ln)) return true; break; }
   }
   return kept.some((ln) => CLI_HEAD_RE.test(ln) && QUOTA_RE.test(ln));
 }
 
-/** 仅在有界尾窗上执行脱敏，再取 1200 字尾部，既防切掉前缀漏密又防百万字节拖慢耗时。 */
 export function tailSummary(text: string, redact: (text: string) => string = (s) => redactInlineDiff(redactSecrets(s).text)): string {
   let slice = text.length > 8192 ? text.slice(-8192) : text;
-  if (text.length > 8192) {
-    const nl = slice.indexOf('\n');
-    slice = nl >= 0 && nl < 4096 ? slice.slice(nl + 1) : text.slice(-4096);
-  }
+  if (text.length > 8192) { const nl = slice.indexOf('\n'); slice = nl >= 0 && nl < 4096 ? slice.slice(nl + 1) : text.slice(-4096); }
   const clean = redact(slice).trim();
   return clean.length > 1200 ? clean.slice(-1200) : clean;
 }
 
-export function readPidFile(file: string): number | null {
-  try { const n = Number(fs.readFileSync(file, 'utf8').trim()); return Number.isInteger(n) && n > 0 ? n : null; } catch { return null; }
-}
-
-export function dispatchCommandMark(dispatchId: string): string {
-  return `hufu-dispatch:${dispatchId.replace(/[^A-Za-z0-9._-]/g, '_')}`;
-}
+export const readPidFile = (file: string): number | null => { try { const n = Number(fs.readFileSync(file, 'utf8').trim()); return Number.isInteger(n) && n > 0 ? n : null; } catch { return null; } };
+export const dispatchCommandMark = (dispatchId: string): string => `hufu-dispatch:${dispatchId.replace(/[^A-Za-z0-9._-]/g, '_')}`;
 
 export function readProcessCommand(pid: number): string | null {
   try {
     if (process.platform === 'win32') {
       const run = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', `(Get-CimInstance Win32_Process -Filter "ProcessId=${Number(pid)}").CommandLine`], { shell: false, windowsHide: true, encoding: 'utf8', timeout: 4000 });
-      if (run.error || run.status !== 0) return null;
-      return (run.stdout || '').replace(/\r/g, '').trim() || null;
+      return run.error || run.status !== 0 ? null : ((run.stdout || '').replace(/\r/g, '').trim() || null);
     }
     if (fs.existsSync(`/proc/${pid}/cmdline`)) return fs.readFileSync(`/proc/${pid}/cmdline`).toString('utf8').replace(/\0/g, ' ').trim() || null;
     const run = spawnSync('ps', ['-p', String(pid), '-o', 'command='], { shell: false, windowsHide: true, encoding: 'utf8', timeout: 4000 });
-    if (run.error || run.status !== 0) return null;
-    return (run.stdout || '').trim() || null;
+    return run.error || run.status !== 0 ? null : ((run.stdout || '').trim() || null);
   } catch { return null; }
 }
 
 export function hasDispatchMark(command: string, marks: readonly string[]): boolean {
-  const norm = (s: string) => s.replace(/\\/g, '/').toLowerCase();
-  const hay = norm(command);
-  return marks.map((m) => norm(m)).filter(Boolean).some((m) => hay.includes(m));
+  const norm = (s: string) => s.replace(/\\/g, '/').toLowerCase(), hay = norm(command);
+  return marks.map(norm).filter(Boolean).some((m) => hay.includes(m));
 }
 
-export function textField(v: unknown): string {
-  return typeof v === 'string' ? v.trim() : '';
-}
-
-export function resolvedThinking(requestThinking: unknown, specThinking: unknown, hostThinking?: string): string {
-  return textField(requestThinking) || textField(specThinking) || textField(hostThinking);
-}
+export const textField = (v: unknown): string => (typeof v === 'string' ? v.trim() : '');
+export const resolvedThinking = (reqTh: unknown, specTh: unknown, hostTh?: string): string => textField(reqTh) || textField(specTh) || textField(hostTh);
 
 function modelFromArgs(args: readonly string[]): string {
   for (let i = 0; i < args.length; i++) {
@@ -134,28 +90,19 @@ function modelFromArgs(args: readonly string[]): string {
       const next = args[i + 1]!.trim();
       if (next && !next.startsWith('-') && !next.includes('{')) return next;
     }
-    const eq = /^--model=(.*)$/.exec(a);
-    const inline = eq?.[1]?.trim() ?? '';
+    const inline = /^--model=(.*)$/.exec(a)?.[1]?.trim() ?? '';
     if (inline && !inline.includes('{')) return inline;
   }
   return '';
 }
 
-function hasModelFlag(args: readonly string[]): boolean {
-  for (const a of args) {
-    if (a === '--') break;
-    if (a === '--model' || a === '-m' || a.startsWith('--model=')) return true;
-  }
+const hasModelFlag = (args: readonly string[]): boolean => {
+  for (const a of args) { if (a === '--') break; if (a === '--model' || a === '-m' || a.startsWith('--model=')) return true; }
   return false;
-}
+};
 
-/** 回执模型取最终 argv，不采用请求里未进入启动参数的 model。 */
-export function launchedModel(args: readonly string[], raw: readonly string[], specModel: string): string {
-  const flagged = modelFromArgs(args);
-  if (flagged) return flagged;
-  if (specModel && raw.some((x) => x.includes('{model}'))) return specModel;
-  return '';
-}
+export const launchedModel = (args: readonly string[], raw: readonly string[], specModel: string): string =>
+  modelFromArgs(args) || (specModel && raw.some((x) => x.includes('{model}')) ? specModel : '');
 
 export function thinkingFromArgs(args: readonly string[]): string {
   for (let i = 0; i < args.length; i++) {
@@ -165,8 +112,7 @@ export function thinkingFromArgs(args: readonly string[]): string {
       const next = args[i + 1]!.trim();
       if (next && !next.startsWith('-') && !next.includes('{')) return next;
     }
-    const eq = /^--(?:effort|reasoning-effort|thinking)=(.*)$/.exec(a);
-    const inline = eq?.[1]?.trim() ?? '';
+    const inline = /^--(?:effort|reasoning-effort|thinking)=(.*)$/.exec(a)?.[1]?.trim() ?? '';
     if (inline && !inline.includes('{')) return inline;
     if ((a === '-c' || a === '--config') && args[i + 1]) {
       const m = /^model_reasoning_effort\s*=\s*["']?([^"'\s]+)["']?$/i.exec(args[i + 1]!.trim());
@@ -183,25 +129,21 @@ export function addModelFlag(args: string[], raw: readonly string[], specModel: 
   }
 }
 
-export function diffCap(spec: ExecutorSpec): number {
+export const diffCap = (spec: ExecutorSpec): number => {
   const raw = Number(spec.review_diff_max_bytes);
   return Number.isFinite(raw) ? Math.min(524_288, Math.max(1024, Math.floor(raw))) : 122_880;
-}
-
-function clipUtf8(buf: Buffer, capBytes: number): string {
-  let end = Math.min(capBytes, buf.length);
-  while (end > 0 && end < buf.length && (buf[end]! & 0xc0) === 0x80) end -= 1;
-  return buf.subarray(0, end).toString('utf8');
-}
+};
 
 export function formatInlinePrompt(prompt: string, stat: string, diff: string, range: string, capBytes: number, redact = redactInlineDiff): string {
-  const fence = '```';
-  const blocks: string[] = [];
-  const safeStat = redact(stat.trim());
+  const fence = '```', blocks: string[] = [], safeStat = redact(stat.trim());
   if (safeStat) blocks.push(`### diff --stat\n${fence}text\n${safeStat.slice(0, 4000)}\n${fence}`);
   let safeDiff = redact(diff);
   const buf = Buffer.from(safeDiff, 'utf8');
-  if (buf.length > capBytes) safeDiff = `${clipUtf8(buf, capBytes)}\n... [diff truncated at ${capBytes} bytes]`;
+  if (buf.length > capBytes) {
+    let end = Math.min(capBytes, buf.length);
+    while (end > 0 && end < buf.length && (buf[end]! & 0xc0) === 0x80) end -= 1;
+    safeDiff = `${buf.subarray(0, end).toString('utf8')}\n... [diff truncated at ${capBytes} bytes]`;
+  }
   blocks.push(safeDiff.trim() ? `### diff\n${fence}diff\n${safeDiff.trim()}\n${fence}` : `(empty diff for ${range})`);
   return `${redact(prompt).trimEnd()}\n\n## Inline Diff (read-only reference)\n\n${blocks.join('\n\n')}\n`;
 }
@@ -210,25 +152,16 @@ export function writeJsonAtomic(file: string, data: unknown): void {
   fs.mkdirSync(path.dirname(file), { recursive: true });
   const tmp = `${file}.tmp.${process.pid}.${Date.now()}.${Math.random().toString(16).slice(2)}`;
   fs.writeFileSync(tmp, JSON.stringify(data), { encoding: 'utf8', mode: 0o600 });
-  try { fs.chmodSync(tmp, 0o600); } catch { /* mode already requested at write */ }
+  try { fs.chmodSync(tmp, 0o600); } catch {}
   fs.renameSync(tmp, file);
-  try { fs.chmodSync(file, 0o600); } catch { /* best-effort private file */ }
+  try { fs.chmodSync(file, 0o600); } catch {}
 }
 
-export function readJson<T>(file: string): T | null {
-  try { return fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, 'utf8')) as T : null; } catch { return null; }
-}
+export const readJson = <T>(file: string): T | null => { try { return fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, 'utf8')) as T : null; } catch { return null; } };
+export const envJson = <T>(key: string): T | undefined => { const raw = process.env[key]; if (!raw) return undefined; try { return JSON.parse(raw) as T; } catch { return undefined; } };
 
-export function envJson<T>(key: string): T | undefined {
-  const raw = process.env[key];
-  if (!raw) return undefined;
-  try { return JSON.parse(raw) as T; } catch { return undefined; }
-}
-
-/** 仅按最后一条非空行判定。合法 VERDICT 头或单行 JSON verdict 返回 verdict_invalid=false；缺头则 ask 且 verdict_invalid=true。 */
 export function parseVerdict(text: string): { verdict: 'pass' | 'fail' | 'ask'; verdict_invalid: boolean } {
-  const lines = text.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
-  const last = lines[lines.length - 1];
+  const last = text.split(/\r?\n/).map((l) => l.trim()).filter(Boolean).at(-1);
   if (!last) return { verdict: 'ask', verdict_invalid: true };
   const m = last.match(/^VERDICT:\s*(PASS|FAIL|ASK)\s*$/i);
   if (m?.[1]) return { verdict: m[1].toLowerCase() as 'pass' | 'fail' | 'ask', verdict_invalid: false };

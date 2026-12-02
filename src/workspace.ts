@@ -5,16 +5,10 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 export interface WorkspaceInfo {
-  normCwd: string;
-  worktreeRoot: string;
-  gitMainRoot: string | null;
-  gitCommonDir: string | null;
-  isLinkedWorktree: boolean;
-  worktreeKey: string;
-  isGit: boolean;
+  normCwd: string; worktreeRoot: string; gitMainRoot: string | null; gitCommonDir: string | null;
+  isLinkedWorktree: boolean; worktreeKey: string; isGit: boolean;
 }
 
-/** 向上找到最近已存在的真实路径，再拼回尚未创建的尾部相对段。 */
 export function nearestReal(p: string): string {
   const parts: string[] = [];
   for (let cur = path.resolve(p), prev = ''; cur !== prev; prev = cur, cur = path.dirname(cur)) {
@@ -24,46 +18,32 @@ export function nearestReal(p: string): string {
 }
 
 export function normFsPath(p: string): string {
-  const real = nearestReal(p);
-  const trimmed = real.length > 3 ? real.replace(/[\\/]+$/, '') : real;
+  const real = nearestReal(p), trimmed = real.length > 3 ? real.replace(/[\\/]+$/, '') : real;
   return process.platform === 'win32' ? trimmed.replace(/^[a-z]:/, (m) => m.toUpperCase()) : trimmed;
 }
 
-/** 比较键：只统一斜杠、去尾分隔符并小写，不 realpath，以便和库里记下的路径对齐。 */
-export function normWtKey(p: string): string {
-  return p.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
-}
-
-export function isInsideReal(parent: string, child: string): boolean {
+export const normWtKey = (p: string): string => p.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
+export const isInsideReal = (parent: string, child: string): boolean => {
   const rel = path.relative(normFsPath(parent), normFsPath(child));
   return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
-}
+};
 
-/** 解析 git origin，返回小写 `host/repo/path`（去掉尾部 `.git`）。 */
 export function remoteHost(url: string): string {
   const raw = url.trim();
   if (!raw) return '';
-  let host = '';
-  let rest = '';
+  let host = '', rest = '';
   if (raw.includes('://')) {
-    try {
-      const u = new URL(raw);
-      host = u.hostname.toLowerCase();
-      rest = u.pathname.replace(/^\/+/, '').replace(/\/+$/, '');
-    } catch { return ''; }
+    try { const u = new URL(raw); host = u.hostname.toLowerCase(); rest = u.pathname.replace(/^\/+|\/+$/g, ''); } catch { return ''; }
   } else {
     const m = raw.match(/^(?:[^@]+@)?([^:/]+)[:/](.+)$/);
     if (!m?.[1] || !m[2]) return '';
-    host = m[1].toLowerCase();
-    rest = m[2].replace(/^\/+/, '').replace(/\/+$/, '');
+    host = m[1].toLowerCase(); rest = m[2].replace(/^\/+|\/+$/g, '');
   }
   rest = rest.replace(/\.git$/i, '').replace(/\/+$/, '');
   return host ? (rest ? `${host}/${rest}` : host) : '';
 }
 
-export function pathHash(p: string): string {
-  return crypto.createHash('sha256').update(normFsPath(p)).digest('hex').slice(0, 16);
-}
+export const pathHash = (p: string): string => crypto.createHash('sha256').update(normFsPath(p)).digest('hex').slice(0, 16);
 
 const PLUGIN_SELF_ROOT = (() => {
   try {
@@ -89,7 +69,6 @@ const hasHufuAnchor = (d: string): boolean => {
   return fs.existsSync(path.join(h, 'config.json')) || fs.existsSync(path.join(h, 'HANDOFF.md')) || fs.existsSync(path.join(h, 'STATE.md'));
 };
 
-/** 统一解析当前目录所在的工作树根、Git 公共目录与非 Git 锚点。 */
 export function resolveWorkspace(cwd: string): WorkspaceInfo {
   const normCwd = normFsPath(cwd);
   for (let d = normCwd, prev = ''; d !== prev; prev = d, d = path.dirname(d)) {
@@ -97,17 +76,13 @@ export function resolveWorkspace(cwd: string): WorkspaceInfo {
     if (!fs.existsSync(git)) continue;
     try {
       const st = fs.statSync(git);
-      if (st.isDirectory()) {
-        const common = normFsPath(git);
-        return { normCwd, worktreeRoot: d, gitMainRoot: d, gitCommonDir: common, isLinkedWorktree: false, worktreeKey: pathHash(d), isGit: true };
-      }
+      if (st.isDirectory()) return { normCwd, worktreeRoot: d, gitMainRoot: d, gitCommonDir: normFsPath(git), isLinkedWorktree: false, worktreeKey: pathHash(d), isGit: true };
       if (st.isFile()) {
         const m = fs.readFileSync(git, 'utf8').match(/gitdir:\s*(.+)/);
         if (m?.[1]) {
           const gd = path.resolve(d, m[1].trim()), marker = path.join(gd, 'commondir');
           const common = normFsPath(fs.existsSync(marker) ? path.resolve(gd, fs.readFileSync(marker, 'utf8').trim()) : gd);
-          const mainRoot = path.basename(common) === '.git' ? path.dirname(common) : d;
-          return { normCwd, worktreeRoot: d, gitMainRoot: mainRoot, gitCommonDir: common, isLinkedWorktree: true, worktreeKey: pathHash(d), isGit: true };
+          return { normCwd, worktreeRoot: d, gitMainRoot: path.basename(common) === '.git' ? path.dirname(common) : d, gitCommonDir: common, isLinkedWorktree: true, worktreeKey: pathHash(d), isGit: true };
         }
       }
     } catch {}
@@ -124,8 +99,7 @@ export function resolveWorkspace(cwd: string): WorkspaceInfo {
 
 export function clipUtf8(buf: Buffer, max = 2048, over = buf.length > max, note = '\n…[已截断：STATE.md 超过 2KB]'): string {
   if (!over) return buf.toString('utf8');
-  const noteBytes = Buffer.byteLength(note, 'utf8'), limit = Math.max(0, max - noteBytes);
-  let end = Math.min(buf.length, limit);
+  let end = Math.min(buf.length, Math.max(0, max - Buffer.byteLength(note, 'utf8')));
   while (end > 0 && end < buf.length && (buf[end]! & 0xc0) === 0x80) end--;
   return buf.subarray(0, end).toString('utf8') + note;
 }
@@ -134,28 +108,19 @@ export type SafeFileResult = { kind: 'ok'; buf: Buffer; size: number; mtimeMs: n
 export function inspectSafeFile(cwd: string, file: string, maxRead: number): SafeFileResult {
   try {
     const dir = path.dirname(file);
-    let dst: fs.Stats;
-    try {
-      dst = fs.lstatSync(dir);
-      if (!dst.isDirectory() || !isInsideReal(cwd, dir)) return { kind: 'unsafe' };
-    } catch (e: unknown) {
-      return (e as NodeJS.ErrnoException)?.code === 'ENOENT' ? { kind: 'missing' } : { kind: 'unsafe' };
-    }
-    let st: fs.Stats;
-    try { st = fs.lstatSync(file); } catch (e: unknown) {
-      return (e as NodeJS.ErrnoException)?.code === 'ENOENT' ? { kind: 'missing' } : { kind: 'unsafe' };
-    }
+    let dst: fs.Stats, st: fs.Stats;
+    try { dst = fs.lstatSync(dir); if (!dst.isDirectory() || !isInsideReal(cwd, dir)) return { kind: 'unsafe' }; }
+    catch (e) { return (e as NodeJS.ErrnoException)?.code === 'ENOENT' ? { kind: 'missing' } : { kind: 'unsafe' }; }
+    try { st = fs.lstatSync(file); }
+    catch (e) { return (e as NodeJS.ErrnoException)?.code === 'ENOENT' ? { kind: 'missing' } : { kind: 'unsafe' }; }
     if (!st.isFile() || !isInsideReal(cwd, file)) return { kind: 'unsafe' };
     const fd = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0));
     try {
-      const dst2 = fs.lstatSync(dir);
-      if (!dst2.isDirectory() || !isInsideReal(cwd, dir)) return { kind: 'unsafe' };
-      if ((dst.ino !== 0 && dst2.ino !== dst.ino) || (dst.dev !== 0 && dst2.dev !== dst.dev)) return { kind: 'unsafe' };
-      const fst = fs.fstatSync(fd);
-      if (!fst.isFile() || !isInsideReal(cwd, file)) return { kind: 'unsafe' };
-      if ((st.ino !== 0 && fst.ino !== st.ino) || (st.dev !== 0 && fst.dev !== st.dev)) return { kind: 'unsafe' };
+      const dst2 = fs.lstatSync(dir), fst = fs.fstatSync(fd);
+      if (!dst2.isDirectory() || !isInsideReal(cwd, dir) || (dst.ino !== 0 && dst2.ino !== dst.ino) || (dst.dev !== 0 && dst2.dev !== dst.dev)) return { kind: 'unsafe' };
+      if (!fst.isFile() || !isInsideReal(cwd, file) || (st.ino !== 0 && fst.ino !== st.ino) || (st.dev !== 0 && fst.dev !== st.dev)) return { kind: 'unsafe' };
       const buf = Buffer.allocUnsafe(Math.min(fst.size, maxRead));
-      const n = fs.readSync(fd, buf, 0, buf.length, 0);
+      const n = buf.length ? fs.readSync(fd, buf, 0, buf.length, 0) : 0;
       return { kind: 'ok', buf: buf.subarray(0, n), size: fst.size, mtimeMs: fst.mtimeMs };
     } finally { fs.closeSync(fd); }
   } catch { return { kind: 'unsafe' }; }

@@ -41,16 +41,15 @@ function verifyRunEnv(): NodeJS.ProcessEnv {
   return env;
 }
 
-type VerifyResult = { ok: true } | { ok: false; argv: string[]; output: string };
+export type VerifyResult = { ok: true } | { ok: false; argv: string[]; output: string };
 
-async function runOneVerify(t: TicketRecord, argv: string[]): Promise<VerifyResult> {
+export async function runVerifyCommand(cwd: string, argv: string[], timeoutMs = 60_000): Promise<VerifyResult> {
   const bin = argv[0];
   if (!bin) return { ok: false, argv, output: 'empty argv' };
-
   try {
     return await new Promise<VerifyResult>((resolve) => {
       const child = spawn(bin, argv.slice(1), {
-        cwd: t.worktree, shell: false, windowsHide: true, env: verifyRunEnv(), stdio: ['ignore', 'pipe', 'pipe'],
+        cwd, shell: false, windowsHide: true, env: verifyRunEnv(), stdio: ['ignore', 'pipe', 'pipe'],
       });
       const maxBuffer = 1024 * 1024;
       let failure = '';
@@ -72,14 +71,12 @@ async function runOneVerify(t: TicketRecord, argv: string[]): Promise<VerifyResu
         return chunks;
       };
       const stdout = collect(child.stdout, 'stdout'), stderr = collect(child.stderr, 'stderr');
-      const timer = setTimeout(() => kill('verify command timed out after 60000ms'), 60_000);
+      const ms = Math.max(1, Math.floor(timeoutMs));
+      const timer = setTimeout(() => kill(`verify command timed out after ${ms}ms`), ms);
       child.on('error', (err) => { failure ||= err.message; });
       child.once('close', (status) => {
         clearTimeout(timer);
-        if (!failure && status === 0) {
-          resolve({ ok: true });
-          return;
-        }
+        if (!failure && status === 0) { resolve({ ok: true }); return; }
         const output = [`exit ${status ?? 'null'}`, Buffer.concat(stdout).toString('utf8'), Buffer.concat(stderr).toString('utf8'), failure].filter(Boolean).join('\n');
         resolve({ ok: false, argv, output });
       });
@@ -89,113 +86,76 @@ async function runOneVerify(t: TicketRecord, argv: string[]): Promise<VerifyResu
   }
 }
 
-type GateHost = Pick<HufuEngine, 'store' | 'adapter' | 'project' | 'trackerKind' | 'allowedIgnored'>;
+const runOneVerify = (t: TicketRecord, argv: string[]) => runVerifyCommand(t.worktree, argv, 60_000);
+
+type GateHost = Pick<HufuEngine, 'store' | 'adapter' | 'project' | 'trackerKind' | 'allowedIgnored' | 'deadlineMs'>;
 
 export class EngineGates {
   private readonly activeGc = new Set<string>();
   private readonly engine: GateHost;
   private readonly audit: EngineAudit;
-
-  constructor(engine: GateHost, audit: EngineAudit) {
-    this.engine = engine;
-    this.audit = audit;
-  }
-
+  constructor(engine: GateHost, audit: EngineAudit) { this.engine = engine; this.audit = audit; }
   private get store() { return this.engine.store; }
   private get adapter() { return this.engine.adapter; }
   private gitRead(worktree: string, args: string[]): string | null {
     try {
-      const res = spawnSync('git', ['-C', worktree, '-c', 'safe.directory=*', ...args], {
-        encoding: 'utf8', shell: false, windowsHide: true, timeout: 10_000, env: gitReadEnv(),
-      });
-      if (res.error || res.status !== 0) return null;
-      return typeof res.stdout === 'string' ? res.stdout : '';
+      const res = spawnSync('git', ['-C', worktree, '-c', 'safe.directory=*', ...args], { encoding: 'utf8', shell: false, windowsHide: true, timeout: 10_000, env: gitReadEnv() });
+      return res.error || res.status !== 0 ? null : (typeof res.stdout === 'string' ? res.stdout : '');
     } catch { return null; }
   }
   private readHeadSha(worktree: string): string {
     const sha = (this.gitRead(worktree, ['rev-parse', 'HEAD']) ?? '').trim().toLowerCase();
     return isSha40(sha) ? sha : '';
   }
-  /** `--no-renames` 把改名拆成源删除+目标新增；`-z` 给原始路径，避免八进制转义把中文误判越界。失败返回 null。 */
   private diffNames(worktree: string, base: string, head: string): string[] | null {
     const out = this.gitRead(worktree, ['diff', '--no-renames', '--name-only', '-z', `${base}..${head}`]);
-    if (out == null) return null;
-    return out.split('\0').filter((s) => s.length > 0);
+    return out == null ? null : out.split('\0').filter((s) => s.length > 0);
   }
-  /** null 表示不必拦截。`unread` 表示真实本地仓库读失败，不得当成范围内。 */
   private scopeHit(t: TicketRecord, headHint?: string | null): { outside: string[]; allowed: string[]; base: string; head: string } | { unread: true; base: string; head: string } | null {
     const allowed = t.allowed_files ?? [];
-    if (!allowed.length || t.host !== 'local' || !t.worktree || !fs.existsSync(t.worktree)) return null;
-    if (!fs.existsSync(path.join(t.worktree, '.git'))) return null;
+    if (!allowed.length || t.host !== 'local' || !t.worktree || !fs.existsSync(t.worktree) || !fs.existsSync(path.join(t.worktree, '.git'))) return null;
     const base = typeof t.base_sha === 'string' ? t.base_sha.trim().toLowerCase() : '';
     if (!isSha40(base)) return null;
-    const hinted = typeof headHint === 'string' ? headHint.trim().toLowerCase() : '';
-    const stored = isSha40(t.head_sha) ? t.head_sha : '';
-    let head = isSha40(hinted) ? hinted : stored;
-    if (!head) {
-      head = this.readHeadSha(t.worktree);
-      if (!head) return { unread: true, base, head: '' };
-    }
+    const hinted = typeof headHint === 'string' ? headHint.trim().toLowerCase() : '', stored = isSha40(t.head_sha) ? t.head_sha : '';
+    const head = isSha40(hinted) ? hinted : (stored || this.readHeadSha(t.worktree));
+    if (!head) return { unread: true, base, head: '' };
     if (head === base) return null;
     const files = this.diffNames(t.worktree, base, head);
     if (!files) return { unread: true, base, head };
-    const outside: string[] = [];
-    for (const f of files) {
-      if (fileMatchesAllowed(f, allowed)) continue;
-      outside.push(normalizeRepoPath(f) ?? f);
-    }
-    outside.sort();
+    const outside = files.filter((f) => !fileMatchesAllowed(f, allowed)).map((f) => normalizeRepoPath(f) ?? f).sort();
     return outside.length ? { outside, allowed, base, head } : null;
   }
   private noteScopeViolation(id: string, rev: number, hit: { outside: string[]; allowed: string[]; base: string; head: string }): void {
-    const shown = hit.outside.slice(0, 20);
-    const more = hit.outside.length > shown.length ? ` 等 ${hit.outside.length} 个文件` : '';
+    const shown = hit.outside.slice(0, 20), more = hit.outside.length > shown.length ? ` 等 ${hit.outside.length} 个文件` : '';
     const line = redactAuditText(`scope_violation: 改动超出 allowed_files。越界: ${shown.join(', ')}${more}。允许: ${hit.allowed.join(', ')}。请把改动收回允许路径并重新提交后再进入审查。`);
     this.store.tx(() => {
       const cur = this.store.getTicket(id);
-      if (!cur || cur.revision !== rev) return;
-      if (cur.state !== 'queued' && cur.state !== 'launching' && cur.state !== 'running') return;
-      const arr = pendingLines(cur.pending_input_json).filter((x) => !x.startsWith('scope_violation:'));
-      arr.push(line);
-      cur.pending_input_json = JSON.stringify(arr);
-      cur.state = 'queued';
-      this.store.saveTicket(cur);
+      if (!cur || cur.revision !== rev || (cur.state !== 'queued' && cur.state !== 'launching' && cur.state !== 'running')) return;
+      cur.pending_input_json = JSON.stringify([...pendingLines(cur.pending_input_json).filter((x) => !x.startsWith('scope_violation:')), line]);
+      cur.state = 'queued'; this.store.saveTicket(cur);
       this.audit(id, 'scope_violation', String(hit.outside.length), null, { outside: hit.outside.slice(0, 100), allowed_files: hit.allowed, base_sha: hit.base, head_sha: hit.head });
     });
   }
-  /** 读失败不写 pending，避免被当成打回实现。状态保持 queued，下一轮仍走审查前核验。同一 base/head 只记一条。 */
   private noteScopeUnread(id: string, rev: number, base: string, head: string): void {
     this.store.tx(() => {
       const cur = this.store.getTicket(id);
-      if (!cur || cur.revision !== rev) return;
-      if (cur.state !== 'queued' && cur.state !== 'launching' && cur.state !== 'running') return;
+      if (!cur || cur.revision !== rev || (cur.state !== 'queued' && cur.state !== 'launching' && cur.state !== 'running')) return;
       const prev = this.store.db.prepare(`SELECT payload_json FROM audit_log WHERE ticket_id=? AND event_type='scope_unread' ORDER BY seq DESC LIMIT 1`).get(id) as { payload_json: string } | undefined;
-      if (prev) {
-        try {
-          const p = JSON.parse(prev.payload_json) as { base_sha?: string; head_sha?: string };
-          if (p.base_sha === base && p.head_sha === head) return;
-        } catch { /* 坏记录则再记一条 */ }
-      }
+      if (prev) { try { const p = JSON.parse(prev.payload_json) as { base_sha?: string; head_sha?: string }; if (p.base_sha === base && p.head_sha === head) return; } catch {} }
       this.audit(id, 'scope_unread', 'diff_read_failed', null, { base_sha: base, head_sha: head });
     });
   }
-  /** impl_done 之后：本地真实 git 工作树才核对 allowed_files。越界则留在 queued，不增加 review_fails。读失败同样留在 queued 待核验。 */
   guardScopeAfterImpl(id: string, headHint?: string | null): void {
     const t = this.store.getTicket(id);
     if (!t || (t.state !== 'queued' && t.state !== 'launching' && t.state !== 'running')) return;
     const hit = this.scopeHit(t, headHint);
-    if (!hit) return;
-    if ('unread' in hit) { this.noteScopeUnread(id, t.revision, hit.base, hit.head); return; }
-    this.noteScopeViolation(id, t.revision, hit);
+    if (hit) { if ('unread' in hit) this.noteScopeUnread(id, t.revision, hit.base, hit.head); else this.noteScopeViolation(id, t.revision, hit); }
   }
   private verifyLockKey(id: string): string { return `verify_lock:${id}`; }
-  verifyLockActive(id: string): boolean {
-    return this.store.isProcessLockLive(this.store.getMetaJson(this.verifyLockKey(id)));
-  }
+  verifyLockActive(id: string): boolean { return this.store.isProcessLockLive(this.store.getMetaJson(this.verifyLockKey(id))); }
   lockVerifyCancelUncertain(cur: TicketRecord): void {
     const rev = cur.revision;
-    cur.state = 'cancel_uncertain';
-    this.store.saveTicket(cur);
+    cur.state = 'cancel_uncertain'; this.store.saveTicket(cur);
     this.store.db.prepare(`INSERT OR IGNORE INTO cards(id,ticket_id,expected_revision,kind,title,body,options_json,decision,decided_at) VALUES(?,?,?,?,?,?,?,?,?)`)
       .run(`card:${cur.id}:verify_cu:${rev}`, cur.id, rev, 'cancel_uncertain', '校验停票待确认', '', JSON.stringify(['confirmed_dead', 'confirmed_dead_stop']), null, null);
     this.audit(cur.id, 'cancel_uncertain', 'verify_lock_active');
@@ -267,13 +227,16 @@ export class EngineGates {
     const owner = `${process.pid}:${BOOT_ID}:${crypto.randomBytes(4).toString('hex')}`;
     try {
       for (let i = 0; i < cmds.length; i++) {
+        const rem = this.engine.deadlineMs ? this.engine.deadlineMs - Date.now() : 60_000;
+        if (rem <= 0) return 'stale_or_busy';
         const live = this.claimVerifySlot(t, rev, owner);
         if (!live || !fs.existsSync(live.worktree)) return 'stale_or_busy';
         const argv = live.verify_commands?.[i] ?? cmds[i];
         if (!argv) continue;
-        const hit = await runOneVerify(live, argv);
+        const hit = await runVerifyCommand(live.worktree, argv, Math.min(60_000, rem));
         if (this.store.getMetaJson<{ owner?: string }>(this.verifyLockKey(t.id))?.owner !== owner) return 'stale_or_busy';
         if (hit.ok) continue;
+        if (this.engine.deadlineMs && Date.now() >= this.engine.deadlineMs) return 'stale_or_busy';
         return this.noteVerifyFailed(t, rev, hit.argv, hit.output) ? 'verify_failed' : 'stale_or_busy';
       }
       if (!this.currentVerifyTicket(t, rev)) return 'stale_or_busy';
@@ -298,9 +261,10 @@ export class EngineGates {
     if (now - ts > 10 * 60 * 1000) return true;
     try { process.kill(pid, 0); return false; } catch (e) { return (e as NodeJS.ErrnoException).code === 'ESRCH'; }
   }
-  releaseStaleGcLocks(): void {
+  releaseStaleGcLocks(scope?: ReadonlySet<string>): void {
     const rows = this.store.db.prepare(`SELECT ticket_id FROM gc_queue WHERE state='running'`).all() as Array<{ ticket_id: string }>;
     for (const row of rows) {
+      if (scope && !scope.has(row.ticket_id)) continue;
       const owner = this.store.getMetaJson<string>(`gc_lock:${row.ticket_id}`);
       if (!this.gcLockStale(owner, Date.now(), row.ticket_id)) continue;
       this.store.tx(() => {
@@ -488,8 +452,21 @@ export class EngineGates {
     try { merged = await merge(); }
     catch (e) { merged = { merged: false, error: (e as Error).message }; }
     if (!merged.merged) {
-      this.store.tx(() => { const cur = this.store.getTicket(id)!; if (cur.state === 'merging') { cur.state = 'ready_to_merge'; this.store.saveTicket(cur); } });
-      return { ok: false, reason: merged.error ?? 'merge_failed' };
+      const errTxt = merged.error ?? 'merge_failed';
+      const isConflict = /conflict/i.test(errTxt);
+      this.store.tx(() => {
+        const cur = this.store.getTicket(id);
+        if (!cur || cur.state !== 'merging') return;
+        cur.state = isConflict ? 'waiting_human' : 'ready_to_merge';
+        this.store.saveTicket(cur);
+        if (isConflict) {
+          const safe = redactAuditText(errTxt).replace(/\s+/g, ' ').trim().slice(0, 240);
+          this.audit(id, 'merge_conflict', safe);
+          this.store.db.prepare(`INSERT OR IGNORE INTO cards(id,ticket_id,expected_revision,kind,title,body,options_json,decision,decided_at) VALUES(?,?,?,?,?,?,?,?,?)`)
+            .run(`card:${id}:merge_conflict:${expectedRev}`, id, expectedRev, 'ask', '合入目标分支发生冲突', `自动合入 ${cur.target_branch} 时检测到冲突（已中止合并保护主树干净）：${safe}\n可用动作：retry_impl 变基解冲突；stop 终止。`, JSON.stringify(['retry_impl', 'stop']), null, null);
+        }
+      });
+      return { ok: false, reason: errTxt };
     }
     this.store.tx(() => {
       const cur = this.store.getTicket(id)!; cur.state = 'merged'; this.store.saveTicket(cur);

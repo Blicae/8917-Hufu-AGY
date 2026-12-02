@@ -1,4 +1,4 @@
-import type { BulletinEntry, CampaignPlan as Plan, CapabilityItem as Capability, CardRecord as Card, ConfigMeta, ExecutorLiveStatus as BusyExec, GcRecord as Gc, HandoffCompass, HostHealthSnapshot, MergeGateView, MrDetail, ModelScoreDay as Day, ReleaseState as Release, ReviewMode, RoutingConfig, SessionGuardSnapshot, SessionPolicy as Policy, TelemetryPool as Pool, TelemetrySnapshot as Telemetry, TrackerKind, TrackSummary, WaveSummary, WorkflowConfig, WorkspaceSummary } from '../types.ts';
+import type { AutopilotView, BulletinEntry, CampaignPlan as Plan, CapabilityItem as Capability, CardRecord as Card, ConfigMeta, ExecutorLiveStatus as BusyExec, GcRecord as Gc, HandoffCompass, HostHealthSnapshot, MergeGateView, MrDetail, ModelScoreDay as Day, ReleaseState as Release, ReviewMode, RoutingConfig, SessionGuardSnapshot, SessionPolicy as Policy, TelemetryPool as Pool, TelemetrySnapshot as Telemetry, TrackerKind, TrackSummary, WaveSummary, WorkflowConfig, WorkspaceSummary } from '../types.ts';
 
 export type Stream = { id: string; label: string; total?: number; merged?: number; active?: number };
 type Bulletin = BulletinEntry & { actor_from?: string | null; actor_to?: string | null };
@@ -16,7 +16,7 @@ export type Snap = {
   unbound?: boolean;
   workspace_id?: string; workspaces?: WorkspaceSummary[]; synced_at?: string; server_version?: string;
   repo?: string; target_branch?: string; tracker_kind?: TrackerKind; workflow?: WorkflowConfig; routing?: RoutingConfig; config_meta?: ConfigMeta; capabilities?: Capability[]; bulletin?: Bulletin[];
-  cards?: Card[]; ready?: Ticket[]; flying?: Ticket[]; gc_queue?: Gc[]; done?: Ticket[]; waves?: WaveSummary[]; tracks?: TrackSummary[]; plan?: (Plan & { streams?: Stream[] }) | null; streams?: Stream[]; release?: Release | null;
+  cards?: Card[]; ready?: Ticket[]; flying?: Ticket[]; gc_queue?: Gc[]; done?: Ticket[]; waves?: WaveSummary[]; tracks?: TrackSummary[]; plan?: (Plan & { streams?: Stream[] }) | null; autopilot?: AutopilotView | null; streams?: Stream[]; release?: Release | null;
   policy?: Policy | null; executors?: { coding?: string[]; review?: string[]; pools?: Record<string, string> }; busy_executors?: Record<string, BusyExec>; host_health?: HostHealthSnapshot | null; guard?: Guard | null; scorecard?: Day[]; telemetry?: Telemetry | null;
   auto_merge?: boolean; gc_auto_delete?: boolean;
   bulletin_total?: number; bulletin_today?: number; scorecard_by_host?: Record<string, Day[]>;
@@ -110,56 +110,35 @@ const fmtBytes = (b: number): string => (b >= 1048576 ? `${(b / 1048576).toFixed
 export function dur(sec?: number | null): string {
   if (sec == null || !Number.isFinite(sec) || sec < 0) return '—';
   const t = Math.floor(sec), h = Math.floor(t / 3600), m = Math.floor((t % 3600) / 60), s = t % 60;
-  if (h) return `${h} 小时 ${m} 分`;
-  if (m) return `${m} 分 ${s} 秒`;
-  return `${s} 秒`;
+  return h ? `${h} 小时 ${m} 分` : m ? `${m} 分 ${s} 秒` : `${s} 秒`;
 }
-export function durMs(ms?: number | null): string {
-  return ms != null && Number.isFinite(ms) ? dur(ms / 1000) : '—';
-}
+export const durMs = (ms?: number | null): string => (ms != null && Number.isFinite(ms) ? dur(ms / 1000) : '—');
 export function clock(ts: string): string {
   const ms = Date.parse(ts);
   if (!Number.isFinite(ms)) return '--:--';
   const d = new Date(ms);
   return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
 }
-function localTodayStartMs(nowMs = Date.now()): number {
-  const d = new Date(nowMs);
-  return new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
-}
-export function isArchivedRow(r: Row, _nowMs = Date.now()): boolean {
-  return r.state === 'merged' || r.state === 'stopped';
-}
-function resetTxt(hours?: number | null): string {
-  if (hours == null || !Number.isFinite(hours) || hours < 0) return '';
-  if (hours < 24) return `${Math.max(1, Math.round(hours))} 小时后重置`;
-  return `${Math.max(1, Math.round(hours / 24))} 天后重置`;
-}
+const localTodayStartMs = (nowMs = Date.now()): number => { const d = new Date(nowMs); return new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime(); };
+export const isArchivedRow = (r: Row, _nowMs = Date.now()): boolean => r.state === 'merged' || r.state === 'stopped';
+const resetTxt = (hours?: number | null): string => (hours == null || !Number.isFinite(hours) || hours < 0 ? '' : hours < 24 ? `${Math.max(1, Math.round(hours))} 小时后重置` : `${Math.max(1, Math.round(hours / 24))} 天后重置`);
 function brandOf(name: string): Brand | null {
   const s = name.toLowerCase();
   if (s.includes('claude') || s.includes('anthropic')) return 'claude';
   if (s.includes('gemini') || s.includes('google')) return 'gemini';
   if (s.includes('grok')) return 'grok';
   if (s.includes('codex') || s.includes('gpt') || s.includes('openai')) return 'codex';
-  if (s.includes('kimi')) return 'kimi';
-  if (s.includes('glm') || s.includes('zhipu')) return 'glm';
-  if (s.includes('minimax')) return 'minimax';
-  return null;
+  return s.includes('kimi') ? 'kimi' : (s.includes('glm') || s.includes('zhipu')) ? 'glm' : s.includes('minimax') ? 'minimax' : null;
 }
 export const mark = (name: string): string => {
-  const trimmed = name.trim();
-  const b = trimmed ? brandOf(trimmed) : null;
-  if (b) return `<span class="mark mark-${b}" aria-hidden="true">${LOGOS[b]}</span>`;
-  return trimmed ? `<span class="mark mark-fb">${esc(trimmed.slice(0, 1).toUpperCase())}</span>` : '';
+  const trimmed = name.trim(), b = trimmed ? brandOf(trimmed) : null;
+  return b ? `<span class="mark mark-${b}" aria-hidden="true">${LOGOS[b]}</span>` : (trimmed ? `<span class="mark mark-fb">${esc(trimmed.slice(0, 1).toUpperCase())}</span>` : '');
 };
 export const safeHttpUrl = (raw: string | null | undefined): string | null => {
   if (!raw || typeof raw !== 'string') return null;
   try { const u = new URL(raw); return u.protocol === 'https:' || u.protocol === 'http:' ? u.href : null; } catch { return null; }
 };
-function evsOf(list?: Ev[]): string {
-  if (!Array.isArray(list) || !list.length) return '';
-  return list.slice(-4).map((e) => `${e.event_type ?? ''} ${e.summary ?? ''}`.trim()).filter(Boolean).join(' · ');
-}
+const evsOf = (list?: Ev[]): string => (!Array.isArray(list) || !list.length ? '' : list.slice(-4).map((e) => `${e.event_type ?? ''} ${e.summary ?? ''}`.trim()).filter(Boolean).join(' · '));
 function rowOf(t: Ticket, fallbackTarget: string): Row | null {
   if (typeof t.id !== 'string' || !t.id) return null;
   const state = t.state || 'queued';
@@ -332,46 +311,28 @@ function ledgerBoxHTML(opts: { role?: string | null; isEngine?: boolean; actionT
 
 export function fmtAgo(sec?: number | null): string {
   if (sec == null || !Number.isFinite(sec) || sec < 0) return '—';
-  const s = Math.floor(sec);
-  if (s < 60) return '刚刚';
-  const m = Math.floor(s / 60);
-  if (m < 60) return `${m} 分钟前`;
-  const h = Math.floor(m / 60);
-  if (h < 24) return `${h} 小时前`;
-  return `${Math.floor(h / 24)} 天前`;
+  const s = Math.floor(sec), m = Math.floor(s / 60), h = Math.floor(m / 60);
+  return s < 60 ? '刚刚' : m < 60 ? `${m} 分钟前` : h < 24 ? `${h} 小时前` : `${Math.floor(h / 24)} 天前`;
 }
 
 function handoffMeta(ho?: HandoffCompass | null): { label: string; cls: 'ok' | 'warn' | 'err' | 'muted' } {
   const hasOtherSlots = Boolean(ho?.slots?.length);
-  switch (ho?.diagnostic) {
-    case 'bad_header': return { label: '首行格式异常', cls: 'warn' };
-    case 'worktree_skipped': return { label: 'Worktree 已跳过', cls: 'muted' };
-    case 'unsafe': return { label: '路径受阻', cls: 'err' };
-    case 'other_window': return { label: '本窗待建档', cls: 'warn' };
-    case 'over_budget': return { label: '超限需瘦身', cls: 'warn' };
-    case 'stale': return { label: '已陈旧', cls: 'warn' };
-    case 'due': return { label: ho?.pending_refresh ? '等待写入' : '本窗待刷新', cls: 'warn' };
-    case 'missing': return hasOtherSlots ? { label: '本窗待建档', cls: 'warn' } : { label: '无交接快照', cls: 'err' };
-  }
-  switch (ho?.freshness) {
-    case 'fresh':
-    case 'warming': return { label: '本窗已建档', cls: 'ok' };
-    case 'due': return { label: ho?.pending_refresh ? '等待写入' : '本窗待刷新', cls: 'warn' };
-    case 'over_budget': return { label: '超限需瘦身', cls: 'warn' };
-    case 'stale': return { label: '已陈旧', cls: 'warn' };
-    case 'other_window': return { label: '本窗待建档', cls: 'warn' };
-    default: return hasOtherSlots ? { label: '本窗待建档', cls: 'warn' } : { label: '无交接快照', cls: 'err' };
-  }
+  const d = ho?.diagnostic ?? ho?.freshness;
+  if (d === 'bad_header') return { label: '首行格式异常', cls: 'warn' };
+  if (d === 'worktree_skipped') return { label: 'Worktree 已跳过', cls: 'muted' };
+  if (d === 'unsafe') return { label: '路径受阻', cls: 'err' };
+  if (d === 'other_window') return { label: '本窗待建档', cls: 'warn' };
+  if (d === 'over_budget') return { label: '超限需瘦身', cls: 'warn' };
+  if (d === 'stale') return { label: '已陈旧', cls: 'warn' };
+  if (d === 'due') return { label: ho?.pending_refresh ? '等待写入' : '本窗待刷新', cls: 'warn' };
+  if (ho?.freshness === 'fresh' || ho?.freshness === 'warming') return { label: '本窗已建档', cls: 'ok' };
+  return hasOtherSlots ? { label: '本窗待建档', cls: 'warn' } : { label: '无交接快照', cls: 'err' };
 }
 
 const MATRIX_STATES = [
-  { cls: 'mx-ok', text: '已合', states: ['merged'] },
-  { cls: 'mx-ready', text: '待合', states: ['ready_to_merge', 'merging'] },
-  { cls: 'mx-run', text: '进行', states: [...FLYING_EXEC] },
-  { cls: 'mx-warn', text: '待裁', states: [...HOLD] },
-  { cls: 'mx-idle', text: '排队', states: ['queued'] },
-  { cls: 'mx-err', text: '异常', states: ['failed'] },
-  { cls: 'mx-cancel', text: '已取消', states: ['stopped'] },
+  { cls: 'mx-ok', text: '已合', states: ['merged'] }, { cls: 'mx-ready', text: '待合', states: ['ready_to_merge', 'merging'] },
+  { cls: 'mx-run', text: '进行', states: [...FLYING_EXEC] }, { cls: 'mx-warn', text: '待裁', states: [...HOLD] },
+  { cls: 'mx-idle', text: '排队', states: ['queued'] }, { cls: 'mx-err', text: '异常', states: ['failed'] }, { cls: 'mx-cancel', text: '已取消', states: ['stopped'] },
 ];
 const matrixIndex = new Map(MATRIX_STATES.flatMap((b, i) => b.states.map((state) => [state, i] as const)));
 
@@ -416,7 +377,7 @@ function matrixProgressHTML(scopeRows: Row[], label: string, archivedN: number, 
 
 type OverviewOptions = {
   lang: Lang; t: Translate; showDone: boolean; guardPinned: boolean | null; debtOpen: boolean;
-  briefOpen: boolean; showRel: boolean; openTasks: ReadonlySet<string>;
+  briefOpen: boolean; showRel: boolean; openTasks: ReadonlySet<string>; connLost?: boolean;
   docButtons: string; todayLabel: string; controls: string; panorama: string | null;
   streamId: string | null; taskDetailHTML: (r: Row) => string;
 };
@@ -490,23 +451,8 @@ export function overviewHTML(s: Snap, rows: Row[], opts: OverviewOptions): strin
     return `<div class="decision-card"><button type="button" class="decision-btn" data-act="brief" aria-expanded="${briefOpen ? 'true' : 'false'}"><span class="decision-l"><span class="dot warn"></span><span>待你拍板（${cards.length} 项）：${clean(rawTitle(first.title || first.ticket_id))}</span></span><span class="decision-r">${briefOpen ? '收起' : '展开查看'}</span></button><div class="acc ${briefOpen ? 'open' : ''}"><div class="acc-in"><div class="brief-body"><div>${clean(first.body || first.title)}</div>${opts.length ? `<div class="brief-opts">${opts.map((o, i) => `<div class="brief-opt"><b>方案 ${i + 1}</b><span>${esc(o)}</span></div>`).join('')}</div>` : ''}<div class="brief-foot"><span>请在主对话回复裁定，其余并行任务不受影响</span><button type="button" class="text-link" data-act="jump-ticket" data-id="${esc(first.ticket_id)}">查看流水 ↗</button></div></div></div></div></div>`;
   })() : '';
 
-  const taskOrder = (st: string): number => {
-    if (st === 'launching' || st === 'running' || st === 'reviewing') return 0;
-    if (HOLD.has(st)) return 1;
-    if (st === 'ready_to_merge' || st === 'merging') return 2;
-    if (st === 'queued') return 3;
-    if (st === 'failed') return 4;
-    if (st === 'merged') return 5;
-    return 6;
-  };
-  const dotClsFor = (st: string): string => {
-    if (st === 'merged') return 'ok';
-    if (st === 'ready_to_merge') return 'ready';
-    if (st === 'launching' || st === 'running' || st === 'reviewing' || st === 'merging') return 'accent';
-    if (HOLD.has(st)) return 'warn';
-    if (st === 'failed') return 'err';
-    return '';
-  };
+  const taskOrder = (st: string): number => (st === 'launching' || st === 'running' || st === 'reviewing' ? 0 : HOLD.has(st) ? 1 : (st === 'ready_to_merge' || st === 'merging') ? 2 : st === 'queued' ? 3 : st === 'failed' ? 4 : st === 'merged' ? 5 : 6);
+  const dotClsFor = (st: string): string => (st === 'merged' ? 'ok' : st === 'ready_to_merge' ? 'ready' : (st === 'launching' || st === 'running' || st === 'reviewing' || st === 'merging') ? 'accent' : HOLD.has(st) ? 'warn' : st === 'failed' ? 'err' : '');
 
   const projectList = () => {
     const scopedRows = opts.streamId === null ? allRepRows : allRepRows.filter((r) => r.streamId === opts.streamId);
@@ -543,7 +489,8 @@ export function overviewHTML(s: Snap, rows: Row[], opts: OverviewOptions): strin
       const validTs = Boolean(r.updatedAt && Number.isFinite(Date.parse(r.updatedAt)));
       const lagHint = ageSec != null && (r.state === 'failed' || ((r.state === 'ready_to_merge' || HOLD.has(r.state)) && ageSec >= 7200)) ? ` (${fmtAgo(ageSec)})` : '';
       const timeHint = validTs ? ` · ${clock(r.updatedAt!)}${lagHint}` : (lagHint ? ` · ${lagHint.slice(2, -1)}` : '');
-      const stTxt = `${r.state === 'ready_to_merge' && r.gate ? r.gate.substate : stLabel(r.state, lang)}${timeHint}`;
+      const chainWait = r.state === 'queued' && /review_group_(?:chain_)?wait/.test(r.events) ? ' · 串审排队' : '';
+      const stTxt = `${r.state === 'ready_to_merge' && r.gate ? r.gate.substate : stLabel(r.state, lang)}${chainWait}${timeHint}`;
       return `<div class="task-row" data-task-id="${esc(r.id)}"><button type="button" class="task-btn" data-act="detail" data-id="${esc(r.id)}" aria-expanded="${open ? 'true' : 'false'}"><span class="task-main"><code class="tk-id">${esc(r.id)}</code><span class="task-name">${clean(rawTitle(r.title))}</span></span><span class="task-status">${cliTag}<span>${esc(stTxt)}</span><span class="dot ${dotClsFor(r.state)}"></span></span></button><div class="acc ${open ? 'open' : ''}"><div class="acc-in">${open ? taskDetailHTML(r) : ''}</div></div></div>`;
     }).join('') || `<p class="empty">${archivedN > 0 ? `${esc(t('noActive'))} ${archivedN} ${esc(t('histTail'))}` : esc(t('emptyTickets'))}</p>`;
 
@@ -557,8 +504,25 @@ export function overviewHTML(s: Snap, rows: Row[], opts: OverviewOptions): strin
   const todayN = bulletinTodayOf(s), totalN = bulletinTotalOf(s);
   const convShort = guard.active_conv ? String(guard.active_conv).slice(0, 8) : '';
 
+  const ap = s.autopilot;
+  const apLive = Boolean(ap?.active) && !opts.connLost;
+  const apFresh = ap && (ap.active || (Date.now() - Date.parse(ap.heartbeat_at || '') < 86_400_000));
+  const apBar = apFresh ? (() => {
+    const total = Array.isArray(ap.ticket_ids) ? ap.ticket_ids.length : 0;
+    const tone = apLive ? 'accent' : ap.active && opts.connLost ? 'warn' : ap.status === 'completed' ? 'ok' : ap.status === 'verify_failed' ? 'err' : 'warn';
+    const label = apLive ? (ap.status === 'verifying' ? '无人值守 · 全盘终验中' : '无人值守 · 护航推进中')
+      : ap.active && opts.connLost ? '无人值守 · 重连核验中'
+      : ap.status === 'completed' ? '无人值守 · 全绿通关'
+      : ap.status === 'partial_parked' ? '无人值守 · 部分泊车待裁'
+      : ap.status === 'verify_failed' ? '无人值守 · 终验未过'
+      : ap.status === 'stale' ? '无人值守 · 进程已失联' : `无人值守 · ${ap.status}`;
+    const hbSec = ap.heartbeat_at ? Math.max(0, Math.floor((Date.now() - Date.parse(ap.heartbeat_at)) / 1000)) : null;
+    const right = `已合 ${num0(ap.merged_count)}/${total}${ap.chain_waiting ? ` · 同域串审 ${num0(ap.chain_waiting)}` : ''}${ap.parked_count ? ` · 泊车 ${num0(ap.parked_count)}` : ''}${apLive && hbSec != null ? ` · 心跳 ${fmtAgo(hbSec)}` : ''}`;
+    return `<div class="ap-strip tone-${tone}"><span class="ap-l"><span class="dot ${tone}"></span><b>${esc(label)}</b></span><span class="ap-r">${esc(right)}</span></div>`;
+  })() : '';
+
   return `${opts.controls}<div class="ov-id"><b>${esc(s.repo || t('repoFallback'))}</b>${s.target_branch ? `<span class="ov-branch">${esc(s.target_branch)}</span>` : ''}${convShort ? `<span class="ov-branch" title="当前绑定的主会话短 ID">会话 ${esc(convShort)}</span>` : ''}</div>
-<p class="editorial-lead">${lead}</p>
+${apBar}<p class="editorial-lead">${lead}</p>
 <div class="nums-row"><div class="num-item"><span class="num-val accent">${activeTracks}</span><span class="num-lbl">${esc(t('parallel'))}</span></div><div class="num-item"><span class="num-val">${readyTracks}</span><span class="num-lbl">${esc(t('readyMerge'))}</span></div><div class="num-item" title="${esc(`${t('cum')} ${totalN}`)}"><span class="num-val">${todayN}</span><span class="num-lbl">${esc(opts.todayLabel)}</span></div><div class="num-item"><span class="num-val ${band.level === 'critical' ? 'err' : band.level === 'warn' ? 'warn' : ''}">${comp} ${esc(t('times'))}</span><span class="num-lbl">${esc(t('compacts'))}</span></div></div>
 ${guardShell}${decisionCard}${releaseHTML(s.release, showRel)}
 <section class="waves-sec">${bodyWaves}</section>`;

@@ -59,7 +59,7 @@ export class HufuEngine {
   executors?: Record<string, ExecutorSpec>; sshHosts?: Record<string, SshHostSpec>; routing: RoutingConfig;
   getTelemetry?: () => TelemetrySnapshot | null; telemetryMode: 'off' | 'display' | 'gate';
   trackerKind: TrackerKind; workflow: WorkflowConfig;
-  store: HufuStore; adapter: RunnerAdapter; readonly starting: Set<string>; readonly unstarted: Set<string>; readonly policyKey: string; onQuota429?: (executor: string, host?: string) => void; private seq = 0; private readonly gates: EngineGates; private readonly routes: EngineRouting;
+  store: HufuStore; adapter: RunnerAdapter; readonly starting: Set<string>; readonly unstarted: Set<string>; policyKey: string; deadlineMs?: number; onQuota429?: (executor: string, host?: string) => void; private seq = 0; private readonly gates: EngineGates; private readonly routes: EngineRouting;
   constructor(store: HufuStore, adapter: RunnerAdapter, opts: EngineOpts = {}) {
     this.store = store; this.adapter = adapter; this.project = opts.project ?? '';
     this.maxStart = Math.max(1, Math.min(opts.maxStartFails ?? 3, 3));
@@ -505,13 +505,14 @@ export class HufuEngine {
       if (t.state === 'waiting_human' || t.state === 'cancel_uncertain') this.putReviewStuckCard(t, err, dispatchId, plan.rev);
     });
   }
-  async reconcileOnBoot(): Promise<void> {
-    this.gates.releaseStaleGcLocks();
-    for (const g of this.store.listGc().filter((x) => x.state === 'deferred' || x.state === 'ready')) {
+  async reconcileOnBoot(scope?: ReadonlySet<string>): Promise<void> {
+    this.gates.releaseStaleGcLocks(scope);
+    for (const g of this.store.listGc().filter((x) => (!scope || scope.has(x.ticket_id)) && (x.state === 'deferred' || x.state === 'ready'))) {
       const tk = this.store.getTicket(g.ticket_id);
       if (tk) this.gates.restoreGcDrop(tk);
     }
     for (const r of this.store.db.prepare(`SELECT id FROM tickets WHERE state='merging'`).all() as { id: string }[]) {
+      if (scope && !scope.has(r.id)) continue;
       const t = this.store.getTicket(r.id); if (!t) continue;
       let isMerged = false;
       if (await this.gates.isLocalMode(t)) {
@@ -527,6 +528,8 @@ export class HufuEngine {
       });
     }
     for (const d of this.store.inflight()) {
+      if (scope && !scope.has(d.ticket_id)) continue;
+      if (this.deadlineMs && Date.now() >= this.deadlineMs) return;
       const obs = await this.adapter.status(d.dispatch_id, d.host, d.receipt_path), before = this.store.inflight().length;
       if (obs.remote === 'alive') {
         this.store.tx(() => {
@@ -541,7 +544,7 @@ export class HufuEngine {
       if (obs.remote === 'unknown') this.noteLivenessUnknown(d, obs);
       else await this.ingest(obs);
     }
-    for (const t of this.store.listTickets().filter((x) => x.state === 'reviewing')) {
+    for (const t of this.store.listTickets().filter((x) => (!scope || scope.has(x.id)) && x.state === 'reviewing')) {
       const roundHandle = String(this.store.lastPayload(t.id, 'review_bound')?.round_handle ?? t.head_sha ?? '');
       const q = roundHandle ? this.store.db.prepare(`SELECT executor, retry_after_at FROM dispatches WHERE ticket_id=? AND revision=? AND role='review' AND remote_handle=? AND state='quota' ORDER BY rowid DESC LIMIT 1`).get(t.id, t.revision, roundHandle) as { executor: string; retry_after_at: string | null } | undefined : undefined;
       if (q) {

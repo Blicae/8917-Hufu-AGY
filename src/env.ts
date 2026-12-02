@@ -5,57 +5,38 @@ const SAFE_ENV_KEY_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
 export function stripHostEnv(base: NodeJS.ProcessEnv = process.env, stripSshAuth = false): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = {};
   for (const [k, v] of Object.entries(base)) {
-    if (v === undefined) continue;
-    if (HARD_GIT_BLOCK_RE.test(k) || HOST_NEST_RE.test(k)) continue;
-    if (stripSshAuth && /^SSH_AUTH_SOCK$/i.test(k)) continue;
-    if (/ASKPASS/i.test(k)) continue;
+    if (v === undefined || HARD_GIT_BLOCK_RE.test(k) || HOST_NEST_RE.test(k) || (stripSshAuth && /^SSH_AUTH_SOCK$/i.test(k)) || /ASKPASS/i.test(k)) continue;
     env[k] = v;
   }
   return env;
 }
 
-/** 构造本地无头 Worker 环境变量：保留模型认证 Token，强剥离推送凭据与宿主嵌套标识，并禁用子会话 Hook。 */
-export function buildWorkerEnv(
-  base: NodeJS.ProcessEnv = process.env,
-  passthrough?: readonly string[],
-  extra?: Readonly<Record<string, string>>,
-): NodeJS.ProcessEnv {
+export function buildWorkerEnv(base: NodeJS.ProcessEnv = process.env, passthrough?: readonly string[], extra?: Readonly<Record<string, string>>): NodeJS.ProcessEnv {
   const env = stripHostEnv(base, true);
   if (Array.isArray(passthrough)) {
     for (const rawKey of passthrough) {
       const k = rawKey.trim();
-      if (!SAFE_ENV_KEY_RE.test(k) || HARD_GIT_BLOCK_RE.test(k) || HOST_NEST_RE.test(k) || /^HUFU_RUNNER_/i.test(k) || /ASKPASS/i.test(k) || /^SSH_AUTH_SOCK$/i.test(k)) continue;
-      if (base[k] !== undefined) env[k] = base[k]!;
+      if (SAFE_ENV_KEY_RE.test(k) && !HARD_GIT_BLOCK_RE.test(k) && !HOST_NEST_RE.test(k) && !/^HUFU_RUNNER_/i.test(k) && !/ASKPASS|^SSH_AUTH_SOCK$/i.test(k) && base[k] !== undefined) env[k] = base[k]!;
     }
   }
   if (extra) {
     for (const [k, v] of Object.entries(extra)) {
-      if (!SAFE_ENV_KEY_RE.test(k) || HARD_GIT_BLOCK_RE.test(k) || /ASKPASS|^SSH_AUTH_SOCK$/i.test(k)) continue;
-      if (typeof v === 'string') env[k] = v;
+      if (SAFE_ENV_KEY_RE.test(k) && !HARD_GIT_BLOCK_RE.test(k) && !/ASKPASS|^SSH_AUTH_SOCK$/i.test(k) && typeof v === 'string') env[k] = v;
     }
   }
-  env.GIT_TERMINAL_PROMPT = '0';
-  env.GIT_SSH_COMMAND = 'false';
-  env.ForwardAgent = 'no';
-  env.GIT_CONFIG_PARAMETERS = "'core.sshCommand=false' 'ssh.forwardAgent=false'";
-  env.HUFU_WORKER = '1';
-  env.HUFU_DISABLE_HOOKS = '1';
+  Object.assign(env, { GIT_TERMINAL_PROMPT: '0', GIT_SSH_COMMAND: 'false', ForwardAgent: 'no', GIT_CONFIG_PARAMETERS: "'core.sshCommand=false' 'ssh.forwardAgent=false'", HUFU_WORKER: '1', HUFU_DISABLE_HOOKS: '1' });
   return env;
 }
 
-/** 构造外置/远端 Runner 与遥测探针环境变量：剥离托管推送 Token，按需保留 SSH Agent。 */
 export function buildRemoteRunnerEnv(base: NodeJS.ProcessEnv = process.env, passthrough?: readonly string[]): NodeJS.ProcessEnv {
   const env = stripHostEnv(base, false);
   if (Array.isArray(passthrough)) {
     for (const rawKey of passthrough) {
       const k = rawKey.trim();
-      if (!SAFE_ENV_KEY_RE.test(k) || HARD_GIT_BLOCK_RE.test(k) || HOST_NEST_RE.test(k) || /^HUFU_RUNNER_/i.test(k) || /ASKPASS/i.test(k)) continue;
-      if (base[k] !== undefined) env[k] = base[k]!;
+      if (SAFE_ENV_KEY_RE.test(k) && !HARD_GIT_BLOCK_RE.test(k) && !HOST_NEST_RE.test(k) && !/^HUFU_RUNNER_/i.test(k) && !/ASKPASS/i.test(k) && base[k] !== undefined) env[k] = base[k]!;
     }
   }
-  env.GIT_TERMINAL_PROMPT = '0';
-  env.HUFU_WORKER = '1';
-  env.HUFU_DISABLE_HOOKS = '1';
+  Object.assign(env, { GIT_TERMINAL_PROMPT: '0', HUFU_WORKER: '1', HUFU_DISABLE_HOOKS: '1' });
   return env;
 }
 
@@ -63,8 +44,7 @@ const PEM_RE = /-----BEGIN ([A-Z0-9 ]*PRIVATE KEY)-----[\s\S]*?(?:-----END \1---
 const PLAIN_TOKEN_RE = /\b(?:gh[pousr]_[A-Za-z0-9_]{16,}|github_pat_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16})\b/g;
 const DASH_TOKEN_RE = /(?<![A-Za-z0-9_-])(?:glpat-[A-Za-z0-9\-_]{16,}|gldt-[A-Za-z0-9\-_]{16,}|glrt-[A-Za-z0-9\-_]{16,}|sk-[A-Za-z0-9\-_]{20,}|xox[baprs]-[A-Za-z0-9\-]{16,}|AIza[0-9A-Za-z\-_]{35})(?![A-Za-z0-9_-])/g;
 const ciRe = (w: string): string => [...w].map((c) => /[A-Z]/.test(c) ? `[${c}${c.toLowerCase()}]` : c).join('');
-const BEARER_CI = ciRe('BEARER');
-const KV_NAMES_CI = ['TOKEN', 'SECRET', 'PASSWORD', 'API_KEY', 'PRIVATE_KEY', 'CREDENTIAL'].map(ciRe).join('|');
+const BEARER_CI = ciRe('BEARER'), KV_NAMES_CI = ['TOKEN', 'SECRET', 'PASSWORD', 'API_KEY', 'PRIVATE_KEY', 'CREDENTIAL'].map(ciRe).join('|');
 const NO_NEWLINE_RE = /(?:\\ No newline at end of file)/;
 const CODE_KW_GUARD = '(?!(?:continue|abstract|debugger|function|interface|namespace|protected|implements|instanceof|arguments|package|private|default|extends|finally)(?=[ \\t]*(?:\\r?\\n|$)))';
 const PURE_LINE_TOK = `${CODE_KW_GUARD}(?:[A-Za-z0-9._~/][A-Za-z0-9._~+/-]{7,}|(?<=[ \\t])[A-Za-z0-9._~+/-]{8,})={0,2}(?=[ \\t]*(?:\\r?\\n|$))`;
@@ -77,37 +57,28 @@ const Q_LINE_VAL = `"(?:\\\\.|[^"\\\\\\r\\n])*"?|'(?:\\\\.|[^'\\\\\\r\\n])*'?`;
 const KV_VAL_CORE = `${Q_LINE_VAL}|[^\\s'",}\\]\\\`\\\\]+(?:\\\\(?![ \\t]*\\r?\\n)[^\\s'",}\\]\\\`\\\\]*)*(?:${WRAP_CONT})*`;
 const KV_NEXT_LINE = `(?:\\\\[ \\t]*)?(?:\\r?\\n${NO_NEWLINE_RE.source})?\\r?\\n[+\\- ]?[ \\t]*(?:${Q_LINE_VAL}|${KV_LINE_TOK})(?:${WRAP_CONT})*`;
 const INLINE_KV_RE = new RegExp(`(?<![A-Za-z0-9_])(["']?[A-Za-z0-9_]*(?:${KV_NAMES_CI})["']?[ \\t]*[:=][ \\t]*)(${KV_VAL_CORE}|${KV_NEXT_LINE})`, 'g');
+const SENSITIVE_ARG_FLAG_RE = /^--?(?:password|pass|passwd|pwd|token|secret|api[-_]?key|private[-_]?key|credential|auth(?:[-_]?token)?)$/i;
 
-function lineStartChar(text: string, offset: number): string {
-  return offset === 0 ? (text[0] ?? '') : (text[text.lastIndexOf('\n', offset - 1) + 1] ?? '');
-}
-function splitOppositeDiff(val: string, startChar: string): { head: string; tail: string } {
+const lineStartChar = (text: string, offset: number): string => offset === 0 ? (text[0] ?? '') : (text[text.lastIndexOf('\n', offset - 1) + 1] ?? '');
+const splitOppositeDiff = (val: string, startChar: string): { head: string; tail: string } => {
   const m = startChar === '-' ? /\r?\n\+/.exec(val) : startChar === '+' ? /\r?\n-/.exec(val) : null;
-  if (!m) return { head: val, tail: '' };
-  return { head: val.slice(0, m.index), tail: val.slice(m.index) };
-}
+  return m ? { head: val.slice(0, m.index), tail: val.slice(m.index) } : { head: val, tail: '' };
+};
 
-/** 脱敏常见私钥、平台凭据与 Bearer 令牌，统一被 Hooks 与 MCP 输出路径复用。 */
 export function redactSecrets(text: string): { text: string; redacted: boolean } {
   let redacted = false;
   const mark = () => { redacted = true; return '[REDACTED_SECRET]'; };
-  const out = text
-    .replace(PEM_RE, mark)
-    .replace(MULTILINE_BEARER_RE, (full, body: string, offset: number, src: string) => {
-      const { head, tail } = splitOppositeDiff(body, lineStartChar(src, offset));
-      if (!head.trim()) return full;
-      redacted = true;
-      return `Bearer [REDACTED_SECRET]${tail}`;
-    })
-    .replace(PLAIN_TOKEN_RE, mark)
-    .replace(DASH_TOKEN_RE, mark);
+  const out = text.replace(PEM_RE, mark).replace(MULTILINE_BEARER_RE, (full, body: string, offset: number, src: string) => {
+    const { head, tail } = splitOppositeDiff(body, lineStartChar(src, offset));
+    if (!head.trim()) return full;
+    redacted = true;
+    return `Bearer [REDACTED_SECRET]${tail}`;
+  }).replace(PLAIN_TOKEN_RE, mark).replace(DASH_TOKEN_RE, mark);
   return { text: out, redacted };
 }
 
-/** 面向只读审查内联 Diff 的强化脱敏（优先整段遮蔽多行 Bearer 与键值，再兜底独立令牌）。 */
 export function redactInlineDiff(text: string): string {
-  return text
-    .replace(PEM_RE, '[REDACTED_SECRET]')
+  return text.replace(PEM_RE, '[REDACTED_SECRET]')
     .replace(INLINE_BEARER_RE, (full, body: string, offset: number, src: string) => {
       const { head, tail } = splitOppositeDiff(body, lineStartChar(src, offset));
       return head.trim() ? `Bearer [REDACTED_SECRET]${tail}` : full;
@@ -126,28 +97,21 @@ export function redactInlineDiff(text: string): string {
     .replace(DASH_TOKEN_RE, '[REDACTED_SECRET]');
 }
 
-const SENSITIVE_ARG_FLAG_RE = /^--?(?:password|pass|passwd|pwd|token|secret|api[-_]?key|private[-_]?key|credential|auth(?:[-_]?token)?)$/i;
-/** 仅用于展示、审计与详情视图脱敏，严禁写回待执行的 verify_commands，覆盖 `--password val` 分段传参。 */
 export function redactCommandArgv(argv: readonly string[]): string[] {
   const out: string[] = [];
   let maskNext = false;
   for (const arg of argv) {
-    if (maskNext) {
-      out.push('[REDACTED_SECRET]');
-      maskNext = false;
-      continue;
-    }
-    if (SENSITIVE_ARG_FLAG_RE.test(arg)) {
-      out.push(arg);
-      maskNext = true;
-      continue;
-    }
-    out.push(redactSecrets(redactInlineDiff(arg)).text);
+    if (maskNext) { out.push('[REDACTED_SECRET]'); maskNext = false; }
+    else if (SENSITIVE_ARG_FLAG_RE.test(arg)) { out.push(arg); maskNext = true; }
+    else out.push(redactSecrets(redactInlineDiff(arg)).text);
   }
   return out;
 }
 
-export function redactTicketForView<T extends { verify_commands?: string[][] }>(ticket: T): T {
-  if (!ticket.verify_commands?.length) return ticket;
-  return { ...ticket, verify_commands: ticket.verify_commands.map((argv) => redactCommandArgv(argv)) };
-}
+export const redactTicketForView = <T extends { verify_commands?: string[][] }>(ticket: T): T =>
+  ticket.verify_commands?.length ? { ...ticket, verify_commands: ticket.verify_commands.map((argv) => redactCommandArgv(argv)) } : ticket;
+export const redactWorkflowForView = <T extends { final_verify_commands?: string[][] } | undefined>(wf: T): T => {
+  if (!wf || !('final_verify_commands' in wf)) return wf;
+  const { final_verify_commands: _f, ...rest } = wf;
+  return rest as T;
+};

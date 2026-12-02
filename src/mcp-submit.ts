@@ -5,7 +5,7 @@ import { fileURLToPath } from 'node:url';
 import type { HufuStore } from './store.ts';
 import { assertSha40, fileMatchesAllowed, isSha40, isStreamId, normalizeRepoPath, normalizeReviewGroup, normalizeTicketSpec, streamIdFromTags, type SessionPolicy, type TicketRecord, type TicketSpec, type TrackerSnapshot } from './types.ts';
 import { isInsideReal, isSelfPluginDir, normFsPath, resolveWorkspace } from './workspace.ts';
-import { type Ctx, DONE, admissionCfgFor, admissionFor, clearKickPending, depsOf, ensureFreshHostHealth, errRes, getKickPending, okRes, presentTicket, setKickPending, setKickPendingDirect, strArr } from './mcp-snapshot.ts';
+import { type Ctx, DONE, admissionCfgFor, admissionFor, clearKickPending, depsOf, ensureFreshHostHealth, errRes, getKickPending, isExternalAutopilotLive, okRes, presentTicket, setKickPending, setKickPendingDirect, strArr } from './mcp-snapshot.ts';
 
 const submitRes = (data: unknown) => okRes(data, `【虎符 · 派单】\n${JSON.stringify(data)}`);
 
@@ -98,67 +98,41 @@ function explainVerify(v: unknown): string | null {
   }
   return null;
 }
-function explainGroup(v: unknown): string | null {
-  if (v == null) return null;
-  if (typeof v !== 'string') return 'invalid_review_group';
-  if (!v.trim()) return null;
-  if (!normalizeReviewGroup(v)) return 'invalid_review_group';
-  return null;
-}
+const explainGroup = (v: unknown): string | null => v == null ? null : typeof v !== 'string' ? 'invalid_review_group' : (!v.trim() || normalizeReviewGroup(v) ? null : 'invalid_review_group');
 function parseSubmitSpec(item: { allowed_files?: unknown; verify_commands?: unknown; review_group?: unknown }): { err: string } | TicketSpec {
-  const allowedErr = explainAllowed(item.allowed_files);
-  if (allowedErr) return { err: allowedErr };
-  const verifyErr = explainVerify(item.verify_commands);
-  if (verifyErr) return { err: verifyErr };
-  const groupErr = explainGroup(item.review_group);
-  if (groupErr) return { err: groupErr };
+  const err = explainAllowed(item.allowed_files) ?? explainVerify(item.verify_commands) ?? explainGroup(item.review_group);
+  if (err) return { err };
   const spec = normalizeTicketSpec(item);
-  if (Array.isArray(item.verify_commands) && spec.verify_commands.length !== item.verify_commands.length) return { err: 'invalid_verify_commands: each command must be a non-empty string[] argv' };
-  return spec;
+  return Array.isArray(item.verify_commands) && spec.verify_commands.length !== item.verify_commands.length ? { err: 'invalid_verify_commands: each command must be a non-empty string[] argv' } : spec;
 }
 function reachesDep(start: string, goal: string, graph: Map<string, string[]>): boolean {
-  const seen = new Set<string>();
-  const stack = [...(graph.get(start) ?? [])];
+  const seen = new Set<string>(), stack = [...(graph.get(start) ?? [])];
   while (stack.length) {
     const n = stack.pop()!;
     if (n === goal) return true;
-    if (seen.has(n)) continue;
-    seen.add(n);
-    for (const d of graph.get(n) ?? []) if (!seen.has(d)) stack.push(d);
+    if (!seen.has(n)) { seen.add(n); for (const d of graph.get(n) ?? []) if (!seen.has(d)) stack.push(d); }
   }
   return false;
 }
 function overlapLabels(a: string[], b: string[]): string[] {
-  const out: string[] = [];
-  const seen = new Set<string>();
-  for (const x of a) {
-    for (const y of b) {
-      if (!(fileMatchesAllowed(x, [y]) || fileMatchesAllowed(y, [x]))) continue;
-      const nx = normalizeRepoPath(x) ?? x;
-      const ny = normalizeRepoPath(y) ?? y;
-      const label = nx === ny ? nx : `${nx} ~ ${ny}`;
-      if (seen.has(label)) continue;
-      seen.add(label);
-      out.push(label);
-    }
+  const out: string[] = [], seen = new Set<string>();
+  for (const x of a) for (const y of b) {
+    if (!(fileMatchesAllowed(x, [y]) || fileMatchesAllowed(y, [x]))) continue;
+    const nx = normalizeRepoPath(x) ?? x, ny = normalizeRepoPath(y) ?? y, label = nx === ny ? nx : `${nx} ~ ${ny}`;
+    if (!seen.has(label)) { seen.add(label); out.push(label); }
   }
   return out;
 }
-/** 波次内互不依赖（含经由已有票据的传递依赖）且双方都声明了 allowed_files 时，路径前缀重叠则整波拒绝。 */
 function allowedFilesCollisionError(store: HufuStore, items: Array<{ record: TicketRecord; deps: string[] }>): string {
   const graph = new Map<string, string[]>();
   for (const t of store.listTickets()) graph.set(t.id, depsOf(t));
   for (const it of items) graph.set(it.record.id, it.deps);
   const parts: string[] = [];
-  for (let i = 0; i < items.length; i += 1) {
-    for (let j = i + 1; j < items.length; j += 1) {
-      const a = items[i]!.record, b = items[j]!.record;
-      const af = a.allowed_files ?? [], bf = b.allowed_files ?? [];
-      if (!af.length || !bf.length) continue;
-      if (reachesDep(a.id, b.id, graph) || reachesDep(b.id, a.id, graph)) continue;
-      const labels = overlapLabels(af, bf);
-      if (labels.length) parts.push(`${a.id} x ${b.id} [${labels.join(', ')}]`);
-    }
+  for (let i = 0; i < items.length; i += 1) for (let j = i + 1; j < items.length; j += 1) {
+    const a = items[i]!.record, b = items[j]!.record, af = a.allowed_files ?? [], bf = b.allowed_files ?? [];
+    if (!af.length || !bf.length || reachesDep(a.id, b.id, graph) || reachesDep(b.id, a.id, graph)) continue;
+    const labels = overlapLabels(af, bf);
+    if (labels.length) parts.push(`${a.id} x ${b.id} [${labels.join(', ')}]`);
   }
   return parts.length ? `allowed_files_collision: ${parts.join('; ')}` : '';
 }
@@ -204,31 +178,22 @@ async function prepareTicketInput(c: Ctx, item: Record<string, any>, fallback: {
   if (BAD_BRANCH_RE.test(branch)) return { err: `invalid_branch: ${branch}` } as const;
   let worktree = typeof item.worktree === 'string' && item.worktree.trim() ? item.worktree.trim() : '';
   const autoWorktree = !worktree;
-  if (!worktree) {
-    if (reqHost === 'local') {
-      const ws = resolveWorkspace(c.cwd);
-      const wtBase = c.cfg.runner.worktrees_root
-        ? c.cfg.runner.worktrees_root
-        : ws.gitCommonDir
-          ? path.join(ws.gitCommonDir, 'hufu', 'worktrees')
-          : path.join(c.cwd, '.hufu', 'worktrees');
-      const cand = path.resolve(wtBase, slug);
-      if (!isInsideReal(wtBase, cand)) return { err: 'invalid_worktree: escapes worktrees root' } as const;
-      worktree = cand;
-    } else {
-      const sshCfg = c.cfg.runner.ssh_hosts?.[reqHost];
-      if (sshCfg?.worktrees_root) {
-        const wtRoot = sshCfg.worktrees_root.replace(/\/+$/, '');
-        const cand = path.posix.join(wtRoot, slug);
-        if (!cand.startsWith(`${wtRoot}/`) || cand.includes('..')) return { err: 'invalid_worktree: escapes remote worktrees_root' } as const;
+    if (!worktree) {
+      if (reqHost === 'local') {
+        const ws = resolveWorkspace(c.cwd);
+        const wtBase = c.cfg.runner.worktrees_root || (ws.gitCommonDir ? path.join(ws.gitCommonDir, 'hufu', 'worktrees') : path.join(c.cwd, '.hufu', 'worktrees'));
+        const cand = path.resolve(wtBase, slug);
+        if (!isInsideReal(wtBase, cand)) return { err: 'invalid_worktree: escapes worktrees root' } as const;
         worktree = cand;
       } else {
-        const runsDir = (sshCfg?.runs_dir || '~/.hufu/runs').replace(/\/+$/, '');
-        const repoSlug = uniqueSlug(path.basename(sshCfg?.repo_dir || c.cwd) || 'repo');
-        worktree = `${runsDir}/worktrees/${repoSlug}/${slug}`;
+        const sshCfg = c.cfg.runner.ssh_hosts?.[reqHost];
+        if (sshCfg?.worktrees_root) {
+          const wtRoot = sshCfg.worktrees_root.replace(/\/+$/, ''), cand = path.posix.join(wtRoot, slug);
+          if (!cand.startsWith(`${wtRoot}/`) || cand.includes('..')) return { err: 'invalid_worktree: escapes remote worktrees_root' } as const;
+          worktree = cand;
+        } else worktree = `${(sshCfg?.runs_dir || '~/.hufu/runs').replace(/\/+$/, '')}/worktrees/${uniqueSlug(path.basename(sshCfg?.repo_dir || c.cwd) || 'repo')}/${slug}`;
       }
     }
-  }
   const record: TicketRecord = {
     id, title, state: 'queued', revision: 1, host: reqHost, worktree, branch, target_branch: targetBranch, base_sha,
     head_sha: null, reviewed_sha: null, author_family: item.author_family ? String(item.author_family) : null,
@@ -273,12 +238,12 @@ function schedulePacedKick(c: Ctx, ids: string[], paceMs: number): void {
   const step = (remaining: string[]) => {
     const t = setTimeout(() => {
       c.waveTimers.delete(t);
-      if (c.stale || !remaining.length) return;
+      if (c.stale || !remaining.length || isExternalAutopilotLive(c.store)) return;
       const head = remaining[0]!, tail = remaining.slice(1);
       const tk = c.store.getTicket(head);
       if (tk && tk.state === 'queued' && !c.store.hasInflight(head)) {
         void ensureFreshHostHealth(c, tk.host).then(() => {
-          if (c.stale) return;
+          if (c.stale || isExternalAutopilotLive(c.store)) return;
           const cur = c.store.getTicket(head);
           if (!cur || cur.state !== 'queued' || c.store.hasInflight(head) || c.engine.isStopIntentLive(head)) {
             clearKickPending(c, head);
@@ -472,13 +437,14 @@ export async function runSubmitWave(c: Ctx, args: Record<string, any>, flag: { m
     const subErr = await persistSubmission(c, prepped, 'wave', lockOwner, lockAtMs, () => {
       if (codingPin || reviewPin) {
         const policyKey = `session_policy:${c.sessionId}`;
-        const curPol = c.store.getMetaJson<SessionPolicy>(policyKey) ?? {};
-        c.store.setMetaJson(policyKey, {
-          ...curPol,
+        const nextPol = {
+          ...(c.store.getMetaJson<SessionPolicy>(policyKey) ?? {}),
           ...(codingPin ? { coding_pin: codingPin } : {}),
           ...(reviewPin ? { review_pin: reviewPin } : {}),
           session_id: c.sessionId,
-        });
+        };
+        c.store.setMetaJson(policyKey, nextPol);
+        c.store.setMetaJson('session_policy:active', nextPol);
       }
       const leaseUntil = Date.now() + Math.max(90_000, prepped.length * 60_000);
       for (const p of prepped) {

@@ -7,7 +7,7 @@ import { pendingLines, redactAuditText, type EngineAudit, type EngineGates } fro
 export { DEF_REV_POOL, familyOf, reviewExecutors } from './types.ts';
 
 /** 同组审查的只读对照。只进提示词，不参与本票 head_sha / reviewed_sha 核验。 */
-export type ReviewSiblingHint = { ticket_id: string; branch: string; head_sha?: string | null };
+export type ReviewSiblingHint = { ticket_id: string; branch: string; head_sha?: string | null; verdict?: string | null; allowed_files?: string[] | null };
 
 export function executorFreezeKey(executor: string, host?: string): string {
   const h = host || 'local';
@@ -355,7 +355,11 @@ export class EngineRouting {
     const rows = (siblings ?? []).filter((s) => s && typeof s.ticket_id === 'string' && s.ticket_id.trim()).slice(0, 12);
     if (!rows.length) return '';
     const clip = (v: unknown, n: number) => [...redactSecrets(typeof v === 'string' ? v : '').text.replace(/[\r\n]+/g, ' ').trim()].slice(0, n).join('');
-    const lines = rows.map((s) => `- ticket_id: ${clip(s.ticket_id, 80)}\n  branch: ${clip(s.branch, 160)}\n  head_sha: ${isSha40(s.head_sha) ? s.head_sha : 'unknown'}`);
+    const lines = rows.map((s) => {
+      const files = Array.isArray(s.allowed_files) && s.allowed_files.length ? `\n  allowed_files: ${clip(s.allowed_files.slice(0, 8).join(', '), 160)}` : '';
+      const verd = s.verdict ? `\n  prior_verdict: ${clip(s.verdict, 160)}` : '';
+      return `- ticket_id: ${clip(s.ticket_id, 80)}\n  branch: ${clip(s.branch, 160)}\n  head_sha: ${isSha40(s.head_sha) ? s.head_sha : 'unknown'}${files}${verd}`;
+    });
     return `## 同组只读参考（不得替代本票 head_sha）\n下列兄弟票据只作对照。本票核验仍只认本票 head_sha 与 reviewed_sha，不把兄弟提交并入本票结论。\n${lines.join('\n')}`;
   }
   /** 进审前验净树、工作树锁与 HEAD !== base_sha，然后派发异家族审查。siblings 只注入提示词。 */

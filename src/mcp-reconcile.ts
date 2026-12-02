@@ -5,11 +5,12 @@ import { toObs } from './adapter.ts';
 import { redactSecrets } from './hooks.ts';
 import type { HufuStore } from './store.ts';
 import { appendLedgerEntry } from './token-ledger.ts';
-import { isSha40, type DispatchObservation, type SessionPolicy, type TicketRecord, type TrackerSnapshot } from './types.ts';
+import { isSha40, type AutopilotState, type DispatchObservation, type SessionPolicy, type TicketRecord, type TrackerSnapshot } from './types.ts';
 import { resolveRefDirFor, sameWorktree } from './mcp-submit.ts';
 import { decideCardAction } from './mcp-cards.ts';
-import { type Ctx, DONE, admissionCfgFor, admissionFor, autoMergeEvidenceOk, clearKickPending, depsOf, enter, errRes, getKickPending, leave, liveAuthorizedConfig, maybeReloadConfig, okRes, oneLine, presentTicket, probeCached, probeIdentityOf, refreshHostHealth, repoOriginHost, sameTarget, setKickPending, strArr, writeStateMd } from './mcp-snapshot.ts';
+import { type Ctx, DONE, admissionCfgFor, admissionFor, autoMergeEvidenceOk, clearKickPending, depsOf, enter, errRes, getKickPending, isExternalAutopilotLive, leave, liveAuthorizedConfig, maybeReloadConfig, okRes, oneLine, presentTicket, probeCached, probeIdentityOf, refreshHostHealth, repoOriginHost, sameTarget, setKickPending, strArr, writeStateMd } from './mcp-snapshot.ts';
 
+export { isExternalAutopilotLive };
 export { runSubmitTicket, runSubmitWave } from './mcp-submit.ts';
 
 function pendingOf(t: TicketRecord): string[] {
@@ -26,14 +27,44 @@ function executorFreezeActive(c: Ctx, ex: string, host: string): boolean {
   const ms = typeof rec?.until === 'string' ? Date.parse(rec.until) : NaN;
   return Number.isFinite(ms) && ms > Date.now();
 }
-function quotaFreezeActive(c: Ctx, p: TicketRecord): boolean {
+export function quotaFreezeActive(c: Ctx, p: TicketRecord): boolean {
   if (c.store.lastEvent(p.id) !== 'quota_freeze') return false;
   const until = c.store.lastPayload(p.id, 'quota_freeze')?.until;
   const ms = typeof until === 'string' ? Date.parse(until) : typeof until === 'number' ? until : NaN;
   return Number.isFinite(ms) && ms > Date.now();
 }
+export function quotaFreezeUntilMs(c: Ctx, p: TicketRecord): number {
+  let max = 0;
+  if (c.store.lastEvent(p.id) === 'quota_freeze') {
+    const until = c.store.lastPayload(p.id, 'quota_freeze')?.until;
+    const ms = typeof until === 'string' ? Date.parse(until) : typeof until === 'number' ? until : NaN;
+    if (Number.isFinite(ms) && ms > Date.now()) max = ms;
+    const row = c.store.db.prepare(`SELECT retry_after_at FROM dispatches WHERE ticket_id=? ORDER BY rowid DESC LIMIT 1`).get(p.id) as { retry_after_at: string | null } | undefined;
+    const rMs = row?.retry_after_at ? Date.parse(row.retry_after_at) : NaN;
+    if (Number.isFinite(rMs) && rMs > Date.now() && rMs > max) max = rMs;
+  }
+  const exUntil = (ex: string) => {
+    const u = c.store.getMetaJson<{ until?: unknown }>(executorFreezeKey(ex, p.host))?.until;
+    const ms = typeof u === 'string' ? Date.parse(u) : NaN;
+    return Number.isFinite(ms) && ms > Date.now() ? ms : 0;
+  };
+  const kp = getKickPending(c, p.id);
+  if (kp) {
+    if (kp.executor) max = Math.max(max, exUntil(kp.executor));
+    else if (c.engine.codingPool.length) {
+      const us = c.engine.codingPool.map(exUntil);
+      if (us.every((x) => x > 0)) max = Math.max(max, Math.min(...us));
+    }
+  }
+  return max;
+}
+function scopedTickets(c: Ctx): TicketRecord[] {
+  const all = c.store.listTickets();
+  return c.autopilotScope ? all.filter((t) => c.autopilotScope!.has(t.id)) : all;
+}
 /** 与 syncInflight 的实现派发条件对齐：只把即将或正在编码的同组票当成阻塞。仅 upsert、未 kick 或已冻结的排队票不阻塞同组。 */
-function implDispatchArmed(c: Ctx, p: TicketRecord): boolean {
+export function implDispatchArmed(c: Ctx, p: TicketRecord): boolean {
+  if (p.hops >= c.engine.maxHops || p.start_fails >= c.engine.maxStart) return false;
   const kp = getKickPending(c, p.id);
   if (kp) {
     if (kp.executor) return !executorFreezeActive(c, kp.executor, p.host);
@@ -57,17 +88,52 @@ function implDispatchArmed(c: Ctx, p: TicketRecord): boolean {
   }
   return false;
 }
+export function reviewTriggerReady(c: Ctx, t: TicketRecord): boolean {
+  const pend = pendingOf(t);
+  if (t.hops <= 0 || pend.length > 0) return false;
+  const ev = c.store.lastEvent(t.id);
+  if (ev === 'impl_done') return true;
+  if (ev === 'decide_card' && /^card:.+:review_stuck:\d+$/.test(String(c.store.lastPayload(t.id, 'decide_card')?.id ?? ''))) return true;
+  if (ev === 'quota_freeze') {
+    const lastDisp = c.store.db.prepare(`SELECT role FROM dispatches WHERE ticket_id=? ORDER BY rowid DESC LIMIT 1`).get(t.id) as { role: string } | undefined;
+    const qfRole = c.store.lastPayload(t.id, 'quota_freeze')?.role;
+    return (qfRole === 'review' || (!qfRole && lastDisp?.role === 'review')) && quotaCanRetryNow(c, t, true);
+  }
+  return false;
+}
 /** 同组仍在编码：launching/running 且尚未 impl_done，或 queued 且真有派发意图。失败、停止、待人、取消未定、额度冻结、依赖阻塞、以及只登记未 kick 的票不等。 */
 function peerStillCoding(c: Ctx, self: TicketRecord, open: Set<string>): boolean {
   const group = self.review_group?.trim();
   if (!group) return false;
-  for (const p of c.store.listTickets()) {
+  for (const p of scopedTickets(c)) {
     if (p.id === self.id || p.review_group !== group) continue;
     const pend = pendingOf(p);
     if (p.hops > 0 && pend.length === 0) continue;
     if (p.state === 'launching' || p.state === 'running') return true;
     if (p.state !== 'queued' || open.has(p.id) || depBlocked(c, p) || quotaFreezeActive(c, p)) continue;
     if (implDispatchArmed(c, p)) return true;
+  }
+  return false;
+}
+/** 同领域偏序串审：同组已有票在 reviewing，或存在排序键 (wave, id) 更小且已就绪进审的兄弟票时排队等候。 */
+function peerAheadInReview(c: Ctx, self: TicketRecord, open: Set<string>): boolean {
+  const group = self.review_group?.trim();
+  if (!group) return false;
+  const cmp = (a: TicketRecord, b: TicketRecord) => ((a.wave ?? 1) - (b.wave ?? 1)) || a.id.localeCompare(b.id);
+  for (const p of scopedTickets(c)) {
+    if (p.id === self.id || p.review_group !== group || c.engine.isStopIntentLive(p.id)) continue;
+    if (p.state === 'reviewing') return true;
+    if (p.state === 'queued' && !open.has(p.id) && !depBlocked(c, p) && reviewTriggerReady(c, p) && cmp(p, self) < 0) return true;
+  }
+  return false;
+}
+function reviewGroupInflight(c: Ctx, self: TicketRecord, open: Set<string>): boolean {
+  const group = self.review_group?.trim();
+  if (!group) return false;
+  for (const p of scopedTickets(c)) {
+    if (p.id === self.id || p.review_group !== group || c.engine.isStopIntentLive(p.id)) continue;
+    if (p.state === 'launching' || p.state === 'running' || p.state === 'reviewing') return true;
+    if (p.state === 'queued' && !open.has(p.id) && !depBlocked(c, p) && !quotaFreezeActive(c, p) && (reviewTriggerReady(c, p) || implDispatchArmed(c, p))) return true;
   }
   return false;
 }
@@ -96,12 +162,20 @@ function reviewSiblingHints(c: Ctx, self: TicketRecord): ReviewSiblingHint[] {
   const group = self.review_group?.trim();
   if (!group) return [];
   const out: ReviewSiblingHint[] = [];
-  for (const p of c.store.listTickets()) {
+  for (const p of scopedTickets(c)) {
     if (p.id === self.id || p.review_group !== group) continue;
     const pend = pendingOf(p);
     const ready = p.state === 'queued' && p.hops > 0 && pend.length === 0;
-    if (!ready && p.state !== 'reviewing' && p.state !== 'ready_to_merge') continue;
-    out.push({ ticket_id: p.id, branch: p.branch, head_sha: siblingHeadSha(c, p) });
+    if (!ready && p.state !== 'reviewing' && p.state !== 'ready_to_merge' && p.state !== 'merged') continue;
+    const sHead = siblingHeadSha(c, p);
+    const rv = c.store.db.prepare(`SELECT summary, payload_json FROM audit_log WHERE ticket_id=? AND event_type='review_verdict' ORDER BY seq DESC LIMIT 1`).get(p.id) as { summary: string; payload_json: string } | undefined;
+    let verdict: string | null = null;
+    if (rv) {
+      let note = '', vHead: string | null = null;
+      try { const pay = JSON.parse(rv.payload_json) as { summary?: unknown; head?: unknown }; note = String(pay.summary ?? ''); vHead = shaOrNull(pay.head); } catch {}
+      if (!vHead || !sHead || vHead === sHead) verdict = oneLine(`${rv.summary}${note ? ` (${note})` : ''}`, 140);
+    }
+    out.push({ ticket_id: p.id, branch: p.branch, head_sha: sHead, verdict, allowed_files: p.allowed_files ?? null });
     if (out.length >= 12) break;
   }
   return out;
@@ -339,22 +413,27 @@ async function ingestTerminal(c: Ctx, obs: DispatchObservation): Promise<void> {
   }
 }
 
-export async function syncInflight(c: Ctx): Promise<void> {
+export async function syncInflight(c: Ctx, driver: 'mcp' | 'autopilot' = 'mcp'): Promise<void> {
   if (c.stale) return;
+  if (driver !== 'autopilot' && isExternalAutopilotLive(c.store)) return;
   if (c.syncing) {
     c.syncQueued = true;
     const p = c.syncPromise;
     if (p) await p;
-    if (c.syncQueued && !c.syncing && !c.stale) { c.syncQueued = false; await syncInflight(c); }
+    if (c.syncQueued && !c.syncing && !c.stale) { c.syncQueued = false; await syncInflight(c, driver); }
     else if (c.syncPromise && c.syncPromise !== p) await c.syncPromise;
     return;
   }
   c.syncing = true; enter(c);
   const run = (async () => {
     try {
+    const inScope = (tid: string) => !c.autopilotScope || c.autopilotScope.has(tid);
+    const expired = () => c.stale || Boolean(c.autopilotDeadlineMs && Date.now() >= c.autopilotDeadlineMs);
     let changed = maybeReloadConfig(c);
     const lastProbe = c.lastProbe ?? (c.lastProbe = new Map());
     for (const d of c.store.inflight()) {
+      if (expired()) break;
+      if (!inScope(d.ticket_id)) continue;
       if (c.engine.starting.has(d.dispatch_id)) { lastProbe.set(d.dispatch_id, Date.now()); continue; }
       let handled = false;
       let sawDiskTerminal = false;
@@ -389,7 +468,8 @@ export async function syncInflight(c: Ctx): Promise<void> {
     }
     const cuAt = c.cuProbeAt ?? (c.cuProbeAt = new Map());
     for (const card of c.store.listOpenCards()) {
-      if (card.kind !== 'cancel_uncertain' || Date.now() - (cuAt.get(card.id) ?? 0) < 15000) continue;
+      if (expired()) break;
+      if (!inScope(card.ticket_id) || card.kind !== 'cancel_uncertain' || Date.now() - (cuAt.get(card.id) ?? 0) < 15000) continue;
       cuAt.set(card.id, Date.now());
       const d = c.store.dispatch(card.body);
       if (!d) continue;
@@ -410,7 +490,8 @@ export async function syncInflight(c: Ctx): Promise<void> {
     const markStartedHost = (host: string, count = 1) => {
       if (count > 0) startedByHost.set(host, (startedByHost.get(host) ?? 0) + count);
     };
-    for (const t of c.store.listTickets()) {
+    for (const t of scopedTickets(c)) {
+      if (expired()) break;
       if (c.engine.isStopIntentLive(t.id)) continue;
       const maxConc = admissionCfgFor(c, t.host)?.max_concurrency;
       if (t.state === 'reviewing' && !open.has(t.id) && !c.store.hasInflight(t.id) && !c.store.worktreeBusy(t.worktree, t.host, t.id)) {
@@ -429,8 +510,7 @@ export async function syncInflight(c: Ctx): Promise<void> {
       const qfRole = ev === 'quota_freeze' ? c.store.lastPayload(t.id, 'quota_freeze')?.role : undefined;
       const isRevFreeze = ev === 'quota_freeze' && t.hops > 0 && pend.length === 0 && (qfRole === 'review' || (!qfRole && lastDisp?.role === 'review'));
       const kp = getKickPending(c, t.id);
-      const isRevStuckRetry = ev === 'decide_card' && /^card:.+:review_stuck:\d+$/.test(String(c.store.lastPayload(t.id, 'decide_card')?.id ?? ''));
-      if (t.hops > 0 && pend.length === 0 && (ev === 'impl_done' || isRevStuckRetry || (isRevFreeze && quotaCanRetryNow(c, t, true)))) {
+      if (reviewTriggerReady(c, t)) {
         const left = hostBudgetLeft(t.host, 'review');
         if (left <= 0) continue;
         const needRev = c.engine.workflow.review_mode === 'dual' ? 2 : 1;
@@ -438,6 +518,10 @@ export async function syncInflight(c: Ctx): Promise<void> {
         if (needRev > 1 && left < needRev && hostInFlight > 0 && (maxConc == null || maxConc >= needRev)) continue;
         if (t.review_group && peerStillCoding(c, t, open)) {
           if (skipAuditDedup(c, t.id, t.revision, 'review_group_wait', t.review_group)) changed = true;
+          continue;
+        }
+        if (t.review_group && peerAheadInReview(c, t, open)) {
+          if (skipAuditDedup(c, t.id, t.revision, 'review_group_chain_wait', t.review_group)) changed = true;
           continue;
         }
         const siblings = t.review_group ? reviewSiblingHints(c, t) : undefined;
@@ -470,8 +554,8 @@ export async function syncInflight(c: Ctx): Promise<void> {
     }
     if (c.project && c.cfg.tracker.kind !== 'local' && c.adapter.findMrByBranch) {
       const lookup = c.mrLookupAt ?? (c.mrLookupAt = new Map());
-      for (const row of c.store.listTickets()) {
-        if (c.stale || row.mr_iid != null || (row.state !== 'ready_to_merge' && row.state !== 'queued')) continue;
+      for (const row of scopedTickets(c)) {
+        if (expired() || row.mr_iid != null || (row.state !== 'ready_to_merge' && row.state !== 'queued')) continue;
         if (Date.now() - (lookup.get(row.id) ?? 0) < 30000) continue;
         lookup.set(row.id, Date.now());
         const ident = probeIdentityOf(c);
@@ -480,18 +564,20 @@ export async function syncInflight(c: Ctx): Promise<void> {
       }
     }
     if (c.project && c.cfg.tracker.kind !== 'local') {
-      for (const row of c.store.listTickets()) {
-        if (c.stale || DONE.has(row.state) || RECONCILE_FLYING.has(row.state) || row.mr_iid == null) continue;
+      for (const row of scopedTickets(c)) {
+        if (expired() || DONE.has(row.state) || RECONCILE_FLYING.has(row.state) || row.mr_iid == null) continue;
         const tr = probeCached(c, row.mr_iid);
         if ((await reconcileTicketMerge(c, row, { mode: 'sync_tracker', tracker: tr })) === 'merged') changed = true;
       }
     }
     const blocked = new Set(c.store.listOpenCards().map((x) => x.ticket_id));
-    for (const row of c.store.listTickets()) {
+    for (const row of scopedTickets(c)) {
       const liveCfg = liveAuthorizedConfig(c, 'auto_merge');
-      if (c.stale || !liveCfg) break;
+      if (expired() || !liveCfg) break;
+      if (c.autopilotParked?.has(row.id)) continue;
       const t = c.store.getTicket(row.id);
       if (!t || t.state !== 'ready_to_merge' || blocked.has(t.id) || c.engine.isStopIntentLive(t.id)) continue;
+      if (t.review_group && reviewGroupInflight(c, t, blocked)) { if (skipAuditDedup(c, t.id, t.revision, 'auto_merge_skip', 'review_group_inflight')) changed = true; continue; }
       if (!autoMergeEvidenceOk(c, t, liveCfg)) { if (skipAuditDedup(c, t.id, t.revision, 'auto_merge_skip', 'review_evidence')) changed = true; continue; }
       try {
         const eng = c.engine, engCfg = c.cfg;
@@ -501,8 +587,8 @@ export async function syncInflight(c: Ctx): Promise<void> {
     }
     if (c.adapter.isAncestor) {
       const indAt = c.indirectProbeAt ?? (c.indirectProbeAt = new Map());
-      for (const row of c.store.listTickets()) {
-        if (c.stale || DONE.has(row.state) || RECONCILE_FLYING.has(row.state) || c.engine.isStopIntentLive(row.id)) continue;
+      for (const row of scopedTickets(c)) {
+        if (expired() || DONE.has(row.state) || RECONCILE_FLYING.has(row.state) || c.engine.isStopIntentLive(row.id)) continue;
         const sha = row.reviewed_sha || row.head_sha;
         if (!isSha40(sha) || sha === row.base_sha || !row.worktree) continue;
         if (Date.now() - (indAt.get(row.id) ?? 0) < 60000) continue;
@@ -511,7 +597,8 @@ export async function syncInflight(c: Ctx): Promise<void> {
       }
     }
     for (const g of c.store.listGc()) {
-      if (c.stale) break;
+      if (expired()) break;
+      if (!inScope(g.ticket_id)) continue;
       const healAt = c.gcHealAt ?? (c.gcHealAt = new Map());
       if (g.state === 'blocked' && Date.now() - (healAt.get(g.ticket_id) ?? 0) >= 60000) {
         healAt.set(g.ticket_id, Date.now());
@@ -544,7 +631,7 @@ export async function syncInflight(c: Ctx): Promise<void> {
   })();
   c.syncPromise = run;
   await run;
-  if (c.syncQueued && !c.stale) { c.syncQueued = false; await syncInflight(c); }
+  if (c.syncQueued && !c.stale) { c.syncQueued = false; await syncInflight(c, driver); }
 }
 
 export function runCloseTicket(c: Ctx, args: Record<string, any>, flag: { mutated: boolean }) {

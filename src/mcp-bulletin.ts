@@ -22,73 +22,32 @@ function payloadSummary(payload: string): string {
 }
 export const NOISE_LIST = ['alive', 'claim_worktree', 'claim_merge', 'upsert', 'review_bound', 'reconcile_alive', 'route'];
 export const REASON_CN: Record<string, string> = {
-  clean_commit: '工作树未提交干净或未产生新提交',
-  worktree_busy: '工作树忙',
-  branch_busy: '目标分支正在合入其他票',
-  review_evidence: '等待异族审查完整凭证',
-  no_cross_family_reviewer: '缺少非作者家族审查器',
-  ci: '等待 CI 门禁通过',
-  merge_base: '目标分支已前进，需先同步基准',
-  mr_state: '合并请求尚未处于打开状态',
-  done: '工作树已清理',
-  boot_reconcile: '启动对账重排清理',
+  clean_commit: '工作树未提交干净或未产生新提交', worktree_busy: '工作树忙', branch_busy: '目标分支正在合入其他票',
+  review_evidence: '等待异族审查完整凭证', no_cross_family_reviewer: '缺少非作者家族审查器', ci: '等待 CI 门禁通过',
+  merge_base: '目标分支已前进，需先同步基准', mr_state: '合并请求尚未处于打开状态', done: '工作树已清理', boot_reconcile: '启动对账重排清理',
 };
-function cleanSum(raw: string): string {
-  return raw
-    .replace(/\b[0-9a-f]{40}\b/gi, '')
-    .replace(/[`*_]+/g, '')
-    .replace(/Reached the maximum number of turns/gi, '已达最大轮次上限')
-    .replace(/worker timeout/gi, '执行超时，等待确认')
-    .replace(/\s+/g, ' ')
-    .trim();
-}
-function evLabel(ev: string, sum: string): string {
-  if (ev === 'impl_done') return '编码完成';
-  if (ev === 'review_verdict') return sum.endsWith(':pass') ? '复核通过' : sum.endsWith(':fail') ? '复核打回' : '复核提问';
-  if (ev === 'ready') return '待合入';
-  if (ev === 'merged') return '已合入';
-  if (ev === 'gc') return sum === 'done' ? '已清理' : '清理提醒';
-  if (ev === 'start_fail') return '执行受阻';
-  if (ev === 'cancel_uncertain') return '停止待确认';
-  if (ev === 'quota_freeze') return '限流冷却';
-  if (ev === 'ask') return '待拍板';
-  if (ev === 'decide_card') return '已解卡';
-  if (ev === 'dep_unlocked') return '依赖解锁';
-  if (ev === 'base_synced') return '基线已同步';
-  if (ev === 'base_sync_skip') return '基线同步跳过';
-  if (ev === 'dep_wait') return '等待前置';
-  if (ev === 'append') return '追加需求';
-  if (ev === 'stop') return '已停止';
-  if (ev === 'fuse') return '预算熔断';
-  if (ev === 'review_error') return '复核异常';
-  if (ev === 'review_void') return '复核作废';
-  if (ev === 'gate_reject') return '门禁驳回';
-  if (ev === 'clean_commit_nudge') return '自动补提交提醒';
-  if (ev === 'retry_impl') return '重试补提交';
-  if (ev === 'self_review') return '缺异族审查';
-  if (ev === 'auto_merge_skip') return '暂缓合入';
-  if (ev === 'auto_gc_skip') return '暂缓清理';
-  if (ev === 'reconcile_merge') return '合入对账';
-  if (ev === 'reconcile_indirect_merge') return '已间接合入';
-  if (ev === 'reconcile_manual') return '手动核销';
-  if (ev === 'manual_close') return '人工收口';
-  if (ev === 'gc_self_healed') return '清理自愈';
-  return ev;
-}
+const EV_LABEL: Record<string, string> = {
+  impl_done: '编码完成', ready: '待合入', merged: '已合入', start_fail: '执行受阻', cancel_uncertain: '停止待确认',
+  quota_freeze: '限流冷却', ask: '待拍板', decide_card: '已解卡', dep_unlocked: '依赖解锁', base_synced: '基线已同步',
+  base_sync_skip: '基线同步跳过', dep_wait: '等待前置', append: '追加需求', stop: '已停止', fuse: '预算熔断',
+  review_error: '复核异常', review_void: '复核作废', gate_reject: '门禁驳回', clean_commit_nudge: '自动补提交提醒',
+  retry_impl: '重试补提交', self_review: '缺异族审查', auto_merge_skip: '暂缓合入', auto_gc_skip: '暂缓清理',
+  reconcile_merge: '合入对账', reconcile_indirect_merge: '已间接合入', reconcile_manual: '手动核销', manual_close: '人工收口', gc_self_healed: '清理自愈',
+};
+const cleanSum = (raw: string): string => raw.replace(/\b[0-9a-f]{40}\b/gi, '').replace(/[`*_]+/g, '')
+  .replace(/Reached the maximum number of turns/gi, '已达最大轮次上限').replace(/worker timeout/gi, '执行超时，等待确认').replace(/\s+/g, ' ').trim();
+const evLabel = (ev: string, sum: string): string => ev === 'review_verdict'
+  ? (sum.endsWith(':pass') ? '复核通过' : sum.endsWith(':fail') ? '复核打回' : '复核提问')
+  : ev === 'gc' ? (sum === 'done' ? '已清理' : '清理提醒') : (EV_LABEL[ev] ?? ev);
 function payloadField(payload: string, key: string): string {
   try { const v = (JSON.parse(payload) as Record<string, unknown>)[key]; return typeof v === 'string' ? v : ''; } catch { return ''; }
 }
 function actorFlow(event: string, summary: string, executor?: string, target?: string): [string, string] {
   if (event === 'impl_done') return [executor || '编码员', '校验与盲审'];
-  if (event === 'review_verdict') {
-    const reviewer = executor || '盲审官';
-    if (summary.endsWith(':ask')) return [reviewer, '指挥官'];
-    return [reviewer, summary.endsWith(':pass') ? '合入门禁' : '编码返工'];
-  }
+  if (event === 'review_verdict') return [executor || '盲审官', summary.endsWith(':ask') ? '指挥官' : summary.endsWith(':pass') ? '合入门禁' : '编码返工'];
   if (event === 'ask') return [executor || '执行器', '指挥官'];
   if (event === 'decide_card') return ['指挥官', '虎符引擎'];
-  if (event === 'merged' || event.startsWith('reconcile_')) return ['虎符引擎', target || 'main'];
-  return ['虎符引擎', '工作流'];
+  return event === 'merged' || event.startsWith('reconcile_') ? ['虎符引擎', target || 'main'] : ['虎符引擎', '工作流'];
 }
 export function bulletinOf(c: Ctx, tickets: TicketRecord[]): BulletinEntry[] {
   const byId = new Map(tickets.map((t) => [t.id, t]));
@@ -118,28 +77,20 @@ const clipBytes = (s: string, max: number): string => {
 
 function refuseOutside(c: Ctx, p: string, allowMissing = false): void {
   let st: fs.Stats;
-  try { st = fs.lstatSync(p); }
-  catch (e) {
-    if (allowMissing && (e as NodeJS.ErrnoException).code === 'ENOENT') return;
-    throw e;
-  }
+  try { st = fs.lstatSync(p); } catch (e) { if (allowMissing && (e as NodeJS.ErrnoException).code === 'ENOENT') return; throw e; }
   if (st.isSymbolicLink()) throw new Error(`refusing symlink: ${p}`);
   if (!isInsideReal(c.cwd, p)) throw new Error(`refusing path outside workspace: ${p}`);
 }
 export function writeStateDocument(c: Ctx, readSnapshot: typeof snapshot): void {
   const tmps: string[] = [];
   try {
-    const s = readSnapshot(c);
-    const dir = path.join(c.cwd, '.hufu');
-    const target = path.join(dir, 'STATE.md');
+    const s = readSnapshot(c), dir = path.join(c.cwd, '.hufu'), target = path.join(dir, 'STATE.md');
     if (s.tracks.length === 0 && s.cards.length === 0 && s.gc_queue.length === 0 && !s.plan && !s.release && !fs.existsSync(target)) return;
     const rawCid = (s.plan as { campaign_id?: unknown } | null)?.campaign_id;
     const cid = typeof rawCid === 'string' && /^[A-Za-z0-9._-]{1,48}$/.test(rawCid.trim()) ? rawCid.trim() : '';
     const sum = `- 待拍板: ${s.cards.length} | 待合入: ${s.ready.length} | 在飞: ${s.flying.length} | 待清理: ${s.gc_queue.length}`;
-    const goal = (s.plan as { goal?: string; milestone?: string } | null)?.goal;
-    const ms = (s.plan as { milestone?: string } | null)?.milestone;
-    const trMerged = s.tracks.filter((x) => x.state === 'merged').length;
-    const trReady = s.tracks.filter((x) => x.state === 'ready_to_merge').length;
+    const goal = (s.plan as { goal?: string; milestone?: string } | null)?.goal, ms = (s.plan as { milestone?: string } | null)?.milestone;
+    const trMerged = s.tracks.filter((x) => x.state === 'merged').length, trReady = s.tracks.filter((x) => x.state === 'ready_to_merge').length;
     const trHold = s.tracks.filter((x) => x.state === 'waiting_human' || x.state === 'cancel_uncertain').length;
     const trActive = s.tracks.filter((x) => !['merged', 'ready_to_merge', 'waiting_human', 'cancel_uncertain', 'failed', 'stopped'].includes(x.state)).length;
     const wStr = s.waves.map((w) => `W${w.wave}:${w.merged}/${w.total}`).join(' ');
@@ -156,10 +107,9 @@ export function writeStateDocument(c: Ctx, readSnapshot: typeof snapshot): void 
     let lines = pack();
     while (mid.length && Buffer.byteLength(lines.join('\n') + '\n', 'utf8') > Math.min(c.maxBytes, 2048)) { mid.pop(); lines = pack(); }
     const content = clipBytes(redactSecrets(lines.join('\n') + '\n').text, c.maxBytes);
-    fs.mkdirSync(dir, { recursive: true });
-    refuseOutside(c, dir);
-    refuseOutside(c, target, true);
-    c.stateVersion += 1;
+    fs.mkdirSync(dir, { recursive: true }); refuseOutside(c, dir); refuseOutside(c, target, true);
+    c.stateVersion = Math.max(c.stateVersion, Number(c.store.getMetaJson<number>('state_version') ?? 0) || 0) + 1;
+    c.store.setMetaJson('state_version', c.stateVersion);
     const stamped = content.replace(/hufu:v=\d+/, `hufu:v=${c.stateVersion}`);
     const writeAtomicSafe = (dest: string, data: string) => {
       const tmp = `${dest}.tmp.${process.pid}.${crypto.randomBytes(6).toString('hex')}`;
@@ -170,19 +120,15 @@ export function writeStateDocument(c: Ctx, readSnapshot: typeof snapshot): void 
     };
     writeAtomicSafe(target, stamped);
     if (cid) {
-      const cDir = path.join(dir, 'states');
-      fs.mkdirSync(cDir, { recursive: true });
-      refuseOutside(c, cDir);
-      const cTarget = path.join(cDir, `${cid}.md`);
-      refuseOutside(c, cTarget, true);
+      const cDir = path.join(dir, 'states'), cTarget = path.join(cDir, `${cid}.md`);
+      fs.mkdirSync(cDir, { recursive: true }); refuseOutside(c, cDir); refuseOutside(c, cTarget, true);
       writeAtomicSafe(cTarget, stamped);
     }
   } catch (e) { process.stderr.write(`[hufu] STATE.md write err: ${(e as Error).message}\n`); }
-  finally { for (const tmp of tmps) { try { fs.rmSync(tmp, { force: true }); } catch { /* already renamed */ } } }
+  finally { for (const tmp of tmps) { try { fs.rmSync(tmp, { force: true }); } catch {} } }
 }
 
-const PREVIEW_MAX = 16384;
-const PREVIEW_OWNER = /^[0-9a-f]{6,24}$/i;
+const PREVIEW_MAX = 16384, PREVIEW_OWNER = /^[0-9a-f]{6,24}$/i;
 export function docPreviewRel(doc: unknown, ownerRaw: unknown): string {
   if (doc === 'state') {
     if (ownerRaw !== undefined && ownerRaw !== null && String(ownerRaw).trim() !== '') throw new Error('invalid_owner');
@@ -223,11 +169,7 @@ export function readDocPreview(root: string, rel: string): { text: string; rel: 
 }
 export const okRes = (data: unknown, text?: string) => ({ content: [{ type: 'text', text: text ?? JSON.stringify(data) }], structuredContent: data });
 
-/** 展示用脱敏：先挡键值口令，再挡独立令牌。不写回存储。 */
-export function redactViewText(v: string): string {
-  return redactSecrets(redactInlineDiff(v)).text;
-}
-/** 回包里的票据副本。title、tips、pending_input_json 与 verify_commands 均只在展示层打码，库内保持原样。 */
+export const redactViewText = (v: string): string => redactSecrets(redactInlineDiff(v)).text;
 export function presentTicket<T extends { title?: string; tips?: string | null; pending_input_json?: string; verify_commands?: string[][] }>(ticket: T | null | undefined): T | null | undefined {
   if (!ticket) return ticket;
   const out = { ...redactTicketForView(ticket) };
@@ -238,13 +180,7 @@ export function presentTicket<T extends { title?: string; tips?: string | null; 
 }
 const redactJsonText = (raw: string): string => {
   try {
-    const walk = (v: unknown): unknown => typeof v === 'string'
-      ? redactViewText(v)
-      : Array.isArray(v)
-        ? v.map(walk)
-        : v && typeof v === 'object'
-          ? Object.fromEntries(Object.entries(v as Record<string, unknown>).map(([k, val]) => [k, walk(val)]))
-          : v;
+    const walk = (v: unknown): unknown => typeof v === 'string' ? redactViewText(v) : Array.isArray(v) ? v.map(walk) : v && typeof v === 'object' ? Object.fromEntries(Object.entries(v as Record<string, unknown>).map(([k, val]) => [k, walk(val)])) : v;
     return JSON.stringify(walk(JSON.parse(raw)));
   } catch { return redactViewText(raw); }
 };
@@ -252,30 +188,22 @@ export const redactEvents = (rows: ReturnType<HufuStore['why']>) => rows.map((e)
 
 const WHY_LABEL: Record<string, string> = {
   upsert: '提交', dep_wait: '等待依赖', dep_unlocked: '依赖已满足', base_synced: '基线已同步', base_sync_skip: '基线同步跳过', impl_done: '编码完成', review_bound: '进入审查',
-  review_verdict: '审查结论', review_void: '审查作废', review_group_wait: '等待同组编码', ready: '待合并',
-  scope_violation: '越界', verify_failed: '校验失败', quota_freeze: '额度冻结', start_fail: '启动失败',
-  append: '追加需求', gate_reject: '门禁拒绝', clean_commit_nudge: '补提交提醒', retry_impl: '重试编码', reconcile_merge: '已核销合入', reconcile_indirect_merge: '间接合入',
+  review_verdict: '审查结论', review_void: '审查作废', review_group_wait: '等待同组编码', ready: '待合并', scope_violation: '越界', verify_failed: '校验失败', quota_freeze: '额度冻结',
+  start_fail: '启动失败', append: '追加需求', gate_reject: '门禁拒绝', clean_commit_nudge: '补提交提醒', retry_impl: '重试编码', reconcile_merge: '已核销合入', reconcile_indirect_merge: '间接合入',
   manual_close: '手动收口', decide_card: '卡片裁决', retry_in_place: '原地重试', stop: '停止',
 };
-/** 审计链的短时间线。已脱敏、只保留最近若干条，并限制总长度。 */
 export function formatWhy(events: Array<{ event_type?: string; summary?: string; created_at?: string }>, ticket?: { id?: string; state?: string; title?: string } | null): string {
   const clip = (v: unknown, n: number) => oneLine(redactViewText(typeof v === 'string' ? v : ''), n);
-  const id = clip(ticket?.id, 80);
-  const state = clip(ticket?.state, 40);
-  const title = clip(ticket?.title, 60);
-  const head = [id, state ? `[${state}]` : '', title ? `「${title}」` : ''].filter(Boolean).join(' ');
-  const recent = events.slice(-10);
+  const id = clip(ticket?.id, 80), state = clip(ticket?.state, 40), title = clip(ticket?.title, 60);
+  const head = [id, state ? `[${state}]` : '', title ? `「${title}」` : ''].filter(Boolean).join(' '), recent = events.slice(-10);
   if (!recent.length) return head ? `${head}：尚无审计事件` : '尚无审计事件';
   const bits = recent.map((e) => {
-    const type = clip(e.event_type, 40) || 'event';
-    const label = WHY_LABEL[type] ?? type;
+    const type = clip(e.event_type, 40) || 'event', label = WHY_LABEL[type] ?? type;
     const when = typeof e.created_at === 'string' ? (e.created_at.match(/T(\d{2}:\d{2}:\d{2})/)?.[1] ?? '') : '';
-    const sum = clip(e.summary, 72);
-    const body = sum && sum !== type ? `${label}(${type}): ${sum}` : `${label}(${type})`;
+    const sum = clip(e.summary, 72), body = sum && sum !== type ? `${label}(${type}): ${sum}` : `${label}(${type})`;
     return when ? `${when} ${body}` : body;
   });
-  const omitted = events.length > recent.length ? `（仅最近 ${recent.length} 条）` : '';
-  const text = `${head ? `${head}\n` : ''}${bits.join(' → ')}${omitted}`;
+  const text = `${head ? `${head}\n` : ''}${bits.join(' → ')}${events.length > recent.length ? `（仅最近 ${recent.length} 条）` : ''}`;
   const chars = [...text];
   return chars.length <= 800 ? text : `${chars.slice(0, 799).join('')}…`;
 }
@@ -290,8 +218,9 @@ export function boardPresentation(c: Ctx, args: Record<string, any>, s: ReturnTy
   const runnerLabel = c.cfg.runner.command === 'builtin' ? 'builtin' : path.basename(c.cfg.runner.command);
   const safeCfgMeta = s.config_meta ? { sources: s.config_meta.sources, active_profile: s.config_meta.active_profile ?? null, ignored_untrusted: s.config_meta.ignored_untrusted } : undefined;
   const convTag = s.guard?.active_conv ? ` · 会话=${s.guard.active_conv.slice(0, 8)}` : '';
+  const apNote = s.autopilot?.active ? ` · 无人值守=运行中(已合${s.autopilot.merged_count}/${s.autopilot.ticket_ids.length})` : '';
   const brief = [
-    `【虎符 · 态势】${s.repo}${s.target_branch ? ` (${s.target_branch})` : ''}${convTag}`,
+    `【虎符 · 态势】${s.repo}${s.target_branch ? ` (${s.target_branch})` : ''}${convTag}${apNote}`,
     goal ? `目标=${oneLine(goal, 80)}` : '',
     `配置=${cfgSrc} · runner=${runnerLabel}(${c.targetHost})`,
     `方向=${s.tracks.length}(已合${trMerged}/待合${trReady}/推进${trActive}/待裁${trHold}), 待拍板=${s.cards.length}, 待清理=${s.gc_queue.length}`,
@@ -299,6 +228,6 @@ export function boardPresentation(c: Ctx, args: Record<string, any>, s: ReturnTy
     s.cards.length ? `待处理卡=${s.cards.slice(0, 5).map((x) => `${x.id}(${x.ticket_id}:${x.kind})`).join('; ')}` : '',
   ].filter(Boolean).join('\n');
   const { bulletin_total: _bulletinTotal, bulletin_today: _bulletinToday, scorecard_by_host: _scorecardByHost, ...boardSnap } = s;
-  const body = args.compact === true ? { workspace_id: s.workspace_id, state_version: s.state_version, repo: s.repo, target_branch: s.target_branch, ...(safeCfgMeta ? { config_meta: safeCfgMeta } : {}), plan: s.plan, release: s.release, waves: s.waves, streams: s.streams, tracks: s.tracks, cards: s.cards, ready: s.ready, flying: s.flying, gc_queue: s.gc_queue, guard: s.guard, auto_merge: s.auto_merge, gc_auto_delete: s.gc_auto_delete } : boardSnap;
+  const body = args.compact === true ? { workspace_id: s.workspace_id, state_version: s.state_version, repo: s.repo, target_branch: s.target_branch, ...(safeCfgMeta ? { config_meta: safeCfgMeta } : {}), plan: s.plan, autopilot: s.autopilot, release: s.release, waves: s.waves, streams: s.streams, tracks: s.tracks, cards: s.cards, ready: s.ready, flying: s.flying, gc_queue: s.gc_queue, guard: s.guard, auto_merge: s.auto_merge, gc_auto_delete: s.gc_auto_delete } : boardSnap;
   return okRes(body, brief);
 }

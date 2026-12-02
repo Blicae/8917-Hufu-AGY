@@ -16,18 +16,12 @@ type DetailDispatch = { role: string; executor: string; model_version?: string |
 type DetailBody = { ticket?: Ticket; merge_gate?: MergeGateView | null; dispatches?: DetailDispatch[]; events?: Array<{ event_type: string; summary: string; created_at: string }>; mr_detail?: MrDetail | null };
 type ToolBody = { isError?: boolean; structuredContent?: unknown; content?: Array<{ type: string; text?: string }> };
 let lang: Lang = (() => {
-  try {
-    const saved = window.localStorage.getItem('hufu.lang');
-    if (saved === 'zh' || saved === 'en') return saved;
-  } catch { /* private mode */ }
+  try { const saved = window.localStorage.getItem('hufu.lang'); if (saved === 'zh' || saved === 'en') return saved; } catch {}
   return (navigator.language || 'zh').toLowerCase().startsWith('zh') ? 'zh' : 'en';
 })();
 const t = (k: string): string => translate(lang, k);
 const DIMS: Array<[string, 'rel' | 'low_rev' | 'quality' | 'eff', number, string]> = [
-  ['可靠度', 'rel', 35, 'dim-rel'],
-  ['少返工', 'low_rev', 25, 'dim-rev'],
-  ['质量分', 'quality', 25, 'dim-qual'],
-  ['效率分', 'eff', 15, 'dim-eff'],
+  ['可靠度', 'rel', 35, 'dim-rel'], ['少返工', 'low_rev', 25, 'dim-rev'], ['质量分', 'quality', 25, 'dim-qual'], ['效率分', 'eff', 15, 'dim-eff'],
 ];
 const mount = document.getElementById('app');
 if (!mount) throw new Error('missing #app');
@@ -45,7 +39,7 @@ const asSnap = (v: unknown): Snap | null => {
   const arrOk = (k: string) => s[k] === undefined || (Array.isArray(s[k]) && (s[k] as unknown[]).every(isPlain));
   const objOk = (k: string) => s[k] === undefined || s[k] === null || isPlain(s[k]);
   if (!['streams', 'cards', 'ready', 'flying', 'gc_queue', 'done', 'bulletin', 'scorecard', 'capabilities', 'waves', 'tracks', 'workspaces'].every(arrOk)) return null;
-  if (!['plan', 'release', 'policy', 'workflow', 'config_meta', 'routing', 'executors', 'telemetry', 'guard', 'busy_executors', 'host_health'].every(objOk)) return null;
+  if (!['plan', 'autopilot', 'release', 'policy', 'workflow', 'config_meta', 'routing', 'executors', 'telemetry', 'guard', 'busy_executors', 'host_health'].every(objOk)) return null;
   return s.unbound === true || Array.isArray(s.cards) || Array.isArray(s.flying) || Array.isArray(s.bulletin) || Array.isArray(s.scorecard) || Array.isArray(s.tracks) ? (s as Snap) : null;
 };
 function unpack(res: ToolBody): Snap | null {
@@ -82,7 +76,7 @@ let docPreview: { title: string; text: string; err?: string } | null = null;
 const openTasks = new Set<string>(), openGates = new Set<string>(), openMrFiles = new Set<string>(), openMs = new Set<string>(), openStream = new Set<number>(), openDims = new Set<string>();
 const detailCache = new Map<string, { data?: DetailBody | null; loading?: boolean; err?: string }>();
 let seenSeq = 0, booted = false, lastViewHtml = '', lastSyncIso = '', timer: ReturnType<typeof setTimeout> | undefined, last: Snap = {};
-let connState: 'ok' | 'stale' | 'lost' = 'ok', pollFails = 0;
+let connState: 'ok' | 'lost' = 'ok', pollFails = 0;
 const app = new App({ name: 'Hufu', version: PANEL_VERSION }, {});
 type ThemePref = 'auto' | 'light' | 'dark';
 let themePref: ThemePref = (() => {
@@ -94,7 +88,23 @@ let themePref: ThemePref = (() => {
 let hostTheme: 'light' | 'dark' | null = null;
 const mediaDark = typeof window.matchMedia === 'function' ? window.matchMedia('(prefers-color-scheme: dark)') : null;
 const resolvedTheme = (): 'light' | 'dark' => themePref === 'auto' ? (hostTheme ?? (mediaDark?.matches ? 'dark' : 'light')) : themePref;
-const uiToken = (): string => ((window as Window & { __HUFU_UI_TOKEN__?: string }).__HUFU_UI_TOKEN__ ?? '');
+let liveUiToken = ((window as Window & { __HUFU_UI_TOKEN__?: string }).__HUFU_UI_TOKEN__ ?? '');
+const uiToken = (): string => liveUiToken;
+async function refreshUiToken(): Promise<boolean> {
+  try {
+    const r = await app.readServerResource({ uri: 'ui://hufu/panel' }) as { contents?: Array<{ text?: string }> };
+    const m = (r?.contents?.[0]?.text ?? '').match(/__HUFU_UI_TOKEN__="([0-9a-f]{32})"/i);
+    if (m?.[1] && m[1] !== liveUiToken) { liveUiToken = m[1]; return true; }
+  } catch {}
+  return false;
+}
+async function callUiTool(name: string, args: Record<string, unknown>): Promise<ToolBody> {
+  const res = await app.callServerTool({ name, arguments: { _ui_token: uiToken(), ...args } }) as ToolBody;
+  if (!res.isError) return res;
+  const errTxt = `${String((res.structuredContent as { error?: unknown } | undefined)?.error ?? '')} ${(res.content ?? []).map((c) => c.text ?? '').join(' ')}`;
+  if (/token_stale/i.test(errTxt) && await refreshUiToken()) return await app.callServerTool({ name, arguments: { _ui_token: uiToken(), ...args } }) as ToolBody;
+  return res;
+}
 const readCaps = (): void => {
   const c = app.getHostCapabilities();
   canLink = Boolean(c?.openLinks);
@@ -104,7 +114,7 @@ type HostPaint = { theme?: 'light' | 'dark'; styles?: { variables?: Parameters<t
 const brandLogoHtml = typeof __HUFU_LOGO_URI__ === 'string' && __HUFU_LOGO_URI__
   ? `<img class="brand-logo" src="${__HUFU_LOGO_URI__}" alt="虎符" width="26" height="26">`
   : '';
-board.innerHTML = `<div class="hufu"><header class="hdr"><div class="brand">${brandLogoHtml}<h1>虎符</h1><span class="ver-pill" id="ver-pill">v${esc(PANEL_VERSION)}</span><span class="repo" id="repo"></span></div><div class="hdr-right"><button type="button" class="host-pill" id="host-pill" data-act="host-health" hidden></button><span class="hdr-meta" id="hdr-meta">连接中</span><span class="sync-live" id="sync-live" hidden></span><span class="sync-ts" id="sync-ts"></span><button type="button" class="refresh-btn" id="refresh-btn" data-act="refresh" title="立即对账刷新" aria-label="刷新">↻</button><button type="button" class="lang-btn" id="lang-btn" data-act="lang" title="中文 / English">中</button><button type="button" class="theme-btn" id="theme-btn" data-act="theme" title="切换主题：跟随宿主/系统 / 暖白 / 暖暗"></button></div></header>
+board.innerHTML = `<div class="hufu"><header class="hdr"><div class="brand">${brandLogoHtml}<h1>虎符</h1><span class="ver-pill" id="ver-pill">v${esc(PANEL_VERSION)}</span><span class="ap-pill" id="ap-pill" hidden></span><span class="repo" id="repo"></span></div><div class="hdr-right"><button type="button" class="host-pill" id="host-pill" data-act="host-health" hidden></button><span class="hdr-meta" id="hdr-meta">连接中</span><span class="sync-live" id="sync-live" hidden></span><span class="sync-ts" id="sync-ts"></span><button type="button" class="refresh-btn" id="refresh-btn" data-act="refresh" title="立即对账刷新" aria-label="刷新">↻</button><button type="button" class="lang-btn" id="lang-btn" data-act="lang" title="中文 / English">中</button><button type="button" class="theme-btn" id="theme-btn" data-act="theme" title="切换主题：跟随宿主/系统 / 暖白 / 暖暗"></button></div></header>
 <div class="host-pop" id="ws-pop" hidden></div>
 <div class="host-pop" id="host-pop" hidden></div>
 <div class="conn-banner hidden" id="conn-banner"></div>
@@ -112,7 +122,7 @@ board.innerHTML = `<div class="hufu"><header class="hdr"><div class="brand">${br
 <nav class="tabs-bar" id="tabs" role="tablist"><button type="button" class="tab on" data-tab="0" role="tab" aria-selected="true"><span class="tab-label">总览</span></button><button type="button" class="tab" data-tab="1" role="tab" aria-selected="false"><span class="tab-label">战报</span> <span id="tl-badge" class="tab-badge"></span><span id="tl-dot" class="tab-dot hidden"></span></button><button type="button" class="tab" data-tab="2" role="tab" aria-selected="false"><span class="tab-label">评分</span> <span id="sc-num" class="tab-badge"></span></button><button type="button" class="tab" data-tab="3" role="tab" aria-selected="false"><span class="tab-label">策略</span></button></nav>
 <main class="body" id="view" role="tabpanel"></main></div>`;
 const need = (id: string): HTMLElement => { const n = document.getElementById(id); if (!n) throw new Error(`missing #${id}`); return n; };
-const repoEl = need('repo'), verEl = need('ver-pill'), hostPillEl = need('host-pill'), hostPopEl = need('host-pop'), wsPopEl = need('ws-pop'), metaEl = need('hdr-meta'), liveEl = need('sync-live'), syncEl = need('sync-ts'), connEl = need('conn-banner'), refreshEl = need('refresh-btn'), langBtn = need('lang-btn'), themeEl = need('theme-btn'), linkEl = need('link-note'), tabsEl = need('tabs'), viewEl = need('view'), tlBadgeEl = need('tl-badge'), dotEl = need('tl-dot'), scEl = need('sc-num');
+const repoEl = need('repo'), verEl = need('ver-pill'), apEl = need('ap-pill'), hostPillEl = need('host-pill'), hostPopEl = need('host-pop'), wsPopEl = need('ws-pop'), metaEl = need('hdr-meta'), liveEl = need('sync-live'), syncEl = need('sync-ts'), connEl = need('conn-banner'), refreshEl = need('refresh-btn'), langBtn = need('lang-btn'), themeEl = need('theme-btn'), linkEl = need('link-note'), tabsEl = need('tabs'), viewEl = need('view'), tlBadgeEl = need('tl-badge'), dotEl = need('tl-dot'), scEl = need('sc-num');
 const applyTheme = (): void => {
   const eff = resolvedTheme();
   document.documentElement.setAttribute('data-theme', eff);
@@ -212,16 +222,22 @@ function syncChrome(rows: Row[]): void {
   const verText = verMismatch ? `v${PANEL_VERSION} ≠ v${last.server_version}` : `v${PANEL_VERSION}`;
   if (verEl.textContent !== verText) verEl.textContent = verText;
   verEl.classList.toggle('warn', verMismatch);
-  const hotNow = rows.some((r) => HOT.has(r.state));
+  const ap = last.autopilot;
+  if (ap?.active && connState === 'ok') {
+    apEl.hidden = false;
+    apEl.title = `PID ${ap.pid} · 已合 ${ap.merged_count}/${(ap.ticket_ids ?? []).length}${ap.chain_waiting ? ` · 串审排队 ${ap.chain_waiting}` : ''}`;
+    apEl.innerHTML = `<span class="dot accent"></span><span>${ap.status === 'verifying' ? '无人值守终验' : '无人值守中'}</span>`;
+  } else {
+    apEl.hidden = true;
+    apEl.textContent = '';
+  }
+  const hotNow = rows.some((r) => HOT.has(r.state)) || Boolean(ap?.active);
   liveEl.hidden = connState !== 'ok';
   liveEl.classList.toggle('fly', connState === 'ok' && hotNow);
   liveEl.classList.toggle('idle', connState === 'ok' && !hotNow);
-  if (connState === 'stale') {
-    connEl.className = 'conn-banner stale';
-    connEl.textContent = 'MCP 服务已重启，当前看板已断开，请关闭并重新打开虎符面板';
-  } else if (connState === 'lost') {
+  if (connState === 'lost') {
     connEl.className = 'conn-banner';
-    connEl.innerHTML = '<span>看板轮询连续失败，正在自动重试…</span><button type="button" class="conn-retry" data-act="reconnect">立即重试</button>';
+    connEl.innerHTML = '<span>MCP 重连中，正在无感自动恢复…</span><button type="button" class="conn-retry" data-act="reconnect">立即重试</button>';
   } else if (verMismatch) {
     connEl.className = 'conn-banner';
     connEl.textContent = '面板与 MCP 后端版本不一致，请重启 MCP 或重新打开虎符面板';
@@ -303,22 +319,15 @@ function mergeExecModels(models: Model[], prevScoreByExec?: Map<string, number>)
 }
 function prevExecScoreMap(s: Snap, day: Day | undefined): Map<string, number> | undefined {
   if (!day) return undefined;
-  const ds = daysOf(s);
-  const i = ds.findIndex((d) => d.key === day.key);
-  const map = new Map<string, number>();
+  const ds = daysOf(s), i = ds.findIndex((d) => d.key === day.key), map = new Map<string, number>();
   for (let j = i - 1; j >= 0; j -= 1) {
     const prev = ds[j];
     if (!prev || prev.runs <= 0) continue;
-    for (const m of mergeExecModels(prev.models ?? [])) {
-      const id = m.executor || m.id;
-      if (m.runs > 0 && !map.has(id)) map.set(id, m.score);
-    }
+    for (const m of mergeExecModels(prev.models ?? [])) { const id = m.executor || m.id; if (m.runs > 0 && !map.has(id)) map.set(id, m.score); }
   }
   return map.size ? map : undefined;
 }
-function topOf(rows: Model[]): number {
-  return rows.reduce((m, x) => (num0(x.runs) > 0 && typeof x.score === 'number' && Number.isFinite(x.score) ? Math.max(m, x.score) : m), 0);
-}
+const topOf = (rows: Model[]): number => rows.reduce((m, x) => (num0(x.runs) > 0 && typeof x.score === 'number' && Number.isFinite(x.score) ? Math.max(m, x.score) : m), 0);
 function modelRowHTML(m: Model, topScore: number, badge = ''): string {
   const open = openDims.has(m.id), runs = num0(m.runs), intercepts = num0(m.intercepts), passes = num0(m.passes);
   const fp = m.first_pass_rate ?? (runs ? Math.round((1000 * (runs - num0(m.rework))) / runs) / 10 : 0);
@@ -409,6 +418,7 @@ function overview(s: Snap, rows: Row[]): string {
     : '';
   return overviewHTML(s, rows, {
     lang, t, showDone, guardPinned, debtOpen, briefOpen, showRel, openTasks, docButtons, streamId, taskDetailHTML,
+    connLost: connState !== 'ok',
     todayLabel: lang === 'zh' ? '今日推进' : 'Moved today',
     controls: overviewControls(mode, streams, streamId, lang),
     panorama: mode === 'panorama' ? panoramaHTML(s, rows, streams, streamId, active?.id, lang) + detail : null,
@@ -428,16 +438,12 @@ function viewHTML(rows: Row[]): string {
 function captureFocus(): (() => void) | null {
   const ae = document.activeElement;
   if (!(ae instanceof HTMLElement) || !viewEl.contains(ae)) return null;
-  if (ae.id) {
-    const id = ae.id;
-    return () => { const n = document.getElementById(id); if (n instanceof HTMLElement && viewEl.contains(n)) n.focus({ preventScroll: true }); };
-  }
+  if (ae.id) { const id = ae.id; return () => { const n = document.getElementById(id); if (n instanceof HTMLElement && viewEl.contains(n)) n.focus({ preventScroll: true }); }; }
   const attrs = (['data-act', 'data-id', 'data-wave', 'data-key', 'data-ticket', 'data-tab', 'data-mode', 'data-stream'] as const)
-    .map((k) => [k, ae.getAttribute(k)] as const)
-    .filter((pair): pair is readonly [typeof pair[0], string] => pair[1] !== null);
+    .map((k) => [k, ae.getAttribute(k)] as const).filter((pair): pair is readonly [typeof pair[0], string] => pair[1] !== null);
   if (!attrs.length) return null;
   const sel = ae.tagName.toLowerCase() + attrs.map(([k, v]) => `[${k}="${CSS.escape(v)}"]`).join('');
-  return () => { const n = viewEl.querySelector<HTMLElement>(sel); n?.focus({ preventScroll: true }); };
+  return () => { viewEl.querySelector<HTMLElement>(sel)?.focus({ preventScroll: true }); };
 }
 const stripElapsed = (html: string): string => html.replace(/<span class="tick-elapsed" data-elapsed="\d+">[^<]*<\/span>/g, '<span class="tick-elapsed"></span>');
 function render(): void {
@@ -449,10 +455,8 @@ function render(): void {
   const nextHtml = viewHTML(rows);
   if (stripElapsed(nextHtml) !== stripElapsed(lastViewHtml)) {
     const restoreFocus = captureFocus();
-    lastViewHtml = nextHtml;
-    viewEl.innerHTML = nextHtml;
-    camera.mount(viewEl.querySelector<HTMLElement>('.pan-viewport'));
-    restoreFocus?.();
+    lastViewHtml = nextHtml; viewEl.innerHTML = nextHtml;
+    camera.mount(viewEl.querySelector<HTMLElement>('.pan-viewport')); restoreFocus?.();
   }
   ensureTick();
 }
@@ -460,13 +464,11 @@ async function loadDetail(id: string): Promise<void> {
   if (!id) return;
   const viewWs = last?.workspace_id || selectedWorkspace || '';
   const entry = { ...detailCache.get(id), loading: true, err: '' };
-  detailCache.set(id, entry);
-  render();
+  detailCache.set(id, entry); render();
   try {
-    const res = await app.callServerTool({ name: 'hufu_ui_ticket_detail', arguments: { _ui_token: uiToken(), ticket_id: id, ...(viewWs ? { workspace: viewWs } : {}) } }) as ToolBody;
+    const res = await callUiTool('hufu_ui_ticket_detail', { ticket_id: id, ...(viewWs ? { workspace: viewWs } : {}) });
     if (detailCache.get(id) !== entry) return;
-    if (res.isError) detailCache.set(id, { loading: false, err: res.content?.[0]?.text || '加载失败' });
-    else detailCache.set(id, { loading: false, data: (res.structuredContent ?? null) as DetailBody | null });
+    detailCache.set(id, res.isError ? { loading: false, err: res.content?.[0]?.text || '加载失败' } : { loading: false, data: (res.structuredContent ?? null) as DetailBody | null });
   } catch {
     if (detailCache.get(id) !== entry) return;
     detailCache.set(id, { loading: false, err: '加载失败' });
@@ -475,17 +477,14 @@ async function loadDetail(id: string): Promise<void> {
 }
 async function openDoc(doc: string, owner?: string): Promise<void> {
   if (doc !== 'state' && doc !== 'handoff') return;
-  const seq = ++docSeq;
-  const wsAt = selectedWorkspace;
-  const viewWs = last?.workspace_id || selectedWorkspace;
+  const seq = ++docSeq, wsAt = selectedWorkspace, viewWs = last?.workspace_id || selectedWorkspace;
   const title = doc === 'state' ? 'STATE.md' : 'HANDOFF.md';
-  docPreview = { title, text: t('docLoading') };
-  render();
+  docPreview = { title, text: t('docLoading') }; render();
   try {
-    const args: Record<string, string> = { _ui_token: uiToken(), doc };
+    const args: Record<string, string> = { doc };
     if (doc === 'handoff' && owner && /^[0-9a-f]{6,24}$/i.test(owner)) args.owner = owner.toLowerCase();
     if (viewWs) args.workspace = viewWs;
-    const res = await app.callServerTool({ name: 'hufu_ui_doc_preview', arguments: args }) as ToolBody;
+    const res = await callUiTool('hufu_ui_doc_preview', args);
     if (seq !== docSeq || wsAt !== selectedWorkspace || (last?.workspace_id && viewWs && last.workspace_id !== viewWs)) return;
     if (res.isError) docPreview = { title, text: '', err: res.content?.[0]?.text || t('docFail') };
     else {
@@ -500,23 +499,19 @@ async function openDoc(doc: string, owner?: string): Promise<void> {
   render();
 }
 function nextPollMs(): number {
+  if (connState === 'lost' || pollFails > 0) return Math.min(8000, 2000 * Math.max(1, pollFails));
   const rows = rowsOf(last);
-  const hot = rows.some((r) => HOT.has(r.state));
+  const hot = rows.some((r) => HOT.has(r.state)) || Boolean(last.autopilot?.active);
   const warm = (last.cards ?? []).length > 0 || rows.some((r) => r.state === 'ready_to_merge' || r.state === 'queued' || HOLD.has(r.state));
-  const base = hot ? 1500 : warm ? 3000 : 8000;
-  return connState === 'lost' || pollFails > 0 ? Math.min(24000, base * 2) : base;
+  return hot ? 1500 : warm ? 3000 : 8000;
 }
 const arm = (): void => {
-  if (connState === 'stale' || pending || document.hidden || timer) return;
+  if (pending || document.hidden || timer) return;
   timer = setTimeout((): void => { timer = undefined; void poll(); }, nextPollMs());
 };
 let againForce = false;
 let tickTimer: ReturnType<typeof setInterval> | undefined;
-function stopTick(): void {
-  if (!tickTimer) return;
-  clearInterval(tickTimer);
-  tickTimer = undefined;
-}
+const stopTick = (): void => { if (tickTimer) { clearInterval(tickTimer); tickTimer = undefined; } };
 function tickElapsed(): void {
   if (document.hidden || connState !== 'ok') return;
   for (const node of document.querySelectorAll<HTMLElement>('.tick-elapsed')) {
@@ -534,45 +529,23 @@ function ensureTick(): void {
   if (!tickTimer) tickTimer = setInterval(tickElapsed, 1000);
 }
 async function poll(force = false): Promise<void> {
-  if (connState === 'stale' && !force) return;
   if (document.hidden && !force) return;
   if (pending) { again = true; againForce = againForce || force; return; }
   pending = true;
+  const prevConn = connState;
   if (force) { refreshing = true; syncChrome(rowsOf(last)); }
   try {
-    const res = await app.callServerTool({ name: 'hufu_ui_poll', arguments: { _ui_token: uiToken(), ...(force ? { force: true } : {}), ...(selectedWorkspace ? { workspace: selectedWorkspace } : {}) } }) as ToolBody;
-    if (!res.isError) {
-      const snap = unpack(res);
-      if (snap) { pollFails = 0; connState = 'ok'; accept(snap); render(); }
-      else { pollFails += 1; if (connState !== 'stale' && pollFails >= 2) connState = 'lost'; }
-    } else {
-      const scErr = (res.structuredContent as { error?: unknown } | undefined)?.error;
-      const errTxt = (res.content ?? []).map((c) => c.text ?? '').join(' ');
-      if (scErr === 'token_stale' || /token_stale/i.test(errTxt)) {
-        connState = 'stale';
-      } else {
-        pollFails += 1;
-        if (connState !== 'stale' && pollFails >= 2) connState = 'lost';
-      }
-    }
-  } catch {
-    pollFails += 1;
-    if (connState !== 'stale' && pollFails >= 2) connState = 'lost';
-  }
-  pending = false;
-  refreshing = false;
-  syncChrome(rowsOf(last));
+    const snap = unpack(await callUiTool('hufu_ui_poll', { ...(force ? { force: true } : {}), ...(selectedWorkspace ? { workspace: selectedWorkspace } : {}) }));
+    if (snap) { pollFails = 0; connState = 'ok'; accept(snap); render(); }
+    else { pollFails += 1; if (pollFails >= 2) connState = 'lost'; }
+  } catch { pollFails += 1; if (pollFails >= 2) connState = 'lost'; }
+  pending = false; refreshing = false;
+  if (connState !== prevConn) render(); else syncChrome(rowsOf(last));
   ensureTick();
-  if (again && connState !== 'stale' && !document.hidden) {
-    const nextForce = againForce;
-    again = false;
-    againForce = false;
-    void poll(nextForce);
-    return;
+  if (again && !document.hidden) {
+    const nextForce = againForce; again = false; againForce = false; void poll(nextForce); return;
   }
-  again = false;
-  againForce = false;
-  arm();
+  again = false; againForce = false; arm();
 }
 async function openMr(url: string): Promise<void> {
   const safe = safeHttpUrl(url);
@@ -584,7 +557,6 @@ async function openMr(url: string): Promise<void> {
 document.addEventListener('visibilitychange', (): void => {
   if (document.hidden) { if (timer) { clearTimeout(timer); timer = undefined; } stopTick(); return; }
   ensureTick();
-  if (connState === 'stale') return;
   void poll();
 });
 let focusTimer: ReturnType<typeof setTimeout> | undefined;
@@ -592,7 +564,7 @@ window.addEventListener('focus', (): void => {
   if (focusTimer) clearTimeout(focusTimer);
   focusTimer = setTimeout((): void => {
     focusTimer = undefined;
-    if (connState === 'stale' || document.hidden) return;
+    if (document.hidden) return;
     if (timer) { clearTimeout(timer); timer = undefined; }
     void poll(true);
   }, 500);

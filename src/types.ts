@@ -30,12 +30,19 @@ export type ReviewMode = 'standard' | 'matt' | 'single' | 'dual' | 'none';
 export interface WorkflowConfig {
   review_mode: ReviewMode; review_executors: string[];
   auto_detect_skills: boolean; enabled_skills: string[]; extra_instructions: string[];
-  auto_merge?: boolean;
+  auto_merge?: boolean; final_verify_commands?: string[][];
 }
+export type AutopilotStatus = 'running' | 'verifying' | 'completed' | 'partial_parked' | 'verify_failed' | 'timeout' | 'stalled' | 'stale';
+export interface AutopilotState {
+  owner: string; pid: number; status: AutopilotStatus; started_at: string; heartbeat_at: string;
+  expires_at: number; deadline_at: string; ticket_ids: string[]; merged_count: number;
+  parked_count: number; chain_waiting: number; summary?: string; report_path?: string;
+}
+export interface AutopilotView extends Omit<AutopilotState, 'owner' | 'expires_at'> { active: boolean; }
 export interface WaveSlotSpec { label?: string; summary?: string; rules?: string[]; }
 export interface StreamSpec { id: string; label: string; summary?: string; }
 export interface StreamSummary extends StreamSpec { total: number; merged: number; ready: number; active: number; attention: number; failed: number; stopped?: number; }
-export interface CampaignPlan { campaign_id?: string; goal: string; doc?: string; milestone?: string; policy?: string; tips?: string; wave_slots?: Record<string, string | WaveSlotSpec>; streams?: StreamSpec[]; updated_at?: string; }
+export interface CampaignPlan { campaign_id?: string; goal: string; doc?: string; milestone?: string; policy?: string; tips?: string; ticket_ids?: string[]; wave_slots?: Record<string, string | WaveSlotSpec>; streams?: StreamSpec[]; updated_at?: string; }
 export const isStreamId = (value: unknown): value is string => typeof value === 'string' && /^[A-Za-z0-9._-]{1,64}$/.test(value);
 export function streamIdFromTags(tags: unknown): string | null {
   if (!Array.isArray(tags)) return null;
@@ -99,13 +106,7 @@ export interface ModelScoreItem {
   infra_fails?: number; infra_rate?: number; infra_breakdown?: { timeout: number; slots: number; turns: number; quota: number; spawn?: number };
 }
 export interface ModelScoreDay { key: string; label: string; live: boolean; avg: number; runs: number; first_pass: number; models: ModelScoreItem[]; }
-/** 看板快照可携带的战报计数与按主机拆分的评分。计分仍由 scorecardHistory 按日产出。 */
-export interface ModelScoreSnapshot {
-  bulletin_total?: number;
-  bulletin_today?: number;
-  scorecard?: ModelScoreDay[];
-  scorecard_by_host?: Record<string, ModelScoreDay[]>;
-}
+export interface ModelScoreSnapshot { bulletin_total?: number; bulletin_today?: number; scorecard?: ModelScoreDay[]; scorecard_by_host?: Record<string, ModelScoreDay[]> }
 export interface TelemetryConfig { command: string; args: string[]; ttl_ms: number; mode?: 'off' | 'display' | 'gate'; }
 export interface CapabilityItem { id: string; label: string; detected: boolean; enabled: boolean; source: string; }
 export interface BulletinEntry {
@@ -198,111 +199,40 @@ export type GcState = 'ready' | 'blocked' | 'deferred' | 'done';
 export interface GcRecord { ticket_id: string; host: string; worktree: string; branch: string; state: GcState; reason: string | null; attempts: number; updated_at: string; }
 export interface AuditRecord { seq: number; ticket_id: string; dispatch_id: string | null; event_type: string; summary: string; payload_json: string; created_at: string; }
 export interface ExecutorSpec {
-  command: string;
-  args?: string[];
-  review_args?: string[];
-  family?: string;
-  prompt_mode?: 'stdin' | 'file';
-  model?: string;
-  thinking?: string;
-  roles?: Array<'impl' | 'review'>;
-  hosts?: string[];
-  host?: string;
-  tags?: string[];
-  telemetry_pool?: string;
-  timeout_ms?: number;
-  hard_timeout_ms?: number;
-  silence_ms?: number;
-  tail_grace_ms?: number;
-  review_diff_mode?: 'inline' | 'worktree';
-  review_diff_max_bytes?: number;
-  env_passthrough?: string[];
-  env?: Record<string, string>;
+  command: string; args?: string[]; review_args?: string[]; family?: string; prompt_mode?: 'stdin' | 'file';
+  model?: string; thinking?: string; roles?: Array<'impl' | 'review'>; hosts?: string[]; host?: string; tags?: string[];
+  telemetry_pool?: string; timeout_ms?: number; hard_timeout_ms?: number; silence_ms?: number; tail_grace_ms?: number;
+  review_diff_mode?: 'inline' | 'worktree'; review_diff_max_bytes?: number; env_passthrough?: string[]; env?: Record<string, string>;
 }
 export interface AdmissionConfig {
-  enabled?: boolean;
-  mem_reserve_gib?: number;
-  est_mem_per_ticket_gib?: number;
-  est_mem_per_review_gib?: number;
-  burst_step?: number;
-  pace_interval_ms?: number;
-  max_concurrency?: number | null;
+  enabled?: boolean; mem_reserve_gib?: number; est_mem_per_ticket_gib?: number; est_mem_per_review_gib?: number;
+  burst_step?: number; pace_interval_ms?: number; max_concurrency?: number | null;
 }
 export interface HostHealthSnapshot {
-  host: string;
-  sampled_at: string;
-  mem_total_gib: number;
-  mem_avail_gib: number;
-  mem_used_pct: number;
-  cpu_cores: number;
-  load1: number | null;
-  load_ratio: number | null;
-  disk_avail_gib: number;
-  disk_used_pct: number;
-  in_flight: number;
-  recent_429_count_60s: number;
-  zone: 'green' | 'yellow' | 'red';
-  reason?: string;
+  host: string; sampled_at: string; mem_total_gib: number; mem_avail_gib: number; mem_used_pct: number; cpu_cores: number;
+  load1: number | null; load_ratio: number | null; disk_avail_gib: number; disk_used_pct: number;
+  in_flight: number; recent_429_count_60s: number; zone: 'green' | 'yellow' | 'red'; reason?: string;
 }
-export interface AdmissionDecision {
-  zone: 'green' | 'yellow' | 'red';
-  allowCount: number;
-  headroom: number;
-  paceMs: number;
-  reason: string;
-}
+export interface AdmissionDecision { zone: 'green' | 'yellow' | 'red'; allowCount: number; headroom: number; paceMs: number; reason: string }
 export interface SshHostSpec {
-  ssh_host?: string;
-  ssh_args?: string[];
-  repo_dir?: string;
-  runs_dir?: string;
-  executors?: Record<string, ExecutorSpec>;
-  thinking?: string;
-  timeout_ms?: number;
-  env_passthrough?: string[];
-  env?: Record<string, string>;
-  worktrees_root?: string;
-  admission?: AdmissionConfig;
+  ssh_host?: string; ssh_args?: string[]; repo_dir?: string; runs_dir?: string; executors?: Record<string, ExecutorSpec>;
+  thinking?: string; timeout_ms?: number; env_passthrough?: string[]; env?: Record<string, string>;
+  worktrees_root?: string; admission?: AdmissionConfig;
 }
-export interface RoutingConfig {
-  strategy: 'static' | 'telemetry_aware';
-  soft_cap_pct: number;
-  urgent_weight_exp: number;
-  on_all_capped: 'freeze' | 'fallback_lowest';
-  stale_policy: 'ignore' | 'strict';
-}
+export interface RoutingConfig { strategy: 'static' | 'telemetry_aware'; soft_cap_pct: number; urgent_weight_exp: number; on_all_capped: 'freeze' | 'fallback_lowest'; stale_policy: 'ignore' | 'strict' }
 export interface ConfigMeta {
-  sources: string[];
-  active_profile?: string | null;
-  handoff_context_threshold_explicit?: boolean;
-  ignored_untrusted: string[];
-  warnings: string[];
+  sources: string[]; active_profile?: string | null; repo_trusted?: boolean;
+  handoff_context_threshold_explicit?: boolean; ignored_untrusted: string[]; warnings: string[];
 }
-export interface GcConfig {
-  auto_delete: boolean;
-  allowed_ignored_dirs: string[];
-  extra_allowed_ignored_dirs?: string[];
-  exclude_ignored_dirs?: string[];
-}
-export interface WorkspaceSummary {
-  id: string;
-  name: string;
-  target_branch?: string;
-  active: number;
-  attention: number;
-  ready: number;
-  current: boolean;
-}
+export interface GcConfig { auto_delete: boolean; allowed_ignored_dirs: string[]; extra_allowed_ignored_dirs?: string[]; exclude_ignored_dirs?: string[] }
+export interface WorkspaceSummary { id: string; name: string; target_branch?: string; active: number; attention: number; ready: number; current: boolean }
 export interface HufuConfig {
   schema_version: 1; tracker: { kind: TrackerKind; cli: string; project: string; target_branch: string };
   runner: { command: string; args: string[]; target_host: string; hosts?: string[]; local_fallback?: boolean; worktrees_root?: string; coding_executors: string[]; review_executors: string[]; executors?: Record<string, ExecutorSpec>; ssh_hosts?: Record<string, SshHostSpec>; families?: Record<string, string>; admission?: AdmissionConfig };
-  workflow?: WorkflowConfig;
-  routing?: RoutingConfig;
-  telemetry?: TelemetryConfig;
+  workflow?: WorkflowConfig; routing?: RoutingConfig; telemetry?: TelemetryConfig;
   budgets: { max_start_fails: number; max_review_fails: number; max_hops: number };
   hooks: { state_md_max_bytes: number; transcript_warn_bytes: number; compaction_warn_count?: number; handoff?: HandoffConfig };
-  gc: GcConfig;
-  config_meta?: ConfigMeta;
+  gc: GcConfig; config_meta?: ConfigMeta;
 }
 
 export const DEFAULT_ALLOWED_IGNORED_DIRS = ['.venv', 'node_modules', '.direnv', '__pycache__', 'dist', '.pytest_cache', '.mypy_cache', '.ruff_cache', '.vitest', 'coverage', 'htmlcov'] as const;

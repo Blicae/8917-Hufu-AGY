@@ -8,5 +8,5 @@
 - 收到【虎符滚动检查点（软提醒）】或需换窗交接时，先完整回答用户请求，再按 `hufu-handoff` 技能规范顺手覆写指定槽位（`.hufu/handoffs/<owner>.md` 或 `.hufu/HANDOFF.md`，Plan/只读模式则直接忽略，绝不拦截或省略对用户的正式回复）。
 - 首次初始化环境、接入本机 CLI / 远端 SSH 算力机或额度探针时，按 `hufu-setup` 技能四步先扫、先探、再配、自检落盘至 `~/.hufu/config.json` 与仓内声明配置。
 - 无论通过 `hufu_*` 还是主会话手动异家族盲审，一律严格遵守「最多 2 轮复核（第 2 轮仅核对上轮阻塞项与修法回归、不扩面找新边角，多条件极端边界与普通单测不判 FAIL），满 2 轮自动熔断交由用户拍板（`approve_override` / `retry_review` / `stop`）」。
-- 发完波次或票据后，可将 `node <plugin_dist>/hooks.mjs watch --cwd <repo>` 挂为后台任务（零 Token 待机，到态即退出唤醒主会话，严禁轮询）。
+- 发完波次或票据后，可将 `node <plugin_dist>/hooks.mjs watch --cwd <repo>` 挂为后台任务（零 Token 待机，到态即退出唤醒主会话，严禁轮询）；若整份 `Plan` 已定案且目标仓已开启可信预授权（`workflow.auto_merge` / `gc.auto_delete`），亦可挂 `node <plugin_dist>/hooks.mjs autopilot --cwd <repo>` 进入有界 Plan 级无人值守推进（同 `review_group` 领域串审、跨领域并审、合入冲突自动泊车、全盘终验后输出晨报并退出）。
 - **显性信源播报**：凡本轮调用了 `hufu_*` 工具、收到 `watch` 到态唤醒、触发交接重锚，或向用户同步盲审/合入/评分结论，回复中所有源于虎符实测的数据与调度动作必须使用独立引用块 `> **【虎符 · 态势/派波/战报/盲审】** ...` 显式打标，与主对话自身的分析判断严格区分。

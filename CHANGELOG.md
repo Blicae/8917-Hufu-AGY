@@ -2,6 +2,35 @@
 
 本文件按 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.0.0/) 与三段式语义版本（`X.Y.Z`）记录 `hufu-AGY` 的发布变更。
 
+## [0.2.12] - 2026-12-02
+
+### 新增
+
+- **Plan 级有界无人值守闭环（[autopilot.ts](./src/autopilot.ts)、[mcp-reconcile.ts](./src/mcp-reconcile.ts)、[mcp-server.ts](./src/mcp-server.ts)、[hooks.ts](./src/hooks.ts)）**：
+  - 新增 `node dist/hooks.mjs autopilot --cwd <repo> [--tickets ...] [--interval 3000] [--max-minutes 360]` 有界伴随驱动器，基于 SQLite `BEGIN IMMEDIATE` 30s 原子 PID 租约实现 Single Active Driver Lease（外部 `autopilot` 存活时 IDE `mcp-server` 自动退让 `syncInflight`、动态绑定 `reconcileOnBoot` 与 Paced Burst 定时器，租约丢失立即中止副作用退出）；
+  - 实现同 `review_group` 领域内多线按 `(wave, id)` 偏序串审接力（前序审查结论核对 `head_sha` 后与 `allowed_files` 一并透传后序，异领域组保持并行），并在本地合入冲突时自动 `merge --abort` 保护主干干净、建 `merge_conflict` 卡安全泊车至 `waiting_human`；
+  - 严守 `D-09` 可信边界：`workflow.final_verify_commands` 仅从受信任用户配置或 `trusted_workspaces` 加载（不可信仓及 `hufu_set_campaign` 注入均被拦截，公开快照隐藏命令正文并遮蔽回显敏感参数），在主工作树核验本轮新合入提交祖先关系后执行终验，落盘脱敏晨报至 `git-common-dir/hufu/autopilot-report.md` 并按收敛态退出；
+  - 看板顶栏（`#ap-pill`）与总览（`.ap-strip` + `· 串审排队`）实时展示经进程存活核验的无人值守进度，断连期间自动降级为「重连核验中」防僵尸绿灯。
+- **四层领域模型、水墨合流全景沙盘与显性信源打标（[panorama.ts](./src/ui/panorama.ts)、[store.ts](./src/store.ts)、[mcp-bulletin.ts](./src/mcp-bulletin.ts)、[token-ledger.ts](./src/token-ledger.ts)）**：
+  - 升级 `State → Plan → Stream → Ticket` 四层结构（无损兼容自动补齐 `tickets.stream_id` 并输出 `StreamSummary` 与 `actor_from → actor_to` 流转链路），新增零依赖纯只读 SVG 水墨合流全景沙盘 `panorama.ts`；
+  - 拆分审查角色效率独立计分曲线（`90s~480s`），新增跨进程幂等追加的 `usage-ledger.jsonl` 外模用量账本，并在控制面文本响应与参谋规范统一启用 `【虎符 · 态势/派单/因果/无人值守战报】` 显性信源前缀。
+
+### 修复与重构
+
+- **跨仓/会话物理隔离与看板断连无感自愈（[mcp-server.ts](./src/mcp-server.ts)、[mcp-snapshot.ts](./src/mcp-snapshot.ts)、[hooks.ts](./src/hooks.ts)、[panel.ts](./src/ui/panel.ts)、[verify-gate.ts](./src/verify-gate.ts)）**：
+  - 根治未锚定项目时误抓取首个历史仓、新对话残留旧窗压缩计数与跨仓运行时缓存串扰问题，未绑定时返回显式 `unbound: true` 快照并按会话 `conversation_id` 精确重置 `compactions / reanchors`；
+  - 将 `uiToken` 持久化至本机 `~/.hufu/ui-token`（`0600`），移除面板 `connState === 'stale'` 永久冻结逻辑，遇到 `token_stale` 时通过 `app.readServerResource({ uri: 'ui://hufu/panel' })` 无感刷新令牌自动重连；修复 `compact: true` 冲空面板在飞列表、同步 `runOneVerify` 阻塞 MCP 事件循环及校验子进程误带 `HUFU_WORKER` 环境变量三大稳定性缺陷。
+- **全仓模块化降熵拆分（`D-11`）**：
+  - 将巨石文件按高内聚边界拆分为 `cli-usage.ts`、`runner-shared.ts`、`verify-gate.ts`、`routing.ts`、`mcp-submit.ts`、`mcp-bulletin.ts`、`ui/views.ts`、`ui/panorama.ts` 与 `autopilot.ts`，在合入全部 `0.2.12` 新能力后将 `src/` 总行数从 `12,457` 行净压缩至 `11,591` 行，全部 29 个 `src/**/*.ts` 单文件严格 `<= 800` 行，保持运行时零依赖（`dependencies: {}`）。
+
+### 验证
+
+- `npm run typecheck` 通过（`tsc --noEmit`）
+- `npm run build` 通过（`dist/mcp-server.mjs`、`dist/hooks.mjs`、`dist/local-runner.mjs`、`dist/ssh-runner.mjs`、`dist/remote-worker.py`、`dist/app.html`）
+- `npm test` 全部通过（`218/218` 用例全绿、0 失败 0 跳过）
+- `npm run loc` 通过（`src/` 合计 `11,591` 行，单文件最大 `785` 行；`package.json` 运行时 `dependencies` 为 `{}`）
+- `npm run install:plugin` 与 `npm run doctor -- --offline --json` 返回 `ok: true`
+
 ## [0.2.11] - 2026-12-01
 
 ### 新增

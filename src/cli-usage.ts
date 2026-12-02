@@ -1,204 +1,65 @@
-/**
- * 5-CLI 结构化 Token / 正文提取。无法确认的用量保持 null。
- * Grok 无头 json 的正文在 text（streaming-json 在 type:text 的 data），用量字段名与 Claude 相同。
- */
 export type CliUsageFormat = 'claude' | 'codex' | 'gemini' | 'openai_compat' | 'generic' | 'unknown';
-
-export interface CliUsageHint {
-  cli?: string;
-  family?: string;
-}
-
-export interface CliTokenUsage {
-  input_tokens: number | null;
-  output_tokens: number | null;
-  cache_read_tokens: number | null;
-}
-
-export interface CliUsageExtract {
-  usage: CliTokenUsage | null;
-  assistant_text: string | null;
-  format: CliUsageFormat;
-}
+export interface CliUsageHint { cli?: string; family?: string }
+export interface CliTokenUsage { input_tokens: number | null; output_tokens: number | null; cache_read_tokens: number | null }
+export interface CliUsageExtract { usage: CliTokenUsage | null; assistant_text: string | null; format: CliUsageFormat }
 
 interface Slot { sum: number; seen: boolean }
 interface Acc { input: Slot; output: Slot; cache: Slot }
-interface Bucket {
-  events: number;
-  delta: Acc;
-  snap: Acc | null;
-  /** Grok `end` / 单对象 json 的 usage 已是全程合计，不能再和中途 usage 行相加。 */
-  finalSnap: boolean;
-  hasTurnUsage: boolean;
-  primary: string[];
-  secondary: string[];
-  secondarySep: string;
-}
-interface Bags {
-  claude: Bucket;
-  codex: Bucket;
-  gemini: Bucket;
-  openai_compat: Bucket;
-  generic: Bucket;
-}
+interface Bucket { events: number; delta: Acc; snap: Acc | null; finalSnap: boolean; hasTurnUsage: boolean; primary: string[]; secondary: string[]; secondarySep: string }
 type NamedFormat = Exclude<CliUsageFormat, 'unknown'>;
+type Bags = Record<NamedFormat, Bucket>;
 type UsageKind = 'claude' | 'codex' | 'sum';
 interface ScanState { depth: number; inString: boolean; escape: boolean; broken: boolean }
 
-function isRecord(v: unknown): v is Record<string, unknown> {
-  return typeof v === 'object' && v !== null && !Array.isArray(v);
-}
-
-function hasOwn(obj: Record<string, unknown>, key: string): boolean {
-  return Object.hasOwn(obj, key);
-}
-
-/** 只接受有限、非负、安全整数。字符串、布尔、负数和缺失一律是未确认。 */
-function nonNegInt(v: unknown): number | null {
+const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v);
+const hasOwn = (obj: Record<string, unknown>, key: string): boolean => Object.hasOwn(obj, key);
+const nonNegInt = (v: unknown): number | null => {
   if (typeof v !== 'number' || !Number.isFinite(v) || v < 0) return null;
   const n = Math.floor(v);
   return Number.isSafeInteger(n) ? n : null;
-}
-
-function newSlot(): Slot { return { sum: 0, seen: false }; }
-function newAcc(): Acc { return { input: newSlot(), output: newSlot(), cache: newSlot() }; }
-
-function addNum(slot: Slot, n: number | null): void {
-  if (n === null) return;
-  const next = slot.sum + n;
-  if (!Number.isSafeInteger(next)) return;
-  slot.seen = true;
-  slot.sum = next;
-}
-
-function addUsage(acc: Acc, u: CliTokenUsage): void {
-  addNum(acc.input, u.input_tokens);
-  addNum(acc.output, u.output_tokens);
-  addNum(acc.cache, u.cache_read_tokens);
-}
-
-function meaningful(acc: Acc): boolean {
-  return acc.input.seen || acc.output.seen || acc.cache.seen;
-}
-
-function accToUsage(acc: Acc): CliTokenUsage | null {
-  if (!meaningful(acc)) return null;
-  return {
-    input_tokens: acc.input.seen ? acc.input.sum : null,
-    output_tokens: acc.output.seen ? acc.output.sum : null,
-    cache_read_tokens: acc.cache.seen ? acc.cache.sum : null,
-  };
-}
-
-function accFromUsage(u: CliTokenUsage): Acc {
-  const acc = newAcc();
-  addUsage(acc, u);
-  return acc;
-}
-
-function newBucket(secondarySep: string): Bucket {
-  return { events: 0, delta: newAcc(), snap: null, finalSnap: false, hasTurnUsage: false, primary: [], secondary: [], secondarySep };
-}
-
-function createBags(): Bags {
-  return {
-    claude: newBucket('\n'),
-    codex: newBucket('\n'),
-    gemini: newBucket('\n'),
-    openai_compat: newBucket(''),
-    generic: newBucket('\n'),
-  };
-}
-
-function pushPiece(list: string[], text: string): void {
-  const trimmed = text.trim();
-  if (trimmed) list.push(trimmed);
-}
+};
+const newAcc = (): Acc => ({ input: { sum: 0, seen: false }, output: { sum: 0, seen: false }, cache: { sum: 0, seen: false } });
+const addNum = (slot: Slot, n: number | null): void => {
+  if (n !== null && Number.isSafeInteger(slot.sum + n)) { slot.seen = true; slot.sum += n; }
+};
+const addUsage = (acc: Acc, u: CliTokenUsage): void => { addNum(acc.input, u.input_tokens); addNum(acc.output, u.output_tokens); addNum(acc.cache, u.cache_read_tokens); };
+const meaningful = (acc: Acc): boolean => acc.input.seen || acc.output.seen || acc.cache.seen;
+const accToUsage = (acc: Acc): CliTokenUsage | null => meaningful(acc)
+  ? { input_tokens: acc.input.seen ? acc.input.sum : null, output_tokens: acc.output.seen ? acc.output.sum : null, cache_read_tokens: acc.cache.seen ? acc.cache.sum : null }
+  : null;
+const accFromUsage = (u: CliTokenUsage): Acc => { const acc = newAcc(); addUsage(acc, u); return acc; };
+const newBucket = (secondarySep: string): Bucket => ({ events: 0, delta: newAcc(), snap: null, finalSnap: false, hasTurnUsage: false, primary: [], secondary: [], secondarySep });
+const pushPiece = (list: string[], text: string): void => { const t = text.trim(); if (t) list.push(t); };
+const mkUsage = (input: number | null, output: number | null, cache: number | null): CliTokenUsage | null =>
+  input === null && output === null && cache === null ? null : { input_tokens: input, output_tokens: output, cache_read_tokens: cache };
 
 function textFromParts(content: unknown): string | null {
-  if (typeof content === 'string') {
-    const trimmed = content.trim();
-    return trimmed || null;
-  }
+  if (typeof content === 'string') return content.trim() || null;
   if (!Array.isArray(content)) return null;
-  let out = '';
-  let any = false;
+  let out = '', any = false;
   for (const part of content) {
-    if (!isRecord(part)) continue;
-    const typ = part.type;
-    if (typ !== undefined && typ !== 'text' && typ !== 'output_text') continue;
-    if (typeof part.text !== 'string') continue;
-    out += part.text;
-    any = true;
+    if (!isRecord(part) || (part.type !== undefined && part.type !== 'text' && part.type !== 'output_text') || typeof part.text !== 'string') continue;
+    out += part.text; any = true;
   }
-  if (!any) return null;
-  const trimmed = out.trim();
-  return trimmed || null;
+  return any ? (out.trim() || null) : null;
 }
 
-function joinText(bucket: Bucket): string | null {
-  if (bucket.primary.length) {
-    const text = bucket.primary.join('\n').trim();
-    return text || null;
-  }
-  if (!bucket.secondary.length) return null;
-  const text = bucket.secondary.join(bucket.secondarySep).trim();
-  return text || null;
-}
-
-function trimWs(s: string): string {
-  let a = 0;
-  let b = s.length;
-  while (a < b) {
-    const c = s.charCodeAt(a);
-    if (c === 32 || c === 9 || c === 10 || c === 13 || c === 0xfeff) a++;
-    else break;
-  }
-  while (b > a) {
-    const c = s.charCodeAt(b - 1);
-    if (c === 32 || c === 9 || c === 10 || c === 13) b--;
-    else break;
-  }
-  return a === 0 && b === s.length ? s : s.slice(a, b);
-}
-
-function isJsonStart(trim: string): boolean {
-  if (!trim) return false;
-  const c = trim.charCodeAt(0);
-  return c === 123 || c === 91;
-}
-
-function splitLines(text: string): string[] {
-  const lines: string[] = [];
-  let start = 0;
-  for (let i = 0; i < text.length; i++) {
-    if (text.charCodeAt(i) !== 10) continue;
-    let end = i;
-    if (end > start && text.charCodeAt(end - 1) === 13) end--;
-    lines.push(text.slice(start, end));
-    start = i + 1;
-  }
-  let end = text.length;
-  if (end > start && text.charCodeAt(end - 1) === 13) end--;
-  if (start < text.length || lines.length === 0) lines.push(text.slice(start, end));
-  return lines;
-}
+const joinText = (b: Bucket): string | null =>
+  b.primary.length ? (b.primary.join('\n').trim() || null) : b.secondary.length ? (b.secondary.join(b.secondarySep).trim() || null) : null;
+const isJsonStart = (t: string): boolean => Boolean(t) && (t.charCodeAt(0) === 123 || t.charCodeAt(0) === 91);
 
 function feed(state: ScanState, chunk: string): void {
   for (let i = 0; i < chunk.length; i++) {
     const c = chunk.charCodeAt(i);
     if (state.inString) {
-      if (state.escape) { state.escape = false; continue; }
-      if (c === 92) { state.escape = true; continue; }
-      if (c === 34) state.inString = false;
+      if (state.escape) state.escape = false;
+      else if (c === 92) state.escape = true;
+      else if (c === 34) state.inString = false;
       continue;
     }
-    if (c === 34) { state.inString = true; continue; }
-    if (c === 123 || c === 91) state.depth++;
-    else if (c === 125 || c === 93) {
-      state.depth--;
-      if (state.depth < 0) state.broken = true;
-    }
+    if (c === 34) state.inString = true;
+    else if (c === 123 || c === 91) state.depth++;
+    else if (c === 125 || c === 93) { if (--state.depth < 0) state.broken = true; }
   }
 }
 
@@ -206,75 +67,47 @@ function stitch(lines: string[], start: number): { closed: boolean; end: number;
   const state: ScanState = { depth: 0, inString: false, escape: false, broken: false };
   let text = lines[start] ?? '';
   feed(state, text);
-  if (!state.broken && !state.inString && state.depth === 0 && trimWs(text).length > 0) return { closed: true, end: start, text };
+  if (!state.broken && !state.inString && state.depth === 0 && text.trim().length > 0) return { closed: true, end: start, text };
   for (let j = start + 1; j < lines.length; j++) {
     const piece = `\n${lines[j] ?? ''}`;
-    text += piece;
-    feed(state, piece);
+    text += piece; feed(state, piece);
     if (state.broken || state.depth < 0) return { closed: false, end: j, text };
     if (!state.inString && state.depth === 0) return { closed: true, end: j, text };
   }
   return { closed: false, end: Math.max(start, lines.length - 1), text };
 }
 
-/**
- * 先尝试整段 JSON（pretty-print 的单对象），失败再逐行。
- * 括号配对是单次线性扫描；某个 `{` 一直配不平就不再做跨行拼接，避免大日志上的二次扫描。
- * 不在原文上跑易回溯的正则。
- */
 function collectJsonValues(text: string): unknown[] {
-  const trimmed = trimWs(text);
-  if (isJsonStart(trimmed)) {
-    try { return [JSON.parse(trimmed)]; } catch { /* NDJSON、日志前缀或半截对象 */ }
-  }
-  const lines = splitLines(text);
-  const values: unknown[] = [];
+  const trimmed = text.trim();
+  if (isJsonStart(trimmed)) { try { return [JSON.parse(trimmed)]; } catch {} }
+  const lines = text.split(/\r?\n/), values: unknown[] = [];
   let multiDisabled = false;
   for (let i = 0; i < lines.length;) {
-    const trim = trimWs(lines[i] ?? '');
+    const trim = (lines[i] ?? '').trim();
     if (!isJsonStart(trim)) { i++; continue; }
-    try {
-      values.push(JSON.parse(trim));
-      i++;
-      continue;
-    } catch { /* 可能是跨行对象的第一行 */ }
+    try { values.push(JSON.parse(trim)); i++; continue; } catch {}
     if (multiDisabled) { i++; continue; }
     const span = stitch(lines, i);
     if (!span.closed) { multiDisabled = true; i++; continue; }
-    try {
-      values.push(JSON.parse(span.text));
-      i = span.end + 1;
-    } catch {
-      i++;
-    }
+    try { values.push(JSON.parse(span.text)); i = span.end + 1; } catch { i++; }
   }
   return values;
 }
 
-function claudeUsage(usage: unknown): CliTokenUsage | null {
-  if (!isRecord(usage)) return null;
-  const input = nonNegInt(usage.input_tokens);
-  const output = nonNegInt(usage.output_tokens);
-  const cache = nonNegInt(usage.cache_read_input_tokens) ?? nonNegInt(usage.cache_read_tokens);
-  if (input === null && output === null && cache === null) return null;
-  return { input_tokens: input, output_tokens: output, cache_read_tokens: cache };
-}
+const claudeUsage = (u: unknown): CliTokenUsage | null => isRecord(u)
+  ? mkUsage(nonNegInt(u.input_tokens), nonNegInt(u.output_tokens), nonNegInt(u.cache_read_input_tokens) ?? nonNegInt(u.cache_read_tokens)) : null;
 
 function claudeModelUsage(modelUsage: unknown): CliTokenUsage | null {
   if (!isRecord(modelUsage)) return null;
   const acc = newAcc();
-  for (const model of Object.values(modelUsage)) {
-    if (!isRecord(model)) continue;
-    addNum(acc.input, nonNegInt(model.inputTokens));
-    addNum(acc.output, nonNegInt(model.outputTokens));
-    addNum(acc.cache, nonNegInt(model.cacheReadInputTokens));
+  for (const m of Object.values(modelUsage)) {
+    if (isRecord(m)) { addNum(acc.input, nonNegInt(m.inputTokens)); addNum(acc.output, nonNegInt(m.outputTokens)); addNum(acc.cache, nonNegInt(m.cacheReadInputTokens)); }
   }
   return accToUsage(acc);
 }
 
 function absorbClaude(o: Record<string, unknown>, bucket: Bucket): boolean {
-  const isAssistant = o.type === 'assistant' && isRecord(o.message);
-  const isResult = o.type === 'result';
+  const isAssistant = o.type === 'assistant' && isRecord(o.message), isResult = o.type === 'result';
   const hasClaudeUsage = isRecord(o.usage) && hasOwn(o.usage, 'cache_read_input_tokens');
   const hasModelUsage = isRecord(o.modelUsage) && Object.keys(o.modelUsage).length > 0;
   if (!isAssistant && !isResult && !hasClaudeUsage && !hasModelUsage) return false;
@@ -287,377 +120,175 @@ function absorbClaude(o: Record<string, unknown>, bucket: Bucket): boolean {
     return true;
   }
   if (typeof o.result === 'string') pushPiece(bucket.primary, o.result);
-  if (isRecord(o.usage)) {
-    const usage = claudeUsage(o.usage);
-    if (usage) bucket.snap = accFromUsage(usage);
-  } else {
-    const usage = claudeModelUsage(o.modelUsage);
-    if (usage) bucket.snap = accFromUsage(usage);
-  }
+  const usage = isRecord(o.usage) ? claudeUsage(o.usage) : claudeModelUsage(o.modelUsage);
+  if (usage) bucket.snap = accFromUsage(usage);
   return true;
 }
 
-function codexUsage(usage: unknown): CliTokenUsage | null {
-  if (!isRecord(usage)) return null;
-  const input = nonNegInt(usage.input_tokens);
-  const output = nonNegInt(usage.output_tokens);
-  const cache = nonNegInt(usage.cached_input_tokens);
-  if (input === null && output === null && cache === null) return null;
-  return { input_tokens: input, output_tokens: output, cache_read_tokens: cache };
-}
-
-function tokenCountUsage(o: Record<string, unknown>): CliTokenUsage | null {
-  const carrier = isRecord(o.msg) ? o.msg : isRecord(o.payload) ? o.payload : null;
-  if (!carrier || carrier.type !== 'token_count' || !isRecord(carrier.info)) return null;
-  const total = carrier.info.total_token_usage;
-  return isRecord(total) ? codexUsage(total) : null;
-}
+const codexUsage = (u: unknown): CliTokenUsage | null => isRecord(u)
+  ? mkUsage(nonNegInt(u.input_tokens), nonNegInt(u.output_tokens), nonNegInt(u.cached_input_tokens)) : null;
 
 function absorbCodex(o: Record<string, unknown>, bucket: Bucket): boolean {
-  const turn = o.type === 'turn.completed';
-  const itemDone = o.type === 'item.completed' && isRecord(o.item);
-  const total = tokenCountUsage(o);
+  const turn = o.type === 'turn.completed', itemDone = o.type === 'item.completed' && isRecord(o.item);
+  const carrier = isRecord(o.msg) ? o.msg : isRecord(o.payload) ? o.payload : null;
+  const total = carrier && carrier.type === 'token_count' && isRecord(carrier.info) && isRecord(carrier.info.total_token_usage) ? codexUsage(carrier.info.total_token_usage) : null;
   const bare = !turn && isRecord(o.usage) && hasOwn(o.usage, 'cached_input_tokens');
   if (!turn && !itemDone && !total && !bare) return false;
   bucket.events++;
-  if (turn || bare) {
-    const usage = codexUsage(o.usage);
-    if (usage) {
-      addUsage(bucket.delta, usage);
-      bucket.hasTurnUsage = true;
-    }
-  }
+  if (turn || bare) { const u = codexUsage(o.usage); if (u) { addUsage(bucket.delta, u); bucket.hasTurnUsage = true; } }
   if (total) bucket.snap = accFromUsage(total);
   if (itemDone && isRecord(o.item) && o.item.type === 'agent_message') {
-    const text = typeof o.item.text === 'string' ? trimWs(o.item.text) : textFromParts(o.item.content);
+    const text = typeof o.item.text === 'string' ? o.item.text.trim() : textFromParts(o.item.content);
     if (text) bucket.primary.push(text);
   }
   return true;
 }
 
-function geminiModels(o: Record<string, unknown>): Record<string, unknown> | null {
-  if (!isRecord(o.stats)) return null;
-  return isRecord(o.stats.models) ? o.stats.models : null;
-}
-
-function sumGeminiModels(models: Record<string, unknown>): CliTokenUsage | null {
-  const acc = newAcc();
-  for (const model of Object.values(models)) {
-    if (!isRecord(model) || !isRecord(model.tokens)) continue;
-    addNum(acc.input, nonNegInt(model.tokens.prompt));
-    addNum(acc.output, nonNegInt(model.tokens.candidates));
-    addNum(acc.cache, nonNegInt(model.tokens.cached));
-  }
-  return accToUsage(acc);
-}
-
-function geminiMetaUsage(meta: unknown): CliTokenUsage | null {
-  if (!isRecord(meta)) return null;
-  const input = nonNegInt(meta.promptTokenCount);
-  const output = nonNegInt(meta.candidatesTokenCount);
-  const cache = nonNegInt(meta.cachedContentTokenCount);
-  if (input === null && output === null && cache === null) return null;
-  return { input_tokens: input, output_tokens: output, cache_read_tokens: cache };
-}
-
-function geminiCandidateText(o: Record<string, unknown>): string | null {
-  if (!Array.isArray(o.candidates)) return null;
-  const bits: string[] = [];
-  for (const candidate of o.candidates) {
-    if (!isRecord(candidate) || !isRecord(candidate.content)) continue;
-    const text = textFromParts(candidate.content.parts);
-    if (text) bits.push(text);
-  }
-  return bits.length ? bits.join('\n') : null;
-}
-
 function absorbGemini(o: Record<string, unknown>, bucket: Bucket): boolean {
-  const models = geminiModels(o);
+  const models = isRecord(o.stats) && isRecord(o.stats.models) ? o.stats.models : null;
   const meta = isRecord(o.usageMetadata);
   const stream = o.type === 'message' && (o.role === 'assistant' || o.role === 'model') && typeof o.content === 'string' && !isRecord(o.message);
   if (!models && !meta && !stream) return false;
   bucket.events++;
   if (models) {
-    const usage = sumGeminiModels(models);
-    if (usage) addUsage(bucket.delta, usage);
-  } else if (meta) {
-    const usage = geminiMetaUsage(o.usageMetadata);
-    if (usage) addUsage(bucket.delta, usage);
+    const acc = newAcc();
+    for (const m of Object.values(models)) if (isRecord(m) && isRecord(m.tokens)) { addNum(acc.input, nonNegInt(m.tokens.prompt)); addNum(acc.output, nonNegInt(m.tokens.candidates)); addNum(acc.cache, nonNegInt(m.tokens.cached)); }
+    const u = accToUsage(acc); if (u) addUsage(bucket.delta, u);
+  } else if (meta && isRecord(o.usageMetadata)) {
+    const u = mkUsage(nonNegInt(o.usageMetadata.promptTokenCount), nonNegInt(o.usageMetadata.candidatesTokenCount), nonNegInt(o.usageMetadata.cachedContentTokenCount));
+    if (u) addUsage(bucket.delta, u);
   }
   if (typeof o.response === 'string') pushPiece(bucket.primary, o.response);
-  else {
-    const candidateText = geminiCandidateText(o);
-    if (candidateText) bucket.primary.push(candidateText);
+  else if (Array.isArray(o.candidates)) {
+    const bits = o.candidates.map((c) => isRecord(c) && isRecord(c.content) ? textFromParts(c.content.parts) : null).filter((x): x is string => Boolean(x));
+    if (bits.length) bucket.primary.push(bits.join('\n'));
     else if (stream && typeof o.content === 'string') pushPiece(bucket.secondary, o.content);
-  }
+  } else if (stream && typeof o.content === 'string') pushPiece(bucket.secondary, o.content);
   return true;
 }
 
-function detailCached(v: unknown): number | null {
-  return isRecord(v) ? nonNegInt(v.cached_tokens) : null;
-}
+const detailCached = (v: unknown): number | null => isRecord(v) ? nonNegInt(v.cached_tokens) : null;
+const openAIUsage = (u: unknown): CliTokenUsage | null => isRecord(u)
+  ? mkUsage(nonNegInt(u.prompt_tokens) ?? nonNegInt(u.input_tokens), nonNegInt(u.completion_tokens) ?? nonNegInt(u.output_tokens), nonNegInt(u.cache_read_tokens) ?? detailCached(u.prompt_tokens_details) ?? detailCached(u.input_tokens_details) ?? nonNegInt(u.cached_tokens)) : null;
 
-function isOpenAI(o: Record<string, unknown>): boolean {
-  if (o.object === 'chat.completion' || o.object === 'chat.completion.chunk' || o.object === 'response') return true;
-  if (Array.isArray(o.choices)) return true;
-  if (Array.isArray(o.output) && (isRecord(o.usage) || o.object === 'response')) return true;
-  if (!isRecord(o.usage)) return false;
-  return hasOwn(o.usage, 'prompt_tokens') || hasOwn(o.usage, 'completion_tokens') || hasOwn(o.usage, 'prompt_tokens_details') || hasOwn(o.usage, 'input_tokens_details');
-}
+const hasGrokSpend = (o: Record<string, unknown>): boolean => isRecord(o.usage)
+  && ['cache_read_input_tokens', 'cache_creation_input_tokens', 'reasoning_tokens', 'input_tokens', 'output_tokens'].some((k) => hasOwn(o.usage as Record<string, unknown>, k));
 
-function openAIUsage(usage: unknown): CliTokenUsage | null {
-  if (!isRecord(usage)) return null;
-  const input = nonNegInt(usage.prompt_tokens) ?? nonNegInt(usage.input_tokens);
-  const output = nonNegInt(usage.completion_tokens) ?? nonNegInt(usage.output_tokens);
-  const cache = nonNegInt(usage.cache_read_tokens) ?? detailCached(usage.prompt_tokens_details) ?? detailCached(usage.input_tokens_details) ?? nonNegInt(usage.cached_tokens);
-  if (input === null && output === null && cache === null) return null;
-  return { input_tokens: input, output_tokens: output, cache_read_tokens: cache };
-}
-
-function openAITexts(o: Record<string, unknown>): { finals: string[]; deltas: string[] } {
-  const finals: string[] = [];
-  const deltas: string[] = [];
-  if (Array.isArray(o.output)) {
-    for (const item of o.output) {
-      if (!isRecord(item)) continue;
-      const text = textFromParts(item.content) ?? (typeof item.text === 'string' ? trimWs(item.text) : null);
-      if (text) finals.push(text);
-    }
-  }
-  if (!finals.length && Array.isArray(o.choices)) {
-    for (const choice of o.choices) {
-      if (!isRecord(choice)) continue;
-      if (isRecord(choice.message)) {
-        const text = textFromParts(choice.message.content);
-        if (text) finals.push(text);
-      } else if (typeof choice.text === 'string') pushPiece(finals, choice.text);
-      if (isRecord(choice.delta) && typeof choice.delta.content === 'string' && choice.delta.content.length > 0) deltas.push(choice.delta.content);
-    }
-  }
-  if (!finals.length && typeof o.output_text === 'string') pushPiece(finals, o.output_text);
-  if (!finals.length && typeof o.response === 'string') pushPiece(finals, o.response);
-  return { finals, deltas };
-}
-
-function hasGrokSpend(o: Record<string, unknown>): boolean {
-  if (!isRecord(o.usage)) return false;
-  return hasOwn(o.usage, 'cache_read_input_tokens') || hasOwn(o.usage, 'cache_creation_input_tokens')
-    || hasOwn(o.usage, 'reasoning_tokens') || hasOwn(o.usage, 'input_tokens') || hasOwn(o.usage, 'output_tokens');
-}
-
-/**
- * `grok --output-format json` 没有 `type: "result"`。正文在 `text`，用量字段名却与 Claude 相同。
- * 必须先于 Claude 认领，否则 `cache_read_input_tokens` / `modelUsage` 会把 VERDICT 正文丢掉。
- */
 function isGrokNative(o: Record<string, unknown>): boolean {
-  if (typeof o.type === 'string') return false;
-  if (Array.isArray(o.choices) || Array.isArray(o.output)) return false;
+  if (typeof o.type === 'string' || Array.isArray(o.choices) || Array.isArray(o.output)) return false;
   if (o.object === 'chat.completion' || o.object === 'chat.completion.chunk' || o.object === 'response') return false;
-  const hasId = typeof o.sessionId === 'string' || typeof o.requestId === 'string';
-  const hasStop = typeof o.stopReason === 'string';
-  const incomplete = o.usage_is_incomplete === true;
-  const hasText = typeof o.text === 'string';
-  const spend = hasGrokSpend(o) || isRecord(o.modelUsage);
-  if (hasText && (spend || hasStop || hasId || incomplete)) return true;
-  if ((hasId || hasStop) && (spend || incomplete || (hasId && hasStop))) return true;
-  return incomplete && (hasText || spend || hasId || hasStop);
+  const hasId = typeof o.sessionId === 'string' || typeof o.requestId === 'string', hasStop = typeof o.stopReason === 'string';
+  const incomplete = o.usage_is_incomplete === true, hasText = typeof o.text === 'string', spend = hasGrokSpend(o) || isRecord(o.modelUsage);
+  return (hasText && (spend || hasStop || hasId || incomplete)) || ((hasId || hasStop) && (spend || incomplete || (hasId && hasStop))) || (incomplete && (hasText || spend || hasId || hasStop));
 }
 
-function isGrokUsageEvent(o: Record<string, unknown>): boolean {
-  if (o.type !== 'usage' || !isRecord(o.usage)) return false;
-  return hasOwn(o.usage, 'cache_read_input_tokens') || hasOwn(o.usage, 'reasoning_tokens')
-    || typeof o.messageId === 'string' || typeof o.signature === 'string';
-}
-
-function isGrokEnd(o: Record<string, unknown>): boolean {
-  if (o.type !== 'end') return false;
-  return typeof o.sessionId === 'string' || typeof o.requestId === 'string' || typeof o.stopReason === 'string'
-    || isRecord(o.modelUsage) || hasGrokSpend(o);
-}
-
-/** 有 usage 对象时以它为准，不用 modelUsage 再加一遍。cache 创建与 reasoning 不并进三个账本字段。 */
 function applyGrokFinal(bucket: Bucket, o: Record<string, unknown>): void {
-  let chosen: CliTokenUsage | null = null;
-  if (isRecord(o.usage)) chosen = claudeUsage(o.usage) ?? openAIUsage(o.usage);
-  else chosen = claudeModelUsage(o.modelUsage);
+  const chosen = isRecord(o.usage) ? (claudeUsage(o.usage) ?? openAIUsage(o.usage)) : claudeModelUsage(o.modelUsage);
   if (!chosen) return;
-  if (!bucket.snap) bucket.snap = accFromUsage(chosen);
-  else addUsage(bucket.snap, chosen);
+  if (!bucket.snap) bucket.snap = accFromUsage(chosen); else addUsage(bucket.snap, chosen);
   bucket.finalSnap = true;
 }
 
 function absorbGrok(o: Record<string, unknown>, bucket: Bucket): boolean {
-  if (o.type === 'text' && typeof o.data === 'string' && !isRecord(o.message)) {
-    bucket.events++;
-    if (o.data.length > 0) bucket.secondary.push(o.data);
-    return true;
+  if (o.type === 'text' && typeof o.data === 'string' && !isRecord(o.message)) { bucket.events++; if (o.data.length > 0) bucket.secondary.push(o.data); return true; }
+  if (o.type === 'thought' && typeof o.data === 'string') { bucket.events++; return true; }
+  if (o.type === 'usage' && isRecord(o.usage) && (hasOwn(o.usage, 'cache_read_input_tokens') || hasOwn(o.usage, 'reasoning_tokens') || typeof o.messageId === 'string' || typeof o.signature === 'string')) {
+    bucket.events++; const u = claudeUsage(o.usage) ?? openAIUsage(o.usage); if (u) addUsage(bucket.delta, u); return true;
   }
-  if (o.type === 'thought' && typeof o.data === 'string') {
-    bucket.events++;
-    return true;
+  if (o.type === 'end' && (typeof o.sessionId === 'string' || typeof o.requestId === 'string' || typeof o.stopReason === 'string' || isRecord(o.modelUsage) || hasGrokSpend(o))) {
+    bucket.events++; applyGrokFinal(bucket, o); return true;
   }
-  if (isGrokUsageEvent(o) && isRecord(o.usage)) {
-    bucket.events++;
-    const usage = claudeUsage(o.usage) ?? openAIUsage(o.usage);
-    if (usage) addUsage(bucket.delta, usage);
-    return true;
-  }
-  if (isGrokEnd(o)) {
-    bucket.events++;
-    applyGrokFinal(bucket, o);
-    return true;
-  }
-  if (o.type === 'error' && (typeof o.text === 'string' || hasGrokSpend(o) || isRecord(o.modelUsage))) {
-    bucket.events++;
-    if (typeof o.text === 'string') pushPiece(bucket.primary, o.text);
-    applyGrokFinal(bucket, o);
-    return true;
-  }
-  if (isGrokNative(o)) {
-    bucket.events++;
-    if (typeof o.text === 'string') pushPiece(bucket.primary, o.text);
-    applyGrokFinal(bucket, o);
-    return true;
+  if ((o.type === 'error' && (typeof o.text === 'string' || hasGrokSpend(o) || isRecord(o.modelUsage))) || isGrokNative(o)) {
+    bucket.events++; if (typeof o.text === 'string') pushPiece(bucket.primary, o.text); applyGrokFinal(bucket, o); return true;
   }
   return false;
 }
 
 function absorbOpenAI(o: Record<string, unknown>, bucket: Bucket): boolean {
-  if (!isOpenAI(o)) return false;
+  const ok = o.object === 'chat.completion' || o.object === 'chat.completion.chunk' || o.object === 'response' || Array.isArray(o.choices)
+    || (Array.isArray(o.output) && (isRecord(o.usage) || o.object === 'response'))
+    || (isRecord(o.usage) && ['prompt_tokens', 'completion_tokens', 'prompt_tokens_details', 'input_tokens_details'].some((k) => hasOwn(o.usage as Record<string, unknown>, k)));
+  if (!ok) return false;
   bucket.events++;
-  const usage = openAIUsage(o.usage);
-  if (usage) addUsage(bucket.delta, usage);
-  const texts = openAITexts(o);
-  for (const text of texts.finals) bucket.primary.push(text);
-  for (const text of texts.deltas) bucket.secondary.push(text);
+  const u = openAIUsage(o.usage); if (u) addUsage(bucket.delta, u);
+  const finals: string[] = [], deltas: string[] = [];
+  if (Array.isArray(o.output)) {
+    for (const item of o.output) if (isRecord(item)) { const t = textFromParts(item.content) ?? (typeof item.text === 'string' ? item.text.trim() : null); if (t) finals.push(t); }
+  }
+  if (!finals.length && Array.isArray(o.choices)) {
+    for (const c of o.choices) if (isRecord(c)) {
+      if (isRecord(c.message)) { const t = textFromParts(c.message.content); if (t) finals.push(t); }
+      else if (typeof c.text === 'string') pushPiece(finals, c.text);
+      if (isRecord(c.delta) && typeof c.delta.content === 'string' && c.delta.content.length > 0) deltas.push(c.delta.content);
+    }
+  }
+  if (!finals.length && typeof o.output_text === 'string') pushPiece(finals, o.output_text);
+  if (!finals.length && typeof o.response === 'string') pushPiece(finals, o.response);
+  bucket.primary.push(...finals); bucket.secondary.push(...deltas);
   return true;
 }
 
+const GEN_KEYS = ['input_tokens', 'output_tokens', 'cache_read_tokens', 'inputTokens', 'outputTokens', 'cacheReadTokens', 'cached_tokens', 'cacheRead', 'cacheWrite', 'totalTokens'];
 function genericTokenUsage(src: Record<string, unknown>): CliTokenUsage | null {
-  const piShaped = hasOwn(src, 'cacheRead') || hasOwn(src, 'cacheWrite') || hasOwn(src, 'totalTokens');
-  const input = nonNegInt(src.input_tokens) ?? nonNegInt(src.inputTokens) ?? (piShaped ? nonNegInt(src.input) : null);
-  const output = nonNegInt(src.output_tokens) ?? nonNegInt(src.outputTokens) ?? (piShaped ? nonNegInt(src.output) : null);
-  const cache = nonNegInt(src.cache_read_tokens) ?? nonNegInt(src.cacheReadTokens) ?? nonNegInt(src.cache_read_input_tokens) ?? nonNegInt(src.cached_tokens) ?? (piShaped ? nonNegInt(src.cacheRead) : null);
-  if (input === null && output === null && cache === null) return null;
-  return { input_tokens: input, output_tokens: output, cache_read_tokens: cache };
-}
-
-function hasGenericTokenKey(src: Record<string, unknown>): boolean {
-  return hasOwn(src, 'input_tokens') || hasOwn(src, 'output_tokens') || hasOwn(src, 'cache_read_tokens')
-    || hasOwn(src, 'inputTokens') || hasOwn(src, 'outputTokens') || hasOwn(src, 'cacheReadTokens')
-    || hasOwn(src, 'cached_tokens') || hasOwn(src, 'cacheRead') || hasOwn(src, 'cacheWrite') || hasOwn(src, 'totalTokens');
+  const pi = hasOwn(src, 'cacheRead') || hasOwn(src, 'cacheWrite') || hasOwn(src, 'totalTokens');
+  return mkUsage(
+    nonNegInt(src.input_tokens) ?? nonNegInt(src.inputTokens) ?? (pi ? nonNegInt(src.input) : null),
+    nonNegInt(src.output_tokens) ?? nonNegInt(src.outputTokens) ?? (pi ? nonNegInt(src.output) : null),
+    nonNegInt(src.cache_read_tokens) ?? nonNegInt(src.cacheReadTokens) ?? nonNegInt(src.cache_read_input_tokens) ?? nonNegInt(src.cached_tokens) ?? (pi ? nonNegInt(src.cacheRead) : null),
+  );
 }
 
 function absorbGeneric(o: Record<string, unknown>, bucket: Bucket): boolean {
   if (o.type === 'message' && isRecord(o.message)) {
     bucket.events++;
     if (o.message.role === 'assistant') {
-      const usage = isRecord(o.message.usage) ? genericTokenUsage(o.message.usage) : null;
-      if (usage) addUsage(bucket.delta, usage);
-      const text = textFromParts(o.message.content);
-      if (text) bucket.primary.push(text);
+      const u = isRecord(o.message.usage) ? genericTokenUsage(o.message.usage) : null;
+      if (u) addUsage(bucket.delta, u);
+      const t = textFromParts(o.message.content); if (t) bucket.primary.push(t);
     }
     return true;
   }
-  if (o.type === 'session' && (typeof o.id === 'string' || typeof o.version === 'number')) {
-    bucket.events++;
-    return true;
-  }
+  if (o.type === 'session' && (typeof o.id === 'string' || typeof o.version === 'number')) { bucket.events++; return true; }
   const src = isRecord(o.usage) ? o.usage : o;
-  if (!isRecord(o.usage) && !hasGenericTokenKey(o)) return false;
+  if (!isRecord(o.usage) && !GEN_KEYS.some((k) => hasOwn(o, k))) return false;
   bucket.events++;
-  if (hasGenericTokenKey(src)) {
-    const usage = genericTokenUsage(src);
-    if (usage) addUsage(bucket.delta, usage);
-  }
+  if (GEN_KEYS.some((k) => hasOwn(src, k))) { const u = genericTokenUsage(src); if (u) addUsage(bucket.delta, u); }
   return true;
-}
-
-function absorb(o: Record<string, unknown>, bags: Bags): void {
-  if (absorbCodex(o, bags.codex)) return;
-  if (absorbGemini(o, bags.gemini)) return;
-  if (absorbGrok(o, bags.openai_compat)) return;
-  if (absorbClaude(o, bags.claude)) return;
-  if (absorbOpenAI(o, bags.openai_compat)) return;
-  absorbGeneric(o, bags.generic);
 }
 
 function hintFormat(hint?: CliUsageHint): NamedFormat | null {
   if (!hint) return null;
-  const raw = `${hint.cli ?? ''} ${hint.family ?? ''}`;
-  const words: string[] = [];
-  let cur = '';
-  const flush = () => { if (cur) { words.push(cur); cur = ''; } };
-  for (let i = 0; i < raw.length; i++) {
-    const c = raw.charCodeAt(i);
-    const lower = c >= 65 && c <= 90 ? c + 32 : c;
-    const ok = (lower >= 97 && lower <= 122) || (lower >= 48 && lower <= 57) || lower === 95 || lower === 43;
-    if (ok) cur += String.fromCharCode(lower);
-    else flush();
-  }
-  flush();
-  for (const word of words) {
-    if (word === 'claude' || word.startsWith('claude') || word === 'anthropic') return 'claude';
-    if (word === 'codex' || word.startsWith('codex')) return 'codex';
-    if (word === 'gemini' || word.startsWith('gemini') || word === 'google') return 'gemini';
-    if (word === 'grok' || word.startsWith('grok') || word === 'xai' || word === 'openai' || word === 'openai_compat' || word === 'gpt' || word.startsWith('gpt')) return 'openai_compat';
+  for (const word of `${hint.cli ?? ''} ${hint.family ?? ''}`.toLowerCase().split(/[^a-z0-9_+]+/).filter(Boolean)) {
+    if (word.startsWith('claude') || word === 'anthropic') return 'claude';
+    if (word.startsWith('codex')) return 'codex';
+    if (word.startsWith('gemini') || word === 'google') return 'gemini';
+    if (word.startsWith('grok') || word === 'xai' || word === 'openai' || word === 'openai_compat' || word.startsWith('gpt')) return 'openai_compat';
     if (word === 'pi' || word === 'generic') return 'generic';
   }
   return null;
 }
 
-function choose(bags: Bags, hint?: CliUsageHint): { format: CliUsageFormat; bucket: Bucket; kind: UsageKind } {
-  const order: Array<{ name: NamedFormat; kind: UsageKind }> = [
-    { name: 'claude', kind: 'claude' },
-    { name: 'codex', kind: 'codex' },
-    { name: 'gemini', kind: 'sum' },
-    { name: 'openai_compat', kind: 'sum' },
-    { name: 'generic', kind: 'sum' },
-  ];
-  let best = order[0]!;
-  let bestN = 0;
-  for (const item of order) {
-    const n = bags[item.name].events;
-    if (n > bestN) { best = item; bestN = n; }
-  }
-  if (bestN === 0) return { format: 'unknown', bucket: bags.generic, kind: 'sum' };
-  const hinted = hintFormat(hint);
-  if (best.name === 'generic' && hinted && hinted !== 'generic') return { format: hinted, bucket: bags.generic, kind: 'sum' };
-  if (hinted && hinted !== best.name && bags[hinted].events === bestN) {
-    const hit = order.find((item) => item.name === hinted);
-    if (hit) return { format: hit.name, bucket: bags[hit.name], kind: hit.kind };
-  }
-  return { format: best.name, bucket: bags[best.name], kind: best.kind };
-}
-
-/**
- * Claude 的 result.usage / Codex 的 token_count 总量是快照，只保留最后一次。
- * Codex 的 turn.completed、各家按次上报的 usage 是增量，只累加非空字段。
- * 同一轮里快照和增量不同时相加，避免把会话总量和中途消息再加一遍。
- */
-function bucketUsage(kind: UsageKind, bucket: Bucket): CliTokenUsage | null {
-  if (bucket.finalSnap && bucket.snap && meaningful(bucket.snap)) return accToUsage(bucket.snap);
-  if (kind === 'codex') {
-    if (bucket.hasTurnUsage) return accToUsage(bucket.delta);
-    return bucket.snap ? accToUsage(bucket.snap) : null;
-  }
-  if (kind === 'claude') {
-    if (bucket.snap && meaningful(bucket.snap)) return accToUsage(bucket.snap);
-    return accToUsage(bucket.delta);
-  }
-  if (meaningful(bucket.delta)) return accToUsage(bucket.delta);
-  return bucket.snap ? accToUsage(bucket.snap) : null;
-}
-
 export function extractCliUsage(rawText: string, hint?: CliUsageHint): CliUsageExtract {
   if (typeof rawText !== 'string' || rawText.length === 0) return { usage: null, assistant_text: null, format: 'unknown' };
-  const bags = createBags();
-  for (const value of collectJsonValues(rawText)) {
-    if (Array.isArray(value)) {
-      for (const item of value) if (isRecord(item)) absorb(item, bags);
-    } else if (isRecord(value)) absorb(value, bags);
+  const bags: Bags = { claude: newBucket('\n'), codex: newBucket('\n'), gemini: newBucket('\n'), openai_compat: newBucket(''), generic: newBucket('\n') };
+  const absorb = (o: Record<string, unknown>) => {
+    if (!(absorbCodex(o, bags.codex) || absorbGemini(o, bags.gemini) || absorbGrok(o, bags.openai_compat) || absorbClaude(o, bags.claude) || absorbOpenAI(o, bags.openai_compat))) absorbGeneric(o, bags.generic);
+  };
+  for (const v of collectJsonValues(rawText)) {
+    if (Array.isArray(v)) { for (const item of v) if (isRecord(item)) absorb(item); }
+    else if (isRecord(v)) absorb(v);
   }
-  const picked = choose(bags, hint);
-  if (picked.format === 'unknown') return { usage: null, assistant_text: null, format: 'unknown' };
-  return { usage: bucketUsage(picked.kind, picked.bucket), assistant_text: joinText(picked.bucket), format: picked.format };
+  const order: Array<{ name: NamedFormat; kind: UsageKind }> = [{ name: 'claude', kind: 'claude' }, { name: 'codex', kind: 'codex' }, { name: 'gemini', kind: 'sum' }, { name: 'openai_compat', kind: 'sum' }, { name: 'generic', kind: 'sum' }];
+  let best = order[0]!, bestN = 0;
+  for (const item of order) { const n = bags[item.name].events; if (n > bestN) { best = item; bestN = n; } }
+  if (bestN === 0) return { usage: null, assistant_text: null, format: 'unknown' };
+  const hinted = hintFormat(hint);
+  let picked = best, bucket = bags[best.name];
+  if (best.name === 'generic' && hinted && hinted !== 'generic') return { usage: meaningful(bucket.delta) ? accToUsage(bucket.delta) : (bucket.snap ? accToUsage(bucket.snap) : null), assistant_text: joinText(bucket), format: hinted };
+  if (hinted && hinted !== best.name && bags[hinted].events === bestN) { const hit = order.find((x) => x.name === hinted); if (hit) { picked = hit; bucket = bags[hit.name]; } }
+  const usage = bucket.finalSnap && bucket.snap && meaningful(bucket.snap) ? accToUsage(bucket.snap)
+    : picked.kind === 'codex' ? (bucket.hasTurnUsage ? accToUsage(bucket.delta) : (bucket.snap ? accToUsage(bucket.snap) : null))
+    : picked.kind === 'claude' ? (bucket.snap && meaningful(bucket.snap) ? accToUsage(bucket.snap) : accToUsage(bucket.delta))
+    : meaningful(bucket.delta) ? accToUsage(bucket.delta) : (bucket.snap ? accToUsage(bucket.snap) : null);
+  return { usage, assistant_text: joinText(bucket), format: picked.name };
 }

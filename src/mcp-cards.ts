@@ -13,6 +13,7 @@ export async function verifyCancelDead(c: Ctx, cardId: string, decision: string)
   const obs = await c.adapter.status(d.dispatch_id, d.host, d.receipt_path).catch(() => null);
   return obs?.remote === 'alive' ? 'dispatch still alive; stop remote process before confirmed_dead' : null;
 }
+
 export async function verifyApproveOverride(c: Ctx, cardId: string, decision: string): Promise<{ verifiedHead?: Sha40; err?: string }> {
   if (decision !== 'approve_override' || !/^card:.+:review_cap:\d+$/.test(cardId)) return {};
   const meta = c.store.db.prepare('SELECT ticket_id, decision FROM cards WHERE id=?').get(cardId) as { ticket_id: string; decision: string | null } | undefined;
@@ -24,21 +25,21 @@ export async function verifyApproveOverride(c: Ctx, cardId: string, decision: st
   const bound = c.store.lastPayload(t.id, 'review_bound');
   if (!bound || bound.head_sha !== t.head_sha) return { err: 'cannot approve_override: review_bound head_sha mismatch' };
   const insp = await c.adapter.inspectWorktree(t.host, t.worktree).catch(() => null);
-  if (!insp || !insp.clean || insp.head_sha !== t.head_sha) {
-    return { err: 'cannot approve_override: worktree is dirty or HEAD drifted from reviewed head_sha' };
-  }
+  if (!insp || !insp.clean || insp.head_sha !== t.head_sha) return { err: 'cannot approve_override: worktree is dirty or HEAD drifted from reviewed head_sha' };
   return { verifiedHead: t.head_sha };
 }
+
 export function decideCardAction(store: HufuStore, cardId: string, decision: string, verifiedBy?: 'advisor', maxHops = 8, maxReview = 2, verifiedOverrideHead?: Sha40): { ok: boolean; err?: string } {
   const meta = store.db.prepare('SELECT ticket_id, kind FROM cards WHERE id=?').get(cardId) as { ticket_id: string; kind: string } | undefined;
   const cuStop = CANCEL_STOP.has(decision);
   if (meta?.kind === 'cancel_uncertain' && !CANCEL_OK.has(decision) && !cuStop) return { ok: false, err: 'cancel_uncertain requires confirmed_dead or confirmed_dead_stop after verifying remote exited' };
   const isRevCap = Boolean(meta && /^card:.+:review_cap:\d+$/.test(cardId));
   const isRevStuck = Boolean(meta && /^card:.+:review_stuck:\d+$/.test(cardId));
-  const isCleanCommit = Boolean(meta && /^card:.+:clean_commit:\d+$/.test(cardId));
+  const isCleanOrConflict = Boolean(meta && /^card:.+:(?:clean_commit|merge_conflict):\d+$/.test(cardId));
+  const isMergeConflict = Boolean(meta && /^card:.+:merge_conflict:\d+$/.test(cardId));
   if (isRevCap && decision !== 'approve_override' && decision !== 'retry_review' && decision !== 'stop') return { ok: false, err: 'review_cap card requires approve_override, retry_review, or stop' };
   if (isRevStuck && decision !== 'retry_review' && decision !== 'stop') return { ok: false, err: 'review_stuck card requires retry_review or stop' };
-  if (isCleanCommit && decision !== 'retry_impl' && decision !== 'stop') return { ok: false, err: 'clean_commit card requires retry_impl or stop' };
+  if (isCleanOrConflict && decision !== 'retry_impl' && decision !== 'stop') return { ok: false, err: 'card requires retry_impl or stop' };
   const curTicket = meta ? store.getTicket(meta.ticket_id) : undefined;
   if (curTicket?.state === 'cancel_uncertain' && meta?.kind !== 'cancel_uncertain') return { ok: false, err: 'ticket locked in cancel_uncertain; decide cancel_uncertain card first' };
   if (meta?.kind === 'cancel_uncertain') {
@@ -53,75 +54,51 @@ export function decideCardAction(store: HufuStore, cardId: string, decision: str
     const revFly = (store.db.prepare(`SELECT COUNT(*) c FROM dispatches WHERE ticket_id=? AND role='review' AND finished_at IS NULL`).get(meta.ticket_id) as { c: number | bigint }).c;
     if (Number(revFly) > 0) return { ok: false, err: 'sibling review cancel in progress; retry shortly' };
   }
-  if (isCleanCommit && meta && decision === 'retry_impl' && curTicket && curTicket.hops >= Math.max(1, maxHops)) {
-    return { ok: false, err: 'max_hops budget exhausted; choose stop' };
-  }
+  if (isCleanOrConflict && meta && decision === 'retry_impl' && curTicket && curTicket.hops >= Math.max(1, maxHops)) return { ok: false, err: 'max_hops budget exhausted; choose stop' };
   const ok = store.decideCard(cardId, decision, () => {
     const t = meta ? store.getTicket(meta.ticket_id) : undefined;
-    if (!t) return false;
-    if (meta?.kind !== 'cancel_uncertain' && t.state === 'cancel_uncertain') return false;
+    if (!t || (meta?.kind !== 'cancel_uncertain' && t.state === 'cancel_uncertain')) return false;
     if (isRevCap) {
       const revFly = (store.db.prepare(`SELECT COUNT(*) c FROM dispatches WHERE ticket_id=? AND role='review' AND finished_at IS NULL`).get(t.id) as { c: number | bigint }).c;
-      if (Number(revFly) > 0 || t.state !== 'waiting_human') return false;
-      if (decision === 'retry_review' && t.hops >= Math.max(1, maxHops)) return false;
+      if (Number(revFly) > 0 || t.state !== 'waiting_human' || (decision === 'retry_review' && t.hops >= Math.max(1, maxHops))) return false;
       if (decision === 'approve_override') {
         if (!isSha40(t.head_sha) || (verifiedOverrideHead && t.head_sha !== verifiedOverrideHead) || store.lastPayload(t.id, 'review_bound')?.head_sha !== t.head_sha) return false;
-        t.revision += 1;
-        t.reviewed_sha = t.head_sha;
-        t.state = 'ready_to_merge';
-        store.saveTicket(t);
+        t.revision += 1; t.reviewed_sha = t.head_sha; t.state = 'ready_to_merge'; store.saveTicket(t);
         store.audit(t.id, 'owner_override', t.head_sha, null, { card_id: cardId, revision: t.revision, review_fails: t.review_fails });
         return;
       }
       t.revision += 1;
       if (decision === 'stop') { t.state = 'stopped'; store.saveTicket(t); return; }
-      t.review_fails = Math.max(0, Math.min(Math.max(1, maxReview), 2) - 1);
-      t.state = 'queued';
-      store.saveTicket(t);
+      t.review_fails = Math.max(0, Math.min(Math.max(1, maxReview), 2) - 1); t.state = 'queued'; store.saveTicket(t);
       return;
     }
     if (isRevStuck) {
       const revFly = (store.db.prepare(`SELECT COUNT(*) c FROM dispatches WHERE ticket_id=? AND role='review' AND finished_at IS NULL`).get(t.id) as { c: number | bigint }).c;
       if (Number(revFly) > 0 || t.state !== 'waiting_human') return false;
       t.revision += 1;
-      if (decision === 'stop') {
-        t.state = 'stopped';
-        store.saveTicket(t);
-        store.audit(t.id, 'stop', 'card_stop', null, { card_id: cardId });
-        return;
-      }
-      t.state = 'queued';
-      store.saveTicket(t);
-      store.audit(t.id, 'retry_review', cardId);
+      if (decision === 'stop') { t.state = 'stopped'; store.saveTicket(t); store.audit(t.id, 'stop', 'card_stop', null, { card_id: cardId }); return; }
+      t.state = 'queued'; store.saveTicket(t); store.audit(t.id, 'retry_review', cardId);
       return;
     }
-    if (isCleanCommit) {
-      if (t.state !== 'waiting_human' || store.hasInflight(t.id)) return false;
-      if (decision === 'retry_impl' && t.hops >= Math.max(1, maxHops)) return false;
+    if (isCleanOrConflict) {
+      if (t.state !== 'waiting_human' || store.hasInflight(t.id) || (decision === 'retry_impl' && t.hops >= Math.max(1, maxHops))) return false;
       t.revision += 1;
-      if (decision === 'stop') {
-        t.state = 'stopped';
-        store.saveTicket(t);
-        store.audit(t.id, 'stop', 'card_stop', null, { card_id: cardId });
-        return;
-      }
+      if (decision === 'stop') { t.state = 'stopped'; store.saveTicket(t); store.audit(t.id, 'stop', 'card_stop', null, { card_id: cardId }); return; }
       const arr = JSON.parse(t.pending_input_json || '[]') as string[];
-      if (!arr.some((x) => typeof x === 'string' && x.startsWith('clean_commit_nudge:'))) {
+      if (isMergeConflict) {
+        t.reviewed_sha = null;
+        arr.push(`merge_conflict: 请 rebase ${t.target_branch} 解决合并冲突、跑通验证并提交新 commit。`);
+      } else if (!arr.some((x) => typeof x === 'string' && x.startsWith('clean_commit_nudge:'))) {
         arr.push('clean_commit_nudge: 请检查 git status 并执行 git add / git commit 提交当前改动（如未完成请先补齐并验证）。');
       }
-      t.pending_input_json = JSON.stringify(arr);
-      t.state = 'queued';
-      store.saveTicket(t);
-      store.audit(t.id, 'retry_impl', cardId);
+      t.pending_input_json = JSON.stringify(arr); t.state = 'queued'; store.saveTicket(t); store.audit(t.id, 'retry_impl', cardId);
       return;
     }
     if (meta?.kind === 'cancel_uncertain') {
       const inFly = (store.db.prepare(`SELECT COUNT(*) c FROM dispatches WHERE ticket_id=? AND finished_at IS NULL`).get(t.id) as { c: number | bigint }).c;
       if (t.state !== 'cancel_uncertain' || Number(inFly) > 0) return false;
       const openCu = (store.db.prepare(`SELECT COUNT(*) c FROM cards WHERE ticket_id=? AND kind='cancel_uncertain' AND decision IS NULL AND id!=?`).get(t.id, cardId) as { c: number | bigint }).c;
-      const priorStop = store.db.prepare(
-        `SELECT 1 FROM cards WHERE ticket_id=? AND id!=? AND ((kind='cancel_uncertain' AND decision IN ('confirmed_dead_stop','确认停止并归档')) OR (expected_revision=? AND decision IN ('stop','停止'))) LIMIT 1`,
-      ).get(t.id, cardId, t.revision);
+      const priorStop = store.db.prepare(`SELECT 1 FROM cards WHERE ticket_id=? AND id!=? AND ((kind='cancel_uncertain' AND decision IN ('confirmed_dead_stop','确认停止并归档')) OR (expected_revision=? AND decision IN ('stop','停止'))) LIMIT 1`).get(t.id, cardId, t.revision);
       if (cuStop || priorStop) {
         if (Number(openCu) === 0) {
           t.revision += 1; t.state = 'stopped';
@@ -130,9 +107,7 @@ export function decideCardAction(store: HufuStore, cardId: string, decision: str
         store.saveTicket(t);
         return;
       }
-    } else if (t.state !== 'waiting_human') {
-      return;
-    }
+    } else if (t.state !== 'waiting_human') return;
     const openCu = (store.db.prepare(`SELECT COUNT(*) c FROM cards WHERE ticket_id=? AND kind='cancel_uncertain' AND decision IS NULL AND id!=?`).get(t.id, cardId) as { c: number | bigint }).c;
     const openOther = (store.db.prepare(`SELECT COUNT(*) c FROM cards WHERE ticket_id=? AND kind!='cancel_uncertain' AND decision IS NULL AND id!=?`).get(t.id, cardId) as { c: number | bigint }).c;
     const arr = JSON.parse(t.pending_input_json || '[]') as string[];

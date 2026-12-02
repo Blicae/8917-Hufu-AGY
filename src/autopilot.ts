@@ -1,0 +1,261 @@
+import { execFileSync } from 'node:child_process';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import { redactCommandArgv, redactInlineDiff, redactSecrets } from './env.ts';
+import { implDispatchArmed, isExternalAutopilotLive, quotaFreezeUntilMs, reviewTriggerReady, syncInflight } from './mcp-reconcile.ts';
+import { type Ctx, DONE, admissionFor, autoMergeEvidenceOk, depsOf, getKickPending, liveAuthorizedConfig, oneLine, openCtx, probeCached } from './mcp-snapshot.ts';
+import { isSha40, normalizeVerifyCommands, type AutopilotState, type AutopilotStatus, type CampaignPlan, type SessionPolicy, type TicketRecord } from './types.ts';
+import { runVerifyCommand } from './verify-gate.ts';
+
+const LEASE_TTL_MS = 30_000, LEASE_RENEW_MS = 5_000;
+const PERM_MERGE_SKIPS = new Set(['review_evidence', 'merge_base', 'head', 'source_sha', 'target_branch', 'mr_state', 'not_ready', 'auth_revoked', 'mergeLocal_unsupported', 'mergeMr_unsupported', 'missing']);
+const URI_CRED_RE = /:\/\/[^/\s:@]+:[^/\s@]+@/g;
+
+function argVal(argv: string[], key: string, fb: string): string {
+  const i = argv.indexOf(key), v = i >= 0 ? argv[i + 1] : undefined;
+  return v && !v.startsWith('--') ? v : fb;
+}
+const cleanNote = (s: string, max = 200): string => oneLine(redactSecrets(redactInlineDiff(s.replace(URI_CRED_RE, '://[REDACTED_SECRET]@'))).text, max);
+function maskVerifyFail(argv: readonly string[], output: string): string {
+  const masked = redactCommandArgv(argv);
+  let out = output;
+  for (let i = 0; i < argv.length; i++) if (masked[i] !== argv[i] && argv[i]!.length >= 3) out = out.split(argv[i]!).join('[REDACTED_SECRET]');
+  return cleanNote(`${masked.map((a) => a.replace(URI_CRED_RE, '://[REDACTED_SECRET]@')).join(' ')} -> ${out}`, 200);
+}
+
+function mainWorktreeOf(cwd: string): { dir: string; branch: string } {
+  try {
+    const out = execFileSync('git', ['-C', cwd, 'worktree', 'list', '--porcelain'], { encoding: 'utf8', shell: false, windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] });
+    const first = (out.trim().split(/\r?\n\r?\n/)[0] ?? '').split(/\r?\n/);
+    const dir = first.find((l) => l.startsWith('worktree '))?.slice(9).trim() ?? '';
+    const br = first.find((l) => l.startsWith('branch '))?.slice(7).replace(/^refs\/heads\//, '').trim() ?? '';
+    if (dir && fs.existsSync(dir)) return { dir, branch: br };
+  } catch {}
+  return { dir: cwd, branch: '' };
+}
+
+function classifyMergeState(c: Ctx, t: TicketRecord, mergeTries?: Map<string, number>): { blocked: string | null; ciWaiting: boolean } {
+  if (!liveAuthorizedConfig(c, 'auto_merge')) return { blocked: 'auto_merge_disabled', ciWaiting: false };
+  if (!autoMergeEvidenceOk(c, t)) return { blocked: 'review_evidence', ciWaiting: false };
+  const rows = c.store.why(t.id).filter((e) => {
+    if (e.event_type !== 'auto_merge_skip') return false;
+    try { const p = JSON.parse(e.payload_json) as { rev?: unknown; revision?: unknown }; return p.rev === t.revision || p.revision === t.revision; } catch { return true; }
+  });
+  let ciWaiting = false;
+  for (const r of rows) {
+    const s = r.summary || 'merge_failed';
+    if (s === 'branch_busy' || s === 'review_group_inflight' || s === 'stopping') continue;
+    if (s === 'ci' || /ci_pending|ci_running/i.test(s)) {
+      if ((t.mr_iid != null ? probeCached(c, t.mr_iid)?.ci_state : undefined) === 'failed') return { blocked: 'ci_failed', ciWaiting: false };
+      ciWaiting = true; continue;
+    }
+    if (PERM_MERGE_SKIPS.has(s) || /target branch|mismatch|refuses main/i.test(s)) return { blocked: s, ciWaiting: false };
+    const k = `${t.id}:${t.revision}:${s}`, n = (mergeTries?.get(k) ?? 0) + 1;
+    mergeTries?.set(k, n);
+    if (!mergeTries || n >= 2) return { blocked: s, ciWaiting: false };
+  }
+  return { blocked: null, ciWaiting };
+}
+
+export function classifyPlanScope(c: Ctx, ids: readonly string[], opts?: { deadlineMs?: number; mergeTries?: Map<string, number> }) {
+  const now = Date.now(), open = new Set(c.store.listOpenCards().map((x) => x.ticket_id));
+  const allById = new Map(c.store.listTickets().map((t) => [t.id, t] as const));
+  const extDead = new Set<string>();
+  for (const [id, t] of allById) if (t.state === 'stopped' || t.state === 'failed' || t.state === 'waiting_human' || t.state === 'cancel_uncertain') extDead.add(id);
+  for (let g = true; g;) {
+    g = false;
+    for (const [id, t] of allById) if (!DONE.has(t.state) && !extDead.has(id) && depsOf(t).some((d) => !allById.has(d) || extDead.has(d))) { extDead.add(id); g = true; }
+  }
+  const byId = new Map<string, TicketRecord>(), parked = new Map<string, string>(), frozenUntil = new Map<string, number>();
+  let ciWaiting = 0;
+  for (const id of ids) { const t = allById.get(id); if (t) byId.set(id, t); }
+  for (const [id, t] of byId) {
+    if (t.state === 'failed' || t.state === 'waiting_human' || t.state === 'cancel_uncertain') { parked.set(id, t.state); continue; }
+    if (t.state === 'queued' && open.has(id)) { parked.set(id, 'open_card'); continue; }
+    if (t.state === 'queued' && !depsOf(t).some((d) => allById.get(d)?.state !== 'merged')) {
+      const qUntil = quotaFreezeUntilMs(c, t);
+      if (qUntil > now) {
+        if (qUntil > Math.min(opts?.deadlineMs ?? Infinity, now + 15 * 60_000)) parked.set(id, 'quota_frozen');
+        else frozenUntil.set(id, qUntil);
+        continue;
+      }
+      if (!reviewTriggerReady(c, t) && !implDispatchArmed(c, t)) { parked.set(id, 'unarmed_draft'); continue; }
+    }
+    if (t.state === 'ready_to_merge') {
+      if (open.has(id)) parked.set(id, 'open_card');
+      else { const ms = classifyMergeState(c, t, opts?.mergeTries); if (ms.blocked) parked.set(id, ms.blocked); else if (ms.ciWaiting) ciWaiting += 1; }
+    }
+  }
+  const dead = new Map<string, string>(parked);
+  for (let g = true; g;) {
+    g = false;
+    for (const [id, t] of byId) {
+      if (DONE.has(t.state) || dead.has(id)) continue;
+      const badDep = depsOf(t).find((d) => !allById.has(d) || extDead.has(d) || dead.has(d));
+      if (badDep) { dead.set(id, `blocked_by:${badDep}`); g = true; }
+    }
+  }
+  const scopeSet = new Set(ids);
+  let active = c.store.inflight().filter((d) => scopeSet.has(d.ticket_id)).length;
+  let runnable = 0, merged = 0, stopped = 0, chainWaiting = 0, maxNotBefore = 0;
+  for (const [id, t] of byId) {
+    if (t.state === 'merged') { merged += 1; continue; }
+    if (t.state === 'stopped') { stopped += 1; continue; }
+    if (dead.has(id)) continue;
+    if (t.state === 'launching' || t.state === 'running' || t.state === 'reviewing' || t.state === 'merging' || c.engine.isStopIntentLive(id)) active += 1;
+    else {
+      runnable += 1;
+      const nb = Math.max(getKickPending(c, id)?.not_before_ms ?? 0, frozenUntil.get(id) ?? 0);
+      if (nb > maxNotBefore) maxNotBefore = nb;
+      const lastEv = c.store.why(id).at(-1)?.event_type;
+      if (lastEv === 'review_group_wait' || lastEv === 'review_group_chain_wait') chainWaiting += 1;
+    }
+  }
+  const autoGc = Boolean(liveAuthorizedConfig(c, 'auto_delete'));
+  const scopedGc = autoGc ? c.store.listGc().filter((g) => scopeSet.has(g.ticket_id) && g.state !== 'done') : [];
+  const canRetryGc = (g: (typeof scopedGc)[number]) => g.attempts < 3 && (g.state === 'ready' || (g.state === 'deferred' && g.reason === 'auth_revoked' && Boolean(c.adapter.hasPendingDrop?.(g.worktree, g.branch))));
+  const pendingGc = scopedGc.filter(canRetryGc).length;
+  const gcIssues = scopedGc.filter((g) => !canRetryGc(g)).map((g) => `${g.ticket_id}:${g.reason || g.state}`);
+  return { byId, dead, active, runnable, ciWaiting, merged, stopped, chainWaiting, maxNotBefore, pendingGc, gcIssues };
+}
+
+function dedupMergedVerify(tickets: TicketRecord[]): string[][] {
+  const seen = new Set<string>(), out: string[][] = [];
+  for (const t of tickets) for (const argv of normalizeVerifyCommands(t.verify_commands)) { const k = JSON.stringify(argv); if (!seen.has(k)) { seen.add(k); out.push(argv); } }
+  return out;
+}
+
+export async function runAutopilot(argv: string[]): Promise<number> {
+  const cwd = path.resolve(argVal(argv, '--cwd', process.cwd()));
+  const intervalMs = Math.max(250, Number(argVal(argv, '--interval', '3000')) || 3000);
+  const maxMin = Math.max(1, Number(argVal(argv, '--max-minutes', '360')) || 360);
+  const jsonOnly = argv.includes('--json'), rawTickets = argVal(argv, '--tickets', '');
+  const c = openCtx(cwd, '');
+  let hbTimer: ReturnType<typeof setInterval> | undefined, leaseLost = false;
+  try {
+    if (isExternalAutopilotLive(c.store)) { process.stderr.write('[hufu] autopilot already_running\n'); return 1; }
+    const plan = c.store.getMetaJson<CampaignPlan>('campaign_plan');
+    if (!rawTickets && !plan) { process.stderr.write('[hufu] missing_autopilot_plan\n'); return 1; }
+    const streamSet = plan?.streams?.length ? new Set(plan.streams.map((s) => s.id)) : null;
+    const candidateIds = rawTickets
+      ? rawTickets.split(',').map((s) => s.trim()).filter(Boolean)
+      : plan?.ticket_ids !== undefined
+        ? plan.ticket_ids.map((s) => String(s).trim()).filter(Boolean)
+        : c.store.listTickets().filter((t) => !DONE.has(t.state) && t.state !== 'ready_to_merge' && (!streamSet || Boolean(t.stream_id && streamSet.has(t.stream_id)))).map((t) => t.id);
+    const ticketIds = [...new Set(candidateIds)].filter((id) => Boolean(c.store.getTicket(id)));
+    if (!ticketIds.length) { process.stderr.write('[hufu] empty_autopilot_scope\n'); return 1; }
+
+    const startedMs = Date.now(), startedAt = new Date(startedMs).toISOString();
+    const deadline = startedMs + maxMin * 60_000, deadlineAt = new Date(deadline).toISOString();
+    c.autopilotScope = new Set(ticketIds); c.autopilotParked = new Set(); c.autopilotDeadlineMs = deadline; c.engine.deadlineMs = deadline;
+    if (!c.store.getMetaJson('session_policy:active')) {
+      const prevPol = c.store.db.prepare(`SELECT value FROM meta WHERE key LIKE 'session_policy:%' ORDER BY rowid DESC LIMIT 1`).get() as { value: string } | undefined;
+      if (prevPol?.value) { try { c.store.setMetaJson('session_policy:active', JSON.parse(prevPol.value) as SessionPolicy); } catch {} }
+    }
+    c.engine.policyKey = 'session_policy:active';
+    const preMerged = new Set(ticketIds.filter((id) => c.store.getTicket(id)?.state === 'merged'));
+
+    const owner = `ap:${process.pid}:${crypto.randomBytes(4).toString('hex')}`, reportPath = path.join(c.store.dbDir, 'autopilot-report.md');
+    let state: AutopilotState = { owner, pid: process.pid, status: 'running', started_at: startedAt, heartbeat_at: startedAt, expires_at: startedMs + LEASE_TTL_MS, deadline_at: deadlineAt, ticket_ids: ticketIds, merged_count: preMerged.size, parked_count: 0, chain_waiting: 0, report_path: reportPath };
+    const saveState = (patch: Partial<AutopilotState>, claim = false): boolean => c.store.tx(() => {
+      const cur = c.store.getMetaJson<AutopilotState>('autopilot_state');
+      if (claim ? (cur && cur.owner !== owner && c.store.isProcessLockLive({ pid: cur.pid, expires_at: cur.expires_at })) : cur?.owner !== owner) return false;
+      state = { ...state, ...patch, heartbeat_at: new Date().toISOString(), expires_at: Date.now() + LEASE_TTL_MS };
+      c.store.setMetaJson('autopilot_state', state);
+      return true;
+    });
+    if (!saveState({}, true)) { process.stderr.write('[hufu] autopilot already_running\n'); return 1; }
+    hbTimer = setInterval(() => { if (!saveState({})) { leaseLost = true; c.stale = true; } }, LEASE_RENEW_MS);
+    hbTimer.unref?.();
+    await c.engine.reconcileOnBoot(c.autopilotScope);
+
+    const mergeTries = new Map<string, number>();
+    let lastSeq = -1, quietSince = 0, unchangedCycles = 0, outcome: AutopilotStatus = 'timeout', detailNote = '';
+    while (Date.now() < deadline) {
+      if (leaseLost || !saveState({})) { c.stale = true; process.stderr.write('[hufu] autopilot lease_lost\n'); return 1; }
+      await syncInflight(c, 'autopilot');
+      if (leaseLost) { c.stale = true; process.stderr.write('[hufu] autopilot lease_lost\n'); return 1; }
+      if (Date.now() >= deadline) { outcome = 'timeout'; break; }
+      const cls = classifyPlanScope(c, ticketIds, { deadlineMs: deadline, mergeTries });
+      for (const id of cls.dead.keys()) c.autopilotParked.add(id);
+      const maxSeq = ((c.store.db.prepare(`SELECT COALESCE(MAX(seq), 0) AS s FROM audit_log`).get() as { s: number } | undefined)?.s ?? 0);
+      const quietNeedMs = Math.max(intervalMs * 2, admissionFor(c, 'impl', c.targetHost || 'local').paceMs || 0);
+      if (!saveState({ merged_count: cls.merged, parked_count: cls.dead.size, chain_waiting: cls.chainWaiting })) { c.stale = true; process.stderr.write('[hufu] autopilot lease_lost\n'); return 1; }
+
+      if (cls.active === 0 && cls.runnable === 0 && cls.pendingGc === 0 && cls.maxNotBefore <= Date.now()) {
+        if (maxSeq === lastSeq) {
+          if (!quietSince) quietSince = Date.now();
+          if (Date.now() - quietSince >= quietNeedMs) {
+            outcome = cls.dead.size === 0 && cls.gcIssues.length === 0 ? 'completed' : 'partial_parked';
+            if (cls.gcIssues.length) detailNote = `gc_attention(${cls.gcIssues.slice(0, 4).join(',')})`;
+            break;
+          }
+        } else { lastSeq = maxSeq; quietSince = Date.now(); }
+      } else {
+        quietSince = 0;
+        if (cls.active === 0 && cls.ciWaiting === 0 && cls.runnable > 0 && cls.maxNotBefore <= Date.now() && maxSeq === lastSeq) {
+          unchangedCycles += 1;
+          if (unchangedCycles >= Math.max(12, Math.ceil(45_000 / intervalMs))) { outcome = 'stalled'; detailNote = 'no_progress_fuse'; break; }
+        } else { unchangedCycles = 0; lastSeq = maxSeq; }
+      }
+      await new Promise((r) => setTimeout(r, Math.min(intervalMs, Math.max(25, deadline - Date.now()))));
+    }
+
+    const finalCls = classifyPlanScope(c, ticketIds, { deadlineMs: deadline, mergeTries });
+    const mergedNow = ticketIds.map((id) => finalCls.byId.get(id)).filter((t): t is TicketRecord => Boolean(t && t.state === 'merged' && !preMerged.has(t.id)));
+    if (outcome !== 'timeout' && mergedNow.length > 0 && c.cfg.config_meta?.repo_trusted === true) {
+      const cmds = c.cfg.workflow?.final_verify_commands?.length ? c.cfg.workflow.final_verify_commands : dedupMergedVerify(mergedNow);
+      if (cmds.length) {
+        const { dir: verifyDir, branch: verifyBr } = mainWorktreeOf(c.cwd);
+        const insp = await c.adapter.inspectWorktree('local', verifyDir).catch(() => null);
+        let ancOk = Boolean(insp?.clean && isSha40(insp.head_sha) && (!verifyBr || verifyBr === c.targetBranch));
+        if (ancOk && insp?.head_sha && c.adapter.isAncestor) {
+          for (const t of mergedNow) {
+            const tr = t.mr_iid != null ? probeCached(c, t.mr_iid) : null;
+            const sha = tr?.result_sha || tr?.target_tip || t.reviewed_sha || t.head_sha;
+            if (!isSha40(sha) || !(await c.adapter.isAncestor('local', verifyDir, sha, insp.head_sha).catch(() => false))) { ancOk = false; break; }
+          }
+        }
+        if (!insp?.clean) { outcome = 'verify_failed'; detailNote = 'dirty_main_worktree'; }
+        else if (!ancOk) { outcome = 'verify_failed'; detailNote = 'target_head_missing_merged_commits'; }
+        else {
+          if (leaseLost || !saveState({ status: 'verifying', merged_count: finalCls.merged, parked_count: finalCls.dead.size, chain_waiting: 0 })) { c.stale = true; process.stderr.write('[hufu] autopilot lease_lost\n'); return 1; }
+          for (const argv of cmds) {
+            const rem = deadline - Date.now();
+            if (rem <= 0) { outcome = 'timeout'; detailNote = 'deadline_during_verify'; break; }
+            const r = await runVerifyCommand(verifyDir, argv, Math.min(300_000, rem));
+            if (leaseLost) { c.stale = true; process.stderr.write('[hufu] autopilot lease_lost\n'); return 1; }
+            if (!r.ok) {
+              outcome = Date.now() >= deadline && /timed out/i.test(r.output) ? 'timeout' : 'verify_failed';
+              detailNote = maskVerifyFail(argv, r.output);
+              break;
+            }
+          }
+        }
+      }
+    }
+
+    if (leaseLost) { c.stale = true; process.stderr.write('[hufu] autopilot lease_lost\n'); return 1; }
+    const effTotal = Math.max(0, ticketIds.length - finalCls.stopped), parkedEntries = [...finalCls.dead.entries()].map(([id, r]) => `${id}(${r})`);
+    const sumLine = cleanNote(`${outcome.toUpperCase()} · 已合 ${finalCls.merged}/${effTotal}${parkedEntries.length ? ` · 泊车 ${parkedEntries.slice(0, 6).join(', ')}` : ''}${detailNote ? ` · ${detailNote}` : ''}`, 220);
+    const dispStats = c.store.db.prepare(`SELECT COUNT(*) AS runs, COALESCE(SUM(input_tokens),0) AS in_tok, COALESCE(SUM(output_tokens),0) AS out_tok FROM dispatches WHERE ticket_id IN (${ticketIds.map(() => '?').join(',')})`).get(...ticketIds) as { runs: number; in_tok: number; out_tok: number };
+    const reportMd = redactSecrets(redactInlineDiff([
+      `# 虎符无人值守晨报 (${path.basename(c.cwd)})`, `- 结论: **${outcome.toUpperCase()}**`, `- 起止: ${startedAt} → ${new Date().toISOString()}`,
+      `- 推进: 已合入 ${finalCls.merged}/${effTotal}（本轮新合 ${mergedNow.length}） · 泊车/受阻 ${finalCls.dead.size} · 已停止 ${finalCls.stopped}`,
+      `- 调用账本: 共 ${dispStats.runs} 次派发 · Token 入 ${dispStats.in_tok} / 出 ${dispStats.out_tok}`,
+      parkedEntries.length ? `- 泊车明细: ${parkedEntries.join('；')}` : '- 泊车明细: 无', detailNote ? `- 附注: ${detailNote}` : '',
+    ].filter(Boolean).join('\n') + '\n')).text;
+    if (!saveState({ status: outcome, merged_count: finalCls.merged, parked_count: finalCls.dead.size, chain_waiting: 0, summary: sumLine })) { process.stderr.write('[hufu] autopilot lease_lost\n'); return 1; }
+    const tmp = `${reportPath}.tmp.${process.pid}`;
+    fs.writeFileSync(tmp, reportMd, { mode: 0o600 }); fs.renameSync(tmp, reportPath);
+    const payload = { event: 'autopilot_done', outcome, merged: finalCls.merged, merged_in_run: mergedNow.length, total: effTotal, parked: Object.fromEntries(finalCls.dead), report_path: reportPath, summary: sumLine };
+    if (!jsonOnly) process.stdout.write(`【虎符 · 无人值守战报】${sumLine}\n`);
+    process.stdout.write(`${JSON.stringify(payload)}\n`);
+    return outcome === 'completed' ? 0 : outcome === 'timeout' ? 2 : 1;
+  } finally {
+    c.stale = true;
+    if (hbTimer) clearInterval(hbTimer);
+    try { c.store.db.close(); } catch {}
+  }
+}

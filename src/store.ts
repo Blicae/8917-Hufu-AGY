@@ -73,36 +73,18 @@ CREATE TABLE IF NOT EXISTS cards (id TEXT PRIMARY KEY, ticket_id TEXT NOT NULL, 
 CREATE TABLE IF NOT EXISTS gc_queue (ticket_id TEXT PRIMARY KEY, host TEXT NOT NULL, worktree TEXT NOT NULL, branch TEXT NOT NULL, state TEXT NOT NULL, reason TEXT, attempts INTEGER NOT NULL, updated_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS audit_log (seq INTEGER PRIMARY KEY AUTOINCREMENT, ticket_id TEXT NOT NULL, dispatch_id TEXT, event_type TEXT NOT NULL, summary TEXT NOT NULL, payload_json TEXT NOT NULL, created_at TEXT NOT NULL);`);
       const cols = new Set((this.db.prepare(`PRAGMA table_info(tickets)`).all() as Array<{ name: string }>).map((c) => c.name));
-      this.ensureColumn('tickets', cols, 'wave', 'INTEGER NOT NULL DEFAULT 1');
-      this.ensureColumn('tickets', cols, 'depends_on_json', `TEXT NOT NULL DEFAULT '[]'`);
-      this.ensureColumn('tickets', cols, 'skills_json', `TEXT NOT NULL DEFAULT '[]'`);
-      this.ensureColumn('tickets', cols, 'tags_json', `TEXT NOT NULL DEFAULT '[]'`);
-      this.ensureColumn('tickets', cols, 'tips', 'TEXT');
-      this.ensureColumn('tickets', cols, 'allowed_files', 'TEXT');
-      this.ensureColumn('tickets', cols, 'verify_commands', 'TEXT');
-      this.ensureColumn('tickets', cols, 'review_group', 'TEXT');
+      for (const [n, d] of [['wave', 'INTEGER NOT NULL DEFAULT 1'], ['depends_on_json', `TEXT NOT NULL DEFAULT '[]'`], ['skills_json', `TEXT NOT NULL DEFAULT '[]'`], ['tags_json', `TEXT NOT NULL DEFAULT '[]'`], ['tips', 'TEXT'], ['allowed_files', 'TEXT'], ['verify_commands', 'TEXT'], ['review_group', 'TEXT']] as const) this.ensureColumn('tickets', cols, n, d);
       const hadStreamId = cols.has('stream_id');
       this.ensureColumn('tickets', cols, 'stream_id', 'TEXT');
       if (!hadStreamId) {
         const update = this.db.prepare(`UPDATE tickets SET stream_id=? WHERE id=?`);
-        const tagged = this.db.prepare(`SELECT id,tags_json FROM tickets WHERE tags_json<>'[]'`).all() as Array<{ id: string; tags_json: string }>;
-        for (const { id, tags_json } of tagged) {
+        for (const { id, tags_json } of this.db.prepare(`SELECT id,tags_json FROM tickets WHERE tags_json<>'[]'`).all() as Array<{ id: string; tags_json: string }>) {
           const stream = streamIdFromTagsJson(tags_json);
           if (stream !== null) update.run(stream, id);
         }
       }
       const dCols = new Set((this.db.prepare(`PRAGMA table_info(dispatches)`).all() as Array<{ name: string }>).map((c) => c.name));
-      this.ensureColumn('dispatches', dCols, 'model_version', 'TEXT');
-      this.ensureColumn('dispatches', dCols, 'thinking', 'TEXT');
-      this.ensureColumn('dispatches', dCols, 'head_sha', 'TEXT');
-      this.ensureColumn('dispatches', dCols, 'input_tokens', 'INTEGER');
-      this.ensureColumn('dispatches', dCols, 'output_tokens', 'INTEGER');
-      this.ensureColumn('dispatches', dCols, 'cache_read_tokens', 'INTEGER');
-      this.ensureColumn('dispatches', dCols, 'duration_ms', 'INTEGER');
-      this.ensureColumn('dispatches', dCols, 'live_activity', 'TEXT');
-      this.ensureColumn('dispatches', dCols, 'run_id', 'TEXT');
-      this.ensureColumn('dispatches', dCols, 'parent_dispatch_id', 'TEXT');
-      this.ensureColumn('dispatches', dCols, 'target_dispatch_id', 'TEXT');
+      for (const [n, d] of [['model_version', 'TEXT'], ['thinking', 'TEXT'], ['head_sha', 'TEXT'], ['input_tokens', 'INTEGER'], ['output_tokens', 'INTEGER'], ['cache_read_tokens', 'INTEGER'], ['duration_ms', 'INTEGER'], ['live_activity', 'TEXT'], ['run_id', 'TEXT'], ['parent_dispatch_id', 'TEXT'], ['target_dispatch_id', 'TEXT']] as const) this.ensureColumn('dispatches', dCols, n, d);
       this.db.prepare(`UPDATE meta SET value='5' WHERE key='schema_version'`).run();
     });
   }
@@ -275,12 +257,11 @@ CREATE TABLE IF NOT EXISTS audit_log (seq INTEGER PRIMARY KEY AUTOINCREMENT, tic
   }
   acquireMetaLock(key: string, owner: string, ttlMs = 120_000): boolean {
     return this.tx(() => {
-      const now = Date.now();
-      const row = this.db.prepare(`SELECT value FROM meta WHERE key=?`).get(key) as { value: string } | undefined;
+      const now = Date.now(), row = this.db.prepare(`SELECT value FROM meta WHERE key=?`).get(key) as { value: string } | undefined;
       if (row) {
         try {
-          const parsed = JSON.parse(row.value) as { owner?: string; expires_at?: number };
-          if (parsed.owner && parsed.owner !== owner && typeof parsed.expires_at === 'number' && parsed.expires_at > now) return false;
+          const p = JSON.parse(row.value) as { owner?: string; expires_at?: number };
+          if (p.owner && p.owner !== owner && typeof p.expires_at === 'number' && p.expires_at > now) return false;
         } catch {}
       }
       this.db.prepare(`INSERT INTO meta(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value`).run(key, JSON.stringify({ owner, expires_at: now + ttlMs }));
@@ -291,30 +272,23 @@ CREATE TABLE IF NOT EXISTS audit_log (seq INTEGER PRIMARY KEY AUTOINCREMENT, tic
     this.tx(() => {
       const row = this.db.prepare(`SELECT value FROM meta WHERE key=?`).get(key) as { value: string } | undefined;
       if (!row) return;
-      try {
-        const parsed = JSON.parse(row.value) as { owner?: string };
-        if (parsed.owner === owner) this.db.prepare(`DELETE FROM meta WHERE key=?`).run(key);
-      } catch {
-        this.db.prepare(`DELETE FROM meta WHERE key=?`).run(key);
-      }
+      try { if ((JSON.parse(row.value) as { owner?: string }).owner === owner) this.db.prepare(`DELETE FROM meta WHERE key=?`).run(key); }
+      catch { this.db.prepare(`DELETE FROM meta WHERE key=?`).run(key); }
     });
   }
   isMetaLockHeld(key: string, owner: string): boolean {
     const row = this.db.prepare(`SELECT value FROM meta WHERE key=?`).get(key) as { value: string } | undefined;
     if (!row) return false;
-    try {
-      const parsed = JSON.parse(row.value) as { owner?: string; expires_at?: number };
-      return parsed.owner === owner && typeof parsed.expires_at === 'number' && parsed.expires_at > Date.now();
-    } catch { return false; }
+    try { const p = JSON.parse(row.value) as { owner?: string; expires_at?: number }; return p.owner === owner && typeof p.expires_at === 'number' && p.expires_at > Date.now(); }
+    catch { return false; }
   }
   renewMetaLock(key: string, owner: string, ttlMs = 120_000): boolean {
     return this.tx(() => {
-      const now = Date.now();
-      const row = this.db.prepare(`SELECT value FROM meta WHERE key=?`).get(key) as { value: string } | undefined;
+      const now = Date.now(), row = this.db.prepare(`SELECT value FROM meta WHERE key=?`).get(key) as { value: string } | undefined;
       if (!row) return false;
       try {
-        const parsed = JSON.parse(row.value) as { owner?: string; expires_at?: number };
-        if (parsed.owner !== owner || typeof parsed.expires_at !== 'number' || parsed.expires_at <= now) return false;
+        const p = JSON.parse(row.value) as { owner?: string; expires_at?: number };
+        if (p.owner !== owner || typeof p.expires_at !== 'number' || p.expires_at <= now) return false;
         this.db.prepare(`UPDATE meta SET value=? WHERE key=?`).run(JSON.stringify({ owner, expires_at: now + ttlMs }), key);
         return true;
       } catch { return false; }
@@ -322,67 +296,46 @@ CREATE TABLE IF NOT EXISTS audit_log (seq INTEGER PRIMARY KEY AUTOINCREMENT, tic
   }
   isProcessLockLive(raw: unknown): boolean {
     if (!raw || typeof raw !== 'object') return false;
-    const lock = raw as { pid?: unknown; expires_at?: unknown };
-    const pid = Number(lock.pid);
-    const expiresAt = Number(lock.expires_at);
+    const lock = raw as { pid?: unknown; expires_at?: unknown }, pid = Number(lock.pid), expiresAt = Number(lock.expires_at);
     if (!Number.isInteger(pid) || pid <= 0 || !Number.isFinite(expiresAt) || expiresAt <= Date.now()) return false;
     try { process.kill(pid, 0); return true; } catch (e) { return (e as NodeJS.ErrnoException).code === 'EPERM'; }
   }
   stopIntentKey(ticketId: string): string { return `stop_intent:${ticketId}`; }
-  isStopIntentLive(ticketId: string): boolean {
-    return this.isProcessLockLive(this.getMetaJson(this.stopIntentKey(ticketId)));
-  }
+  isStopIntentLive(ticketId: string): boolean { return this.isProcessLockLive(this.getMetaJson(this.stopIntentKey(ticketId))); }
   setWorktreeQuarantine(host: string, worktree: string, branch: string, ttlMs = 90_000): void {
-    const wt = normWtKey(worktree);
-    const key = `wt_quarantine:${host}:${pathHash(`${wt}\0${branch}`)}`;
-    this.tx(() => {
-      this.db.prepare(`INSERT INTO meta(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value`)
-        .run(key, JSON.stringify({ host, wt, branch, expires_at: Date.now() + ttlMs }));
-    });
+    const wt = normWtKey(worktree), key = `wt_quarantine:${host}:${pathHash(`${wt}\0${branch}`)}`;
+    this.tx(() => { this.db.prepare(`INSERT INTO meta(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value`).run(key, JSON.stringify({ host, wt, branch, expires_at: Date.now() + ttlMs })); });
   }
   hasWorktreeQuarantine(host: string, worktree: string, branch: string): boolean {
     const wt = normWtKey(worktree), now = Date.now();
-    const rows = this.db.prepare(`SELECT key, value FROM meta WHERE key LIKE 'wt_quarantine:%'`).all() as Array<{ key: string; value: string }>;
     let blocked = false;
-    for (const r of rows) {
+    for (const r of this.db.prepare(`SELECT key, value FROM meta WHERE key LIKE 'wt_quarantine:%'`).all() as Array<{ key: string; value: string }>) {
       try {
         const p = JSON.parse(r.value) as { host?: string; wt?: string; branch?: string; expires_at?: number };
-        if (typeof p.expires_at !== 'number' || p.expires_at <= now) {
-          this.db.prepare(`DELETE FROM meta WHERE key=?`).run(r.key);
-          continue;
-        }
+        if (typeof p.expires_at !== 'number' || p.expires_at <= now) { this.db.prepare(`DELETE FROM meta WHERE key=?`).run(r.key); continue; }
         if (p.host === host && (p.wt === wt || (branch && p.branch === branch))) blocked = true;
-      } catch {
-        this.db.prepare(`DELETE FROM meta WHERE key=?`).run(r.key);
-      }
+      } catch { this.db.prepare(`DELETE FROM meta WHERE key=?`).run(r.key); }
     }
     return blocked;
   }
   hasInflight(ticketId: string): boolean {
     return Boolean(this.db.prepare(`SELECT 1 AS x FROM dispatches WHERE ticket_id=? AND finished_at IS NULL AND state IN ('launching','running','inflight') LIMIT 1`).get(ticketId));
   }
-  /** 剔除噪声事件后的审计总条数，以及本地自然日（tzOffsetMin 或本机时区）今日条数。 */
   bulletinCounts(noiseEvents: string[], tzOffsetMin?: number): { total: number; today: number } {
     const noise = [...new Set(noiseEvents.filter((e) => typeof e === 'string' && e.length > 0))];
     const clause = noise.length ? ` WHERE event_type NOT IN (${noise.map(() => '?').join(',')})` : '';
     const total = Number((this.db.prepare(`SELECT COUNT(*) AS c FROM audit_log${clause}`).get(...noise) as { c: number } | undefined)?.c ?? 0);
-    const off = tzOff(new Date(), tzOffsetMin);
-    const key = localDayKey(Date.now(), off);
-    const startMs = localDayStartMs(key, off);
-    const start = new Date(startMs).toISOString();
-    const end = new Date(startMs + 86_400_000).toISOString();
+    const off = tzOff(new Date(), tzOffsetMin), startMs = localDayStartMs(localDayKey(Date.now(), off), off);
+    const start = new Date(startMs).toISOString(), end = new Date(startMs + 86_400_000).toISOString();
     const today = Number((this.db.prepare(`SELECT COUNT(*) AS c FROM audit_log${clause}${clause ? ' AND' : ' WHERE'} created_at>=? AND created_at<?`).get(...noise, start, end) as { c: number } | undefined)?.c ?? 0);
     return { total, today };
   }
-  /** 缓存键：本地自然日 + 已完结派发数 + 最大审计序号 + 票据 state/head_sha 摘要。 */
   scorecardSig(opts?: { tzOffsetMin?: number }): string {
-    const now = new Date();
-    const day = localDayKey(now.getTime(), tzOff(now, opts?.tzOffsetMin));
+    const now = new Date(), day = localDayKey(now.getTime(), tzOff(now, opts?.tzOffsetMin));
     const done = Number((this.db.prepare(`SELECT COUNT(*) AS c FROM dispatches WHERE finished_at IS NOT NULL`).get() as { c: number } | undefined)?.c ?? 0);
     const seq = Number((this.db.prepare(`SELECT COALESCE(MAX(seq), 0) AS s FROM audit_log`).get() as { s: number } | undefined)?.s ?? 0);
     const tickets = this.db.prepare(`SELECT id, state, head_sha FROM tickets ORDER BY id`).all() as Array<{ id: string; state: string; head_sha: string | null }>;
-    const digest = fnv1a(tickets.map((t) => `${t.id}:${t.state}:${t.head_sha ?? ''}`).join('\n'));
-    return `${day}:${done}:${seq}:${digest}`;
+    return `${day}:${done}:${seq}:${fnv1a(tickets.map((t) => `${t.id}:${t.state}:${t.head_sha ?? ''}`).join('\n'))}`;
   }
   dispatch(id: string): DispatchRecord | undefined { return this.db.prepare(`SELECT * FROM dispatches WHERE dispatch_id=?`).get(id) as DispatchRecord | undefined; }
   finishDispatch(id: string, state: string, error: string | null, exitCode: number | null, retryAfterAt: string | null = null, ledger?: { duration_ms?: number | null; input_tokens?: number | null; output_tokens?: number | null; cache_read_tokens?: number | null }): boolean {
