@@ -9,15 +9,15 @@
 - **五维扩展评测账本与票级结案汇总**：`usage-ledger.jsonl` 在不改 SQLite schema 的前提下追加任务体量 / diff、实现 / 校验 / 审查 / 人工等待拆时、失败根因、思考 Token / 提交后滞留及结果结算维度；合入后以幂等 meta 键追加唯一票级汇总行，旧账本行保持兼容且不参与重复 Token 聚合。
 - **四大核心算法直接导入核验（[patent-algorithms.test.ts](./tests/patent-algorithms.test.ts)）**：以固定输入覆盖 P-01 测试断言计数与既有 `parkOnGateCap()` 两轮门禁熔断、P-02 贝叶斯平滑 / Pass³ / 确定性路由、P-03 Ed25519 DSSE 防篡改 / 纪元重算 / 600 字节与 5ms 匹配预算 / 180 天 Stale 归档，以及 P-04 写集冲突 / 错峰端口 / 目录 Merkle 确定性指纹。
 - **黄金插槽与双层兵书残页口径**：文档明确 worker / orchestrator 经验胶囊、声明式并行模板、Git / 目录双快照与当前运行时边界，不夸大未纳入本版的内核能力。
-- **显性虎符参谋与静默心流默契观察（[hufu-counsel](./skills/hufu-counsel/SKILL.md)、[hooks.ts](./src/hooks.ts)）**：参谋可如水叠加其他 Skill / 人设，压缩重锚或长对话达到条件时注入轻陪伴锚；只在真实正向共振 / 负向摩擦发生时追加本机私有 `~/.hufu/counsel-prefs.jsonl`，Hook 安全只读最近 3 条有效 takeaway 并以 300 UTF-8 字节封顶，缺失或损坏静默降级，绝不索要评价或自揽功劳。
-- **开放显示词表、异族专家有界仲裁与零填表值守手册**：`display.terms` 开放夜巡 / 战报 / 兵书残页 / 灵感匣 / 虎符参谋 / 值守手册称呼，`workflow.escalation_rounds` 默认 `1` 且可配 `0/1/2`；项目 / 全局双级灵感匣保持本机私有，战报复盘仅在用户明确点头后将成熟非高危习惯沉淀到 `~/.hufu/runbook.json`。
+- **显性虎符参谋与静默心流默契观察（[hufu-counsel](./skills/hufu-counsel/SKILL.md)、[runbook.ts](./src/runbook.ts)、[hooks.ts](./src/hooks.ts)）**：参谋可如水叠加其他 Skill / 人设，压缩重锚或长对话达到条件时注入轻陪伴锚；只在真实正向共振 / 负向摩擦发生时追加本机私有 `~/.hufu/counsel-prefs.jsonl`。Hook 安全只读最近 3 条有效观察并以 300 UTF-8 字节封顶，缺失或损坏静默降级；只注入共振 / 摩擦的非原文提示，`scene` 与 `takeaway` 原文不进入宿主模型上下文，绝不索要评价或自揽功劳。
+- **开放显示词表、异族专家有界仲裁与零填表值守手册**：`display.terms` 开放夜巡 / 战报 / 兵书残页 / 灵感匣 / 虎符参谋 / 值守手册称呼；`workflow.escalation_rounds` 默认 `1` 且可配 `0/1/2`，由 `loadConfig` 归一化并通过陪伴锚约束参谋在对话中建议追加的专家轮次，不宣称引擎自动增派。项目 / 全局双级灵感匣保持本机私有，战报复盘仅在用户明确点头后将成熟非高危习惯沉淀到 `~/.hufu/runbook.json`。
 
 ### 变更
 
 - **新装与存量无损升级统一指南（[hufu-setup](./skills/hufu-setup/SKILL.md)）**：补齐本机 CLI 扫描、SSH 子账号无头登录态冒烟、三梯队配置、永久 `State → Plan → Stream → Ticket` + 横向 `Wave`、60 秒首票闭环与 0.2.11–0.2.13 升级流程；明确 SQLite `schema_version=5` 自动迁移、MCP Server / 面板 / 窗口重载和 doctor 复检。升级时强制清理所有存量执行器的高权限 `review_args`，并明确 Windows 物理只读审查需使用经过验证的隔离执行环境。
 - **遥测与原生 CLI 示例收敛**：四份 JSON 示例默认展示 `hooks.notify_mode: "milestone"`、`telemetry.command: "builtin"`、通用 `orca_command` / `quota_snapshot_path` 和编码三梯队；移除退役包装器、旧外部额度脚本与不安全的审查隔离示例。
-- **14 文件原生插件与 V16 纯只读双形态沙盘**：文档统一 14 文件交付清单、四层 `State → Plan → Stream → Ticket + Wave`、列表 / SVG 水墨合流全景与 `milestone` 零过程噪声口径。
-- **0.2.14 Wave 5 架构与开源门面封版**：中英文 README 按零依赖、四层沙盘、异家族盲审与双树净室、物理三分离、显性参谋、夜巡 / 值守手册 / 5 维评测六项关键设计重排；补齐 3 分钟安装、无损升级与 MCP 重启提醒、60 秒首票、Doctor 动线，同步 [ARCHITECTURE.md](./docs/ARCHITECTURE.md) 的 `hooks.ts` 陪伴锚、私有默契、开放词表和 14 文件清单。
+- **14 文件原生插件与 V16 纯只读双形态沙盘**：将 `hufu-counsel` 纳入安装器与 Doctor 共用的唯一 `PLUGIN_FILES` 清单，交付校验由 13 项升为 14 项；文档统一四层 `State → Plan → Stream → Ticket + Wave`、列表 / SVG 水墨合流全景与 `milestone` 零过程噪声口径。
+- **0.2.14 Wave 5 架构与开源门面封版**：中英文 README 按零依赖、四层沙盘、异家族盲审与双树净室、物理三分离、显性参谋、夜巡 / 值守手册 / 5 维评测六项关键设计重排；补齐 3 分钟安装、无损升级与 MCP 重启提醒、60 秒首票、Doctor 动线，同步 [ARCHITECTURE.md](./docs/ARCHITECTURE.md) 的 `runbook.ts`、非原文默契提示、开放词表和 14 文件清单。
 
 ### 验证
 

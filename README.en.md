@@ -47,7 +47,7 @@ Hufu uses Node.js 24's built-in `node:sqlite` and has **zero third-party runtime
 
 - Coding and review families must differ. Every review binds to the exact **40-character `HEAD SHA`**; round two checks only prior blockers and their fixes, with a hard **2-round** cap.
 - Patches are replayed in a separate clean worktree before `verify_commands` run. Assertion invariants reject zero-test, all-skipped, and missing-summary false greens.
-- For genuinely hard cases, optional cross-family expert escalation or arbitration is bounded by `workflow.escalation_rounds` (default `1`, allowed `0/1/2`). Expert opinions never bypass clean-room or review evidence.
+- For genuinely hard cases, Hufu Counsel can guide cross-family expert escalation or arbitration. `workflow.escalation_rounds` (default `1`, allowed `0/1/2`) limits the additional rounds it recommends; the engine does not automatically dispatch experts from this setting, and expert opinions never bypass clean-room or review evidence.
 
 ### 04 · Physical separation for execution, experience, and ideas
 
@@ -63,7 +63,7 @@ Share reusable lessons without sharing private context.
 
 `hufu-counsel` is enabled explicitly with `display.counsel_active` and layers onto other skills and personas. It expands options during discovery, leads with conclusions during execution, and uses a lightweight hook anchor after compaction or during long conversations to prevent mode fade.
 
-Only genuine positive resonance or negative friction may append one private observation to `~/.hufu/counsel-prefs.jsonl`. The hook reads at most three recent valid takeaways within a 300-byte budget. **No soliciting praise, no flattery, no self-credit.**
+Only genuine positive resonance or negative friction may append one private observation to `~/.hufu/counsel-prefs.jsonl`. The hook reads at most three recent valid observations within a 300-byte budget, but injects only a text-free signal that resonance or friction occurred; raw `scene` and `takeaway` text never enters the host model context. **No soliciting praise, no flattery, no self-credit.**
 
 Display names are yours to choose through `display.terms`: Night Watch (`夜巡`), Feed (`战报`), Experience Capsules (`兵书残页`), Spark Box (`灵感匣`), Hufu Counsel (`虎符参谋`), and Runbook (`值守手册`).
 
