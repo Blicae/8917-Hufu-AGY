@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type { HufuEngine } from './engine.ts';
 import { buildWorkerEnv, redactCommandArgv, redactInlineDiff, redactSecrets } from './env.ts';
-import { fileMatchesAllowed, isSha40, normalizeRepoPath, type GcRecord, type RemoveWorktreeResult, type Sha40, type TicketRecord, type WorktreeInspection } from './types.ts';
+import { fileMatchesAllowed, isSha40, normalizeRepoPath, type GcRecord, type RemoveWorktreeResult, type Sha40, type TicketRecord, type TrackerSnapshot, type WorktreeInspection } from './types.ts';
 import { normWtKey } from './workspace.ts';
 
 export type EngineAudit = (ticketId: string, event: string, summary: string, dispatchId?: string | null, payload?: unknown) => void;
@@ -286,19 +286,30 @@ export class EngineGates {
     if (t.mr_iid == null) return { ok: false, reason: 'not_ready' };
     if ((exp?.revision !== undefined && t.revision !== exp.revision) || (exp?.sha && t.reviewed_sha !== exp.sha)) return { ok: false, reason: 'stale_view' };
     const expectedRev = t.revision, expectedSha = t.reviewed_sha;
-    const insp = await this.adapter.inspectWorktree(t.host, t.worktree), tr = await this.adapter.probeTracker(this.engine.project, t.mr_iid);
-    if (insp.head_sha !== expectedSha) return { ok: false, reason: 'head' };
-    if (tr.state !== 'opened') return { ok: false, reason: 'mr_state' };
-    if (tr.ci_state !== 'success' || tr.ci_head_sha !== expectedSha) return { ok: false, reason: 'ci' };
-    if (tr.target_branch && tr.target_branch !== t.target_branch) return { ok: false, reason: 'target_branch' };
-    if (!isSha40(tr.target_tip)) return { ok: false, reason: 'merge_base' };
-    const mb = await this.adapter.checkMergeBase?.(t.host, t.worktree, expectedSha, tr.target_tip, t.mr_iid), bound = this.store.lastPayload(id, 'review_bound');
-    if (typeof bound?.target_branch === 'string' && bound.target_branch && (bound.target_branch !== t.target_branch || (tr.target_branch && bound.target_branch !== tr.target_branch))) return { ok: false, reason: 'target_branch' };
-    if (!mb || !isSha40(mb.merge_base) || !bound || !isSha40(bound.merge_base) || mb.merge_base !== bound.merge_base) return { ok: false, reason: 'merge_base' };
-    if (tr.source_sha !== expectedSha) return { ok: false, reason: 'source_sha' };
-    if (guard && !guard()) return { ok: false, reason: 'auth_revoked' };
     const iid = t.mr_iid;
-    return this.runClaimedMerge(id, expectedRev, expectedSha, async () => this.adapter.mergeMr ? await this.adapter.mergeMr(this.engine.project, iid, expectedSha, guard) : { merged: false, error: 'mergeMr_unsupported' });
+    const inspectMr = () => this.adapter.probeTracker(this.engine.project, iid);
+    const blockedBy = (tr: TrackerSnapshot): string | null => {
+      if (tr.state !== 'opened') return 'mr_state';
+      if (tr.ci_state !== 'success' || tr.ci_head_sha !== expectedSha) return 'ci';
+      if (tr.target_branch && tr.target_branch !== t.target_branch) return 'target_branch';
+      if (!isSha40(tr.target_tip)) return 'merge_base';
+      return tr.source_sha !== expectedSha ? 'source_sha' : null;
+    };
+    const insp = await this.adapter.inspectWorktree(t.host, t.worktree), tr = await inspectMr();
+    if (insp.head_sha !== expectedSha) return { ok: false, reason: 'head' };
+    const reason = blockedBy(tr);
+    if (reason) return { ok: false, reason };
+    const bound = this.store.lastPayload(id, 'review_bound');
+    if (typeof bound?.target_branch === 'string' && bound.target_branch && (bound.target_branch !== t.target_branch || (tr.target_branch && bound.target_branch !== tr.target_branch))) return { ok: false, reason: 'target_branch' };
+    if (!bound || !isSha40(bound.merge_base)) return { ok: false, reason: 'merge_base' };
+    if (guard && !guard()) return { ok: false, reason: 'auth_revoked' };
+    return this.runClaimedMerge(id, expectedRev, expectedSha, async () => {
+      const latest = await inspectMr();
+      const reason = blockedBy(latest);
+      if (reason) return { merged: false, error: reason };
+      if (!isSha40(latest.target_tip) || !(await this.mergeBaseAllows(t, bound.merge_base, expectedSha, latest.target_tip))) return { merged: false, error: 'merge_base' };
+      return this.adapter.mergeMr ? await this.adapter.mergeMr(this.engine.project, iid, expectedSha, guard) : { merged: false, error: 'mergeMr_unsupported' };
+    });
   }
   /** 8 条铁谓词按序编排并占住工作树锁；1–5 不过则不调用 removeWorktreeSafe。 */
   async gcWorktree(id: string, exp?: { worktree?: string; healMissingOnly?: boolean }, guard?: () => boolean | string[]): Promise<GcRecord> {
@@ -427,21 +438,30 @@ export class EngineGates {
     }
     return false;
   }
+  // Read the target under the merge claim so a sibling merge cannot stale the comparison.
+  private async mergeBaseAllows(t: TicketRecord, base: unknown, head: Sha40, tip: Sha40): Promise<boolean> {
+    const mb = await this.adapter.checkMergeBase?.(t.host, t.worktree, head, tip, t.mr_iid ?? undefined).catch(() => null);
+    if (!mb || !isSha40(mb.merge_base)) return false;
+    if (base == null || mb.merge_base === base) return true;
+    if (!isSha40(base) || !isSha40(tip) || !this.adapter.isAncestor || !this.adapter.changedFilesOverlap) return false;
+    if (!(await this.adapter.isAncestor(t.host, t.worktree, base, tip).catch(() => false))) return false;
+    return (await this.adapter.changedFilesOverlap(t.host, t.worktree, base, head, tip).catch(() => null)) === false;
+  }
   private async approveMergeLocal(id: string, expectedRev: number, expectedSha: string, guard?: () => boolean): Promise<{ ok: boolean; reason?: string }> {
     const t = this.store.getTicket(id);
     if (!t || t.state !== 'ready_to_merge' || t.revision !== expectedRev || t.reviewed_sha !== expectedSha) return { ok: false, reason: 'stale_view' };
     const insp = await this.adapter.inspectWorktree(t.host, t.worktree);
     if (!insp.clean) return { ok: false, reason: 'dirty' };
     if (insp.head_sha !== expectedSha) return { ok: false, reason: 'head' };
-    const bound = this.store.lastPayload(id, 'review_bound');
-    const resolved = !isSha40(t.target_branch) && t.target_branch ? await this.adapter.resolveRef?.(t.host, t.worktree, t.target_branch).catch(() => null) : null;
-    const tip = isSha40(t.target_branch) ? t.target_branch : (resolved ?? (isSha40(bound?.target_tip as unknown) ? String(bound!.target_tip) : t.base_sha));
-    const mb = await this.adapter.checkMergeBase?.(t.host, t.worktree, expectedSha, tip, t.mr_iid ?? undefined);
-    if (!mb || !isSha40(mb.merge_base) || (bound && isSha40(bound.merge_base) && mb.merge_base !== bound.merge_base)) return { ok: false, reason: 'merge_base' };
     if (guard && !guard()) return { ok: false, reason: 'auth_revoked' };
     return this.runClaimedMerge(id, expectedRev, expectedSha, async () => {
       const cur = this.store.getTicket(id);
       if (!cur) return { merged: false, error: 'missing' };
+      const bound = this.store.lastPayload(id, 'review_bound');
+      const resolved = isSha40(t.target_branch) ? t.target_branch : await this.adapter.resolveRef?.(t.host, t.worktree, t.target_branch).catch(() => null);
+      if (!isSha40(resolved) && bound?.merge_base != null) return { merged: false, error: 'merge_base' };
+      const tip = resolved ?? (isSha40(bound?.target_tip) ? bound.target_tip : t.base_sha);
+      if (!(await this.mergeBaseAllows(t, bound?.merge_base, expectedSha, tip))) return { merged: false, error: 'merge_base' };
       return this.adapter.mergeLocal ? await this.adapter.mergeLocal(cur.host, cur.worktree, cur.branch, cur.target_branch, expectedSha, guard) : { merged: false, error: 'mergeLocal_unsupported' };
     });
   }
