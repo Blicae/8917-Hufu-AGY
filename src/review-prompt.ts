@@ -1,7 +1,32 @@
+import fs from 'node:fs';
 import { redactSecrets } from './env.ts';
 import type { HufuStore } from './store.ts';
 import { isSha40, type CampaignPlan, type DispatchRecord, type Sha40, type TicketRecord, type WorkflowConfig } from './types.ts';
 import { redactAuditText } from './verify-gate.ts';
+
+/** 审计 `full_summary` 与回灌阻塞段共用的大上限，消除 1000/200 字多级截断。 */
+export const FULL_SUMMARY_MAX = 2400;
+const BLOCKER_RE = /\b(?:P0|P1|BLOCK)\b|阻断|必须修/;
+const VERDICT_LINE_RE = /^\s*VERDICT\s*:/i;
+
+/** 审查回灌：回执摘要打头（保住 `review_fail:<executor>:` 前缀契约），再从本地摘要文件补结构化阻塞段与其余正文，整段脱敏后截到 maxChars。 */
+export function extractReviewBlockers(text: string, summaryPath?: string | null, maxChars: number = FULL_SUMMARY_MAX): string {
+  const linesOf = (raw: string) => redactAuditText(raw).split(/\r?\n/).map((l) => l.replace(/\s+/g, ' ').trim()).filter((l) => l && !VERDICT_LINE_RE.test(l));
+  const lead = linesOf(text);
+  let file: string[] = [], hint = '';
+  if (summaryPath) {
+    try {
+      if (fs.existsSync(summaryPath)) {
+        const raw = fs.readFileSync(summaryPath, 'utf8');
+        if (raw.trim()) { file = linesOf(raw); hint = `（完整审查摘要：${summaryPath}）`; }
+      }
+    } catch { /* 摘要文件不可读则只回灌回执摘要 */ }
+  }
+  const head = lead.join(' ');
+  const extra = file.filter((l) => !head.includes(l));
+  const body = [...lead, ...extra.filter((l) => BLOCKER_RE.test(l)), ...extra.filter((l) => !BLOCKER_RE.test(l))].join(' ');
+  return `${[...body].slice(0, Math.max(0, maxChars - hint.length)).join('') || '未提供审查摘要'}${hint}`;
+}
 
 export type ReviewSiblingHint = { ticket_id: string; branch: string; head_sha?: string | null; verdict?: string | null; allowed_files?: string[] | null };
 export interface PromptHost { maxReview: number; workflow: WorkflowConfig; store: HufuStore }

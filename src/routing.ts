@@ -6,6 +6,7 @@ import { parseTicketThinkingTag, rankCandidates, type RankContext } from './rout
 import { effectiveExecutors, isSha40, normalizeFamilyName, resolveExecutorFamily, type DispatchRecord, type DispatchObservation, type RoutingConfig, type SessionPolicy, type Sha40, type TicketRecord } from './types.ts';
 import { pendingLines, redactAuditText, type EngineAudit, type EngineGates } from './verify-gate.ts';
 export { DEF_REV_POOL, familyOf, reviewExecutors } from './types.ts';
+export { FULL_SUMMARY_MAX, extractReviewBlockers } from './review-prompt.ts';
 export type { ReviewSiblingHint } from './review-prompt.ts';
 
 export function executorFreezeKey(executor: string, host?: string): string {
@@ -16,6 +17,24 @@ export function executorFreezeKey(executor: string, host?: string): string {
 
 export const DEF_CODE_POOL = ['claude', 'codex'] as const;
 export const DEF_ROUTING: RoutingConfig = { strategy: 'telemetry_aware', soft_cap_pct: 80, urgent_weight_exp: 1.25, on_all_capped: 'freeze', stale_policy: 'ignore' };
+
+const SANDBOX_RE = /\b(?:bwrap|bubblewrap|sandbox|EPERM|EACCES|ENOENT)\b|Failed to create|沙箱/i;
+const SUBSTANTIVE_RE = /\bVERDICT\s*:|\[\s*(?:P[0-3]|BLOCK|SUGGEST)\s*\]|阻塞|必须修/i;
+/** 仅识别环境/沙箱初始化故障：`SPAWN_FAIL`，或无实质审查内容（无 VERDICT/严重级标记且很短）的沙箱报错。
+ * 真实 FAIL/ASK 以及 INFRA_TIMEOUT、QUOTA_FREEZE 等结构化错误码各有既定链路，绝不在这里截胡。 */
+export function isReviewSandboxInitFailure(obs: Pick<DispatchObservation, 'kind' | 'error_code' | 'summary' | 'ask' | 'review'>): boolean {
+  if (obs.error_code) return obs.error_code === 'SPAWN_FAIL';
+  const verdict = obs.review?.verdict;
+  if (verdict === 'pass' || verdict === 'fail' || (obs.kind !== 'error' && obs.kind !== 'ask' && verdict !== 'ask')) return false;
+  const text = [obs.summary, obs.ask?.text, obs.ask?.title].filter((s): s is string => typeof s === 'string').join('\n').trim();
+  return text.length > 0 && text.length <= 600 && !SUBSTANTIVE_RE.test(text) && SANDBOX_RE.test(text);
+}
+
+/** 票级超时覆盖：换算成毫秒后优先于执行器/主机默认超时。 */
+const ticketTimeoutReq = (t: Pick<TicketRecord, 'timeout_seconds'>): { timeout_ms?: number } => {
+  const seconds = t.timeout_seconds;
+  return typeof seconds === 'number' && Number.isFinite(seconds) && seconds > 0 ? { timeout_ms: Math.floor(seconds * 1000) } : {};
+};
 
 const validPoolId = (v: unknown): string | undefined => {
   if (typeof v !== 'string') return undefined;
@@ -113,7 +132,7 @@ export class EngineRouting {
     const { routing, telemetryMode } = this.engine;
     const tel = !ctx.ignoreTelemetry && routing.strategy === 'telemetry_aware' && telemetryMode === 'gate' ? (this.engine.getTelemetry?.() ?? null) : null;
     const signals = this.routeSignals(ticket?.id, role, ctx.host);
-    return rankCandidates(role, rawPool, { ...signals, ...ctx, ticketState: ctx.ticketState ?? (ticket ? { start_fails: ticket.start_fails, review_fails: ticket.review_fails } : undefined) }, effectiveExecutors(this.engine.executors, this.engine.sshHosts, ctx.host), routing, tel, (ex) => this.fam(ex, ctx.host), (ex) => Boolean(this.isFrozen(ex, ctx.host)));
+    return rankCandidates(role, rawPool, { ...signals, ...ctx, epsilon: ctx.epsilon ?? routing.epsilon ?? 0, ticketState: ctx.ticketState ?? (ticket ? { start_fails: ticket.start_fails, review_fails: ticket.review_fails } : undefined) }, effectiveExecutors(this.engine.executors, this.engine.sshHosts, ctx.host), routing, tel, (ex) => this.fam(ex, ctx.host), (ex) => Boolean(this.isFrozen(ex, ctx.host)));
   }
   private quotaFreezeStillActive(id: string): boolean {
     if (this.store.lastEvent(id) !== 'quota_freeze') return false;
@@ -215,7 +234,7 @@ export class EngineRouting {
         });
         this.engine.unstarted.delete(d.dispatch_id);
         if (!canStart) return { ok: false, reason: 'stopping', dispatch_id: d.dispatch_id };
-        try { obs = await this.adapter.start({ schema_version: 1, ticket_id: id, dispatch_id: d.dispatch_id, revision: t.revision, host: t.host, worktree: t.worktree, branch: t.branch, prompt_path, receipt_path: d.receipt_path, ...(hasCtx ? { context_path: ctxPath } : {}), ...(thinkingOverride ? { thinking: thinkingOverride } : {}), executor: chosen, role: 'impl', author_family: fam }); }
+        try { obs = await this.adapter.start({ schema_version: 1, ticket_id: id, dispatch_id: d.dispatch_id, revision: t.revision, host: t.host, worktree: t.worktree, branch: t.branch, prompt_path, receipt_path: d.receipt_path, ...(hasCtx ? { context_path: ctxPath } : {}), ...(thinkingOverride ? { thinking: thinkingOverride } : {}), ...ticketTimeoutReq(t), executor: chosen, role: 'impl', author_family: fam }); }
         catch (e) { obs = this.spawnFailObs(d.dispatch_id, e); }
         if (obs.remote === 'alive' && (this.engine.isStopIntentLive(id) || ['stopped', 'cancel_uncertain'].includes(this.store.getTicket(id)?.state ?? ''))) {
           await this.cancelDispatch(d);
@@ -230,7 +249,7 @@ export class EngineRouting {
     return this.reviewSelection(author, includeFrozen, host, tags, ignoreTelemetry, ticket, ignoreCooldown).executors;
   }
   private reviewSelection(author: string | ReadonlySet<string> | null | undefined, includeFrozen = false, host?: string, tags?: string[], ignoreTelemetry = false, ticket?: TicketRecord, ignoreCooldown = false) {
-    const empty = { executors: [] as string[], concurrencyCapped: [] as string[], cooldownUntil: null as string | null, pin: undefined as string | undefined };
+    const empty = { executors: [] as string[], eligible: [] as string[], concurrencyCapped: [] as string[], cooldownUntil: null as string | null, pin: undefined as string | undefined };
     if (this.engine.workflow.review_mode === 'none') return empty;
     const pol = this.store.getMetaJson<SessionPolicy>(this.engine.policyKey);
     const pin = validPoolId(pol?.review_pin), boost = validPoolId(pol?.review_boost);
@@ -247,7 +266,7 @@ export class EngineRouting {
       seen.add(fam); eligible.push(ex);
     }
     const need = this.engine.workflow.review_mode === 'dual' ? 2 : 1;
-    return { executors: eligible.length < need ? [] : eligible.slice(0, need), concurrencyCapped: ranked.concurrencyCapped, cooldownUntil: ranked.cooldownUntil ?? null, pin };
+    return { executors: eligible.length < need ? [] : eligible.slice(0, need), eligible, concurrencyCapped: ranked.concurrencyCapped, cooldownUntil: ranked.cooldownUntil ?? null, pin };
   }
   takeoverCardBody(t: TicketRecord, lead: string, actions: string): string { return renderTakeoverCard(this.prompts, t, lead, actions); }
   /** 进审前验净树、工作树锁与 HEAD !== base_sha，然后派发异家族审查。siblings 只注入提示词。 */
@@ -552,14 +571,46 @@ export class EngineRouting {
       const reason = txReason === 'nothing_pending' ? await this.completeReviewRound(id, headSha, rev, roundHandle) : txReason;
       return { ok: false, reason, startedCount: 0 };
     }
-    const fallbackBase = isSha40(bound?.merge_base) ? String(bound!.merge_base) : (isSha40(bound?.target_tip) ? String(bound!.target_tip) : t.base_sha);
-    const reviewBase = isSha40(bound?.diff_base) ? String(bound!.diff_base) : fallbackBase;
-    const reviewRound = typeof bound?.review_round === 'number' && Number.isFinite(bound.review_round) ? bound.review_round : (t.review_fails + 1);
-    const isIncremental = bound?.is_incremental === true;
-    const prevFail = reviewRound >= 2 ? lastFailedReview(this.prompts, id) : null;
-    const started = await this.startReviewDispatches(id, rev, t, dispatches, reviewBase, headSha, isSha40(bound?.merge_base) ? String(bound!.merge_base) : null, { reviewRound, isIncremental, prevFail, siblings });
+    const round = this.roundContext(t, bound);
+    const started = await this.startReviewDispatches(id, rev, t, dispatches, round.reviewBase, headSha, round.mergeBase, { reviewRound: round.reviewRound, isIncremental: round.isIncremental, prevFail: round.prevFail, siblings });
     if (!started.ok) return { ok: false, reason: started.reason, executors: actualBatch, startedCount: 0 };
     return { ok: true, executors: actualBatch, startedCount: dispatches.length };
+  }
+  /** 同轮续派共用的提示词参数：沿用本轮 review_bound 的增量基线、合并基线、轮次与上一轮阻塞摘要。 */
+  private roundContext(t: TicketRecord, bound: Record<string, unknown> | null) {
+    const mergeBase = isSha40(bound?.merge_base) ? String(bound!.merge_base) : null;
+    const fallbackBase = mergeBase ?? (isSha40(bound?.target_tip) ? String(bound!.target_tip) : t.base_sha);
+    const reviewRound = typeof bound?.review_round === 'number' && Number.isFinite(bound.review_round) ? bound.review_round : (t.review_fails + 1);
+    return { reviewBase: isSha40(bound?.diff_base) ? String(bound!.diff_base) : fallbackBase, mergeBase, reviewRound, isIncremental: bound?.is_incremental === true, prevFail: reviewRound >= 2 ? lastFailedReview(this.prompts, t.id) : null };
+  }
+  /** 备选审查器：沿用既有审查排序，只叠加硬约束——排除本轮已在座/已失败的执行器、作者家族与同族重复。 */
+  pickFallbackReviewExecutor(ticket: TicketRecord, excludeExecutors: readonly string[]): string | undefined {
+    const picked = this.reviewSelection(this.implAuthorFamilies(ticket), false, ticket.host, this.ticketTags(ticket), false, ticket);
+    return picked.eligible.find((ex) => !excludeExecutors.includes(ex));
+  }
+  /** 沙箱初始化故障顺延：同轮同 head 原地改派备选异族审查器并顶替其审查席位，不消耗 review_fails；无备选交回 finishStuckReview 挂卡。 */
+  async reviewFallback(dispatchId: string, obs: DispatchObservation, ledger?: Parameters<RoutingHost['store']['finishDispatch']>[5]): Promise<boolean> {
+    if (!isReviewSandboxInitFailure(obs)) return false;
+    const plan = this.store.tx(() => {
+      const cur = this.store.dispatch(dispatchId), t = cur ? this.store.getTicket(cur.ticket_id) : undefined;
+      if (!cur || cur.finished_at || cur.role !== 'review' || !t || t.state !== 'reviewing' || t.revision !== cur.revision || !isSha40(t.head_sha) || this.engine.isStopIntentLive(t.id)) return null;
+      const bound = this.store.lastPayload(t.id, 'review_bound'), handle = cur.remote_handle ?? '';
+      if (!bound || !Array.isArray(bound.executors)) return null;
+      const seated = (this.store.db.prepare(`SELECT executor FROM dispatches WHERE ticket_id=? AND revision=? AND role='review' AND IFNULL(remote_handle,'')=?`).all(t.id, t.revision, handle) as Array<{ executor: string }>).map((r) => r.executor);
+      const done = Number((this.store.db.prepare(`SELECT COUNT(*) AS c FROM audit_log a JOIN dispatches rd ON rd.dispatch_id=a.dispatch_id WHERE a.ticket_id=? AND a.event_type='review_fallback' AND IFNULL(rd.remote_handle,'')=?`).get(t.id, handle) as { c: number }).c);
+      if (done >= this.engine.reviewPool.length) return null;
+      const next = this.pickFallbackReviewExecutor(t, seated);
+      if (!next) return null;
+      this.store.finishDispatch(cur.dispatch_id, 'error', obs.error_code ?? 'SANDBOX_INIT', obs.exit_code ?? 1, null, ledger);
+      const nd = this.engine.blank(t, 'review', next, this.fam(next, t.host), handle);
+      this.store.insertDispatch(nd);
+      this.audit(t.id, 'review_fallback', `沙箱故障顺延 ${cur.executor}→${next}`, cur.dispatch_id, { from: cur.executor, to: next, round_handle: handle });
+      this.audit(t.id, 'review_bound', 'fallback', nd.dispatch_id, { ...bound, executors: (bound.executors as string[]).map((ex) => (ex === cur.executor ? next : ex)) });
+      return { t, nd, bound, round: this.roundContext(t, bound) };
+    });
+    if (!plan) return false;
+    await this.startReviewDispatches(plan.t.id, plan.t.revision, plan.t, [plan.nd], plan.round.reviewBase, plan.t.head_sha!, plan.round.mergeBase, { reviewRound: plan.round.reviewRound, isIncremental: plan.round.isIncremental, prevFail: plan.round.prevFail });
+    return true;
   }
   private putNoReviewerCard(ticket: TicketRecord, continuing: boolean): void {
     const { id, revision } = ticket;
@@ -630,7 +681,7 @@ export class EngineRouting {
           let obs: DispatchObservation;
           const thinkingOverride = parseTicketThinkingTag(this.ticketTags(t));
           if (thinkingOverride) { d.thinking = thinkingOverride; this.store.patchDispatchMeta(d.dispatch_id, { thinking: thinkingOverride }); }
-          try { obs = await this.adapter.start({ schema_version: 1, ticket_id: id, dispatch_id: d.dispatch_id, revision: d.revision, host: d.host, worktree: t.worktree, branch: t.branch, prompt_path, receipt_path: d.receipt_path, ...(thinkingOverride ? { thinking: thinkingOverride } : {}), executor: d.executor, role: 'review', author_family: t.author_family ?? undefined, base_sha: reviewBase, head_sha: headSha }); }
+          try { obs = await this.adapter.start({ schema_version: 1, ticket_id: id, dispatch_id: d.dispatch_id, revision: d.revision, host: d.host, worktree: t.worktree, branch: t.branch, prompt_path, receipt_path: d.receipt_path, ...(thinkingOverride ? { thinking: thinkingOverride } : {}), ...ticketTimeoutReq(t), executor: d.executor, role: 'review', author_family: t.author_family ?? undefined, base_sha: reviewBase, head_sha: headSha }); }
           catch (e) { obs = this.spawnFailObs(d.dispatch_id, e); }
           if (obs.remote === 'alive' && (this.engine.isStopIntentLive(id) || ['stopped', 'cancel_uncertain'].includes(this.store.getTicket(id)?.state ?? ''))) {
             await this.cancelDispatch(d);

@@ -6,7 +6,7 @@ import { redactSecrets } from './env.ts';
 import { HufuStore } from './store.ts';
 import { DEFAULT_ALLOWED_IGNORED_DIRS, isSha40, normalizeFamilyName, type CardRecord, type DispatchObservation, type DispatchRecord, type ExecutorSpec, type GcRecord, type ReviewSeverity, type ReviewSeverityInfo, type RoutingConfig, type RunnerAdapter, type Sha40, type SshHostSpec, type TelemetrySnapshot, type TicketRecord, type TrackerKind, type WorkflowConfig } from './types.ts';
 import { normWtKey } from './workspace.ts';
-import { DEF_CODE_POOL, DEF_REV_POOL, DEF_ROUTING, EngineRouting, executorFreezeKey, writeRunFile, type ReviewSiblingHint } from './routing.ts';
+import { DEF_CODE_POOL, DEF_REV_POOL, DEF_ROUTING, EngineRouting, executorFreezeKey, FULL_SUMMARY_MAX, extractReviewBlockers, writeRunFile, type ReviewSiblingHint } from './routing.ts';
 import { BOOT_ID, EngineGates, clipNote, pay, redactAuditText } from './verify-gate.ts';
 
 export { executorFreezeKey, familyOf, reviewExecutors, type ReviewSiblingHint } from './routing.ts';
@@ -211,7 +211,7 @@ export class HufuEngine {
     return Boolean(roundHandle && this.store.db.prepare(`SELECT 1 FROM dispatches WHERE ticket_id=? AND revision=? AND role='review' AND remote_handle=? AND state='quota' LIMIT 1`).get(id, rev, roundHandle));
   }
   /** 审查若弄脏工作树则作废；退出审查态时收拢同轮在飞兄弟 review。 */
-  async submitReview(id: string, executor: string, verdict: 'pass' | 'fail' | 'ask', head: string, dispatchId?: string, note?: string, ledger?: { duration_ms?: number | null; input_tokens?: number | null; output_tokens?: number | null; cache_read_tokens?: number | null }, verdictInvalid = false): Promise<{ ok: boolean; voided?: boolean }> {
+  async submitReview(id: string, executor: string, verdict: 'pass' | 'fail' | 'ask', head: string, dispatchId?: string, note?: string, ledger?: { duration_ms?: number | null; input_tokens?: number | null; output_tokens?: number | null; cache_read_tokens?: number | null }, verdictInvalid = false, summaryPath?: string | null): Promise<{ ok: boolean; voided?: boolean }> {
     const t = this.store.getTicket(id);
     const revFam = t ? this.routes.fam(executor, t.host) : '';
     if (!t || t.state !== 'reviewing' || t.head_sha !== head || !revFam || this.routes.implAuthorFamilies(t).has(revFam)) return { ok: false };
@@ -231,12 +231,15 @@ export class HufuEngine {
         siblings = this.store.db.prepare(`SELECT dispatch_id, host, receipt_path FROM dispatches WHERE ticket_id=? AND revision=? AND role='review' AND remote_handle=? AND dispatch_id!=? AND finished_at IS NULL`).all(id, rev, roundHandle, row.dispatch_id) as unknown as typeof siblings;
       }
       if (dirty) { cur.state = 'queued'; this.store.saveTicket(cur); this.audit(id, 'review_void', executor, row.dispatch_id, { head }); return true; }
-      const fullRevNote = verdict === 'fail' && note ? redactAuditText(note).replace(/\s+/g, ' ').trim().slice(0, 1000) : '';
+      const fullRevNote = verdict === 'fail' && note ? redactAuditText(note).replace(/\s+/g, ' ').trim().slice(0, FULL_SUMMARY_MAX) : '';
       const sev = extractReviewSeverity(note);
       this.audit(id, 'review_verdict', `${executor}:${verdict}`, row.dispatch_id, pay({ head, family: this.routes.fam(executor, cur.host), verdict_invalid: verdictInvalid === true, max_severity: sev.max_severity, has_blocker: sev.has_blocker, ...(fullRevNote ? { full_summary: fullRevNote } : {}) }, note));
       if (verdict === 'fail') {
         const arr = JSON.parse(cur.pending_input_json || '[]') as string[];
-        arr.push(`review_fail:${executor}:${(note ?? head.slice(0, 8)).slice(0, 200)}`);
+        // 回执给的摘要路径只认本次派发运行目录内的文件（runner 把 review-summary.md 写在 receipt.json 旁），不读任意路径。
+        const rd = this.store.dispatch(row.dispatch_id);
+        const summaryFile = summaryPath && rd && path.dirname(summaryPath) === path.dirname(rd.receipt_path) ? summaryPath : null;
+        arr.push(`review_fail:${executor}:${extractReviewBlockers(note ?? head.slice(0, 8), summaryFile)}`);
         cur.pending_input_json = JSON.stringify(arr);
         cur.review_fails += 1;
         if (cur.review_fails >= this.maxReview) {
@@ -364,7 +367,8 @@ export class HufuEngine {
       const verdictInvalid = typeof obs.review.verdict_invalid === 'boolean'
         ? obs.review.verdict_invalid
         : (obs.review.verdict === 'ask' && !explicitReviewAsk(obs.summary, obs.review.summary_path));
-      const ok = await this.submitReview(d0.ticket_id, d0.executor, obs.review.verdict, obs.review.head_sha, d0.dispatch_id, obs.summary, ledger, verdictInvalid);
+      if (obs.review.verdict === 'ask' && await this.routes.reviewFallback(d0.dispatch_id, obs, ledger)) return;
+      const ok = await this.submitReview(d0.ticket_id, d0.executor, obs.review.verdict, obs.review.head_sha, d0.dispatch_id, obs.summary, ledger, verdictInvalid, obs.review.summary_path);
       if (!ok.ok && !ok.voided) await this.finishStuckReview(d0.dispatch_id, 'review_mismatch', obs);
       return;
     }
@@ -434,7 +438,7 @@ export class HufuEngine {
           scopeAfter.id = t.id;
           scopeAfter.head = isSha40(obs.head_sha) ? obs.head_sha : (isSha40(t.head_sha) ? t.head_sha : null);
         } else if (t.state === 'launching' || t.state === 'running') t.state = 'queued';
-        const fullSum = typeof obs.summary === 'string' ? redactAuditText(obs.summary).replace(/\s+/g, ' ').trim().slice(0, 1500) : '';
+        const fullSum = typeof obs.summary === 'string' ? redactAuditText(obs.summary).replace(/\s+/g, ' ').trim().slice(0, FULL_SUMMARY_MAX) : '';
         this.store.saveTicket(t); this.audit(t.id, 'impl_done', String(t.hops), d.dispatch_id, pay({ ...(obs.head_sha ? { head_sha: obs.head_sha } : {}), ...(fullSum ? { full_summary: fullSum } : {}) }, obs.summary));
       }
     });
@@ -478,6 +482,7 @@ export class HufuEngine {
   async finishStuckReview(dispatchId: string, err: string, obs?: DispatchObservation): Promise<void> {
     const d0 = this.store.dispatch(dispatchId);
     const ledger = d0 ? this.obsLedger(d0, obs) : undefined;
+    if (obs && await this.routes.reviewFallback(dispatchId, obs, ledger)) return;
     const plan = this.store.tx(() => {
       const d = this.store.dispatch(dispatchId), t = d ? this.store.getTicket(d.ticket_id) : undefined;
       const none = { siblings: [] as Array<{ dispatch_id: string; host: string; receipt_path: string }>, ticketId: '', rev: 0, armed: false };

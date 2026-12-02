@@ -745,16 +745,16 @@ test('scorecardHistory aggregates two real days inside a 7-day local window at t
   assert.equal(day26.avg, 95.5);
   assert.equal(day26.first_pass, 100);
   assert.deepEqual(day26.models.map((m) => m.id), ['enc', 'rev']);
-  assert.deepEqual(day26.models[0], { id: 'enc', executor: 'enc', legacy: true, intercepts: 0, passes: 0, role: '编码', score: 100, delta: 0, rel: 35, low_rev: 25, quality: 25, eff: 15, runs: 1, rework: 0, avg_dur_s: 60, model_version: null, thinking: null, first_pass_rate: 100, final_pass_rate: 100, infra_fails: 0, infra_rate: 0, host: 'local', infra_breakdown: inf0 });
-  assert.deepEqual(day26.models[1], { id: 'rev', executor: 'rev', legacy: true, intercepts: 0, passes: 1, role: '独立复核', score: 91, delta: 0, rel: 35, low_rev: 25, quality: 25, eff: 6, runs: 1, rework: 0, avg_dur_s: 900, model_version: null, thinking: null, first_pass_rate: 100, final_pass_rate: 100, infra_fails: 0, infra_rate: 0, host: 'local', infra_breakdown: inf0 });
+  assert.deepEqual(day26.models[0], { id: 'enc', executor: 'enc', legacy: true, intercepts: 0, passes: 0, role: '编码', score: 100, delta: 0, rel: 35, low_rev: 25, quality: 25, eff: 15, runs: 1, rework: 0, avg_dur_s: 60, model_version: null, thinking: null, first_pass_rate: 100, final_pass_rate: 100, bayes_score: 97, pass_k3: 100, net_intercept_rate: 0, avg_cost_usd: null, infra_fails: 0, infra_rate: 0, host: 'local', infra_breakdown: inf0 });
+  assert.deepEqual(day26.models[1], { id: 'rev', executor: 'rev', legacy: true, intercepts: 0, passes: 1, role: '独立复核', score: 91, delta: 0, rel: 35, low_rev: 25, quality: 25, eff: 6, runs: 1, rework: 0, avg_dur_s: 900, model_version: null, thinking: null, first_pass_rate: 100, final_pass_rate: 100, bayes_score: 94, pass_k3: 100, net_intercept_rate: 0, avg_cost_usd: null, infra_fails: 0, infra_rate: 0, host: 'local', infra_breakdown: inf0 });
 
   const today = days[6]!;
   assert.equal(today.live, true);
   assert.equal(today.runs, 3);
   assert.equal(today.avg, 56.6);
   assert.equal(today.first_pass, 33.3);
-  assert.deepEqual(today.models[0], { id: 'rev', executor: 'rev', legacy: true, intercepts: 1, passes: 0, role: '独立复核', score: 97.9, delta: 6.9, rel: 35, low_rev: 25, quality: 25, eff: 12.9, runs: 1, rework: 0, avg_dur_s: 180, model_version: null, thinking: null, first_pass_rate: 100, final_pass_rate: 100, infra_fails: 0, infra_rate: 0, host: 'local', infra_breakdown: inf0 });
-  assert.deepEqual(today.models[1], { id: 'both', executor: 'both', legacy: true, intercepts: 0, passes: 0, role: '编码 · 复核', score: 36, delta: 0, rel: 17.5, low_rev: 0, quality: 12.5, eff: 6, runs: 2, rework: 2, avg_dur_s: 960, model_version: null, thinking: null, first_pass_rate: 0, final_pass_rate: 50, infra_fails: 0, infra_rate: 0, host: 'local', infra_breakdown: inf0 });
+  assert.deepEqual(today.models[0], { id: 'rev', executor: 'rev', legacy: true, intercepts: 1, passes: 0, role: '独立复核', score: 97.9, delta: 6.9, rel: 35, low_rev: 25, quality: 25, eff: 12.9, runs: 1, rework: 0, avg_dur_s: 180, model_version: null, thinking: null, first_pass_rate: 100, final_pass_rate: 100, bayes_score: 70.4, pass_k3: 100, net_intercept_rate: 100, avg_cost_usd: null, infra_fails: 0, infra_rate: 0, host: 'local', infra_breakdown: inf0 });
+  assert.deepEqual(today.models[1], { id: 'both', executor: 'both', legacy: true, intercepts: 0, passes: 0, role: '编码 · 复核', score: 36, delta: 0, rel: 17.5, low_rev: 0, quality: 12.5, eff: 6, runs: 2, rework: 2, avg_dur_s: 960, model_version: null, thinking: null, first_pass_rate: 0, final_pass_rate: 50, bayes_score: 46.3, pass_k3: 0, net_intercept_rate: 0, avg_cost_usd: null, infra_fails: 0, infra_rate: 0, host: 'local', infra_breakdown: inf0 });
 
   // Bug 1 + Bug 2 + 0.1.5 regression: R1 fail does not penalize R2 pass or double-penalize impl quality; review fail scores 100% quality; failed ticket still loses quality
   const sha1 = '1'.repeat(40), sha2 = '2'.repeat(40);
@@ -2884,4 +2884,40 @@ test('0.2.14 W0 contracts: family aliases, notify_mode, SSH quota fields, explic
     else process.env.HUFU_USER_CONFIG = prevUser;
     try { fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); } catch {}
   }
+});
+
+test('timeout_seconds round-trips through putTicket/saveTicket/getTicket/listTickets and an older schema gains the column without a version bump', () => {
+  const dbPath = path.join(tmp(), 'hufu.sqlite');
+  const store = new HufuStore(dbPath);
+  assert.equal(store.getMetaJson<number>('schema_version'), 5);
+  store.putTicket(ticket({ id: 'T-TO', worktree: '/wt/to', timeout_seconds: 900 }));
+  assert.equal(store.getTicket('T-TO')!.timeout_seconds, 900);
+  assert.equal(store.listTickets().find((t) => t.id === 'T-TO')!.timeout_seconds, 900);
+  assert.equal((store.db.prepare(`SELECT timeout_seconds FROM tickets WHERE id='T-TO'`).get() as { timeout_seconds: number }).timeout_seconds, 900);
+  assert.equal(store.submitTicket(ticket({ id: 'T-SUB', worktree: '/wt/sub', timeout_seconds: 120 }), []).ok, true);
+  assert.equal(store.getTicket('T-SUB')!.timeout_seconds, 120);
+  const dropped = store.upsertTicket({ ...store.getTicket('T-TO')!, timeout_seconds: null });
+  assert.equal(dropped.timeout_seconds, null);
+  assert.equal((store.db.prepare(`SELECT timeout_seconds FROM tickets WHERE id='T-TO'`).get() as { timeout_seconds: number | null }).timeout_seconds, null);
+  store.putTicket(ticket({ id: 'T-NO-TO', worktree: '/wt/noto' }));
+  assert.equal(store.getTicket('T-NO-TO')!.timeout_seconds, null);
+  store.putTicket(ticket({ id: 'T-BAD-TO', worktree: '/wt/badto', timeout_seconds: 10 }));
+  assert.equal(store.getTicket('T-BAD-TO')!.timeout_seconds, null);
+  store.db.close();
+
+  const old = new DatabaseSync(dbPath);
+  old.exec('ALTER TABLE tickets DROP COLUMN timeout_seconds');
+  old.close();
+  const reopened = new HufuStore(dbPath);
+  try {
+    assert.equal(reopened.getMetaJson<number>('schema_version'), 5);
+    const col = (reopened.db.prepare(`PRAGMA table_info(tickets)`).all() as Array<{ name: string; type: string }>).find((c) => c.name === 'timeout_seconds');
+    assert.deepEqual(col && [col.name, col.type], ['timeout_seconds', 'INTEGER']);
+    assert.equal(reopened.getTicket('T-SUB')!.timeout_seconds, null);
+    const restored = reopened.upsertTicket({ ...reopened.getTicket('T-SUB')!, timeout_seconds: 2400 });
+    assert.equal(restored.timeout_seconds, 2400);
+    assert.equal(reopened.getTicket('T-SUB')!.timeout_seconds, 2400);
+    assert.equal(reopened.listTickets().find((t) => t.id === 'T-SUB')!.timeout_seconds, 2400);
+    assert.equal(reopened.getMetaJson<number>('schema_version'), 5);
+  } finally { reopened.db.close(); }
 });

@@ -545,6 +545,38 @@ describe('route-rank', { concurrency: false }, () => {
     } finally { store.db.close(); }
   });
 
+  test('ticket timeout_seconds overrides executor and host defaults for both impl and review dispatches', async () => {
+    const reqs: DispatchRequest[] = [];
+    const { store, engine } = boot({
+      codingExecutors: ['hot'],
+      reviewExecutors: ['rev-low'],
+      workflow: wf('single'),
+      executors: {
+        hot: spec('hot', { family: 'alpha', roles: ['impl'], timeout_ms: 60_000 }),
+        'rev-low': spec('rev-low', { family: 'beta', roles: ['review'], review_tier: 1, timeout_ms: 120_000 }),
+      },
+      families: { hot: 'alpha', 'rev-low': 'beta' },
+    }, adapter({ async start(req) { reqs.push(req); return { schema_version: 1, dispatch_id: req.dispatch_id, remote: 'alive', kind: 'started' }; } }));
+    try {
+      store.putTicket(ticket({ id: 'to-impl', worktree: '/wt/to-impl', timeout_seconds: 900 }));
+      const impl = await engine.kick('to-impl');
+      assert.equal(impl.ok, true);
+      assert.equal(reqs.at(-1)?.role, 'impl');
+      assert.equal(reqs.at(-1)?.timeout_ms, 900_000);
+      store.finishDispatch(impl.dispatch_id!, 'cancelled', null, 0, null);
+      store.putTicket(ticket({ id: 'to-plain', worktree: '/wt/to-plain' }));
+      const plain = await engine.kick('to-plain');
+      assert.equal(plain.ok, true);
+      assert.equal(reqs.at(-1)?.role, 'impl');
+      assert.equal(Object.hasOwn(reqs.at(-1)!, 'timeout_ms'), false);
+      store.finishDispatch(plain.dispatch_id!, 'cancelled', null, 0, null);
+      store.putTicket(ticket({ id: 'to-rev', worktree: '/wt/to-rev', author_family: 'alpha', timeout_seconds: 120 }));
+      assert.deepEqual((await engine.beginReviews('to-rev')).executors, ['rev-low']);
+      assert.equal(reqs.at(-1)?.role, 'review');
+      assert.equal(reqs.at(-1)?.timeout_ms, 120_000);
+    } finally { store.db.close(); }
+  });
+
   test('repo coding_executors shadow warns and coding_tiers backfill without clobbering explicit tiers', () => {
     const cwd = makeRepo('hufu-rr-cfg-');
     const userFile = path.join(cwd, 'user.json');

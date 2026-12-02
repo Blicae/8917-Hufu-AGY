@@ -64,16 +64,18 @@ export function redactRunnerText(text: string): string {
 export const compactRunnerSignatures = (text: string): string =>
   text.replace(/("(?:signature|thinkingSignature)"\s*:\s*)"[A-Za-z0-9+/_=-]{256,}"/g, '$1""');
 
-export function tailSummary(text: string, redact: (text: string) => string = redactRunnerText): string {
+export const RUNNER_SUMMARY_MAX = 2400, RAW_TAIL_MAX = 1200;
+export function tailSummary(text: string, redact: (text: string) => string = redactRunnerText, maxChars: number = RAW_TAIL_MAX): string {
   let slice = text.length > 8192 ? text.slice(-8192) : text;
   if (text.length > 8192) { const nl = slice.indexOf('\n'); slice = nl >= 0 && nl < 4096 ? slice.slice(nl + 1) : text.slice(-4096); }
   const clean = redact(slice).trim();
-  return clean.length > 1200 ? clean.slice(-1200) : clean;
+  return clean.length > maxChars ? clean.slice(-maxChars) : clean;
 }
 
+/** 模型正文放宽到 2400 以承接审查阻塞项；原始输出兜底只是诊断噪声，维持 1200。 */
 export function runnerResultSummary(cleanAssistantText: string, output: string, stderr: string, exitCode: number | null | undefined): string {
   const fallback = (exitCode !== 0 && stderr.trim()) || output;
-  return tailSummary(cleanAssistantText || compactRunnerSignatures(fallback)) || (exitCode === 0 ? 'completed' : `exit ${exitCode ?? 'error'}`);
+  return tailSummary(cleanAssistantText, redactRunnerText, RUNNER_SUMMARY_MAX) || tailSummary(compactRunnerSignatures(fallback)) || (exitCode === 0 ? 'completed' : `exit ${exitCode ?? 'error'}`);
 }
 
 export const readPidFile = (file: string): number | null => { try { const n = Number(fs.readFileSync(file, 'utf8').trim()); return Number.isInteger(n) && n > 0 ? n : null; } catch { return null; } };

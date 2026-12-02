@@ -165,6 +165,9 @@ test('review-only efficiency uses 90–480 seconds and averages individual dispa
     dispatch({ dispatch_id: 'mix-review', executor: 'mixed', role: 'review', state: 'pass', duration_ms: 285_000, finished_at }),
   ];
   for (const row of samples) c.store.insertDispatch(row);
+  // 混跑角色的效率标尺按计分轮次选：编码轮次全是基建失败时只有复核耗时计分，应落回复核 90–480 秒标尺
+  c.store.insertDispatch(dispatch({ dispatch_id: 'mixed-infra', executor: 'mixed-infra', state: 'error', error_code: 'INFRA_TIMEOUT', duration_ms: 900_000, finished_at }));
+  c.store.insertDispatch(dispatch({ dispatch_id: 'mixed-infra-review', executor: 'mixed-infra', role: 'review', state: 'pass', duration_ms: 285_000, finished_at }));
   const models = c.store.scorecardHistory(1, new Date('2026-11-28T12:00:00.000Z'), { tzOffsetMin: 0 })[0]!.models;
   const efficiency = (id: string) => {
     const model = models.find((m) => m.executor === id);
@@ -176,6 +179,9 @@ test('review-only efficiency uses 90–480 seconds and averages individual dispa
   assert.deepEqual(efficiency('slow'), [480, 6]);
   assert.deepEqual(efficiency('repeat'), [285, 10.5]);
   assert.deepEqual(efficiency('mixed'), [285, 13.7]);
+  assert.deepEqual(efficiency('mixed-infra'), [285, 10.5]);
+  assert.equal(models.find((m) => m.executor === 'mixed-infra')!.role, '编码 · 复核');
+  assert.equal(models.find((m) => m.executor === 'mixed-infra')!.runs, 1);
 });
 
 test('sync records persisted terminal usage once for disk receipts and adapter status', async (t) => {
