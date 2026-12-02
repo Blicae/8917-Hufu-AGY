@@ -270,6 +270,10 @@ export class LocalRunnerAdapter implements RunnerAdapter {
     this.receipts.set(req.dispatch_id, req.receipt_path); const run = await this.runner('start', { ...req }, req.host === 'local' ? req.worktree : undefined);
     if (run.timedOut) return readObs(req.dispatch_id, req.receipt_path, 'unknown') ?? errObs(req.dispatch_id, 'runner timeout');
     if (run.code === null) return errObs(req.dispatch_id, run.stderr.slice(0, 500), 'SPAWN_FAIL');
+    if (run.code !== 0 && req.host !== 'local') {
+      const rejected = toObs(req.dispatch_id, parseJson(run.stdout), 'unknown');
+      if (rejected?.remote === 'dead' && (rejected.error_code === 'SPAWN_FAIL' || rejected.error_code === 'UNSUPPORTED')) return rejected;
+    }
     return readObs(req.dispatch_id, req.receipt_path, run.code === 0 ? 'dead' : 'unknown') ?? errObs(req.dispatch_id, 'missing receipt', undefined, run.code);
   }
   async status(id: string, host: string, receiptPath?: string): Promise<DispatchObservation> {

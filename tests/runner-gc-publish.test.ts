@@ -100,6 +100,19 @@ test('local status and cancel leave a remote dispatch untouched', async (t) => {
   assert.equal(fs.existsSync(path.join(dir, 'cancel.flag')), false);
 });
 
+test('adapter reports an unregistered start as a launch failure without writing a receipt', async (t) => {
+  const dir = tmp(t), receipt = path.join(dir, 'receipt.json');
+  const req: DispatchRequest = {
+    schema_version: 1, ticket_id: 'T1', dispatch_id: 'd1', revision: 1, role: 'impl', executor: 'grok', host: 'unregistered',
+    worktree: dir, branch: 'main', prompt_path: path.join(dir, 'prompt.md'), receipt_path: receipt,
+  };
+  const obs = await makeAdapter(dir).start(req);
+  assert.equal(obs.remote, 'dead');
+  assert.equal(obs.error_code, 'SPAWN_FAIL');
+  assert.match(obs.summary ?? '', /unregistered ssh host/);
+  assert.equal(fs.existsSync(receipt), false);
+});
+
 function makeAdapter(dir: string, exec?: RunnerExec, kind: 'github' | 'gitlab' = 'gitlab', executors?: HufuConfig['runner']['executors']) {
   const cfg: HufuConfig = {
     schema_version: 1,
