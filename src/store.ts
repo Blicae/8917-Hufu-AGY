@@ -50,7 +50,7 @@ function streamIdFromTagsJson(json?: string): string | null {
 export class HufuStore {
   db: DatabaseSync;
   readonly dbDir: string;
-  private inTx = false;
+  private txDepth = 0;
   constructor(dbPath: string) {
     this.dbDir = path.dirname(dbPath);
     fs.mkdirSync(this.dbDir, { recursive: true });
@@ -93,11 +93,19 @@ CREATE TABLE IF NOT EXISTS audit_log (seq INTEGER PRIMARY KEY AUTOINCREMENT, tic
     cols.add(name);
   }
   tx<T>(fn: () => T): T {
-    if (this.inTx) return fn();
-    this.db.exec('BEGIN IMMEDIATE'); this.inTx = true;
+    if (this.txDepth > 0) {
+      const depth = this.txDepth, savepoint = `sp_${depth}`;
+      this.db.exec(`SAVEPOINT ${savepoint}`); this.txDepth += 1;
+      try { const v = fn(); this.db.exec(`RELEASE SAVEPOINT ${savepoint}`); return v; }
+      catch (e) {
+        try { this.db.exec(`ROLLBACK TO SAVEPOINT ${savepoint}`); this.db.exec(`RELEASE SAVEPOINT ${savepoint}`); } catch { /* keep original */ }
+        throw e;
+      } finally { this.txDepth = depth; }
+    }
+    this.db.exec('BEGIN IMMEDIATE'); this.txDepth = 1;
     try { const v = fn(); this.db.exec('COMMIT'); return v; }
     catch (e) { try { this.db.exec('ROLLBACK'); } catch { /* keep original */ } throw e; }
-    finally { this.inTx = false; }
+    finally { this.txDepth = 0; }
   }
   now(): string { return new Date().toISOString(); }
   audit(ticketId: string, event: string, summary: string, dispatchId: string | null = null, payload: unknown = {}): void {
@@ -198,7 +206,15 @@ CREATE TABLE IF NOT EXISTS audit_log (seq INTEGER PRIMARY KEY AUTOINCREMENT, tic
       const other = this.db.prepare(`SELECT id FROM tickets WHERE target_branch=? AND state='merging' AND id!=?`).get(t.target_branch, ticketId) as { id: string } | undefined;
       if (other) return false;
       t.state = 'merging'; this.saveTicket(t); this.audit(ticketId, 'claim_merge', t.target_branch);
+      this.setMetaJson(`merge_lock:${t.target_branch}`, { pid: process.pid, ticket_id: ticketId, ts: Date.now() });
       return true;
+    });
+  }
+  releaseBranchMerge(ticketId: string, targetBranch: string): void {
+    const key = `merge_lock:${targetBranch}`;
+    this.tx(() => {
+      const lock = this.getMetaJson<{ ticket_id?: unknown }>(key);
+      if (!lock || lock.ticket_id === ticketId) this.db.prepare(`DELETE FROM meta WHERE key=?`).run(key);
     });
   }
   decideCard(id: string, decision: string, apply?: () => boolean | void): boolean {

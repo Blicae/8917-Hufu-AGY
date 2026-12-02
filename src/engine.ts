@@ -2,14 +2,15 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { collectFixPass, distillCapsuleDraft } from './capsules.ts';
-import { toObs } from './adapter.ts';
+import { defaultProbePid, toObs } from './adapter.ts';
 import { redactSecrets } from './env.ts';
 import { SANDBOX_INIT } from './scorecard.ts';
 import { HufuStore } from './store.ts';
-import { DEFAULT_ALLOWED_IGNORED_DIRS, isSha40, normalizeFamilyName, type CardRecord, type DispatchObservation, type DispatchRecord, type ExecutorSpec, type GcRecord, type ReviewSeverity, type ReviewSeverityInfo, type RoutingConfig, type RunnerAdapter, type Sha40, type SshHostSpec, type TelemetrySnapshot, type TicketRecord, type TrackerKind, type WorkflowConfig } from './types.ts';
+import { DEFAULT_ALLOWED_IGNORED_DIRS, isSha40, normalizeFamilyName, type CardRecord, type CodingTierMap, type DispatchObservation, type DispatchRecord, type ExecutorSpec, type GcRecord, type ReviewSeverity, type ReviewSeverityInfo, type RoutingConfig, type RunnerAdapter, type Sha40, type SshHostSpec, type TelemetrySnapshot, type TicketRecord, type TrackerKind, type WorkflowConfig } from './types.ts';
 import { normWtKey } from './workspace.ts';
 import { DEF_CODE_POOL, DEF_REV_POOL, DEF_ROUTING, EngineRouting, executorFreezeKey, FULL_SUMMARY_MAX, extractReviewBlockers, isReviewSandboxInitFailure, reviewErrorCode, trustedSummaryPath, writeRunFile, type ReviewSiblingHint } from './routing.ts';
 import { BOOT_ID, EngineGates, clipNote, pay, redactAuditText } from './verify-gate.ts';
+import { stopEscalationArbitration } from './runbook.ts';
 
 export { executorFreezeKey, familyOf, reviewExecutors, type ReviewSiblingHint } from './routing.ts';
 
@@ -49,16 +50,23 @@ const DUAL_WORKFLOW: WorkflowConfig = { review_mode: 'dual', review_executors: [
 export interface EngineOpts {
   project?: string; maxStartFails?: number; maxReviewFails?: number; maxHops?: number; allowedIgnored?: string[];
   codingExecutors?: string[]; reviewExecutors?: string[]; families?: Record<string, string>;
-  executors?: Record<string, ExecutorSpec>; sshHosts?: Record<string, SshHostSpec>; routing?: RoutingConfig;
+  executors?: Record<string, ExecutorSpec>; sshHosts?: Record<string, SshHostSpec>; routing?: RoutingConfig; codingTiers?: CodingTierMap;
   getTelemetry?: () => TelemetrySnapshot | null; telemetryMode?: 'off' | 'display' | 'gate';
   trackerKind?: TrackerKind; workflow?: WorkflowConfig; starting?: Set<string>; unstarted?: Set<string>; sessionId?: string;
   onQuota429?: (executor: string, host?: string) => void;
 }
 
+const MERGE_LOCK_TTL_MS = 10 * 60_000;
+function mergeLockLive(store: HufuStore, t: TicketRecord): boolean {
+  const lock = store.getMetaJson<{ pid?: unknown; ticket_id?: unknown; ts?: unknown }>(`merge_lock:${t.target_branch}`);
+  const pid = Number(lock?.pid), ts = Number(lock?.ts);
+  return lock?.ticket_id === t.id && Number.isInteger(pid) && pid > 0 && Number.isFinite(ts) && Date.now() - ts < MERGE_LOCK_TTL_MS && defaultProbePid(pid) !== false;
+}
+
 export class HufuEngine {
   project: string; maxStart: number; maxReview: number; maxHops: number;
   allowedIgnored: Set<string>; codingPool: string[]; reviewPool: string[]; families?: Record<string, string>;
-  executors?: Record<string, ExecutorSpec>; sshHosts?: Record<string, SshHostSpec>; routing: RoutingConfig;
+  executors?: Record<string, ExecutorSpec>; sshHosts?: Record<string, SshHostSpec>; routing: RoutingConfig; codingTiers?: CodingTierMap;
   getTelemetry?: () => TelemetrySnapshot | null; telemetryMode: 'off' | 'display' | 'gate';
   trackerKind: TrackerKind; workflow: WorkflowConfig;
   store: HufuStore; adapter: RunnerAdapter; readonly starting: Set<string>; readonly unstarted: Set<string>; policyKey: string; deadlineMs?: number; onQuota429?: (executor: string, host?: string) => void; private seq = 0; private readonly gates: EngineGates; private readonly routes: EngineRouting;
@@ -74,6 +82,7 @@ export class HufuEngine {
     this.executors = opts.executors;
     this.sshHosts = opts.sshHosts;
     this.routing = opts.routing ?? DEF_ROUTING;
+    this.codingTiers = opts.codingTiers;
     this.getTelemetry = opts.getTelemetry;
     this.telemetryMode = opts.telemetryMode ?? 'gate';
     this.trackerKind = opts.trackerKind ?? 'auto';
@@ -425,7 +434,13 @@ export class HufuEngine {
         }
         return;
       }
-      if (obs.kind === 'ask' && obs.ask) { if (this.store.finishDispatch(d.dispatch_id, 'ask', null, obs.exit_code ?? 0, null, ledger) && !stale) { t.state = 'waiting_human'; this.store.saveTicket(t); this.store.putCard({ id: `card:${d.dispatch_id}`, ticket_id: t.id, expected_revision: t.revision, kind: 'ask', title: obs.ask.title, body: obs.ask.text, options_json: obs.ask.options ? JSON.stringify(obs.ask.options) : null, decision: null, decided_at: null }); this.audit(t.id, 'ask', 'ask', d.dispatch_id, pay({}, obs.summary)); } return; }
+      if (obs.kind === 'ask' && obs.ask) {
+        if (this.store.finishDispatch(d.dispatch_id, 'ask', null, obs.exit_code ?? 0, null, ledger)) {
+          if (!stale) { t.state = 'waiting_human'; this.store.saveTicket(t); this.store.putCard({ id: `card:${d.dispatch_id}`, ticket_id: t.id, expected_revision: t.revision, kind: 'ask', title: obs.ask.title, body: obs.ask.text, options_json: obs.ask.options ? JSON.stringify(obs.ask.options) : null, decision: null, decided_at: null }); this.audit(t.id, 'ask', 'ask', d.dispatch_id, pay({}, obs.summary)); }
+          else if (t.state === 'launching' || t.state === 'running') { t.state = 'queued'; this.store.saveTicket(t); }
+        }
+        return;
+      }
       if (obs.error_code || obs.kind === 'error' || (obs.exit_code != null && obs.exit_code !== 0)) {
         if (this.store.finishDispatch(d.dispatch_id, 'error', obs.error_code ?? null, obs.exit_code ?? 1, null, ledger)) {
           if (!stale) { t.start_fails += 1; t.state = t.start_fails >= this.maxStart ? 'failed' : 'queued'; } else if (t.state === 'launching' || t.state === 'running') t.state = 'queued';
@@ -525,6 +540,7 @@ export class HufuEngine {
     for (const r of this.store.db.prepare(`SELECT id FROM tickets WHERE state='merging'`).all() as { id: string }[]) {
       if (scope && !scope.has(r.id)) continue;
       const t = this.store.getTicket(r.id); if (!t) continue;
+      if (mergeLockLive(this.store, t)) continue;
       let isMerged = false;
       if (await this.gates.isLocalMode(t)) {
         isMerged = isSha40(t.reviewed_sha) && Boolean(this.adapter.isAncestor && await this.adapter.isAncestor(t.host, t.worktree, t.reviewed_sha, t.target_branch).catch(() => false));
@@ -535,6 +551,7 @@ export class HufuEngine {
       this.store.tx(() => {
         const cur = this.store.getTicket(r.id); if (!cur || cur.state !== 'merging') return;
         cur.state = isMerged ? 'merged' : 'ready_to_merge'; this.store.saveTicket(cur); this.audit(r.id, 'reconcile_merge', cur.state);
+        this.store.releaseBranchMerge(r.id, cur.target_branch);
         if (isMerged) this.store.putGc({ ticket_id: r.id, host: cur.host, worktree: cur.worktree, branch: cur.branch, state: 'ready', reason: null, attempts: 0, updated_at: this.store.now() });
       });
     }
@@ -678,6 +695,7 @@ export class HufuEngine {
       const ok = this.store.decideCard(cardId, decision, () => {
         const t = this.store.getTicket(meta.ticket_id);
         if (!t || t.revision !== meta.expected_revision || t.state === 'merged' || t.state === 'merging') return false;
+        stopEscalationArbitration(this.store, t.id, 'card stopped');
         const rows = this.store.db.prepare(`SELECT dispatch_id FROM dispatches WHERE ticket_id=? AND finished_at IS NULL`).all(t.id) as Array<{ dispatch_id: string }>;
         for (const row of rows) this.store.finishDispatch(row.dispatch_id, 'cancelled', 'stopped', 0, null);
         if (uncertain || t.state === 'cancel_uncertain') return;
@@ -699,7 +717,7 @@ export class HufuEngine {
     const owner = `${process.pid}:${BOOT_ID}:${crypto.randomBytes(4).toString('hex')}`;
     const early = this.store.tx(() => {
       const t0 = this.store.getTicket(id)!;
-      if (t0.state === 'cancel_uncertain' || t0.state === 'merging' || t0.state === 'merged') return t0;
+      if (t0.state === 'cancel_uncertain' || t0.state === 'merging' || t0.state === 'merged') { stopEscalationArbitration(this.store, id, 'ticket stopped'); return t0; }
       this.acquireStopIntent(id, owner);
       return null;
     });
@@ -708,6 +726,7 @@ export class HufuEngine {
       const uncertain = await this.cancelTicketInflightPass(id);
       return this.store.tx(() => {
         const cur = this.store.getTicket(id)!;
+        stopEscalationArbitration(this.store, id, 'ticket stopped');
         if (!uncertain && cur.state !== 'cancel_uncertain' && cur.state !== 'merging' && cur.state !== 'merged') {
           if (this.gates.verifyLockActive(id)) {
             this.gates.lockVerifyCancelUncertain(cur);

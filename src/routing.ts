@@ -70,7 +70,7 @@ const BAYES_HISTORY_DAYS = 7;
 type RoutingHost = Pick<HufuEngine,
   'store' | 'adapter' | 'project' | 'workflow' | 'maxReview' | 'maxStart' | 'maxHops' | 'trackerKind' |
   'executors' | 'sshHosts' | 'families' | 'routing' | 'telemetryMode' | 'getTelemetry' | 'policyKey' |
-  'codingPool' | 'reviewPool' | 'starting' | 'unstarted' |
+  'codingPool' | 'reviewPool' | 'starting' | 'unstarted' | 'codingTiers' |
   'fail' | 'blank' | 'ticketPromptPath' | 'isStopIntentLive' | 'ingest' | 'maybeReady'>;
 
 export class EngineRouting {
@@ -250,6 +250,7 @@ export class EngineRouting {
           const curD = this.store.dispatch(d.dispatch_id);
           const curT = this.store.getTicket(id);
           if (!curD || curD.finished_at || !curT || curT.revision !== d.revision || curT.state === 'stopped' || curT.state === 'cancel_uncertain' || this.engine.isStopIntentLive(id)) {
+            if (curT?.state === 'launching' && curT.revision !== d.revision) { curT.state = 'queued'; this.store.saveTicket(curT); }
             if (curD && !curD.finished_at) this.store.finishDispatch(d.dispatch_id, 'cancelled', null, 0, null);
             return false;
           }
@@ -300,7 +301,9 @@ export class EngineRouting {
   }
   private escalationExpert(t: TicketRecord): string | undefined {
     const specs = effectiveExecutors(this.engine.executors, this.engine.sshHosts, t.host), author = this.normAuthorFam(t.author_family, t.host);
-    const pool = Object.entries(specs).filter(([name, s]) => s.coding_tier === 'escalation' && (!s.roles || s.roles.includes('impl')) && this.fam(name, t.host) && this.fam(name, t.host) !== author).map(([name]) => name);
+    const names = new Set(this.engine.codingTiers?.escalation ?? []);
+    for (const [name, spec] of Object.entries(specs)) if (spec.coding_tier === 'escalation') names.add(name);
+    const pool = [...names].filter((name) => (!specs[name]?.roles || specs[name]!.roles!.includes('impl')) && this.fam(name, t.host) && this.fam(name, t.host) !== author);
     return pool.length ? this.rankCandidates('impl', pool, { host: t.host, tags: this.ticketTags(t) }, t).ordered[0] : undefined;
   }
   /** 首次满轮优先一次异族外科救场；第二阶在事务外执行只读仲裁并回填意见。无合格通道时保持原人工卡。 */

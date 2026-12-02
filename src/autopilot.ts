@@ -14,6 +14,12 @@ import type { AuditRecord, CardRecord, RunbookRule, Sha40 } from './types.ts';
 import { pendingLines, runVerifyCommand } from './verify-gate.ts';
 
 const LEASE_TTL_MS = 30_000, LEASE_RENEW_MS = 5_000;
+export function renewAutopilotLeaseHeartbeat(saveState: () => boolean, failures: { count: number }): boolean {
+  try {
+    if (!saveState()) return false;
+    failures.count = 0; return true;
+  } catch { failures.count += 1; return failures.count < 3; }
+}
 const PERM_MERGE_SKIPS = new Set(['review_evidence', 'merge_base', 'head', 'source_sha', 'target_branch', 'mr_state', 'not_ready', 'auth_revoked', 'mergeLocal_unsupported', 'mergeMr_unsupported', 'missing']);
 const URI_CRED_RE = /:\/\/[^/\s:@]+:[^/\s@]+@/g;
 
@@ -45,8 +51,18 @@ function classifyMergeState(c: Ctx, t: TicketRecord, mergeTries?: Map<string, nu
   if (!autoMergeEvidenceOk(c, t)) return { blocked: 'review_evidence', ciWaiting: false };
   const audit = c.store.why(t.id);
   const lastBindSeq = audit.findLast((e) => e.event_type === 'bind_mr')?.seq ?? 0;
-  const publishSkip = audit.findLast((e) => e.event_type === 'auto_publish_skip' && e.seq > lastBindSeq);
-  if (publishSkip) return { blocked: publishSkip.summary || 'auto_publish_skip', ciWaiting: false };
+  const publishSkip = audit.findLast((e) => {
+    if (e.event_type !== 'auto_publish_skip' || e.seq <= lastBindSeq) return false;
+    try {
+      const p = JSON.parse(e.payload_json) as { rev?: unknown; revision?: unknown };
+      return typeof p.rev !== 'number' && typeof p.revision !== 'number' || p.rev === t.revision || p.revision === t.revision;
+    } catch { return true; }
+  });
+  if (publishSkip) {
+    const published = audit.some((e) => e.event_type === 'auto_publish_mr' && e.seq > publishSkip.seq);
+    const caughtUp = Boolean(t.mr_iid != null && t.reviewed_sha && probeCached(c, t.mr_iid)?.source_sha === t.reviewed_sha);
+    if (!published && !caughtUp) return { blocked: publishSkip.summary || 'auto_publish_skip', ciWaiting: false };
+  }
   const rows = audit.filter((e) => {
     if (e.event_type !== 'auto_merge_skip' || (e.summary === 'not_ready' && t.mr_iid != null && e.seq < lastBindSeq)) return false;
     try { const p = JSON.parse(e.payload_json) as { rev?: unknown; revision?: unknown }; return p.rev === t.revision || p.revision === t.revision; } catch { return true; }
@@ -178,9 +194,10 @@ function durableRunbookCounts(c: Ctx): Record<string, number> {
 function runbookExpert(c: Ctx, t: TicketRecord, logs: readonly AuditRecord[]): string | undefined {
   if ((c.engine.workflow.escalation_rounds ?? 1) < 1 || logs.some((e) => e.event_type === 'escalation_dispatch')) return undefined;
   const opts = { host: t.host, executors: c.engine.executors, families: c.engine.families, sshHosts: c.engine.sshHosts };
-  const author = resolveExecutorFamily(t.author_family, opts);
-  return Object.entries(effectiveExecutors(c.engine.executors, c.engine.sshHosts, t.host)).sort(([a], [b]) => a.localeCompare(b)).find(([name, spec]) =>
-    spec.coding_tier === 'escalation' && (!spec.roles || spec.roles.includes('impl')) && resolveExecutorFamily(name, opts) && resolveExecutorFamily(name, opts) !== author)?.[0];
+  const author = resolveExecutorFamily(t.author_family, opts), specs = effectiveExecutors(c.engine.executors, c.engine.sshHosts, t.host);
+  const names = new Set(c.cfg.runner.coding_tiers?.escalation ?? []);
+  for (const [name, spec] of Object.entries(specs)) if (spec.coding_tier === 'escalation') names.add(name);
+  return [...names].sort().find((name) => (!specs[name]?.roles || specs[name]!.roles!.includes('impl')) && resolveExecutorFamily(name, opts) && resolveExecutorFamily(name, opts) !== author);
 }
 function ticketTags(t: TicketRecord): string[] {
   try { const raw = JSON.parse(t.tags_json || '[]') as unknown; return Array.isArray(raw) ? raw.filter((x): x is string => typeof x === 'string') : []; } catch { return []; }
@@ -257,6 +274,7 @@ export async function runAutopilot(argv: string[]): Promise<number> {
   // machine line only. `--notify-mode` overrides `hooks.notify_mode`.
   const notifyMode = resolveNotifyMode(argv, c.cfg.hooks.notify_mode);
   let hbTimer: ReturnType<typeof setInterval> | undefined, leaseLost = false;
+  const hbFailures = { count: 0 };
   try {
     if (isExternalAutopilotLive(c.store)) { process.stderr.write('[hufu] autopilot already_running\n'); return 1; }
     const plan = c.store.getMetaJson<CampaignPlan>('campaign_plan');
@@ -290,7 +308,7 @@ export async function runAutopilot(argv: string[]): Promise<number> {
       return true;
     });
     if (!saveState({}, true)) { process.stderr.write('[hufu] autopilot already_running\n'); return 1; }
-    hbTimer = setInterval(() => { if (!saveState({})) { leaseLost = true; c.stale = true; } }, LEASE_RENEW_MS);
+    hbTimer = setInterval(() => { if (!renewAutopilotLeaseHeartbeat(() => saveState({}), hbFailures)) { leaseLost = true; c.stale = true; } }, LEASE_RENEW_MS);
     hbTimer.unref?.();
     await c.engine.reconcileOnBoot(c.autopilotScope);
 

@@ -2,6 +2,7 @@ import { isSha40, type Sha40, type TicketRecord } from './types.ts';
 import type { HufuStore } from './store.ts';
 import type { Ctx } from './mcp-snapshot.ts';
 import { pendingLines, redactAuditText } from './verify-gate.ts';
+import { stopEscalationArbitration } from './runbook.ts';
 
 const CANCEL_OK = new Set(['confirmed_dead', '已确认停止']), CANCEL_STOP = new Set(['confirmed_dead_stop', '确认停止并归档']);
 
@@ -50,7 +51,7 @@ export function decideCardAction(store: HufuStore, cardId: string, decision: str
   let annotated = false;
   // 加注与票据状态在同一事务内一起落库；null 表示无需写入。
   const withNote = (t: TicketRecord, next: string): string => { const pending = annotate(next, decision, extra); if (pending === null) return next; annotated = true; return pending; };
-  const meta = store.db.prepare('SELECT ticket_id, kind FROM cards WHERE id=?').get(cardId) as { ticket_id: string; kind: string } | undefined;
+  const meta = store.db.prepare('SELECT ticket_id, kind, decision FROM cards WHERE id=?').get(cardId) as { ticket_id: string; kind: string; decision: string | null } | undefined;
   const cuStop = CANCEL_STOP.has(decision);
   if (meta?.kind === 'cancel_uncertain' && !CANCEL_OK.has(decision) && !cuStop) return { ok: false, err: 'cancel_uncertain requires confirmed_dead or confirmed_dead_stop after verifying remote exited' };
   const isRevCap = Boolean(meta && /^card:.+:review_cap:\d+$/.test(cardId));
@@ -58,11 +59,14 @@ export function decideCardAction(store: HufuStore, cardId: string, decision: str
   const isCleanOrConflict = Boolean(meta && /^card:.+:(?:clean_commit|merge_conflict|gate_cap):\d+$/.test(cardId));
   const isMergeConflict = Boolean(meta && /^card:.+:merge_conflict:\d+$/.test(cardId));
   const isGateCap = Boolean(meta && /^card:.+:gate_cap:\d+$/.test(cardId));
+  const isCleanCommit = Boolean(meta && /^card:.+:clean_commit:\d+$/.test(cardId));
   const retryRevCap = decision === 'retry_review' || decision === 'retry_impl';
   if (isRevCap && !retryRevCap && decision !== 'approve_override' && decision !== 'stop') return { ok: false, err: 'review_cap card requires approve_override, retry_impl, retry_review, or stop' };
   if (isRevStuck && decision !== 'retry_review' && decision !== 'stop') return { ok: false, err: 'review_stuck card requires retry_review or stop' };
   if (isCleanOrConflict && decision !== 'retry_impl' && decision !== 'stop') return { ok: false, err: 'card requires retry_impl or stop' };
   const curTicket = meta ? store.getTicket(meta.ticket_id) : undefined;
+  if ((isRevCap || isRevStuck || isCleanOrConflict) && meta?.decision == null && curTicket?.state !== 'waiting_human') return { ok: false, err: 'ticket is not waiting_human' };
+  if ((isGateCap || isCleanCommit) && meta && store.hasInflight(meta.ticket_id)) return { ok: false, err: 'dispatch still inflight; retry shortly' };
   if (curTicket?.state === 'cancel_uncertain' && meta?.kind !== 'cancel_uncertain') return { ok: false, err: 'ticket locked in cancel_uncertain; decide cancel_uncertain card first' };
   if (meta?.kind === 'cancel_uncertain') {
     const inFly = (store.db.prepare(`SELECT COUNT(*) c FROM dispatches WHERE ticket_id=? AND finished_at IS NULL`).get(meta.ticket_id) as { c: number | bigint }).c;
@@ -80,6 +84,7 @@ export function decideCardAction(store: HufuStore, cardId: string, decision: str
   const ok = store.decideCard(cardId, decision, () => {
     const t = meta ? store.getTicket(meta.ticket_id) : undefined;
     if (!t || (meta?.kind !== 'cancel_uncertain' && t.state === 'cancel_uncertain')) return false;
+    if (isRevCap || isRevStuck || isCleanOrConflict) stopEscalationArbitration(store, t.id, `card decided: ${decision}`);
     if (isRevCap) {
       const revFly = (store.db.prepare(`SELECT COUNT(*) c FROM dispatches WHERE ticket_id=? AND role='review' AND finished_at IS NULL`).get(t.id) as { c: number | bigint }).c;
       if (Number(revFly) > 0 || t.state !== 'waiting_human' || (retryRevCap && t.hops >= Math.max(1, maxHops))) return false;

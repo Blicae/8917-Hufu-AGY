@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { classifyPlanScope } from '../src/autopilot.ts';
+import { classifyPlanScope, renewAutopilotLeaseHeartbeat } from '../src/autopilot.ts';
 import { loadConfig } from '../src/config.ts';
 import { isExternalAutopilotLive, syncInflight } from '../src/mcp-reconcile.ts';
 import { openCtx, setCampaign, setKickPending, snapshot } from '../src/mcp-snapshot.ts';
@@ -25,6 +25,43 @@ function runCli(entry: string, args: string[], env: NodeJS.ProcessEnv): Promise<
     child.on('close', (code) => { clearTimeout(timer); resolve({ code, stdout, stderr }); });
   });
 }
+
+test('autopilot heartbeat tolerates transient SQLITE_BUSY and loses the lease only after consecutive failures', () => {
+  const failures = { count: 0 };
+  let attempts = 0;
+  const busy = () => { attempts += 1; throw new Error('SQLITE_BUSY'); };
+  assert.equal(renewAutopilotLeaseHeartbeat(busy, failures), true);
+  assert.equal(renewAutopilotLeaseHeartbeat(busy, failures), true);
+  assert.equal(renewAutopilotLeaseHeartbeat(busy, failures), false);
+  assert.equal(failures.count, 3);
+  assert.equal(renewAutopilotLeaseHeartbeat(() => true, failures), true);
+  assert.equal(failures.count, 0);
+  assert.equal(renewAutopilotLeaseHeartbeat(() => false, failures), false, 'ownership loss is immediately terminal');
+});
+
+test('MCP reconciliation rechecks an external autopilot lease after every await boundary', async () => {
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'hufu-ap-mid-')));
+  try {
+    git(root, ['init', '-b', 'main']);
+    git(root, ['config', 'user.email', 'ap@example.com']); git(root, ['config', 'user.name', 'ap']);
+    fs.writeFileSync(path.join(root, 'README.md'), 'base\n'); git(root, ['add', 'README.md']); git(root, ['commit', '-m', 'base']);
+    const base = git(root, ['rev-parse', 'HEAD']), c = openCtx(root, '');
+    try {
+      for (const [i, id] of ['D-mid-1', 'D-mid-2'].entries()) {
+        c.store.putTicket({ id: `T-mid-${i}`, title: 'mid', state: 'launching', revision: 1, host: 'local', worktree: path.join(root, `wt-${i}`), branch: `feat/${i}`, target_branch: 'main', base_sha: base, head_sha: null, reviewed_sha: null, author_family: 'openai', mr_iid: null, mr_url: null, start_fails: 0, review_fails: 0, hops: 0, pending_input_json: '[]', updated_at: c.store.now() });
+        const d = c.engine.blank(c.store.getTicket(`T-mid-${i}`)!, 'impl', 'codex', 'openai'); d.dispatch_id = id; c.store.insertDispatch(d);
+      }
+      const seen: string[] = [];
+      c.adapter.status = async (id) => {
+        seen.push(id);
+        if (id === 'D-mid-1') c.store.setMetaJson('autopilot_state', { owner: 'ap:external', pid: process.ppid, status: 'running', started_at: c.store.now(), heartbeat_at: c.store.now(), expires_at: Date.now() + 30_000, deadline_at: c.store.now(), ticket_ids: [], merged_count: 0, parked_count: 0, chain_waiting: 0 });
+        return { schema_version: 1 as const, dispatch_id: id, remote: 'alive' as const };
+      };
+      await syncInflight(c);
+      assert.deepEqual(seen, ['D-mid-1']);
+    } finally { c.stale = true; c.store.db.close(); }
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
 
 test('D-09 security gates, single active driver lease, and stale PID liveness projection', async () => {
   const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'hufu-ap-sec-')));
