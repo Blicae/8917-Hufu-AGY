@@ -105,10 +105,10 @@ const brandLogoHtml = typeof __HUFU_LOGO_URI__ === 'string' && __HUFU_LOGO_URI__
 board.innerHTML = `<div class="hufu"><header class="hdr"><div class="brand">${brandLogoHtml}<h1>虎符</h1><span class="ver-pill" id="ver-pill">v${esc(PANEL_VERSION)}</span><span class="ap-pill" id="ap-pill" hidden></span><span class="repo" id="repo"></span></div><div class="hdr-right"><button type="button" class="launch-btn" data-act="wizard-open">30 秒发车</button><button type="button" class="surface-btn" id="surface-btn" data-act="surface-toggle">切屏</button><button type="button" class="host-pill" id="host-pill" data-act="host-health" hidden></button><span class="hdr-meta" id="hdr-meta">连接中</span><span class="sync-clock-bar"><span id="now-clock">现在 --:--:--</span><span class="sync-live" id="sync-live" hidden></span><span class="sync-ts" id="sync-ts">上次刷新 --:--:--</span><button type="button" class="refresh-btn" id="refresh-btn" data-act="refresh" title="立即对账刷新" aria-label="刷新">↻</button></span><button type="button" class="lang-btn" id="lang-btn" data-act="lang" title="中文 / English">中</button><button type="button" class="theme-btn" id="theme-btn" data-act="theme" title="切换主题：跟随宿主/系统 / 暖白 / 暖暗"></button></div></header>
 <div class="host-pop" id="ws-pop" hidden></div><div class="host-pop" id="host-pop" hidden></div>
 <div class="conn-banner hidden" id="conn-banner"></div><p class="link-note" id="link-note"></p><div class="guard-dock" id="guard-dock"></div>
-<div class="workspace-shell" id="workspace-shell"><section class="canvas-pane" id="canvas-pane" aria-label="多战线合流无限画板"></section><aside class="side-drawer" id="side-drawer"><nav class="tabs-bar" id="tabs" role="tablist"><button type="button" class="tab on" data-tab="0" role="tab" aria-selected="true"><span class="tab-label">总览</span></button><button type="button" class="tab" data-tab="1" role="tab" aria-selected="false"><span class="tab-label">计划书</span></button><button type="button" class="tab" data-tab="2" role="tab" aria-selected="false"><span class="tab-label">战报</span> <span id="tl-badge" class="tab-badge"></span><span id="tl-dot" class="tab-dot hidden"></span></button><button type="button" class="tab" data-tab="3" role="tab" aria-selected="false"><span class="tab-label">评分</span> <span id="sc-num" class="tab-badge"></span></button><button type="button" class="tab" data-tab="4" role="tab" aria-selected="false"><span class="tab-label">策略</span></button></nav><main class="body" id="view" role="tabpanel"></main></aside><button type="button" class="drawer-ear" id="drawer-ear" data-act="drawer-toggle">收起侧栏</button></div><div id="wizard-root"></div></div>`;
+<div class="workspace-shell" id="workspace-shell"><section class="canvas-pane" id="canvas-pane" aria-label="多战线合流无限画板"></section><aside class="side-drawer" id="side-drawer"><nav class="tabs-bar" id="tabs" role="tablist"><button type="button" class="tab on" data-tab="0" role="tab" aria-selected="true"><span class="tab-label">总览</span></button><button type="button" class="tab" data-tab="1" role="tab" aria-selected="false"><span class="tab-label">计划书</span></button><button type="button" class="tab" data-tab="2" role="tab" aria-selected="false"><span class="tab-label">战报</span> <span id="tl-badge" class="tab-badge"></span><span id="tl-dot" class="tab-dot hidden"></span></button><button type="button" class="tab" data-tab="3" role="tab" aria-selected="false"><span class="tab-label">评分</span> <span id="sc-num" class="tab-badge"></span></button><button type="button" class="tab" data-tab="4" role="tab" aria-selected="false"><span class="tab-label">策略</span></button></nav><main class="body" id="view" role="tabpanel"></main></aside><button type="button" class="drawer-ear" id="drawer-ear" data-act="drawer-toggle">收起侧栏</button></div><div id="wizard-root"></div><div id="doc-root"></div></div>`;
 const need = (id: string): HTMLElement => { const n = document.getElementById(id); if (!n) throw new Error(`missing #${id}`); return n; };
 const repoEl = need('repo'), verEl = need('ver-pill'), apEl = need('ap-pill'), hostPillEl = need('host-pill'), hostPopEl = need('host-pop'), wsPopEl = need('ws-pop'), metaEl = need('hdr-meta'), liveEl = need('sync-live'), syncEl = need('sync-ts'), nowEl = need('now-clock'), connEl = need('conn-banner'), refreshEl = need('refresh-btn'), langBtn = need('lang-btn'), themeEl = need('theme-btn'), linkEl = need('link-note'), tabsEl = need('tabs'), viewEl = need('view'), tlBadgeEl = need('tl-badge'), dotEl = need('tl-dot'), scEl = need('sc-num');
-const surfaceBtn = need('surface-btn'), guardDockEl = need('guard-dock'), canvasEl = need('canvas-pane'), sideDrawerEl = need('side-drawer'), drawerEarEl = need('drawer-ear'), wizardRootEl = need('wizard-root');
+const surfaceBtn = need('surface-btn'), guardDockEl = need('guard-dock'), canvasEl = need('canvas-pane'), sideDrawerEl = need('side-drawer'), drawerEarEl = need('drawer-ear'), wizardRootEl = need('wizard-root'), docRootEl = need('doc-root');
 const applyTheme = (): void => {
   const eff = resolvedTheme();
   document.documentElement.setAttribute('data-theme', eff);
@@ -302,10 +302,15 @@ function guardIsOpen(): boolean {
   const guard = last.guard ?? {}, ctx = typeof guard.context_tokens === 'number' && guard.context_tokens > 0 ? guard.context_tokens : null;
   return guardPinned === null ? contextBand(guard, num0(guard.compactions), ctx).level === 'critical' : guardPinned;
 }
+function panoramaDetailHTML(active: Row): string {
+  return `<article class="grp-card pan-detail canvas-detail" data-task-id="${esc(active.id)}"><div class="grp-hd"><b><code class="tk-id">${esc(active.id)}</code> ${clean(active.title)}</b><button type="button" class="text-link" data-act="pan-close">${esc(t('close'))}</button></div>${taskDetailHTML(active)}</article>`;
+}
 function canvasHTML(s: Snap, rows: Row[]): string {
   if (!wideSurface() || s.unbound) return '';
   const streams = streamsOf(s, rows), streamId = streams.some((stream) => stream.id === selectedStream) ? selectedStream : null;
-  return `${overviewControls('panorama', streams, streamId, lang, panTall)}${panoramaHTML(s, rows, streams, streamId, panoramaTicket ?? undefined, lang, panTall)}`;
+  const active = rows.find((row) => row.id === panoramaTicket && (streamId === null || row.streamId === streamId));
+  const detail = active && openTasks.has(active.id) ? panoramaDetailHTML(active) : '';
+  return `${overviewControls('panorama', streams, streamId, lang, panTall)}${panoramaHTML(s, rows, streams, streamId, panoramaTicket ?? undefined, lang, panTall)}${detail}`;
 }
 function overview(s: Snap, rows: Row[]): string {
   const mode = currentMode();
@@ -317,7 +322,7 @@ function overview(s: Snap, rows: Row[]): string {
   }
   const streams = streamsOf(s, rows), streamId = streams.some((stream) => stream.id === selectedStream) ? selectedStream : null;
   const active = rows.find((r) => r.id === panoramaTicket && (streamId === null || r.streamId === streamId));
-  const detail = active && openTasks.has(active.id) ? `<article class="grp-card pan-detail" data-task-id="${esc(active.id)}"><div class="grp-hd"><b><code class="tk-id">${esc(active.id)}</code> ${clean(active.title)}</b><button type="button" class="text-link" data-act="pan-close">${esc(t('close'))}</button></div>${taskDetailHTML(active)}</article>` : '';
+  const detail = active && openTasks.has(active.id) ? panoramaDetailHTML(active) : '';
   const panorama = !wideSurface() && mode === 'panorama' ? panoramaHTML(s, rows, streams, streamId, active?.id, lang, panTall) + detail : null;
   return overviewHTML(s, rows, {
     lang, t, showDone, guardPinned, debtOpen, briefOpen, showRel, openTasks, docButtons: stateDocButtons(s), streamId, taskDetailHTML,
@@ -336,7 +341,7 @@ function viewHTML(rows: Row[]): string {
   else if (tab === 3) body = scoreHTML(last, rows, { lang, t, scoreMode, showLegacy, scoreKey, scoreHost, openDims });
   else if (tab === 4) body = policyHTML(last, rawCfgOpen, t);
   else body = overview(last, rows);
-  return body + docPreviewHTML();
+  return body;
 }
 function captureFocus(): (() => void) | null {
   const ae = document.activeElement;
@@ -370,6 +375,7 @@ function render(): void {
   restoreFocus?.();
   const nextWizard = wizardHTML(last, wizard, rows);
   if (nextWizard !== lastWizardHtml) { lastWizardHtml = nextWizard; wizardRootEl.innerHTML = nextWizard; }
+  docRootEl.innerHTML = docPreviewHTML();
   ensureTick();
 }
 async function loadDetail(id: string): Promise<void> {
@@ -527,6 +533,7 @@ board.addEventListener('click', (ev: MouseEvent): void => {
   if (act === 'drawer-toggle') { drawerOpen = !drawerOpen; render(); return; }
   if (act === 'wizard-copy') {
     const command = launchCommand(last, wizard);
+    if (!command) { wizard.notice = '请先选择当前快照中的黄金插槽'; render(); return; }
     wizard.notice = '正在复制…'; render();
     void copyLaunchCommand(command).then((notice) => { wizard.notice = notice; render(); });
     return;

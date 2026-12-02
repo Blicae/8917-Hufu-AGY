@@ -37,12 +37,13 @@ function quotaHTML(s: Snap): string {
 function capacityHTML(s: Snap, rows: Row[]): string {
   const slots = s.slots ?? [];
   const active = rows.filter((row) => HOT.has(row.state));
+  const live = active.slice(0, 32).map((row) => `<i class="s-pip ${row.host === 'local' ? 'busy-loc' : 'busy-rem'}" title="${esc(row.id)}"></i>`).join('');
   const cards = slots.map((slot) => {
-    const total = Math.min(32, Math.max(1, num0(slot.max_parallel, 1))), local = active.filter((row) => row.host === 'local').length;
-    const pips = Array.from({ length: total }, (_, i) => `<i class="s-pip ${i < local ? 'busy-loc' : i < active.length ? 'busy-rem' : ''}"></i>`).join('');
-    return `<article class="capacity-slot"><div><b>${esc(slot.label)}</b><small>${esc(slot.id)} · ${esc(slot.review_mode || 'standard')}</small></div><div class="slot-pips">${pips}</div><span>${Math.min(active.length, total)}/${total} 槽</span></article>`;
+    const total = Math.min(32, Math.max(1, num0(slot.max_parallel, 1)));
+    const pips = Array.from({ length: total }, () => '<i class="s-pip"></i>').join('');
+    return `<article class="capacity-slot"><div><b>${esc(slot.label)}</b><small>${esc(slot.id)} · ${esc(slot.review_mode || 'standard')}</small></div><div class="slot-pips">${pips}</div><span>并行上限 ${total}</span></article>`;
   }).join('');
-  return `<section class="rt-box">${sectionHead('04 · COMPUTE CLUSTER', '算力集群槽位晶格', `<span>${active.length} 忙碌</span>`)}<div class="capacity-list">${cards || '<p class="empty">暂无黄金插槽资料。</p>'}</div>${quotaHTML(s)}</section>`;
+  return `<section class="rt-box">${sectionHead('04 · COMPUTE CLUSTER', '算力集群槽位晶格', `<span>${active.length} 在飞</span>`)}<div class="capacity-live"><div class="slot-pips">${live}</div><small>实际在飞仅全集群计数一次；插槽展示声明容量。</small></div><div class="capacity-list">${cards || '<p class="empty">暂无黄金插槽资料。</p>'}</div>${quotaHTML(s)}</section>`;
 }
 
 function routeStagesHTML(rows: Row[], selected: string | null): string {
@@ -98,7 +99,7 @@ function mergeModels(models: Model[]): Model[] {
   return [...groups.entries()].map(([id, list]) => {
     const runs = list.reduce((sum, model) => sum + model.runs, 0), avg = (key: 'score' | 'rel' | 'low_rev' | 'quality' | 'eff' | 'avg_dur_s') => runs ? list.reduce((sum, model) => sum + model[key] * model.runs, 0) / runs : 0;
     const rework = list.reduce((sum, model) => sum + model.rework, 0);
-    return { ...list[0]!, id, executor: id, role: new Set(list.map((model) => model.role)).size > 1 ? '编码 · 复核' : list[0]!.role, runs, rework, score: avg('score'), rel: avg('rel'), low_rev: avg('low_rev'), quality: avg('quality'), eff: avg('eff'), avg_dur_s: avg('avg_dur_s'), first_pass_rate: runs ? 100 * (runs - rework) / runs : 0 };
+    return { ...list[0]!, id, executor: id, role: new Set(list.map((model) => model.role)).size > 1 ? '编码 · 复核' : list[0]!.role, runs, rework, score: avg('score'), rel: avg('rel'), low_rev: avg('low_rev'), quality: avg('quality'), eff: avg('eff'), avg_dur_s: avg('avg_dur_s'), first_pass_rate: runs ? 100 * (runs - rework) / runs : 0, pass_k3: weighted(list, 'pass_k3') ?? undefined, net_intercept_rate: weighted(list, 'net_intercept_rate') ?? undefined, avg_cost_usd: weighted(list, 'avg_cost_usd') };
   }).sort((a, b) => b.score - a.score);
 }
 export type ScoreState = { lang: Lang; t: Translate; scoreMode: 'version' | 'executor'; showLegacy: boolean; scoreKey: string | null; scoreHost: string; openDims: ReadonlySet<string> };
@@ -120,7 +121,7 @@ function routePolicyHTML(s: Snap, list: string[], pin: string | null | undefined
   const ids = [...new Set([...(pin ? [pin] : []), ...list])];
   return ids.map((id, index) => {
     const pool = poolFor(id, tel ?? null, s.executors?.pools), used = pool?.used_pct ?? null, live = busy?.[id];
-    return `<div class="rc-row"><div class="rc-top"><span class="rc-rank ${index === 0 ? 'first' : ''}">${index + 1}</span><div class="rc-mid">${mark(id)}<span class="rc-name">${esc(id)}</span><span class="rc-tag">${id === pin ? '黄金插槽 · 会话置顶' : index === 0 ? '主力注水' : index === 1 ? '溢位补位' : '压轴救场'}</span></div><span class="rc-state ${live?.busy ? 'busy' : 'idle'}">${live?.busy ? `忙 · ${esc(live.ticket_id)} · ${elapsedHtml(live.elapsed_s, true)}` : '空闲'}</span></div>${used == null ? '' : `<div class="quota-row"><span>${num(used)}%</span><div class="q-track"><div class="q-fill ${used >= capPct ? 'hot' : ''}" style="width:${clamp(used)}%"></div></div><span>${esc(resetTxt(pool?.hours_to_reset))}</span></div>`}</div>`;
+    return `<div class="rc-row"><div class="rc-top"><span class="rc-rank ${index === 0 ? 'first' : ''}">${index + 1}</span><div class="rc-mid">${mark(id)}<span class="rc-name">${esc(id)}</span><span class="rc-tag">${id === pin ? '黄金插槽 · 会话置顶' : '动态路由候选'}</span></div><span class="rc-state ${live?.busy ? 'busy' : 'idle'}">${live?.busy ? `忙 · ${esc(live.ticket_id)} · ${elapsedHtml(live.elapsed_s, true)}` : '空闲'}</span></div>${used == null ? '' : `<div class="quota-row"><span>${num(used)}%</span><div class="q-track"><div class="q-fill ${used >= capPct ? 'hot' : ''}" style="width:${clamp(used)}%"></div></div><span>${esc(resetTxt(pool?.hours_to_reset))}</span></div>`}</div>`;
   }).join('') || '<p class="empty">尚未配置执行器。</p>';
 }
 export function policyHTML(s: Snap, rawCfgOpen: boolean, t: Translate): string {

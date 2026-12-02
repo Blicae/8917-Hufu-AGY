@@ -46,14 +46,15 @@ export function planDocumentText(s: Snap): string {
 
 export function launchCommand(s: Snap, state: WizardState): string {
   const slot = (s.slots ?? []).find((item) => item.id === state.slotId);
+  if (!slot) return '';
   const selected = (s.capsules ?? []).filter((item) => state.capsuleIds.includes(item.capsule_id));
   const pool = state.pool === 'local' ? '本机' : state.pool === 'ssh-auto' ? '远端 SSH 自动选池' : `远端 ${hostTxt(state.pool)}`;
   return [
-    `请在主会话按虎符黄金插槽「${slot?.label || '待选择'}」（${state.slotId || '待选择'}）立项。`,
+    `请在主会话按虎符黄金插槽「${slot.label}」（${slot.id}）立项。`,
     `业务目标：${s.plan?.goal || '请先与我确认本次业务目标与交付边界'}`,
     `兵书残页：${selected.length ? selected.map((item) => `${item.capsule_id}（${item.summary}）`).join('；') : '不附加，遵循仓库现行规范'}`,
     `算力池：${pool || '待选择'}`,
-    `编排约束：复核 ${slot?.review_mode || '按仓库默认'}；最大并行 ${num0(slot?.max_parallel, 1)}；SSH 溢出 ${slot?.overflow_to_ssh ? '允许' : '关闭'}。`,
+    `编排约束：复核 ${slot.review_mode || '按仓库默认'}；最大并行 ${num0(slot.max_parallel, 1)}；SSH 溢出 ${slot.overflow_to_ssh ? '允许' : '关闭'}。`,
     '请先确认工单 allowed_files 物理不相交、依赖波次与 verify_commands，再开始编排；本口令不会由看板自动执行。',
   ].join('\n');
 }
@@ -95,12 +96,14 @@ export function wizardHTML(s: Snap, state: WizardState, rows: Row[] = []): strin
   } else if (state.step === 2) {
     body = `<p class="wizard-hint">残页只作为口令中的主会话参考，不会改写仓库策略。</p><div class="wizard-card-grid">${capsules.map((capsule) => `<button type="button" class="wizard-choice capsule-card ${state.capsuleIds.includes(capsule.capsule_id) ? 'on' : ''}" data-act="wizard-capsule" data-id="${esc(capsule.capsule_id)}" aria-pressed="${state.capsuleIds.includes(capsule.capsule_id)}"><span class="choice-kicker">锦囊 · ${esc(capsule.stack_bucket || '通用')}</span><strong>${esc(capsule.capsule_id)}</strong><span>${clean(capsule.summary)}</span><small>${state.capsuleIds.includes(capsule.capsule_id) ? '✓ 已选用' : '选用此残页'}</small></button>`).join('') || '<p class="empty">没有匹配的兵书残页，可直接进入下一步。</p>'}</div>`;
   } else {
-    body = `<div class="pool-grid">${pools.map((pool) => `<button type="button" class="wizard-choice ${pool.id === 'local' ? 'local' : 'remote'} ${state.pool === pool.id ? 'on' : ''}" data-act="wizard-pool" data-id="${esc(pool.id)}" aria-pressed="${state.pool === pool.id}"><strong>${esc(pool.label)}</strong><span>${esc(pool.detail)}</span></button>`).join('')}</div><pre class="command-preview">${esc(launchCommand(s, state))}</pre><button type="button" class="copy-command" data-act="wizard-copy">一键复制立项口令</button>`;
+    const command = launchCommand(s, state);
+    body = `<div class="pool-grid">${pools.map((pool) => `<button type="button" class="wizard-choice ${pool.id === 'local' ? 'local' : 'remote'} ${state.pool === pool.id ? 'on' : ''}" data-act="wizard-pool" data-id="${esc(pool.id)}" aria-pressed="${state.pool === pool.id}"><strong>${esc(pool.label)}</strong><span>${esc(pool.detail)}</span></button>`).join('')}</div><pre class="command-preview">${esc(command || '请先回到第①步，选择当前快照中仍存在的黄金插槽。')}</pre><button type="button" class="copy-command" data-act="wizard-copy"${command ? '' : ' disabled'}>一键复制立项口令</button>`;
   }
   return `<div class="modal-veil wizard-veil"><section class="launch-wizard" role="dialog" aria-modal="true" aria-label="30 秒三步发车"><header><div><small>READ-ONLY LAUNCH GUIDE</small><h2>30 秒三步发车</h2></div><button type="button" data-act="wizard-close">关闭</button></header><nav class="wizard-steps">${stepper}</nav><div class="wizard-body">${body}</div><footer><span>${esc(state.notice || '纯只读生成 · 仅复制到剪贴板')}</span><span class="wizard-nav"><button type="button" data-act="plan-preview">计划书只读预览</button>${state.step > 1 ? '<button type="button" data-act="wizard-back">上一步</button>' : ''}${state.step < 3 ? '<button type="button" data-act="wizard-next">下一步</button>' : ''}</span></footer></section></div>`;
 }
 
 export async function copyLaunchCommand(text: string): Promise<string> {
+  if (!text) return '请先选择当前快照中的黄金插槽';
   if (!navigator.clipboard?.writeText) return '当前宿主未开放剪贴板，请手动选中口令复制';
   try { await navigator.clipboard.writeText(text); return '立项口令已复制 · 看板未执行任何写操作'; }
   catch { return '复制失败，请手动选中口令复制'; }

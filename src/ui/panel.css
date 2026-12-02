@@ -1018,7 +1018,7 @@ html[data-theme="dark"] .panorama {
 .workspace-shell { position: relative; display: flex; min-width: 0; }
 .side-drawer { width: 100%; min-width: 0; background: var(--canvas); }
 .side-drawer.closed { display: none; }
-.canvas-pane { display: none; min-width: 0; }
+.canvas-pane { position: relative; display: none; min-width: 0; }
 .surface-wide .workspace-shell { height: calc(100vh - 118px); min-height: 620px; }
 .surface-wide .canvas-pane { flex: 1; display: flex; flex-direction: column; gap: 8px; padding: 10px 12px 14px; overflow: hidden; background-image: linear-gradient(to right, var(--border-soft) 1px, transparent 1px), linear-gradient(to bottom, var(--border-soft) 1px, transparent 1px); background-size: 32px 32px; }
 .surface-wide .side-drawer { flex: 0 0 428px; width: 428px; border-left: 1px solid var(--border); overflow: hidden; display: flex; flex-direction: column; }
@@ -1032,6 +1032,8 @@ html[data-theme="dark"] .panorama {
 .tab { font-size: 12px; }
 .body { padding: 13px 13px 28px; gap: 12px; }
 
+.canvas-pane > .canvas-detail { position: absolute; z-index: 12; right: 24px; bottom: 24px; width: min(440px, calc(100% - 48px)); max-height: calc(100% - 120px); overflow: auto; background: var(--paper); box-shadow: 0 16px 44px rgba(0, 0, 0, .28); }
+.canvas-pane > .canvas-detail .grp-hd { position: sticky; z-index: 2; top: 0; background: var(--paper); }
 .canvas-pane > .ov-controls { padding: 7px 9px; border: 1px solid var(--border); border-radius: 10px; background: var(--paper); }
 .canvas-pane .ov-modes { display: none; }
 .canvas-pane .panorama { flex: 1; min-height: 0; display: flex; }
@@ -1051,7 +1053,8 @@ html[data-theme="dark"] .panorama {
 .pan-node.pan-spotlight { background: var(--paper-elev); }
 .pan-wave { z-index: 3; }
 
-.task-row, .fly-item, .pan-node { position: relative; overflow: hidden; }
+.task-row, .fly-item { position: relative; overflow: hidden; }
+.pan-node { overflow: hidden; }
 .task-row.anim-coding-local, .fly-item.anim-coding-local { box-shadow: inset 0 0 0 1px var(--local-blue), 0 0 14px rgba(98, 168, 206, .14); }
 .task-row.anim-coding-remote, .fly-item.anim-coding-remote { box-shadow: inset 0 0 0 1px var(--remote-amber), 0 0 14px rgba(229, 142, 60, .14); }
 .task-row.anim-reviewing, .fly-item.anim-reviewing { box-shadow: inset 0 0 0 1px var(--tactic-purple), 0 0 14px rgba(162, 128, 224, .16); }
@@ -1105,6 +1108,8 @@ html[data-theme="dark"] .panorama {
 .fly-meta { display: flex; align-items: center; gap: 4px; color: var(--muted); font-size: 10.5px; }
 .fly-item .task-detail { margin: 0 7px 7px; }
 .live-count { color: var(--remote-amber-bright); }
+.capacity-live { display: flex; align-items: center; gap: 8px; color: var(--muted); }
+.capacity-live small { font-size: 9.5px; }
 .capacity-list { display: flex; flex-direction: column; gap: 6px; }
 .capacity-slot { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 5px 8px; padding: 7px 8px; border: 1px solid var(--border-soft); border-radius: 8px; background: var(--paper-elev); }
 .capacity-slot > div:first-child { display: flex; flex-direction: column; }

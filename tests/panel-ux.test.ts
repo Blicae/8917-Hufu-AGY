@@ -7,8 +7,8 @@ import { openCtx, snapshot } from '../src/mcp-snapshot.ts';
 import type { DispatchRecord, TicketRecord } from '../src/types.ts';
 import { overviewControls, panoramaHTML } from '../src/ui/panorama.ts';
 import { boardHTML, canonExecBadge, isArchivedRow, overviewHTML, rowsOf, translate, visibleBulletinsOf, type Snap } from '../src/ui/views.ts';
-import { planHTML, runtimeHTML } from '../src/ui/views-tabs.ts';
-import { createWizardState, launchCommand, wizardHTML } from '../src/ui/wizard.ts';
+import { planHTML, policyHTML, runtimeHTML, scoreHTML } from '../src/ui/views-tabs.ts';
+import { copyLaunchCommand, createWizardState, launchCommand, wizardHTML } from '../src/ui/wizard.ts';
 
 const t = (key: string) => translate('zh', key);
 const renderOverview = (snap: Snap, streamId: string | null = null, canLink = false) => overviewHTML(snap, rowsOf(snap), {
@@ -130,6 +130,56 @@ test('runtime overview uses real ticket cells, COMBO, live monitors, slots and r
   assert.match(html, /data-act="ov-stream"/);
 });
 
+test('panorama cards keep absolute wave coordinates and wide details live outside the hideable drawer', () => {
+  const css = readFileSync(new URL('../src/ui/panel.css', import.meta.url), 'utf8');
+  const src = readFileSync(new URL('../src/ui/panel.ts', import.meta.url), 'utf8');
+  assert.match(css, /\.pan-lane, \.pan-node, \.pan-anchor, \.pan-wave, \.pan-empty \{ position: absolute; \}/);
+  assert.match(css, /\.task-row, \.fly-item \{ position: relative; overflow: hidden; \}/);
+  assert.doesNotMatch(css, /\.task-row, \.fly-item, \.pan-node\s*\{[^}]*position:\s*relative/);
+  const canvas = src.match(/function canvasHTML\([^]*?\n\}/)?.[0] ?? '';
+  assert.match(canvas, /panoramaDetailHTML\(active\)/);
+  assert.match(src, /id="doc-root"/);
+  assert.match(src, /docRootEl\.innerHTML = docPreviewHTML\(\)/);
+  assert.doesNotMatch(src.match(/function viewHTML\([^]*?\n\}/)?.[0] ?? '', /body \+ docPreviewHTML/);
+});
+
+test('slot cards show configured capacity without copying one busy ticket into every slot', () => {
+  const snap: Snap = {
+    flying: [{ id: 'T-ONE', title: '唯一在飞任务', state: 'running', host: 'local' }],
+    slots: [
+      { id: 'slot-a', label: '插槽甲', summary: '', review_mode: 'dual', max_parallel: 4 },
+      { id: 'slot-b', label: '插槽乙', summary: '', review_mode: 'single', max_parallel: 2 },
+    ],
+  };
+  const html = runtimeHTML(snap, rowsOf(snap), { lang: 'zh', openTasks: new Set(), taskDetailHTML: () => '', streamId: null });
+  assert.equal((html.match(/<article class="capacity-slot"/g) ?? []).length, 2);
+  assert.equal((html.match(/busy-loc/g) ?? []).length, 1);
+  assert.doesNotMatch(html, /1\/4 槽|1\/2 槽/);
+  assert.match(html, /并行上限 4|容量 4 槽/);
+  assert.match(html, /并行上限 2|容量 2 槽/);
+});
+
+test('route policy never infers rescue tiers from list position or a session pin', () => {
+  const html = policyHTML({
+    executors: { coding: ['exec-a', 'exec-b', 'exec-c'], review: [] },
+    policy: { coding_pin: 'exec-b' },
+  }, false, t);
+  const tags = [...html.matchAll(/<span class="rc-tag">([^<]*)<\/span>/g)].map((match) => match[1]);
+  assert.deepEqual(tags, ['黄金插槽 · 会话置顶', '动态路由候选', '动态路由候选']);
+  assert.doesNotMatch(tags.join(''), /主力注水|溢位补位|压轴救场/);
+});
+
+test('executor score aggregation weights net interception across every model version', () => {
+  const model = (id: string, runs: number, net: number | undefined) => ({
+    id, executor: 'shared-exec', role: '编码', score: 80, delta: 0, rel: 28, low_rev: 20, quality: 20, eff: 12,
+    runs, rework: 0, avg_dur_s: 60, first_pass_rate: 100, pass_k3: 100, net_intercept_rate: net,
+  });
+  const snap: Snap = { scorecard: [{ key: 'live', label: '今日', live: true, avg: 80, runs: 4, first_pass: 100, models: [model('v1', 1, 0), model('v2', 3, 100)] }] };
+  const html = scoreHTML(snap, [], { lang: 'zh', t, scoreMode: 'executor', showLegacy: false, scoreKey: null, scoreHost: 'all', openDims: new Set() });
+  assert.match(html, /完成 4 次 · 首过 100% · 净拦截 75%/);
+  assert.doesNotMatch(html, /完成 4 次[^<]*净拦截 —/);
+});
+
 test('30-second wizard is button-only and copies a command derived from slots, capsules and pools', () => {
   const snap: Snap = {
     plan: { goal: '完成只读面板', doc: '.hufu/plans/panel.md' },
@@ -154,6 +204,38 @@ test('30-second wizard is button-only and copies a command derived from slots, c
   assert.match(command, /orchestrator-panel/);
   assert.match(command, /本机/);
   assert.match(planHTML(snap), /data-act="plan-preview"/);
+});
+
+test('wizard refuses stale or missing slots instead of copying fallback orchestration constraints', () => {
+  const state = { ...createWizardState(), open: true, step: 3 as const, pool: 'local' };
+  const unbound: Snap = { unbound: true, slots: [] };
+  assert.equal(launchCommand(unbound, state), '');
+  let html = wizardHTML(unbound, state);
+  assert.match(html, /<button[^>]+data-act="wizard-copy"[^>]+disabled/);
+  assert.doesNotMatch(html, /待选择|最大并行 1|SSH 溢出 关闭/);
+  state.slotId = 'removed-slot';
+  const current: Snap = { slots: [{ id: 'current-slot', label: '当前插槽', summary: '', review_mode: 'single', max_parallel: 2 }] };
+  assert.equal(launchCommand(current, state), '');
+  html = wizardHTML(current, state);
+  assert.match(html, /data-act="wizard-copy"[^>]+disabled/);
+  state.slotId = 'current-slot';
+  assert.match(launchCommand(current, state), /最大并行 2/);
+  assert.doesNotMatch(wizardHTML(current, state), /data-act="wizard-copy"[^>]+disabled/);
+});
+
+test('wizard clipboard writes only the fully validated generated command', async (t) => {
+  const original = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+  let copied = '';
+  Object.defineProperty(globalThis, 'navigator', { configurable: true, value: { clipboard: { writeText: async (text: string) => { copied = text; } } } });
+  t.after(() => { if (original) Object.defineProperty(globalThis, 'navigator', original); else Reflect.deleteProperty(globalThis, 'navigator'); });
+  const state = { ...createWizardState(), slotId: 'slot-a', pool: 'local' };
+  const snap: Snap = { slots: [{ id: 'slot-a', label: '插槽甲', summary: '', review_mode: 'single', max_parallel: 2 }] };
+  assert.match(await copyLaunchCommand(''), /请先选择/);
+  assert.equal(copied, '');
+  const command = launchCommand(snap, state);
+  assert.match(await copyLaunchCommand(command), /已复制/);
+  assert.equal(copied, command);
+  assert.match(copied, /本口令不会由看板自动执行/);
 });
 
 test('V16 UI sources keep static hygiene and never add write tools or simulation controls', () => {
