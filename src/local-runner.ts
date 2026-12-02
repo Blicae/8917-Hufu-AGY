@@ -6,7 +6,7 @@ import { performance } from 'node:perf_hooks';
 import { StringDecoder } from 'node:string_decoder';
 import { fileURLToPath } from 'node:url';
 import { buildWorkerEnv, redactInlineDiff, redactSecrets } from './env.ts';
-import { addModelFlag, compactRunnerJsonLine, diffCap, dispatchCommandMark, envJson, executorPreset, formatInlinePrompt, hasDispatchMark, launchedModel, parseVerdict, quotaFromStderrTail, readJson, readPidFile, readProcessCommand, redactRunnerText, resolvedThinking, runnerResultSummary, textField, thinkingFromArgs, writeJsonAtomic } from './runner-shared.ts';
+import { addModelFlag, compactRunnerSignatures, diffCap, dispatchCommandMark, envJson, executorPreset, formatInlinePrompt, hasDispatchMark, launchedModel, parseVerdict, quotaFromStderrTail, readJson, readPidFile, readProcessCommand, redactRunnerText, resolvedThinking, runnerResultSummary, textField, thinkingFromArgs, writeJsonAtomic } from './runner-shared.ts';
 import { extractCliUsage } from './token-ledger.ts';
 import { isSha40, normalizeFamilyName, type DispatchObservation, type DispatchRequest, type ExecutorSpec } from './types.ts';
 
@@ -357,7 +357,7 @@ async function handleWorker(statePath: string): Promise<number> {
         const trimmed = line.trim();
         if (seesEndMarker(trimmed, req.role) && !markerArmed && !done && !killReason) { markerArmed = true; settleTimer = setTimeout(() => finishKill('settle'), tailGraceMs); }
         if (seesProtocolError(trimmed)) sawProtocolError = true;
-        if (trimmed.startsWith('{') && trimmed.endsWith('}')) onJsonLine(compactRunnerJsonLine(trimmed));
+        if (trimmed.startsWith('{') && trimmed.endsWith('}')) onJsonLine(compactRunnerSignatures(trimmed));
         const { step, keep, base64 } = liveStep(line, rawWindow, prevBase64);
         prevBase64 = base64;
         if (keep) { rawWindow.push(keep); if (rawWindow.length > LIVE_CONTEXT_LINES) rawWindow.splice(0, rawWindow.length - LIVE_CONTEXT_LINES); }
@@ -441,7 +441,7 @@ async function handleWorker(statePath: string): Promise<number> {
       obs = { schema_version: 1, dispatch_id: req.dispatch_id, remote: 'dead', kind: 'error', ...(exitCode !== null ? { exit_code: exitCode } : {}), ...(error_code ? { error_code } : {}), ...(error_code === 'QUOTA_FREEZE' ? { retry_after_sec: 120 } : {}), ...(usage ? { usage } : {}), summary: spawnErr ? `CLI spawn failed (${res.errCode}): ${spec.command}` : summary };
     } else if (req.role === 'review') {
       const sumPath = path.join(runDir, 'review-summary.md');
-      fs.writeFileSync(sumPath, cleanText || redactRunnerText(res.stdout || combined) || 'empty review output', { encoding: 'utf8', mode: 0o600 });
+      fs.writeFileSync(sumPath, cleanText || redactRunnerText(compactRunnerSignatures(res.stdout || combined)) || 'empty review output', { encoding: 'utf8', mode: 0o600 });
       const realHead = afterHead && /^[0-9a-f]{40}$/i.test(afterHead) ? afterHead.toLowerCase() : '';
       if (req.head_sha && realHead && req.head_sha !== realHead) obs = { schema_version: 1, dispatch_id: req.dispatch_id, remote: 'dead', kind: 'error', exit_code: 0, summary: 'worktree HEAD changed during review' };
       else {

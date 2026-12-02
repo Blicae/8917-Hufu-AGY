@@ -63,7 +63,7 @@ test('SSH status saves a recovered raw review on its execution host', async (t) 
 });
 
 test('SSH finalization recovers assistant text from a legacy combined log', () => {
-  const obs = finalizeRawResult({ executor: 'grok', role: 'review', exit_code: 0, head_sha: sha, stdout: '', combined: stream });
+  const obs = finalizeRawResult({ executor: 'grok', role: 'review', exit_code: 0, head_sha: sha, stdout: jsonl([usageFrame, endFrame]), combined: stream });
   assert.equal(obs.summary, reviewText);
   assert.equal(obs.review?.verdict, 'pass');
 });
@@ -72,6 +72,13 @@ test('SSH finalization surfaces stderr when a failed stream has no assistant tex
   const stdout = jsonl([usageFrame]), stderr = 'fatal: CLI could not open the worktree';
   const obs = finalizeRawResult({ executor: 'grok', exit_code: 1, stdout, stderr, combined: `${stderr}\n${stdout}` });
   assert.equal(obs.summary, stderr);
+});
+
+test('a failed stream with no assistant text or stderr omits opaque signatures from its fallback', () => {
+  const stdout = jsonl([usageFrame, endFrame]);
+  const obs = finalizeRawResult({ executor: 'grok', exit_code: 1, stdout, combined: stdout });
+  assert.equal(obs.usage?.input_tokens, 200);
+  assert.doesNotMatch(obs.summary ?? '', /(?:QUJD){4}/);
 });
 
 test('SSH worker retains the review before a long stream of signed frames', (t) => {

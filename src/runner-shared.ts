@@ -55,8 +55,8 @@ export function quotaFromStderrTail(stderr: string): boolean {
 export const redactRunnerText = (text: string): string => redactSecrets(redactInlineDiff(text)).text;
 
 // Keep the key for CLI usage detection while excluding opaque signatures from the parse budget.
-export const compactRunnerJsonLine = (line: string): string =>
-  line.replace(/("(?:signature|thinkingSignature)"\s*:\s*)"[A-Za-z0-9+/_=-]{256,}"/g, '$1""');
+export const compactRunnerSignatures = (text: string): string =>
+  text.replace(/("(?:signature|thinkingSignature)"\s*:\s*)"[A-Za-z0-9+/_=-]{256,}"/g, '$1""');
 
 export function tailSummary(text: string, redact: (text: string) => string = redactRunnerText): string {
   let slice = text.length > 8192 ? text.slice(-8192) : text;
@@ -67,7 +67,7 @@ export function tailSummary(text: string, redact: (text: string) => string = red
 
 export function runnerResultSummary(cleanAssistantText: string, output: string, stderr: string, exitCode: number | null | undefined): string {
   const fallback = (exitCode !== 0 && stderr.trim()) || output;
-  return tailSummary(cleanAssistantText || fallback) || (exitCode === 0 ? 'completed' : `exit ${exitCode ?? 'error'}`);
+  return tailSummary(cleanAssistantText || compactRunnerSignatures(fallback)) || (exitCode === 0 ? 'completed' : `exit ${exitCode ?? 'error'}`);
 }
 
 export const readPidFile = (file: string): number | null => { try { const n = Number(fs.readFileSync(file, 'utf8').trim()); return Number.isInteger(n) && n > 0 ? n : null; } catch { return null; } };

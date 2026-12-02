@@ -4,7 +4,7 @@ import path from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
 import { fileURLToPath } from 'node:url';
 import { redactInlineDiff } from './env.ts';
-import { addModelFlag, diffCap, envJson, executorPreset, formatInlinePrompt, launchedModel, parseVerdict, quotaFromStderrTail, readJson, redactRunnerText, resolvedThinking, runnerResultSummary, textField, thinkingFromArgs, writeJsonAtomic } from './runner-shared.ts';
+import { addModelFlag, compactRunnerSignatures, diffCap, envJson, executorPreset, formatInlinePrompt, launchedModel, parseVerdict, quotaFromStderrTail, readJson, redactRunnerText, resolvedThinking, runnerResultSummary, textField, thinkingFromArgs, writeJsonAtomic } from './runner-shared.ts';
 import { extractCliUsage } from './token-ledger.ts';
 import { resolveExecutorFamily, type DispatchObservation, type ExecutorSpec, type SshHostSpec } from './types.ts';
 export { quotaFromStderrTail } from './runner-shared.ts';
@@ -77,13 +77,18 @@ export function finalizeRawResult(raw: RemoteRawResult, writeReviewSummary = (fi
   fs.writeFileSync(file, text, { encoding: 'utf8', mode: 0o600 });
 }): DispatchObservation {
   const did = String(raw.dispatch_id ?? '');
-  const output = raw.combined || raw.stderr || raw.stdout || '';
+  const combined = raw.combined || '', stderr = raw.stderr || '';
+  const output = combined || stderr || raw.stdout || '';
   const hint = { cli: textField(raw.executor), family: textField(raw.family) };
-  const extracted = extractCliUsage(raw.stdout_full || (raw.stdout?.trim() ? raw.stdout : raw.combined || ''), hint);
-  const assistantText = extracted.assistant_text?.trim();
+  // The worker appends stderr to combined. Keep diagnostics out of review verdicts.
+  const combinedStdout = !stderr ? combined : combined.endsWith(stderr) ? combined.slice(0, -stderr.length) : '';
+  const stdout = raw.stdout_full || raw.stdout?.trim() || combinedStdout;
+  const extracted = extractCliUsage(stdout, hint);
+  const recovered = !extracted.assistant_text?.trim() && combinedStdout && combinedStdout !== stdout ? extractCliUsage(combinedStdout, hint) : null;
+  const assistantText = extracted.assistant_text?.trim() || recovered?.assistant_text?.trim();
   const cleanText = assistantText ? redactRunnerText(assistantText) : '';
-  const summary = runnerResultSummary(cleanText, output, raw.stderr || '', raw.exit_code);
-  const usage = extracted.usage ?? extractCliUsage(raw.stderr || '', hint).usage ?? undefined;
+  const summary = runnerResultSummary(cleanText, output, stderr, raw.exit_code);
+  const usage = extracted.usage ?? recovered?.usage ?? extractCliUsage(stderr, hint).usage ?? undefined;
   const base: DispatchObservation = { schema_version: 1, dispatch_id: did, remote: 'dead' };
   let obs: DispatchObservation;
   if (raw.spawn_error) obs = { ...base, kind: 'error', error_code: 'SPAWN_FAIL', summary: `CLI spawn failed: ${raw.command || 'cli'} (${raw.spawn_error})` };
@@ -95,7 +100,7 @@ export function finalizeRawResult(raw: RemoteRawResult, writeReviewSummary = (fi
   } else if (raw.role === 'review') {
     const summaryPath = raw.run_dir ? path.join(raw.run_dir, 'review-summary.md') : '';
     if (summaryPath) {
-      try { writeReviewSummary(summaryPath, cleanText || redactRunnerText(raw.stdout || output) || 'empty review output'); } catch { /* receipt can still be finalized */ }
+      try { writeReviewSummary(summaryPath, cleanText || redactRunnerText(compactRunnerSignatures(raw.stdout || output)) || 'empty review output'); } catch { /* receipt can still be finalized */ }
     }
     const real = typeof raw.head_sha === 'string' && /^[0-9a-f]{40}$/i.test(raw.head_sha) ? raw.head_sha.toLowerCase() : '';
     const want = typeof raw.want_head === 'string' ? raw.want_head : '';
