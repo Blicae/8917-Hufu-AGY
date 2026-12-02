@@ -5,10 +5,20 @@ import { redactInlineDiff, redactTicketForView } from './env.ts';
 import { redactSecrets } from './hooks.ts';
 import type { Ctx, snapshot } from './mcp-snapshot.ts';
 import type { HufuStore } from './store.ts';
-import type { BulletinEntry, TicketRecord } from './types.ts';
+import type { BulletinEntry, TicketRecord, TodayWorkload } from './types.ts';
 import { isInsideReal } from './workspace.ts';
 
 export const oneLine = (s: string, n = 120) => [...s.replace(/\s+/g, ' ').trim()].slice(0, n).join('');
+
+export function computeTodayWorkload(store: HufuStore, tickets: TicketRecord[]): TodayWorkload {
+  const now = new Date(), midnight = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+  const start = midnight.toISOString(), end = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1).toISOString();
+  const merged_tickets = tickets.filter((t) => t.state === 'merged' && t.updated_at >= start && t.updated_at < end).length;
+  const usage = store.db.prepare(`SELECT COUNT(*) AS dispatches, COALESCE(SUM(input_tokens), 0) AS input_tokens,
+    COALESCE(SUM(output_tokens), 0) AS output_tokens FROM dispatches
+    WHERE (created_at >= ? AND created_at < ?) OR (finished_at >= ? AND finished_at < ?)`).get(start, end, start, end) as Omit<TodayWorkload, 'merged_tickets'>;
+  return { merged_tickets, ...usage };
+}
 
 function bLevel(ev: string, summary: string): BulletinEntry['level'] {
   if ((ev === 'gc' && summary === 'done') || ev === 'gc_self_healed') return 'ok';
@@ -89,13 +99,14 @@ export function writeStateDocument(c: Ctx, readSnapshot: typeof snapshot): void 
     const rawCid = (s.plan as { campaign_id?: unknown } | null)?.campaign_id;
     const cid = typeof rawCid === 'string' && /^[A-Za-z0-9._-]{1,48}$/.test(rawCid.trim()) ? rawCid.trim() : '';
     const sum = `- 待拍板: ${s.cards.length} | 待合入: ${s.ready.length} | 在飞: ${s.flying.length} | 待清理: ${s.gc_queue.length}`;
-    const goal = (s.plan as { goal?: string; milestone?: string } | null)?.goal, ms = (s.plan as { milestone?: string } | null)?.milestone;
+    const goal = s.plan?.goal, ms = s.plan?.milestone, binding = s.plan?.tracker_binding;
     const trMerged = s.tracks.filter((x) => x.state === 'merged').length, trReady = s.tracks.filter((x) => x.state === 'ready_to_merge').length;
     const trHold = s.tracks.filter((x) => x.state === 'waiting_human' || x.state === 'cancel_uncertain').length;
     const trActive = s.tracks.filter((x) => !['merged', 'ready_to_merge', 'waiting_human', 'cancel_uncertain', 'failed', 'stopped'].includes(x.state)).length;
     const wStr = s.waves.map((w) => `W${w.wave}:${w.merged}/${w.total}`).join(' ');
     const headExtra = [
       goal ? oneLine(`- 目标: ${goal}${ms ? ` · ${ms}` : ''}`, 120) : '',
+      binding ? oneLine(`- 远端绑定: ${[binding.mode, [binding.kind, binding.project].filter(Boolean).join(':'), binding.milestone].filter(Boolean).join(' · ')}`, 120) : '',
       s.tracks.length ? oneLine(`- 方向: ${s.tracks.length}（已合 ${trMerged} · 待合 ${trReady} · 推进 ${trActive} · 待裁 ${trHold}）${wStr ? `| 波次: ${wStr}` : ''}`, 120) : '',
       s.guard.prior_debt > 0 ? oneLine(`- 前轮欠账: ${s.guard.prior_debt} 项未收口（${s.guard.prior_debt_ids.slice(0, 4).join(', ')}）`, 120) : '',
     ].filter(Boolean);
@@ -228,6 +239,6 @@ export function boardPresentation(c: Ctx, args: Record<string, any>, s: ReturnTy
     s.cards.length ? `待处理卡=${s.cards.slice(0, 5).map((x) => `${x.id}(${x.ticket_id}:${x.kind})`).join('; ')}` : '',
   ].filter(Boolean).join('\n');
   const { bulletin_total: _bulletinTotal, bulletin_today: _bulletinToday, scorecard_by_host: _scorecardByHost, ...boardSnap } = s;
-  const body = args.compact === true ? { workspace_id: s.workspace_id, state_version: s.state_version, repo: s.repo, target_branch: s.target_branch, ...(safeCfgMeta ? { config_meta: safeCfgMeta } : {}), plan: s.plan, autopilot: s.autopilot, release: s.release, waves: s.waves, streams: s.streams, tracks: s.tracks, cards: s.cards, ready: s.ready, flying: s.flying, gc_queue: s.gc_queue, guard: s.guard, auto_merge: s.auto_merge, gc_auto_delete: s.gc_auto_delete } : boardSnap;
+  const body = args.compact === true ? { workspace_id: s.workspace_id, state_version: s.state_version, repo: s.repo, target_branch: s.target_branch, ...(safeCfgMeta ? { config_meta: safeCfgMeta } : {}), detected_tracker: s.detected_tracker, today_workload: s.today_workload, plan: s.plan, autopilot: s.autopilot, release: s.release, waves: s.waves, streams: s.streams, tracks: s.tracks, cards: s.cards, ready: s.ready, flying: s.flying, gc_queue: s.gc_queue, guard: s.guard, auto_merge: s.auto_merge, gc_auto_delete: s.gc_auto_delete } : boardSnap;
   return okRes(body, brief);
 }

@@ -2,6 +2,7 @@
 
 - 仅使用 `hufu_*` 参谋工具（`hufu_board_summary`、`hufu_set_campaign`、`hufu_submit_ticket`、`hufu_submit_wave`、`hufu_bind_mr`、`hufu_append_input`（支持 `retry: true` 原地重开 `failed` 票据）、`hufu_answer_card`、`hufu_stop_ticket`、`hufu_reconcile`、`hufu_close_ticket`、`hufu_gc_prune`、`hufu_why`）编排并记录计划与发版态势，严禁轮询或盯执行；**只要目标仓库存在 `.hufu/config.json`，多票与远端并发编排统一经 `hufu_*` 工具执行，优先级高于外部编排脚本**；远端 worktree 场景调用 `hufu_board_summary` / `hufu_submit_ticket` / `hufu_submit_wave` / `hufu_reconcile` / `hufu_gc_prune` 时显式传入本机仓库 `cwd` 以绑定仓内配置。
 - 虎符 MCP 即零 Token 机械副官（后台 CLI 原始输出不回流主对话上下文）；多波次大盘口检请调用 `hufu_board_summary({ compact: true })`，配合 `.hufu/STATE.md` 目标防偏移增量注入保持上下文精简。
+- 在 GitHub/GitLab 仓库首次为战役调用 `hufu_set_campaign` 立项时，开跑前显性询问用户本次选 `bound_plan` / `bound_mr` 绑定远端 Milestone 与 `stream:*` 标签，还是 `local_only` 仅本地推进；确认远端绑定后才传 `sync_remote: true`，小修小补不强制写远端。
 - 严禁为后台无头切片起二级 `/swarm` 传话代理。
 - 当多张票据通过整合作业分支打包合入主干、或手工收尾结束时，调用 `hufu_reconcile` / `hufu_close_ticket` 完成对账核销，避免旧波次长期挂虚高「待合入」或「前轮欠账」；发版追踪由主会话按项目实际需要通过 `hufu_set_campaign({ release })` 填写 `current_version` / `next_version` / `readiness` / `checklist`（未涉及发布时传 `release: null` 隐藏）。
 - 右侧/全局 `Hufu` 看板保持纯只读态势观测；仅在配置 `workflow.auto_merge` / `gc.auto_delete` 预授权且门禁全绿时由引擎自动合入与清理工作树，异常仅单线暂挂并提示主对话裁定。
