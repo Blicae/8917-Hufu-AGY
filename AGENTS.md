@@ -15,18 +15,19 @@
    - 严禁在 `BEGIN IMMEDIATE` 与 `COMMIT` 之间出现 `await`、`spawn` 或网络调用；
    - 严禁在 TS 侧手写进程树强杀/Job Object/SSH 远端查杀（取消一律走 `adapter.ts` 调用执行底座命令）。
 4. **范围边界红线（禁止擅自堆复杂框架）**：
-   - 不做独立后台 Daemon、不做复合硬插话 `interrupt`、不做 `--resume` 多厂商续接、不做真 Event Sourcing 重放、不做回执重写追问、不挂 `PreToolUse`/`PostToolUse` Hook（仅 `SessionStart`、`PreInvocation` 增量状态注入、`Stop`）；`0.1.1+` 支持轻量化 `wave` 与 `depends_on` 自动解锁、多 Tracker（`auto`/`gitlab`/`github`/`local`）及可配置 `review_mode`；`0.2.12` 看板为暖纸/暖暗双主题纯只读四页签（总览 / 战报 / 评分 / 策略）并内嵌纯只读水墨合流全景沙盘（`panorama.ts`），顶栏展示版本与无人值守状态标识，支持令牌过期无感重连（`ui://hufu/panel`）、跨仓/会话物理隔离、计划目标与发版态势记录、SQLite 7 日+当日实时评分聚合、会话临时置顶策略与可选插件化 `telemetry.command` 额度透传。
+   - 不做独立后台 Daemon、不做复合硬插话 `interrupt`、不做 `--resume` 多厂商续接、不做真 Event Sourcing 重放、不做回执重写追问、不挂 `PreToolUse`/`PostToolUse` Hook（仅 `SessionStart`、`PreInvocation` 增量状态注入、`Stop`）；`0.1.1+` 支持轻量化 `wave` 与 `depends_on` 自动解锁、多 Tracker（`auto`/`gitlab`/`github`/`local`）及可配置 `review_mode`；`0.2.13` 看板为暖纸/暖暗双主题纯只读四页签（总览 / 战报 / 评分 / 策略）并内嵌纯只读水墨合流全景沙盘（`panorama.ts`），顶栏展示版本与无人值守状态标识，支持令牌过期无感重连（`ui://hufu/panel`）、跨仓/会话物理隔离、计划目标与发版态势记录、SQLite 7 日+当日实时评分聚合、会话临时置顶策略与可选插件化 `telemetry.command` 额度透传。
 5. **工程质量与交付纪律**：
    - TDD 先红后绿（使用 Node 24 内置 `node --test`），测试夹具必须回放真实命令样本，不造假绿；
    - 实现与审查必须异家族分离，严禁自审；
    - 版本与变更纪律：严格使用三段式语义版本 `X.Y.Z`（禁 `v1`/`v2`）——常规迭代默认只升末段（`0.1.0` → `0.1.1`）；中段（`0.2.0`）仅在用户明确确认中版本时进位，首段（`1.0.0`）仅在用户明确宣布正式版/大跨度升级时进位，严禁擅自升中段或首段；发布时同步更新 `package.json`、`plugin.json` 与 `CHANGELOG.md`（按标准变更记录格式）；
    - 开源提交署名统一使用 `Blicae <248330750+Blicae@users.noreply.github.com>`（仓库局部配置）。
 
-## 0.2.12 行为摘要
+## 0.2.13 行为摘要
 
 - **Plan 级有界无人值守（`hooks.mjs autopilot`）**：围绕已定案 `Plan` 实行 30s 原子 PID 租约单活驱动（与 IDE `mcp-server` 自动互让），串联编码、校验、同 `review_group` 领域按 `(wave, id)` 串审接力、自动合入、冲突自动泊车（`merge_conflict`）、工作树清理与可信全盘终验（`workflow.final_verify_commands`），收敛后输出脱敏晨报至 `git-common-dir/hufu/autopilot-report.md` 并自动退出。
 - **四层领域模型与水墨合流沙盘**：落盘 `State → Plan → Stream → Ticket` 四层关系、跨进程只追加 `usage-ledger.jsonl` 与审查效率独立口径（`90s~480s`），总览支持列表与纯只读 SVG 水墨合流全景沙盘一键切换。
 - **零串仓物理隔离与面板无感重连**：未绑定工作区返回显式 `unbound` 快照，新会话重置 `session-health` 压缩计数；持久化 `~/.hufu/ui-token` 并在 `token_stale` 时自动重读 `ui://hufu/panel` 刷新令牌恢复轮询。
+- **活跃工作区自适应与计划路线可选绑定**。未绑定的看板可自动预览唯一活跃工作区。GitHub / GitLab 仓库可由 Origin 识别，立项时按用户选择绑定四层计划路线，并按需幂等同步远端 Milestone 与 `stream:*` 标签。
 - **动态健康准入与瘦提交**：派发前做 `host_probe` 按 Paced Burst 小批放行；`hufu_submit_ticket` / `hufu_submit_wave` 自动补齐 `base_sha` 与隔离 worktree；`failed` 票用 `hufu_append_input(..., retry: true)` 重新入队。
 
 ## 常用命令

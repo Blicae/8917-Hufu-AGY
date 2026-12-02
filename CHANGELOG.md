@@ -2,6 +2,25 @@
 
 本文件按 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.0.0/) 与三段式语义版本（`X.Y.Z`）记录 `hufu-AGY` 的发布变更。
 
+## [0.2.13] - 2026-12-02
+
+### 新增
+
+- **工作区自适应感知与远端 Origin 自动解析**。`hooks.ts` 将近期活跃工作区登记到 `recent-workspaces.json`，未绑定的看板在只有一个活跃工作区时自动打开只读预览。`parseOriginTracker` 从 HTTPS 或 SSH Origin 识别 GitHub、GitLab 的仓库路径。
+- **GitHub / GitLab 四层计划路线可选绑定**。`hufu_set_campaign` 检测到远端仓库且尚未指定绑定模式时，返回立项前向用户显式确认的提示。确认并请求同步后，`tracker-sync.ts` 幂等同步远端 Milestone 和 `stream:*` 标签。快照通过 `today_workload` 提供今日合入工单数、模型派发次数及输入和输出 Token 数。
+
+### 修复
+
+- **看板工作区续绑**。MCP 服务重启后，已打开的看板用 `lastWorkspaceId` 恢复原工作区的轮询、工单详情与文档预览。对话未显式指定 `cwd` 时开放项目下拉切换。
+- **看板今日统计与全景沙盘**。`isArchivedRow` 将今日已合入工单保留在总览中，直到本地午夜。`Stream` 胶囊显示进度计数，选择已完结路线时自动展开其工单。战报徽标显示今日条数，避免把最多 200 条的历史采样当作今日统计。总览与战报展示今日工作量，窄栏沙盘可切换至加高画布。
+
+### 验证
+
+- `npm run build` 通过。`package.json`、`plugin.json`、MCP 服务和看板构建产物的版本均为 `0.2.13`。
+- `node --test tests/isolation-session.test.ts tests/tracker-sync.test.ts tests/panel-ux.test.ts tests/hygiene.test.ts` 通过（`22/22`，0 失败，0 跳过）。
+- `src/` 与 `scripts/` 类型检查通过。`npm run typecheck` 仍报基线已有的 `TS2322`，[看板测试夹具](./tests/panel-ux.test.ts#L52) 的 `tracker_binding.mode` 使用了类型定义不接受的 `remote`。
+- `node scripts/loc.ts` 实测 `src/` 下 30 个 TypeScript 文件合计 `11,880` 行，单文件最多 `785` 行。运行时 `dependencies` 为 `{}`。
+
 ## [0.2.12] - 2026-12-02
 
 ### 新增
