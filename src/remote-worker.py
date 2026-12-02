@@ -739,7 +739,7 @@ def handle_publish_branch(payload: dict) -> dict:
     source = _git([*git, "rev-parse", "--verify", ref], capture_output=True, text=True)
     if view["head_sha"] != expected or git_head(wt) != expected or source.returncode != 0 or source.stdout.strip() != expected:
         return {"ok": False, "code": "head_mismatch", "error": "worktree HEAD or branch differs from reviewed SHA"}
-    env = {**os.environ, "GIT_TERMINAL_PROMPT": "0"}
+    env = {**os.environ, "GIT_TERMINAL_PROMPT": "0", "GIT_TRACE2_EVENT": "2"}
     env.pop("HUFU_WORKER", None)
     env.pop("HUFU_DISABLE_HOOKS", None)
     try:
@@ -749,7 +749,29 @@ def handle_publish_branch(payload: dict) -> dict:
         return {"ok": False, "error": "git push timed out"}
     except OSError as exc:
         return {"ok": False, "error": str(exc)}
-    return {"ok": True} if r.returncode == 0 else {"ok": False, "error": (r.stderr or r.stdout).strip() or "git push failed"}
+    if r.returncode == 0:
+        return {"ok": True}
+    hooks, diagnostics, refused = set(), [], False
+    for line in r.stderr.splitlines():
+        try:
+            event = json.loads(line) if line.startswith('{"event":') else None
+        except ValueError:
+            event = None
+        if not isinstance(event, dict) or not isinstance(event.get("sid"), str):
+            diagnostics.append(line)
+            continue
+        child_id = event.get("child_id")
+        if not isinstance(child_id, int):
+            continue
+        child = (event["sid"], child_id)
+        if event.get("event") == "child_start" and event.get("hook_name") == "pre-push":
+            hooks.add(child)
+        if event.get("event") == "child_exit" and child in hooks and isinstance(event.get("code"), int) and event["code"] != 0:
+            refused = True
+    message = "\n".join(diagnostics).strip() or r.stdout.strip()
+    if refused:
+        message = f"pre-push hook declined\n{message}".strip()
+    return {"ok": False, "error": message or "git push failed"}
 
 def handle_is_ancestor(payload: dict) -> dict:
     req = payload["req"]

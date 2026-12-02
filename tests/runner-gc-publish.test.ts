@@ -289,6 +289,25 @@ test('controlled publish runs the actual pre-push hook, creates and then reuses 
   assert.equal(posts, 1);
 });
 
+test('a silent pre-push hook refusal stops publication on both execution hosts', async (t) => {
+  const { dir, git, base } = repo(t);
+  const origin = path.join(tmp(t), 'origin.git');
+  git('init', '--bare', origin);
+  git('remote', 'add', 'origin', origin);
+  git('switch', '-c', 'feature');
+  fs.writeFileSync(path.join(dir, '.git', 'hooks', 'pre-push'), '#!/bin/sh\nexit 1\n', { mode: 0o755 });
+  const adapter = makeAdapter(dir, async (bin, args, opts) => {
+    assert.notEqual(bin, 'glab', 'the tracker must not be called after a refused push');
+    return pythonSsh(bin, args, opts);
+  });
+  for (const host of ['local', 'remote']) {
+    const result = await adapter.publishMr(host, dir, 'group/project', 'feature', 'main', base, 'Review', 'Body');
+    assert.equal(result.code, 'hook_failed', host);
+    assert.match(result.error ?? '', /pre-push/);
+  }
+  assert.equal(run('git', ['-C', origin, 'for-each-ref', '--format=%(refname)'], dir), '');
+});
+
 test('controlled publish reports hook, push and tracker auth errors and recovers duplicate PR creation', async (t) => {
   const { dir, git, base, commit } = repo(t);
   git('switch', '-c', 'feature');

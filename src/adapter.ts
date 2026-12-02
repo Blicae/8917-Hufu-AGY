@@ -464,6 +464,21 @@ export class LocalRunnerAdapter implements RunnerAdapter {
     }
     return null;
   }
+  private pushFailure(stderr: string, stdout: string): string {
+    const hooks = new Set<string>(), diagnostics: string[] = [];
+    let refused = false;
+    // Git reports a silent pre-push failure as a generic push error on stderr.
+    for (const line of stderr.split(/\r?\n/)) {
+      const event = line.startsWith('{"event":') ? parseJson(line) : null;
+      if (typeof event?.sid !== 'string') { diagnostics.push(line); continue; }
+      if (!Number.isInteger(event.child_id)) continue;
+      const child = `${event.sid}:${event.child_id}`;
+      if (event.event === 'child_start' && event.hook_name === 'pre-push') hooks.add(child);
+      if (event.event === 'child_exit' && hooks.has(child) && Number.isInteger(event.code) && event.code !== 0) refused = true;
+    }
+    const message = diagnostics.join('\n').trim() || stdout.trim();
+    return refused ? `pre-push hook declined${message ? `\n${message}` : ''}` : message;
+  }
   async publishMr(host: string, worktree: string, project: string, branch: string, targetBranch: string, expectedSha: Sha40, title: string, body: string, guard?: () => boolean): Promise<PublishMrResult> {
     const revoked = { ok: false, code: 'failed', error: 'auth_revoked' } as const;
     const kind = await this.detectTracker(this.repoDir);
@@ -484,8 +499,8 @@ export class LocalRunnerAdapter implements RunnerAdapter {
       const source = await this.exec('git', ['-C', worktree, 'rev-parse', '--verify', ref], { env, timeoutMs: this.timeoutMs });
       if (source.code !== 0 || source.stdout.trim() !== expectedSha) return { ok: false, code: 'head_mismatch', error: 'branch differs from reviewed SHA' };
       if (guard && !guard()) return revoked;
-      const r = await this.exec('git', ['-C', worktree, 'push', '-u', 'origin', `${ref}:${ref}`], { env, timeoutMs: this.timeoutMs ?? 120_000 });
-      if (r.code !== 0) pushError = (r.stderr || r.stdout).trim() || (r.timedOut ? 'git push timed out' : 'git push failed');
+      const r = await this.exec('git', ['-C', worktree, 'push', '-u', 'origin', `${ref}:${ref}`], { env: { ...env, GIT_TRACE2_EVENT: '2' }, timeoutMs: this.timeoutMs ?? 120_000 });
+      if (r.code !== 0) pushError = this.pushFailure(r.stderr, r.stdout) || (r.timedOut ? 'git push timed out' : 'git push failed');
     } else {
       if (guard && !guard()) return revoked;
       const r = await this.runner('publish-branch', { host, worktree, branch, expected_sha: expectedSha });
