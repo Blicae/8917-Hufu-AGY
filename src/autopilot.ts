@@ -273,7 +273,7 @@ export async function runAutopilot(argv: string[]): Promise<number> {
     const sumLine = cleanNote(`${outcome.toUpperCase()} · 已合 ${finalCls.merged}/${effTotal}${parkedEntries.length ? ` · 泊车 ${parkedEntries.slice(0, 6).join(', ')}` : ''}${detailNote ? ` · ${detailNote}` : ''}`, 220);
     const dispStats = c.store.db.prepare(`SELECT COUNT(*) AS runs, COALESCE(SUM(input_tokens),0) AS in_tok, COALESCE(SUM(output_tokens),0) AS out_tok FROM dispatches WHERE ticket_id IN (${ticketIds.map(() => '?').join(',')})`).get(...ticketIds) as { runs: number; in_tok: number; out_tok: number };
     const reportMd = redactSecrets(redactInlineDiff([
-      `# 虎符无人值守战报 (${path.basename(c.cwd)})`, `- 结论: **${outcome.toUpperCase()}**`, `- 起止: ${startedAt} → ${new Date().toISOString()}`,
+      `# 虎符无人值守晨报 (${path.basename(c.cwd)})`, `- 结论: **${outcome.toUpperCase()}**`, `- 起止: ${startedAt} → ${new Date().toISOString()}`,
       `- 推进: 已合入 ${finalCls.merged}/${effTotal}（本轮新合 ${mergedNow.length}） · 泊车/受阻 ${finalCls.dead.size} · 已停止 ${finalCls.stopped}`,
       `- 调用账本: 共 ${dispStats.runs} 次派发 · Token 入 ${dispStats.in_tok} / 出 ${dispStats.out_tok}`,
       parkedEntries.length ? `- 泊车明细: ${parkedEntries.join('；')}` : '- 泊车明细: 无', detailNote ? `- 附注: ${detailNote}` : '',

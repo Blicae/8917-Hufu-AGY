@@ -7,7 +7,7 @@ flowchart LR
   chat[Antigravity 主对话] --> mcp[mcp-server.mjs]
   panel[纯只读面板 app.html] --> mcp
   hooks[hooks.mjs 生命周期 Hook] --> notify[milestone 增量通知]
-  hooks --> counsel[runbook.ts 参谋陪伴锚]
+  hooks --> counsel[hooks.ts 参谋陪伴锚]
   counsel --> prefs[(私有默契观察)]
   watch[hooks.mjs watch / autopilot] --> store[(SQLite WAL)]
   mcp --> engine[Engine + Gates + Routing]
@@ -104,7 +104,7 @@ flowchart LR
 
 `hooks.json` 只挂 `SessionStart`、`PreInvocation`、`Stop`。`hooks.ts` 与 `hooks-notify.ts` 维护每会话游标、压缩重锚和里程碑通知；`HUFU_DISABLE_HOOKS=1` 或 `HUFU_WORKER=1` 时直接退出，避免 Worker 嵌套钩子。参谋开启时，`hooks.ts` 只做薄接线，在压缩重锚或新用户轮次达到 12 轮后触发轻陪伴锚。
 
-`src/runbook.ts` 提供开放词表默认值、陪伴锚与私有默契只读边界。它安全读取 `~/.hufu/counsel-prefs.jsonl` 的尾部小窗口，逐行核验 `{ ts, kind, scene, takeaway }`，仅取最近 3 条有效 `takeaway`；输出含列表符号在内封顶 300 UTF-8 字节。文件缺失、损坏、非普通文件或不可读均静默降级，Hook 绝不写入该文件。
+`src/hooks.ts` 提供开放词表默认值、陪伴锚与私有默契只读边界。它安全读取 `~/.hufu/counsel-prefs.jsonl` 的尾部小窗口，逐行核验 `{ ts, kind, scene, takeaway }`，仅取最近 3 条有效 `takeaway`；输出含列表符号在内封顶 300 UTF-8 字节。文件缺失、损坏、非普通文件或不可读均静默降级，Hook 绝不写入该文件。
 
 `node dist/hooks.mjs watch --cwd <repo>` 只读 SQLite，出现新卡片、提醒态或在途任务收敛时打印一次唤醒并退出。`node dist/hooks.mjs autopilot --cwd <repo>` 围绕已定案 Plan 使用 30 秒原子 PID 租约单活推进，支持同 `review_group` 串审、预授权自动合入与清树、冲突泊车及可信终验；收敛后将脱敏战报写入 `<git-common-dir>/hufu/autopilot-report.md`。两者都不是常驻服务。
 

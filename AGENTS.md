@@ -25,11 +25,10 @@
 ## 0.2.14 行为摘要
 
 - **永久四级领域模型与零过程污染**：落盘 `State → Plan → Stream → Ticket`，横向以 `Wave` 组织 DAG 节拍；看板看过程，主会话只收里程碑与真裁决。`hooks.notify_mode` 默认 `milestone`，平时 0 字节静默，大盘口检用 `hufu_board_summary({ compact: true })`。
-- **Plan 级有界无人值守（`hooks.mjs autopilot`）**：围绕已定案 Plan 实行 30s 原子 PID 租约单活驱动，串联编码、净室校验、同 `review_group` 串审接力、自动合入、冲突泊车、工作树清理与可信全盘终验，收敛后输出脱敏战报并退出；只需到态唤醒时用零 Token `hooks.mjs watch`。
+- **Plan 级有界无人值守（`hooks.mjs autopilot`）**：围绕已定案 Plan 实行 30s 原子 PID 租约单活驱动，串联编码、净室校验、同 `review_group` 串审接力、自动合入、冲突泊车、工作树清理与可信全盘终验，收敛后输出脱敏晨报并退出；只需到态唤醒时用零 Token `hooks.mjs watch`。
 - **双层兵书残页与黄金插槽**：`capsules.ts` 分离 worker / orchestrator 经验，提供确定性匹配、600 字节预算、180 天 Stale 归档与 Ed25519 DSSE 封签；`slots.ts` 提供声明式并行模板、同波写集不相交校验、依赖分层和错峰端口。本版核验的是这些已落地纯函数与运行时调用，不宣称未实现的内核挂载能力。
 - **评分、三梯队与本机 + SSH 路由**：`scorecard.ts` 以贝叶斯平滑和 Pass^3 聚合真实表现，`route-rank.ts` 默认确定性排序并执行 Tier 1 主力、Tier 2 补位、escalation 救场；`telemetry.command: "builtin"` 复用 Orca 实时数据或脱敏快照，`host_probe` + Paced Burst 控制派发。
 - **纯只读双形态沙盘与物理隔离**：四页签看板支持列表与 SVG 水墨合流全景，令牌过期无感重连；每仓数据库固定在 `<git-common-dir>/hufu/hufu.sqlite`，未绑定工作区显式 `unbound`，不立二级传话代理，不让过程日志污染主会话。
-- **显性参谋与私有默契**：`hufu-counsel` 通过 `display.counsel_active` 开关并支持 `display.terms` 开放词表；真实共振 / 摩擦以最近 3 条、300 字节预算轻量重锚，零填表值守手册只在用户点头后沉淀成熟非高危习惯。
 
 ## 常用命令
 

@@ -19,7 +19,6 @@ const EXPECTED_PLUGIN_FILES = [
   'rules/AGENTS.md',
   'skills/hufu-setup/SKILL.md',
   'skills/hufu-handoff/SKILL.md',
-  'skills/hufu-counsel/SKILL.md',
   'dist/mcp-server.mjs',
   'dist/hooks.mjs',
   'dist/local-runner.mjs',
@@ -40,7 +39,7 @@ test('install-plugin copies all verified files, supports --check, and blocks sel
       encoding: 'utf8',
       windowsHide: true,
     });
-    assert.match(installOut, /14\/14 files verified/);
+    assert.match(installOut, /13\/13 files verified/);
 
     for (const rel of EXPECTED_PLUGIN_FILES) {
       const src = path.join(root, rel);
@@ -54,7 +53,7 @@ test('install-plugin copies all verified files, supports --check, and blocks sel
       encoding: 'utf8',
       windowsHide: true,
     });
-    assert.match(checkOut, /check .*\(14\/14 files verified\)/);
+    assert.match(checkOut, /check .*\(13\/13 files verified\)/);
 
     assert.throws(
       () => execFileSync(process.execPath, [script, '--dest', root], { cwd: root, encoding: 'utf8', windowsHide: true, stdio: 'pipe' }),

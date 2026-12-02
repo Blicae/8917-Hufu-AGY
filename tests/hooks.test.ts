@@ -6,10 +6,9 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { FACTS_FILE, FACTS_MAX_BYTES, advanceNotify, completeSignals, readStateSignals, renderMilestoneNotice, type BoardFacts } from '../src/hooks-notify.ts';
-import { clipUtf8, hookCursorPath, inspectHandoff, readSessionHealth, redactSecrets, runHook, sessionHealthPath } from '../src/hooks.ts';
+import { clipUtf8, hookCursorPath, inspectHandoff, readCounselTakeaways, readSessionHealth, redactSecrets, runHook, sessionHealthPath } from '../src/hooks.ts';
 import { writeStateDocument } from '../src/mcp-bulletin.ts';
 import { extractReviewBlockers } from '../src/review-prompt.ts';
-import { readCounselTakeaways } from '../src/runbook.ts';
 import { HufuStore } from '../src/store.ts';
 import { loadConfig } from '../src/types.ts';
 
@@ -1673,10 +1672,16 @@ test('v0.2.14 counsel reads recent private takeaways with a 300-byte cap and sil
     const degraded = messageOf(runHook('PreInvocation', repo, tx, 'conv-counsel-degraded'));
     assert.match(degraded, /虎符参谋 · 心流陪伴/);
     assert.doesNotMatch(degraded, /默契观察/);
+
+    fs.writeFileSync(userConfig, JSON.stringify({ display: { counsel_active: true, terms: { counsel: '随行参谋' } } }), 'utf8');
+    const custom = messageOf(runHook('PreInvocation', repo, tx, 'conv-counsel-custom'));
+    assert.match(custom, /随行参谋 · 心流陪伴/);
+    assert.doesNotMatch(custom, /虎符参谋 · 心流陪伴/);
   } finally {
     if (prevUser === undefined) delete process.env.HUFU_USER_CONFIG; else process.env.HUFU_USER_CONFIG = prevUser;
     cleanupCursor(repo, 'conv-counsel');
     cleanupCursor(repo, 'conv-counsel-degraded');
+    cleanupCursor(repo, 'conv-counsel-custom');
     fs.rmSync(home, { recursive: true, force: true });
     fs.rmSync(repo, { recursive: true, force: true });
   }

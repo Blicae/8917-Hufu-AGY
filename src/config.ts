@@ -3,7 +3,6 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { DEFAULT_ALLOWED_IGNORED_DIRS, isValidTrackerProject, normalizeFamilyName, normalizeVerifyCommands, type AdmissionConfig, type CodingTierMap, type ExecutorSpec, type HandoffConfig, type HufuConfig, type NotifyMode, type ReviewMode, type ReviewTierMap, type SshHostSpec, type TelemetryConfig, type TrackerKind } from './types.ts';
-import { DEFAULT_DISPLAY_TERMS } from './runbook.ts';
 import { normFsPath, remoteHost, resolveWorkspace } from './workspace.ts';
 
 export const DEFAULT_HANDOFF: HandoffConfig = {
@@ -471,7 +470,6 @@ function readConfig(cwd: string) {
   const cmdRaw = process.env.HUFU_RUNNER_CMD ?? merged.runner?.command;
   const cmd = typeof cmdRaw === 'string' && cmdRaw.trim() ? cmdRaw.trim() : 'builtin';
   const rMode = MODES.has(merged.workflow?.review_mode) ? merged.workflow.review_mode : 'single';
-  const escalationRounds = merged.workflow?.escalation_rounds;
   const telCmd = typeof merged.telemetry?.command === 'string' ? merged.telemetry.command.trim() : '';
   const telMode = TEL_MODES.has(merged.telemetry?.mode) ? merged.telemetry.mode : (telCmd ? 'gate' : 'off');
   const telExplicitOff = merged.telemetry?.mode === 'off';
@@ -539,7 +537,6 @@ function readConfig(cwd: string) {
       workflow: {
         review_mode: rMode, review_executors: revPool, auto_detect_skills: merged.workflow?.auto_detect_skills ?? true,
         enabled_skills: strArr(merged.workflow?.enabled_skills) ?? [], extra_instructions: strArr(merged.workflow?.extra_instructions) ?? [],
-        escalation_rounds: escalationRounds === 0 || escalationRounds === 1 || escalationRounds === 2 ? escalationRounds : 1,
         auto_merge: merged.workflow?.auto_merge === true,
         auto_publish_mr: Boolean(merged.workflow?.auto_publish_mr),
         ...(normalizeVerifyCommands(merged.workflow?.final_verify_commands).length ? { final_verify_commands: normalizeVerifyCommands(merged.workflow?.final_verify_commands) } : {}),
@@ -571,10 +568,6 @@ function readConfig(cwd: string) {
           context_token_threshold: contextTokenThreshold ?? DEFAULT_HANDOFF.context_token_threshold,
           stale_hours: Math.max(1, Number(merged.hooks?.handoff?.stale_hours) || DEFAULT_HANDOFF.stale_hours),
         },
-      },
-      display: {
-        counsel_active: merged.display?.counsel_active === true,
-        terms: { ...DEFAULT_DISPLAY_TERMS, ...(strRec(merged.display?.terms) ?? {}) },
       },
       gc: {
         auto_delete: merged.gc?.auto_delete === true, allowed_ignored_dirs: gcFold.allowed,
