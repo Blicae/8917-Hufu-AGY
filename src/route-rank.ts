@@ -1,4 +1,4 @@
-import type { ExecutorSpec, RoutingConfig, TelemetryPool, TelemetrySnapshot } from './types.ts';
+import type { ExecutorSpec, HufuConfig, RoutingConfig, TelemetryPool, TelemetrySnapshot } from './types.ts';
 
 export interface RankContext {
   host?: string; tags?: readonly string[]; pin?: string; boost?: string;
@@ -17,7 +17,7 @@ export interface RankResult {
   ordered: string[]; telCapped: Array<{ ex: string; used: number }>; frozen: string[];
   skips: string[]; concurrencyCapped: string[]; cooldownUntil?: string | null;
 }
-const CAP_DEC = new Set(['DENY', 'BLOCK', 'FREEZE', 'EXHAUSTED']);
+const CAP_DEC = new Set(['DENY', 'BLOCK', 'BLOCKED', 'FREEZE', 'EXHAUSTED']);
 const COOLDOWN_MS = 600_000;
 const BAYES_PRIOR_WEIGHT = 2;
 
@@ -59,10 +59,11 @@ export function poolPressure(pool: TelemetryPool | null, routing: RoutingConfig)
   }
   return 0;
 }
-function baseTier(role: 'impl' | 'review', spec?: ExecutorSpec): number {
-  if (role === 'review') return spec?.review_tier === 2 ? 2 : 1;
-  if (spec?.coding_tier === 2) return 2;
-  if (spec?.coding_tier === 'escalation') return 3;
+function baseTier(ex: string, role: 'impl' | 'review', spec?: ExecutorSpec, tiers?: Pick<HufuConfig['runner'], 'coding_tiers' | 'review_tiers'>): number {
+  const has = (list: readonly string[] | undefined) => Boolean(list?.includes(ex)), coding = tiers?.coding_tiers;
+  if (role === 'review') return spec?.review_tier === 2 || (spec?.review_tier == null && has(tiers?.review_tiers?.tier2)) ? 2 : 1;
+  if (spec?.coding_tier === 2 || (spec?.coding_tier == null && !has(coding?.tier1) && has(coding?.tier2))) return 2;
+  if (spec?.coding_tier === 'escalation' || (spec?.coding_tier == null && !has(coding?.tier1) && !has(coding?.tier2) && has(coding?.escalation))) return 3;
   return 1;
 }
 function hostPenalty(ex: string, ctx: RankContext, now: number): { pen: number; cool: boolean; untilMs: number | null } {
@@ -77,14 +78,14 @@ function hostPenalty(ex: string, ctx: RankContext, now: number): { pen: number; 
 type Cand = { ex: string; idx: number; prio: number; tagHits: number; effPressure: number; pressure: number; bayes: number; effTier: number; base: number; timedOut: boolean; cool: boolean; untilMs: number | null };
 
 /** 纯排序：梯队、注水压力、并发上限、同票超时与主机冷却。调用方负责查库。 */
-export function rankCandidates(role: 'impl' | 'review', rawPool: readonly string[], ctx: RankContext, executors: Record<string, ExecutorSpec> | undefined, routing: RoutingConfig, tel: TelemetrySnapshot | null, family: (ex: string) => string, isFrozen: (ex: string) => boolean): RankResult {
+export function rankCandidates(role: 'impl' | 'review', rawPool: readonly string[], ctx: RankContext, executors: Record<string, ExecutorSpec> | undefined, routing: RoutingConfig, tel: TelemetrySnapshot | null, family: (ex: string) => string, isFrozen: (ex: string) => boolean, tiers?: Pick<HufuConfig['runner'], 'coding_tiers' | 'review_tiers'>): RankResult {
   const skips: string[] = [], telCapped: Array<{ ex: string; used: number }> = [], frozen: string[] = [], concurrencyCapped: string[] = [], rows: Cand[] = [];
   const tagSet = new Set((ctx.tags ?? []).map((s) => s.toLowerCase()));
   const blocked = ctx.authorFams ?? new Set<string>();
   const now = ctx.now ?? Date.now();
   [...new Set(rawPool)].forEach((ex, idx) => {
     const spec = executors?.[ex];
-    const base = baseTier(role, spec);
+    const base = baseTier(ex, role, spec, tiers);
     if (spec?.roles?.length && !spec.roles.includes(role)) { skips.push(`${ex}:role`); return; }
     if (ctx.host && ((spec?.hosts?.length && !spec.hosts.includes(ctx.host)) || (spec?.host && spec.host !== ctx.host))) { skips.push(`${ex}:host`); return; }
     if (role === 'review') {
@@ -97,7 +98,7 @@ export function rankCandidates(role: 'impl' | 'review', rawPool: readonly string
       if (tel.stale) { if (routing.stale_policy === 'strict') { skips.push(`${ex}:stale`); return; } }
       else {
         const dec = pool.decision.toUpperCase(), cap = pool.cap_pct ?? routing.soft_cap_pct;
-        if (CAP_DEC.has(dec) || pool.soft_warn === true || (pool.used_pct != null && pool.used_pct >= cap)) {
+        if (CAP_DEC.has(dec) || (pool.used_pct != null ? pool.used_pct >= cap : pool.soft_warn === true)) {
           telCapped.push({ ex, used: pool.used_pct ?? 999 }); skips.push(`${ex}:cap(${pool.used_pct ?? dec})`); return;
         }
       }
@@ -142,7 +143,7 @@ export function rankCandidates(role: 'impl' | 'review', rawPool: readonly string
   });
   // P-02 乘子只缩放同梯队内的注水压力，不跨梯队、不碰 pin/boost；先按稳定顺序逐个取随机数再排序，保证比较器一致。
   // 没有遥测时压力恒为 0，乘子再作为压力相平时的决胜项，历史评分才会真正影响排序；无历史且 epsilon 为 0 时全员为 1，等价于原排序。
-  for (const r of eligible) { r.bayes = applyBayesianFactor(ctx.bayes?.[r.ex]?.raw ?? 0, ctx.bayes?.[r.ex]?.runs ?? 0, ctx.priorMean ?? 0, ctx.epsilon ?? 0, ctx.rng ?? Math.random); r.pressure = r.effPressure * r.bayes; }
+  for (const r of eligible) { r.bayes = applyBayesianFactor(ctx.bayes?.[r.ex]?.raw ?? 0, ctx.bayes?.[r.ex]?.runs ?? 0, ctx.priorMean ?? 0, ctx.epsilon ?? 0, ctx.rng ?? Math.random); r.pressure = r.effPressure > 0 ? r.effPressure * r.bayes : r.effPressure; }
   eligible.sort((a, b) => (b.prio - a.prio) || (a.effTier - b.effTier) || (b.tagHits - a.tagHits) || (b.pressure - a.pressure) || (b.bayes - a.bayes) || (a.idx - b.idx));
   return { ordered: eligible.map((x) => x.ex), telCapped, frozen, skips, concurrencyCapped, cooldownUntil };
 }

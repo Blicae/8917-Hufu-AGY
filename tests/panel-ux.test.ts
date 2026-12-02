@@ -1,11 +1,11 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
 import { openCtx, snapshot } from '../src/mcp-snapshot.ts';
 import type { DispatchRecord, TicketRecord } from '../src/types.ts';
-import { overviewControls, panoramaHTML } from '../src/ui/panorama.ts';
+import { createPanorama, overviewControls, panoramaHTML } from '../src/ui/panorama.ts';
 import { boardHTML, canonExecBadge, isArchivedRow, overviewHTML, rowsOf, translate, visibleBulletinsOf, type Snap } from '../src/ui/views.ts';
 import { planHTML, policyHTML, runtimeHTML, scoreHTML } from '../src/ui/views-tabs.ts';
 import { copyLaunchCommand, createWizardState, launchCommand, wizardHTML } from '../src/ui/wizard.ts';
@@ -49,6 +49,30 @@ test('overview controls show stream progress and a panorama height toggle', () =
   assert.match(controls, /data-act="pan-tall"[^>]*>加高画布</);
   const tall = panoramaHTML({}, [], [], null, undefined, 'zh', true);
   assert.match(tall, /class="panorama tall"/);
+});
+
+test('panorama mount is idempotent and aborts every old listener before rebinding', (t) => {
+  const previous = Object.getOwnPropertyDescriptor(globalThis, 'ResizeObserver');
+  Object.defineProperty(globalThis, 'ResizeObserver', { configurable: true, value: class { disconnect() {} observe() {} } });
+  t.after(() => { if (previous) Object.defineProperty(globalThis, 'ResizeObserver', previous); else Reflect.deleteProperty(globalThis, 'ResizeObserver'); });
+  const listeners: Array<{ options?: AddEventListenerOptions | boolean }> = [];
+  const surface = () => {
+    const stage = { offsetWidth: 100, offsetHeight: 100, style: {}, classList: { toggle() {}, add() {}, remove() {} } } as unknown as HTMLElement;
+    const el = {
+      clientWidth: 500, clientHeight: 400,
+      querySelector: () => stage,
+      addEventListener: (_type: string, _listener: EventListener, options?: AddEventListenerOptions | boolean) => { listeners.push({ options }); },
+    } as unknown as HTMLElement;
+    return el;
+  };
+  const camera = createPanorama(), first = surface();
+  camera.mount(first);
+  assert.equal(listeners.length, 5);
+  camera.mount(first);
+  assert.equal(listeners.length, 5);
+  camera.mount(surface());
+  assert.equal(listeners.length, 10);
+  for (const { options } of listeners.slice(0, 5)) assert.equal(typeof options === 'object' && options.signal?.aborted, true);
 });
 
 test('overview shows workload totals and a safely linkable milestone binding', () => {
@@ -150,6 +174,7 @@ test('unchanged document previews survive polling renders without DOM replacemen
   assert.match(render, /const nextDoc = docPreviewHTML\(\)/);
   assert.match(render, /if \(nextDoc !== lastDocHtml\)/);
   assert.doesNotMatch(render, /docRootEl\.innerHTML = docPreviewHTML\(\)/);
+  assert.match(render, /if \(stripElapsed\(nextCanvas\) !== stripElapsed\(lastCanvasHtml\)\)/);
 });
 
 test('slot cards show configured capacity without copying one busy ticket into every slot', () => {
@@ -310,6 +335,39 @@ test('revision gap keeps the latest impl executor instead of the bare author fam
   assert.notEqual(flying?.executor, 'alpha');
   assert.equal(flying?.model_version, MODEL);
   assert.equal(track?.model_version, MODEL);
+});
+
+test('capsule digests use validated active and draft patches without exposing key files', (t) => {
+  const c = isolate(t), rootDir = mkdtempSync(path.join(os.tmpdir(), 'hufu-digest-'));
+  const previous = process.env.HUFU_CAPSULES_DIR;
+  process.env.HUFU_CAPSULES_DIR = rootDir;
+  t.after(() => {
+    if (previous === undefined) delete process.env.HUFU_CAPSULES_DIR; else process.env.HUFU_CAPSULES_DIR = previous;
+    rmSync(rootDir, { recursive: true, force: true });
+  });
+  const capsule = (id: string, status: 'active' | 'draft', hint: string, rule: string, last = new Date().toISOString()) => ({
+    capsule_id: id, schema_version: 1, scope: 'worker', stack_bucket: 'general', status,
+    match: { engines: [], platforms: [], file_globs: [], error_regex: '', excludes: [] },
+    patch: { coder_hint: hint, reviewer_rule: rule, verify_guard_regex: '' },
+    fitness: { confidence: 0.8, verified_saves: 2, false_alarms: 0, last_verified_at: last, dep_major: null }, provenance_chain: [],
+  });
+  const fsWrite = (file: string, value: unknown) => {
+    mkdirSync(path.dirname(file), { recursive: true });
+    writeFileSync(file, JSON.stringify(value));
+  };
+  fsWrite(path.join(rootDir, 'attestation-key.json'), { private_key: 'must-not-appear' });
+  fsWrite(path.join(rootDir, 'cap-active.json'), capsule('cap-active', 'active', '有效编码摘要', '有效审查摘要'));
+  fsWrite(path.join(rootDir, 'cap-stale.json'), capsule('cap-stale', 'active', '过期摘要', '', '2020-01-01T00:00:00.000Z'));
+  fsWrite(path.join(rootDir, 'drafts', 'cap-draft.json'), capsule('cap-draft', 'draft', '', '有效草稿摘要'));
+  const tripped = capsule('cap-tripped', 'active', '熔断摘要', '');
+  tripped.fitness.verified_saves = 0;
+  tripped.fitness.false_alarms = 10;
+  fsWrite(path.join(rootDir, 'cap-tripped.json'), tripped);
+  const digests = snapshot(c).capsules;
+  assert.deepEqual(digests.map((row) => row.capsule_id).sort(), ['cap-active', 'cap-draft']);
+  assert.equal(digests.find((row) => row.capsule_id === 'cap-active')?.summary, '有效编码摘要');
+  assert.equal(digests.find((row) => row.capsule_id === 'cap-draft')?.summary, '有效草稿摘要');
+  assert.doesNotMatch(JSON.stringify(digests), /attestation-key|must-not-appear|cap-stale|cap-tripped/);
 });
 
 test('a new ticket does not leak a bare author family into the executor field', (t) => {

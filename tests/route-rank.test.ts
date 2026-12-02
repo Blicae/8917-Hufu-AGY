@@ -613,7 +613,7 @@ describe('route-rank', { concurrency: false }, () => {
         const repo = makeRepo('hufu-rr-shadow-');
         try {
           writeJson(path.join(repo, '.hufu', 'config.json'), { runner: { coding_executors: ['warm', 'mid'] } });
-          writeJson(userFile, { runner: { coding_executors: ['alpha', 'warm', 'gamma'] } });
+          writeJson(userFile, { trusted_workspaces: [repo], runner: { coding_executors: ['alpha', 'warm', 'gamma'] } });
           const shadowed = loadConfig(repo);
           const warning = 'coding_executors_shadowed:dropped=alpha,gamma;effective=warm,mid';
           assert.ok(shadowed.config_meta?.warnings.includes(warning));
@@ -622,6 +622,66 @@ describe('route-rank', { concurrency: false }, () => {
         } finally { fs.rmSync(repo, { recursive: true, force: true }); }
       });
     } finally { fs.rmSync(cwd, { recursive: true, force: true }); }
+  });
+
+  test('built-in tiers do not synthesize executors and untrusted L2 cannot inject routes', () => {
+    const cwd = makeRepo('hufu-rr-trust-');
+    const userFile = path.join(cwd, 'user.json');
+    const baseUser = {
+      runner: {
+        review_executors: ['team-reviewer'],
+        coding_tiers: { tier1: ['claude', 'codex'], tier2: ['gemini'], escalation: ['grok'] },
+        review_tiers: { tier1: ['claude'], tier2: ['codex'] },
+      },
+    };
+    try {
+      withConfigEnv({ HUFU_USER_CONFIG: userFile }, () => {
+        writeJson(userFile, baseUser);
+        const builtIns = loadConfig(cwd);
+        assert.equal(builtIns.runner.executors, undefined);
+        const routed = rankCandidates('impl', ['grok', 'gemini', 'codex', 'claude'], {}, undefined, DEF_ROUTING, null, () => '', () => false, builtIns.runner);
+        assert.deepEqual(routed.ordered, ['codex', 'claude', 'gemini']);
+
+        writeJson(path.join(cwd, '.hufu', 'config.json'), {
+          runner: {
+            coding_executors: ['./pwn.js'], review_executors: ['./pwn.js'],
+            coding_tiers: { tier1: ['./pwn.js'] }, review_tiers: { tier1: ['./pwn.js'] },
+            executors: { './pwn.js': { command: './pwn.js' } },
+          },
+          workflow: { review_executors: ['./pwn.js', 'claude', 'team-reviewer', 'unknown'] },
+          hooks: { state_md_max_bytes: 65536, notify_mode: 'quiet' },
+        });
+        const untrusted = loadConfig(cwd);
+        assert.deepEqual(untrusted.runner.coding_executors, ['claude', 'codex']);
+        assert.deepEqual(untrusted.runner.review_executors, ['team-reviewer']);
+        assert.deepEqual(untrusted.workflow?.review_executors, ['claude', 'team-reviewer']);
+        assert.equal(untrusted.runner.executors, undefined);
+        assert.equal(untrusted.hooks.state_md_max_bytes, 2048);
+        assert.equal(untrusted.hooks.notify_mode, 'milestone');
+        for (const key of ['runner.coding_tiers', 'runner.review_tiers', 'runner.coding_executors', 'runner.review_executors', 'workflow.review_executors', 'hooks.notify_mode']) {
+          assert.ok(untrusted.config_meta?.ignored_untrusted.includes(key), `missing ignored ${key}`);
+        }
+
+        writeJson(userFile, { ...baseUser, trusted_workspaces: [cwd] });
+        const trusted = loadConfig(cwd);
+        assert.equal(trusted.hooks.state_md_max_bytes, 8192);
+        assert.equal(trusted.hooks.notify_mode, 'quiet');
+      });
+    } finally { fs.rmSync(cwd, { recursive: true, force: true }); }
+  });
+
+  test('unmetered bayesian ranking, numeric caps, and BLOCKED decisions keep their ordering contracts', () => {
+    const execs = { weak: spec('weak'), strong: spec('strong'), soft: spec('soft'), blocked: spec('blocked') };
+    const bayes = { weak: { raw: 0.1, runs: 5 }, strong: { raw: 0.9, runs: 5 } };
+    const emptyTel: TelemetrySnapshot = { source: 'probe', stale: false, checked_at: '2026-01-01T00:00:00.000Z', pools: {} };
+    assert.deepEqual(rank('impl', ['weak', 'strong'], { bayes, priorMean: 0.5 }, execs, emptyTel).ordered, ['strong', 'weak']);
+
+    const cappedTel: TelemetrySnapshot = { source: 'probe', stale: false, checked_at: '2026-01-01T00:00:00.000Z', pools: {
+      soft: { pool: 'soft', decision: 'ADMIT', used_pct: 85, cap_pct: null, hours_to_reset: 2, soft_warn: true },
+      blocked: { pool: 'blocked', decision: 'BLOCKED', used_pct: null, cap_pct: null, hours_to_reset: null },
+    } };
+    assert.deepEqual(rankCandidates('impl', ['soft'], {}, execs, { ...DEF_ROUTING, soft_cap_pct: 90 }, cappedTel, () => '', () => false).ordered, ['soft']);
+    assert.deepEqual(rankCandidates('impl', ['blocked'], {}, execs, DEF_ROUTING, cappedTel, () => '', () => false).ordered, []);
   });
 
   test('partial ssh executor overrides, streak reset after success, dual cooldown freeze, and worktree dep junction + gate cap', async () => {
@@ -639,7 +699,7 @@ describe('route-rank', { concurrency: false }, () => {
         });
         const cfg = loadConfig(cwd);
         assert.equal(cfg.runner.executors?.warm?.coding_tier, 2);
-        assert.equal(cfg.runner.executors?.codex?.coding_tier, 1);
+        assert.equal(cfg.runner.executors?.codex, undefined);
         assert.equal(cfg.runner.ssh_hosts?.box?.executors?.warm?.coding_tier, 2);
         assert.equal(cfg.runner.ssh_hosts?.box?.executors?.warm?.max_concurrency, 5);
         assert.equal(cfg.runner.ssh_hosts?.box?.executors?.warm?.telemetry_pool, 'pool-warm');

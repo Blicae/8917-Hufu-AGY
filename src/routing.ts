@@ -70,7 +70,7 @@ const BAYES_HISTORY_DAYS = 7;
 type RoutingHost = Pick<HufuEngine,
   'store' | 'adapter' | 'project' | 'workflow' | 'maxReview' | 'maxStart' | 'maxHops' | 'trackerKind' |
   'executors' | 'sshHosts' | 'families' | 'routing' | 'telemetryMode' | 'getTelemetry' | 'policyKey' |
-  'codingPool' | 'reviewPool' | 'starting' | 'unstarted' |
+  'codingPool' | 'reviewPool' | 'codingTiers' | 'reviewTiers' | 'starting' | 'unstarted' |
   'fail' | 'blank' | 'ticketPromptPath' | 'isStopIntentLive' | 'ingest' | 'maybeReady'>;
 
 export class EngineRouting {
@@ -152,7 +152,7 @@ export class EngineRouting {
     const { routing, telemetryMode } = this.engine;
     const tel = !ctx.ignoreTelemetry && routing.strategy === 'telemetry_aware' && telemetryMode === 'gate' ? (this.engine.getTelemetry?.() ?? null) : null;
     const signals = this.routeSignals(ticket?.id, role, ctx.host);
-    return rankCandidates(role, rawPool, { ...signals, ...ctx, epsilon: ctx.epsilon ?? routing.epsilon ?? 0, ticketState: ctx.ticketState ?? (ticket ? { start_fails: ticket.start_fails, review_fails: ticket.review_fails } : undefined) }, effectiveExecutors(this.engine.executors, this.engine.sshHosts, ctx.host), routing, tel, (ex) => this.fam(ex, ctx.host), (ex) => Boolean(this.isFrozen(ex, ctx.host)));
+    return rankCandidates(role, rawPool, { ...signals, ...ctx, epsilon: ctx.epsilon ?? routing.epsilon ?? 0, ticketState: ctx.ticketState ?? (ticket ? { start_fails: ticket.start_fails, review_fails: ticket.review_fails } : undefined) }, effectiveExecutors(this.engine.executors, this.engine.sshHosts, ctx.host), routing, tel, (ex) => this.fam(ex, ctx.host), (ex) => Boolean(this.isFrozen(ex, ctx.host)), { coding_tiers: this.engine.codingTiers, review_tiers: this.engine.reviewTiers });
   }
   private quotaFreezeStillActive(id: string): boolean {
     if (this.store.lastEvent(id) !== 'quota_freeze') return false;

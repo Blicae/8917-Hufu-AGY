@@ -11,6 +11,7 @@ export const PLUGIN_FILES = [
   'assets/logo.png',
   'rules/AGENTS.md',
   'skills/hufu-setup/SKILL.md',
+  'skills/hufu-counsel/SKILL.md',
   'skills/hufu-handoff/SKILL.md',
   'dist/mcp-server.mjs',
   'dist/hooks.mjs',
@@ -94,7 +95,9 @@ function main(): void {
     const dst = path.join(dest, rel);
     if (!check) {
       fs.mkdirSync(path.dirname(dst), { recursive: true });
-      fs.copyFileSync(src, dst);
+      const tmp = `${dst}.tmp.${process.pid}`;
+      try { fs.copyFileSync(src, tmp); fs.renameSync(tmp, dst); }
+      finally { if (fs.existsSync(tmp)) fs.unlinkSync(tmp); }
     }
     if (!fs.existsSync(dst) || sha256File(src) !== sha256File(dst)) {
       mismatches += 1;

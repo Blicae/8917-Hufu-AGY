@@ -49,6 +49,8 @@ ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=8 <ssh_host>
 - `hooks.notify_mode: "milestone"` 让平时保持 0 字节静默，仅注入里程碑与真裁决，过程留在看板。
 - **参谋与显示偏好**：`display.counsel_active` 显式控制虎符参谋；`display.terms` 用 `autopilot / report / capsules / sparks / counsel / runbook` 六个键覆盖默认称呼。`workflow.escalation_rounds` 默认 `1`，可配 `0/1/2`，由 `loadConfig` 归一化并约束异族专家急诊 / 会审仲裁的追加轮次；实际派发仍须满足值守手册、可信授权与既有门禁。
 - **零填表值守手册**：无需初始化表单；战报复盘时，只有用户对成熟、非高危习惯明确点头，才把它增量沉淀到本机私有的 `~/.hufu/runbook.json`。
+- **灵感匣双层模板**：上层结构化提炼问题、价值、候选路径与唤醒条件；下层固定为 `## 原始原话附录`，一字未改保留用户口语原话与时间戳，防止多次提炼造成二次信息衰减。
+- **可选 L1 授权纯单向导出**：导出到用户自有第二大脑 / 个人知识库的配置只能放 `~/.hufu/config.json`，绝不放进 L2 仓库配置；默认关闭，项目私密内容默认 `local_only`。只有用户明确授权后才可纯单向追加，或委托宿主本地 Skill；不做双向同步、不覆盖存量、不绑死目标格式。
 
 #### 审查参数必须与编码参数分离
 

@@ -16,6 +16,7 @@ import { NOISE_LIST, REASON_CN, boardPresentation, bulletinOf, computeTodayWorkl
 import { detectRepoTracker, syncBoundTrackerIssuesBestEffort, trackerProjectForAdapter } from './tracker-sync.ts';
 import { collectBuiltinOrcaTelemetry } from './orca-telemetry.ts';
 import { listGoldenSlots } from './slots.ts';
+import { capsuleDraftsDir, capsulesRoot, listCapsuleSummaries, readCapsule } from './capsules.ts';
 
 export { docPreviewRel, formatWhy, okRes, oneLine, presentTicket, readDocPreview, redactEvents } from './mcp-bulletin.ts';
 export { setCampaign } from './mcp-submit.ts';
@@ -67,6 +68,7 @@ export function maybeReloadConfig(c: Ctx): boolean {
     c.engine.codingPool = live.runner.coding_executors?.length ? live.runner.coding_executors : ['claude', 'codex'];
     c.engine.reviewPool = live.workflow?.review_executors?.length ? live.workflow.review_executors : live.runner.review_executors;
     c.engine.families = live.runner.families; c.engine.executors = live.runner.executors; c.engine.sshHosts = live.runner.ssh_hosts;
+    c.engine.codingTiers = live.runner.coding_tiers; c.engine.reviewTiers = live.runner.review_tiers;
     if (live.routing) c.engine.routing = live.routing;
     c.engine.telemetryMode = live.telemetry?.mode ?? (live.telemetry?.command ? 'gate' : 'off');
     if (live.workflow) c.engine.workflow = live.workflow;
@@ -111,6 +113,7 @@ function engineOpts(cfg: HufuConfig, project: string, starting?: Set<string>, un
     allowedIgnored: cfg.gc.allowed_ignored_dirs, codingExecutors: cfg.runner.coding_executors,
     reviewExecutors: wf?.review_executors?.length ? wf.review_executors : cfg.runner.review_executors,
     families: cfg.runner.families, executors: cfg.runner.executors, sshHosts: cfg.runner.ssh_hosts, routing: cfg.routing,
+    codingTiers: cfg.runner.coding_tiers, reviewTiers: cfg.runner.review_tiers,
     telemetryMode: cfg.telemetry?.mode ?? (cfg.telemetry?.command ? 'gate' : 'off'), getTelemetry, onQuota429,
     trackerKind: cfg.tracker.kind, workflow: wf, starting, unstarted, sessionId,
   };
@@ -263,19 +266,20 @@ function stateDocSummaryOf(c: Ctx): StateDocSummary | null {
   } catch { return null; }
 }
 export type CapsuleDigest = { capsule_id: string; stack_bucket: string | null; summary: string; bytes: number; updated_at: string };
-/** 只读摘录 `~/.hufu/capsules/*.json`。目录不存在返回 []，不抛错、不建目录；按目录 mtime 缓存，poll 不重复读盘。 */
+/** 只读摘录规范残页库：活跃页与草稿均过结构校验，隐藏 Stale / 熔断页与密钥文件。 */
 function capsuleDigests(c: Ctx): CapsuleDigest[] {
   try {
-    const dir = path.join(os.homedir(), '.hufu', 'capsules'), st = fs.statSync(dir), key = `${st.mtimeMs}`;
+    const root = capsulesRoot(), key = [root, capsuleDraftsDir(root)].map((dir) => { try { return `${dir}:${fs.statSync(dir).mtimeMs}`; } catch { return `${dir}:missing`; } }).join('|');
     if (c.capsuleCache?.key === key) return c.capsuleCache.value;
     const out: CapsuleDigest[] = [];
-    for (const ent of fs.readdirSync(dir, { withFileTypes: true }).slice(0, 200)) {
-      if (!ent.isFile() || !ent.name.endsWith('.json') || ent.name.length > 120) continue;
+    for (const row of listCapsuleSummaries(root)) {
+      if (row.stale || row.tripped) continue;
       try {
-        const file = path.join(dir, ent.name), fst = fs.statSync(file);
+        const capsule = readCapsule(row.file);
+        if (!capsule) continue;
+        const fst = fs.statSync(row.file);
         if (!fst.isFile() || fst.size > 65_536) continue;
-        const raw = asObj(JSON.parse(fs.readFileSync(file, 'utf8')));
-        out.push({ capsule_id: oneLine(String(raw.capsule_id ?? ent.name), 80), stack_bucket: typeof raw.stack_bucket === 'string' ? oneLine(raw.stack_bucket, 40) : null, summary: redactViewText(oneLine(String(raw.summary ?? ''), 200)), bytes: fst.size, updated_at: fst.mtime.toISOString() });
+        out.push({ capsule_id: oneLine(capsule.capsule_id, 80), stack_bucket: oneLine(capsule.stack_bucket, 40), summary: redactViewText(oneLine(capsule.patch.coder_hint || capsule.patch.reviewer_rule, 200)), bytes: fst.size, updated_at: fst.mtime.toISOString() });
       } catch { /* 一个坏胶囊不拖累其余。 */ }
     }
     c.capsuleCache = { key, value: out.sort((x, y) => y.updated_at.localeCompare(x.updated_at)).slice(0, 50) };

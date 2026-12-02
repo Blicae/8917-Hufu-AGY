@@ -4,9 +4,9 @@
 
 # hufu-AGY（虎符）
 
-### 并行写，异族审，安静交付。
+### 你定方向与边界，机制守住并行交付。
 
-让多路 Coding Agent 在隔离工作树里推进，由另一模型家族验收；主会话只看里程碑、异常和真正需要你的裁决。
+不阻断人的心智与心流：人专注方向、边界与裁决；并行写、净室门禁、异族盲审与夜巡兜底交给确定性机制和可核验证据。
 
 <p>
   <a href="https://github.com/Blicae/hufu-AGY/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/Blicae/hufu-AGY/ci.yml?style=flat&colorA=1c1917&colorB=b83b2a&label=CI" alt="CI" /></a>
@@ -19,7 +19,7 @@
 
 **简体中文** · [English](./README.en.md)
 
-[六个关键设计](#六个关键设计) · [3 分钟安装](#3-分钟安装) · [无损升级](#老版本平滑升级) · [60 秒首票](#60-秒跑通首票) · [环境自检](#环境自检) · [文档与安全](#文档与安全)
+[六个关键设计](#六个关键设计) · [3 分钟安装](#3-分钟安装) · [无损升级](#老版本平滑升级) · [60 秒首票](#60-秒跑通首票) · [环境自检](#环境自检) · [路线锚点](./docs/ROADMAP.md) · [文档与安全](#文档与安全)
 
 <sub>Claude Code · Codex · Gemini CLI · Grok CLI · Native Headless CLIs · Local &amp; Remote Linux SSH</sub>
 
@@ -154,7 +154,7 @@ Doctor 检查 Node 24、`node:sqlite`、Git、四层配置、本机 / SSH 执行
 ## 文档与安全
 
 - [架构说明与安全边界（0.2.14）](./docs/ARCHITECTURE.md)：模块地图、14 文件清单、四层配置隔离与 Worker 零信任边界
-- [Runner 与额度遥测接入协议](./docs/RUNNER-PROTOCOL.md)
+- [Runner 与额度遥测接入协议](./docs/RUNNER-PROTOCOL.md) · [0.2.15 路线锚点](./docs/ROADMAP.md)
 - [虎符参谋 Skill](./skills/hufu-counsel/SKILL.md) · [初始化 / 升级 Skill](./skills/hufu-setup/SKILL.md) · [协作规则](./rules/AGENTS.md)
 - [变更日志](./CHANGELOG.md) · [贡献指南](./CONTRIBUTING.md) · [安全政策](./SECURITY.md) · [MIT License](./LICENSE)
 

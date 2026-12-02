@@ -4,9 +4,9 @@
 
 # hufu-AGY
 
-### Parallel coding. Cross-family review. Quiet delivery.
+### You set direction and boundaries. Mechanisms guard parallel delivery.
 
-Run coding agents in isolated worktrees and have another model family verify their work. Your main chat sees milestones, failures, and decisions—not the process noise.
+Protect human attention and flow: people own direction, boundaries, and decisions; parallel implementation, clean-room gates, cross-family blind review, and bounded night watch run on deterministic mechanisms and verifiable evidence.
 
 <p>
   <a href="https://github.com/Blicae/hufu-AGY/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/Blicae/hufu-AGY/ci.yml?style=flat&colorA=1c1917&colorB=b83b2a&label=CI" alt="CI" /></a>
@@ -19,7 +19,7 @@ Run coding agents in isolated worktrees and have another model family verify the
 
 **English** · [简体中文](./README.md)
 
-[Key Designs](#six-key-designs) · [Install](#3-minute-install) · [Upgrade](#lossless-upgrades) · [First Ticket](#your-first-ticket-in-60-seconds) · [Doctor](#environment-self-check) · [Docs](#documentation--security)
+[Key Designs](#six-key-designs) · [Install](#3-minute-install) · [Upgrade](#lossless-upgrades) · [First Ticket](#your-first-ticket-in-60-seconds) · [Doctor](#environment-self-check) · [Roadmap](./docs/ROADMAP.md) · [Docs](#documentation--security)
 
 <sub>Claude Code · Codex · Gemini CLI · Grok CLI · Native Headless CLIs · Local &amp; Remote Linux SSH</sub>
 
@@ -154,7 +154,7 @@ Doctor checks Node 24, `node:sqlite`, Git, four-layer configuration, local/SSH e
 ## Documentation & Security
 
 - [Architecture and Security Boundaries (0.2.14)](./docs/ARCHITECTURE.md): module map, 14-file inventory, four-layer configuration isolation, and worker trust boundaries
-- [Runner and Telemetry Protocol](./docs/RUNNER-PROTOCOL.md)
+- [Runner and Telemetry Protocol](./docs/RUNNER-PROTOCOL.md) · [0.2.15 Roadmap](./docs/ROADMAP.md)
 - [Hufu Counsel Skill](./skills/hufu-counsel/SKILL.md) · [Setup / Upgrade Skill](./skills/hufu-setup/SKILL.md) · [Advisor Rules](./rules/AGENTS.md)
 - [Changelog](./CHANGELOG.md) · [Contributing Guide](./CONTRIBUTING.md) · [Security Policy](./SECURITY.md) · [MIT License](./LICENSE)
 

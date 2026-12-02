@@ -1668,7 +1668,15 @@ test('v0.2.14 counsel reads recent observations with a 300-byte cap, silent fall
     assert.match(out, /减少已确认的打断与重复/);
     assert.doesNotMatch(out, /顺着当前思路继续|减少重复解释|私有场景原文/);
     assert.equal(runHook('PreInvocation', repo, tx, 'conv-counsel'), '');
+    fs.appendFileSync(tx, `${JSON.stringify({ type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'turn 13' })}\n`, 'utf8');
+    assert.equal(runHook('PreInvocation', repo, tx, 'conv-counsel'), '');
+    fs.appendFileSync(tx, Array.from({ length: 11 }, (_, i) => `${JSON.stringify({ type: 'USER_INPUT', source: 'USER_EXPLICIT', content: `turn ${i + 14}` })}\n`).join(''), 'utf8');
+    assert.match(messageOf(runHook('PreInvocation', repo, tx, 'conv-counsel')), /虎符参谋 · 心流陪伴/);
 
+    fs.writeFileSync(userConfig, JSON.stringify({ display: { counsel_active: true }, hooks: { notify_mode: 'quiet' } }), 'utf8');
+    assert.equal(runHook('PreInvocation', repo, tx, 'conv-counsel-quiet'), '');
+
+    fs.writeFileSync(userConfig, JSON.stringify({ display: { counsel_active: true } }), 'utf8');
     runHook('SessionStart', repo, tx, 'conv-counsel-reanchor');
     fs.appendFileSync(tx, `${JSON.stringify({ type: 'CHECKPOINT', source: 'SYSTEM' })}\n`, 'utf8');
     const reanchored = messageOf(runHook('PreInvocation', repo, tx, 'conv-counsel-reanchor'));
@@ -1687,7 +1695,7 @@ test('v0.2.14 counsel reads recent observations with a 300-byte cap, silent fall
     assert.doesNotMatch(custom, /虎符参谋 · 心流陪伴/);
   } finally {
     if (prevUser === undefined) delete process.env.HUFU_USER_CONFIG; else process.env.HUFU_USER_CONFIG = prevUser;
-    for (const conv of ['conv-counsel', 'conv-counsel-reanchor', 'conv-counsel-degraded', 'conv-counsel-custom']) cleanupCursor(repo, conv);
+    for (const conv of ['conv-counsel', 'conv-counsel-quiet', 'conv-counsel-reanchor', 'conv-counsel-degraded', 'conv-counsel-custom']) cleanupCursor(repo, conv);
     fs.rmSync(home, { recursive: true, force: true });
     fs.rmSync(repo, { recursive: true, force: true });
   }

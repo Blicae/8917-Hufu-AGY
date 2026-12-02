@@ -18,6 +18,7 @@ const EXPECTED_PLUGIN_FILES = [
   'assets/logo.png',
   'rules/AGENTS.md',
   'skills/hufu-setup/SKILL.md',
+  'skills/hufu-counsel/SKILL.md',
   'skills/hufu-handoff/SKILL.md',
   'dist/mcp-server.mjs',
   'dist/hooks.mjs',
@@ -39,7 +40,7 @@ test('install-plugin copies all verified files, supports --check, and blocks sel
       encoding: 'utf8',
       windowsHide: true,
     });
-    assert.match(installOut, /13\/13 files verified/);
+    assert.match(installOut, /14\/14 files verified/);
 
     for (const rel of EXPECTED_PLUGIN_FILES) {
       const src = path.join(root, rel);
@@ -53,7 +54,12 @@ test('install-plugin copies all verified files, supports --check, and blocks sel
       encoding: 'utf8',
       windowsHide: true,
     });
-    assert.match(checkOut, /check .*\(13\/13 files verified\)/);
+    assert.match(checkOut, /check .*\(14\/14 files verified\)/);
+    const source = fs.readFileSync(script, 'utf8');
+    assert.match(source, /const tmp = `\$\{dst\}\.tmp\.\$\{process\.pid\}`/);
+    assert.match(source, /fs\.copyFileSync\(src, tmp\)/);
+    assert.match(source, /fs\.renameSync\(tmp, dst\)/);
+    assert.doesNotMatch(source, /fs\.copyFileSync\(src, dst\)/);
 
     assert.throws(
       () => execFileSync(process.execPath, [script, '--dest', root], { cwd: root, encoding: 'utf8', windowsHide: true, stdio: 'pipe' }),

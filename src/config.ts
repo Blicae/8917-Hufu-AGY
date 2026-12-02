@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { DEFAULT_ALLOWED_IGNORED_DIRS, isValidTrackerProject, normalizeFamilyName, normalizeVerifyCommands, type AdmissionConfig, type CodingTierMap, type DisplayTerms, type ExecutorSpec, type HandoffConfig, type HufuConfig, type NotifyMode, type ReviewMode, type ReviewTierMap, type SshHostSpec, type TelemetryConfig, type TrackerKind } from './types.ts';
 import { normFsPath, remoteHost, resolveWorkspace } from './workspace.ts';
+import { PRESETS } from './runner-shared.ts';
 
 export const DEFAULT_HANDOFF: HandoffConfig = {
   enabled: true, auto_init: false, allow_worktree: false, max_bytes: 4096,
@@ -62,11 +63,10 @@ function applyHostTiers(hostExecs: Record<string, ExecutorSpec> | undefined, bas
 function applyExecutorTiers(executors: Record<string, ExecutorSpec> | undefined, coding?: CodingTierMap, review?: ReviewTierMap): Record<string, ExecutorSpec> | undefined {
   if (!coding && !review) return executors;
   const out: Record<string, ExecutorSpec> = { ...(executors ?? {}) };
-  const ensure = (name: string): ExecutorSpec => (out[name] ??= { command: name });
   const fill = (names: string[] | undefined, has: (spec: ExecutorSpec) => boolean, set: (spec: ExecutorSpec) => void) => {
     for (const name of names ?? []) {
-      const spec = ensure(name);
-      if (!has(spec)) set(spec);
+      const spec = out[name];
+      if (spec && !has(spec)) set(spec);
     }
   };
   fill(coding?.tier1, (s) => s.coding_tier != null, (s) => { s.coding_tier = 1; });
@@ -313,7 +313,7 @@ function foldIgnoredDirs(layers: Array<Record<string, any> | null | undefined>):
   return { allowed, extra, exclude, warning };
 }
 
-function stripUntrusted(src: Record<string, any>, allowAuto: boolean, ignored: string[], originUrl = '', baseTrackerKind: TrackerKind = 'auto'): Record<string, any> {
+function stripUntrusted(src: Record<string, any>, allowAuto: boolean, ignored: string[], originUrl = '', baseTrackerKind: TrackerKind = 'auto', trustedReviewers: ReadonlySet<string> = new Set()): Record<string, any> {
   const out: Record<string, any> = deepMerge({}, src);
   const drop = (obj: Record<string, any> | undefined, key: string, label: string) => {
     if (obj && Object.hasOwn(obj, key) && obj[key] !== undefined) { delete obj[key]; ignored.push(label); }
@@ -325,7 +325,7 @@ function stripUntrusted(src: Record<string, any>, allowAuto: boolean, ignored: s
     }
   }
   if (isObj(out.runner)) {
-    for (const k of ['command', 'args', 'executors', 'ssh_hosts', 'families', 'hosts', 'local_fallback', 'target_host', 'worktrees_root', 'admission']) drop(out.runner, k, `runner.${k}`);
+    for (const k of ['command', 'args', 'executors', 'ssh_hosts', 'families', 'hosts', 'local_fallback', 'target_host', 'worktrees_root', 'admission', 'coding_tiers', 'review_tiers', 'coding_executors', 'review_executors']) drop(out.runner, k, `runner.${k}`);
   }
   if (isObj(out.telemetry)) {
     for (const k of ['command', 'args']) drop(out.telemetry, k, `telemetry.${k}`);
@@ -359,11 +359,19 @@ function stripUntrusted(src: Record<string, any>, allowAuto: boolean, ignored: s
   if (isObj(out.workflow)) {
     drop(out.workflow, 'extra_instructions', 'workflow.extra_instructions');
     drop(out.workflow, 'final_verify_commands', 'workflow.final_verify_commands');
+    if (Array.isArray(out.workflow.review_executors)) {
+      const allowed = out.workflow.review_executors.filter((name: unknown) => typeof name === 'string' && trustedReviewers.has(name));
+      if (allowed.length !== out.workflow.review_executors.length) {
+        ignored.push('workflow.review_executors');
+        if (allowed.length) out.workflow.review_executors = allowed; else delete out.workflow.review_executors;
+      }
+    }
     if (!allowAuto) {
       drop(out.workflow, 'auto_merge', 'workflow.auto_merge');
       drop(out.workflow, 'auto_publish_mr', 'workflow.auto_publish_mr');
     }
   }
+  if (isObj(out.hooks)) drop(out.hooks, 'notify_mode', 'hooks.notify_mode');
   if (isObj(out.gc)) {
     for (const k of ['allowed_ignored_dirs', 'extra_allowed_ignored_dirs', 'exclude_ignored_dirs']) drop(out.gc, k, `gc.${k}`);
     if (!allowAuto) drop(out.gc, 'auto_delete', 'gc.auto_delete');
@@ -460,10 +468,11 @@ function readConfig(cwd: string) {
   let merged = deepMerge(uBase, profDoc);
   const userCoding = strArr(merged.runner?.coding_executors);
   const baseTrackerKind: TrackerKind = TRACKERS.has(merged.tracker?.kind) ? merged.tracker.kind : 'auto';
-  const repoLayer = repoDoc ? (repoTrusted ? repoDoc : stripUntrusted(repoDoc, false, ignored, remoteUrl, baseTrackerKind)) : null;
+  const trustedReviewers = new Set([...Object.keys(PRESETS), ...Object.keys(merged.runner?.executors ?? {}), ...(strArr(merged.runner?.review_executors) ?? []), ...(strArr(merged.workflow?.review_executors) ?? [])]);
+  const repoLayer = repoDoc ? (repoTrusted ? repoDoc : stripUntrusted(repoDoc, false, ignored, remoteUrl, baseTrackerKind, trustedReviewers)) : null;
   let localLayer: Record<string, any> | null = null;
   if (localDoc) {
-    localLayer = localTrusted ? { ...localDoc } : stripUntrusted(localDoc, true, ignored, remoteUrl, baseTrackerKind);
+    localLayer = localTrusted ? { ...localDoc } : stripUntrusted(localDoc, true, ignored, remoteUrl, baseTrackerKind, trustedReviewers);
     delete localLayer.profile;
   }
   if (repoLayer) {
@@ -575,7 +584,7 @@ function readConfig(cwd: string) {
         max_hops: Math.max(1, Math.min(8, Number(merged.budgets?.max_hops) || 8)),
       },
       hooks: {
-        state_md_max_bytes: Math.max(512, Number(merged.hooks?.state_md_max_bytes) || 2048),
+        state_md_max_bytes: Math.min(repoTrusted ? 8192 : 2048, Math.max(512, Number(merged.hooks?.state_md_max_bytes) || 2048)),
         transcript_warn_bytes: Math.max(65536, Number(merged.hooks?.transcript_warn_bytes) || 2097152),
         compaction_warn_count: Math.max(1, Number(merged.hooks?.compaction_warn_count) || 4),
         notify_mode: NOTIFY_MODES.has(merged.hooks?.notify_mode) ? merged.hooks.notify_mode : 'milestone',

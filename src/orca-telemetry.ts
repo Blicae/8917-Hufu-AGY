@@ -170,7 +170,7 @@ const parseJson = (text: string): unknown => { try { return JSON.parse(text.repl
  */
 export async function collectBuiltinOrcaTelemetry(cfg: HufuConfig, deps: OrcaDeps = {}): Promise<TelemetrySnapshot> {
   const pools: Record<string, TelemetryPool> = {};
-  let now = new Date();
+  let now = new Date(), stale = false;
   try {
     now = clock(deps.now ?? now);
     const run = deps.run ?? defaultRun;
@@ -180,9 +180,10 @@ export async function collectBuiltinOrcaTelemetry(cfg: HufuConfig, deps: OrcaDep
     const results = await Promise.all([attempt('orca', ['account', 'list', '--json']), ...remoteOrcaProbes(cfg).map((p) => attempt('ssh', p.args))]);
     for (const res of results) {
       if (!res?.ok) continue;
-      const raw = parseJson(res.stdout), measured = snapshotPools(raw) ?? normalizeOrcaAccounts(raw, now);
+      const raw = parseJson(res.stdout), snapshot = snapshotPools(raw), measured = snapshot ?? normalizeOrcaAccounts(raw, now);
+      if (snapshot && isRecord(raw) && raw.stale === true) stale = true;
       for (const row of Object.values(measured)) remember(pools, row);
     }
   } catch { /* fails open: whatever was malformed contributes no pool */ }
-  return { source: 'builtin-orca', stale: false, checked_at: now.toISOString(), pools };
+  return { source: 'builtin-orca', stale, checked_at: now.toISOString(), pools };
 }
