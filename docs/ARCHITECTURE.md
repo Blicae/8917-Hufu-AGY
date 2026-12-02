@@ -7,7 +7,7 @@ flowchart LR
   chat[Antigravity 主对话] --> mcp[mcp-server.mjs]
   panel[纯只读面板 app.html] --> mcp
   hooks[hooks.mjs 生命周期 Hook] --> notify[milestone 增量通知]
-  hooks --> counsel[runbook.ts 参谋陪伴锚]
+  hooks --> counsel[hooks.ts 参谋陪伴锚]
   counsel --> prefs[(私有默契观察)]
   watch[hooks.mjs watch / autopilot] --> store[(SQLite WAL)]
   mcp --> engine[Engine + Gates + Routing]
@@ -104,13 +104,13 @@ flowchart LR
 
 `hooks.json` 只挂 `SessionStart`、`PreInvocation`、`Stop`。`hooks.ts` 与 `hooks-notify.ts` 维护每会话游标、压缩重锚和里程碑通知；`HUFU_DISABLE_HOOKS=1` 或 `HUFU_WORKER=1` 时直接退出，避免 Worker 嵌套钩子。参谋开启时，`hooks.ts` 只做薄接线，在压缩重锚或新用户轮次达到 12 轮后触发轻陪伴锚。
 
-`src/runbook.ts` 提供开放词表默认值、陪伴锚与私有默契只读边界，`src/hooks.ts` 只保留触发接线。它安全读取 `~/.hufu/counsel-prefs.jsonl` 的尾部小窗口，逐行核验 `{ ts, kind, scene, takeaway }`，仅取最近 3 条有效观察并以 300 UTF-8 字节封顶；文件缺失、损坏、非普通文件或不可读均静默降级，Hook 绝不写入该文件。进入宿主模型上下文的只有“存在共振 / 摩擦”的固定非原文提示，`scene` 与 `takeaway` 原文始终留在本机。
+`src/runbook.ts` 提供开放词表、值守手册匹配与专家急诊 / 会审仲裁纯函数；`src/hooks.ts` 负责陪伴锚和私有默契只读边界。后者安全读取 `~/.hufu/counsel-prefs.jsonl` 的尾部小窗口，逐行核验 `{ ts, kind, scene, takeaway }`，仅取最近 3 条有效观察并以 300 UTF-8 字节封顶；文件缺失、损坏、非普通文件或不可读均静默降级，Hook 绝不写入该文件。进入宿主模型上下文的只有“存在共振 / 摩擦”的固定非原文提示，`scene` 与 `takeaway` 原文始终留在本机。
 
 `node dist/hooks.mjs watch --cwd <repo>` 只读 SQLite，出现新卡片、提醒态或在途任务收敛时打印一次唤醒并退出。`node dist/hooks.mjs autopilot --cwd <repo>` 围绕已定案 Plan 使用 30 秒原子 PID 租约单活推进，支持同 `review_group` 串审、预授权自动合入与清树、冲突泊车及可信终验；收敛后将脱敏战报写入 `<git-common-dir>/hufu/autopilot-report.md`。两者都不是常驻服务。
 
 ## 参谋词表、默契与值守手册
 
-`display.counsel_active` 显性开启 `hufu-counsel`，不改变其他 Skill 或人设。`display.terms` 可覆盖六个显示键：`autopilot=夜巡`、`bulletin=战报`、`capsules=兵书残页`、`sparks=灵感匣`、`counsel=虎符参谋`、`runbook=值守手册`。需要异族专家急诊 / 会审仲裁时，`loadConfig` 将 `workflow.escalation_rounds`（默认 `1`，允许 `0/1/2`）归一化，陪伴锚据此明确限制参谋建议追加的轮次；引擎不会据此自动增派专家，专家意见也不替代引擎门禁。
+`display.counsel_active` 显性开启 `hufu-counsel`，不改变其他 Skill 或人设。`display.terms` 可覆盖六个显示键：`autopilot=夜巡`、`report=战报`、`capsules=兵书残页`、`sparks=灵感匣`、`counsel=虎符参谋`、`runbook=值守手册`。需要异族专家急诊 / 会审仲裁时，`loadConfig` 将 `workflow.escalation_rounds`（默认 `1`，允许 `0/1/2`）归一化并约束追加轮次；实际派发仍须满足值守手册、可信授权与既有门禁，专家意见不替代引擎门禁。
 
 `hufu-counsel` 只在真实协作出现正向共振或负向摩擦时追加一条观察，不索取评价、不讨好、不记录敏感业务正文。项目灵感写 `<git-common-dir>/hufu/sparks/`，跨项目灵感写 `~/.hufu/sparks/`，两级灵感匣均本机私有且天然不进 Git。战报复盘时，只有用户明确点头，成熟且非高危的习惯才增量写入 `~/.hufu/runbook.json`；没有初始化表单，也不借手册自动执行发布、合入、删除或权限变更。
 

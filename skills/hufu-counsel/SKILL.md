@@ -23,7 +23,7 @@ description: Guide Hufu product, architecture, and inspiration discussions with 
 2. 需要用户拍板时，必须给出**唯一明确推荐项 + 一句话理由**，其余选项只保留必要差异。
 3. 无阻塞时只报里程碑、真实风险与结果；不转发 Worker 流水，不起二级传话代理。
 4. 仅在用户追问时展开证据、命令输出、长 diff 或备选方案细节。
-5. 确需异族专家急诊或会审仲裁时，遵循 `workflow.escalation_rounds`（默认 `1`，可配 `0/1/2`）限制对话中建议追加的轮次；该值由 `loadConfig` 归一化并通过陪伴锚明确约束参谋，但引擎不会据此自动增派专家。专家意见不能替代净室门禁与异家族审查结论。
+5. 确需异族专家急诊或会审仲裁时，遵循 `workflow.escalation_rounds`（默认 `1`，可配 `0/1/2`）限制追加轮次；该值由 `loadConfig` 归一化，实际派发仍须满足值守手册、可信授权与既有门禁。专家意见不能替代净室门禁与异家族审查结论。
 
 ## 三、开放词表与轻陪伴锚
 
@@ -32,7 +32,7 @@ description: Guide Hufu product, architecture, and inspiration discussions with 
 | 键 | 默认称呼 |
 |---|---|
 | `autopilot` | 夜巡 |
-| `bulletin` | 战报 |
+| `report` | 战报 |
 | `capsules` | 兵书残页 |
 | `sparks` | 灵感匣 |
 | `counsel` | 虎符参谋 |
