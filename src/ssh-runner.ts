@@ -163,7 +163,7 @@ export async function runSshOp(op: string, req: Record<string, any>, runnerEnv: 
   const hosts = runnerEnv.sshHosts;
   if (!hosts || !Object.hasOwn(hosts, hostKey)) return unavailable(`unregistered ssh host: ${hostKey}`);
   const hostCfg = hosts[hostKey] ?? {}, sshTarget = hostCfg.ssh_host || hostKey;
-  if (typeof sshTarget !== 'string' || /^-|[\s\0]/.test(sshTarget)) return unavailable('invalid ssh target');
+  if (typeof sshTarget !== 'string' || /^-|[\s\x00-\x1f\x7f]/.test(sshTarget)) return unavailable('invalid ssh target');
   let script = '';
   try { script = loadRemoteWorkerSource(); } catch (e) { return unavailable((e as Error).message); }
   let promptText = '', contextText = '';

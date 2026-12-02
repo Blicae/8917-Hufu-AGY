@@ -129,8 +129,8 @@ test('local runner preserves the whole review when signature frames exceed the r
 test('SSH operations preserve liveness when host configuration is unavailable', async (t) => {
   const receipt = path.join(tmp(t), 'receipt.json');
   const noSsh = async () => assert.fail('invalid host must not invoke SSH');
-  const env = { sshHosts: { invalid: { ssh_host: '-bad-target' } } };
-  for (const host of ['unregistered', 'invalid', '', 'local']) {
+  const env = { sshHosts: { invalid: { ssh_host: '-bad-target' }, control: { ssh_host: 'bad\u0007target' } } };
+  for (const host of ['unregistered', 'invalid', 'control', '', 'local']) {
     const req = { host, dispatch_id: 'd1', receipt_path: receipt };
     for (const op of ['status', 'cancel']) {
       const res = await runSshOp(op, req, env, noSsh);
