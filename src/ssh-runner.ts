@@ -3,8 +3,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
 import { fileURLToPath } from 'node:url';
-import { redactInlineDiff, redactSecrets } from './env.ts';
-import { addModelFlag, diffCap, envJson, executorPreset, formatInlinePrompt, launchedModel, parseVerdict, quotaFromStderrTail, readJson, resolvedThinking, tailSummary, textField, thinkingFromArgs, writeJsonAtomic } from './runner-shared.ts';
+import { redactInlineDiff } from './env.ts';
+import { addModelFlag, compactRunnerSignatures, diffCap, envJson, executorPreset, formatInlinePrompt, launchedModel, parseVerdict, quotaFromStderrTail, readJson, redactRunnerText, resolvedThinking, runnerResultSummary, textField, thinkingFromArgs, writeJsonAtomic } from './runner-shared.ts';
 import { extractCliUsage } from './token-ledger.ts';
 import { resolveExecutorFamily, type DispatchObservation, type ExecutorSpec, type SshHostSpec } from './types.ts';
 export { quotaFromStderrTail } from './runner-shared.ts';
@@ -12,13 +12,13 @@ export { quotaFromStderrTail } from './runner-shared.ts';
 export type SshExecFn = (bin: string, args: string[], opts: { stdinText?: string; timeoutMs?: number }) => Promise<{ code: number | null; stdout: string; stderr: string; timedOut?: boolean; errCode?: string }>;
 export interface SshRunnerEnv { executors?: Record<string, ExecutorSpec>; families?: Record<string, string>; sshHosts?: Record<string, SshHostSpec> }
 export interface RemoteRawResult {
-  hufu_raw_result?: boolean; dispatch_id?: string; stdout?: string; stderr?: string; combined?: string; head_sha?: string | null;
+  hufu_raw_result?: boolean; dispatch_id?: string; stdout?: string; stdout_full?: string; stderr?: string; combined?: string; head_sha?: string | null;
   cancelled?: boolean; timed_out?: boolean; still_alive?: boolean; spawn_error?: string | null; exit_code?: number | null;
   worker_duration_ms?: number; timeout_s?: number; model_version?: string; thinking?: string; family?: string; role?: string;
   want_head?: string; executor?: string; run_dir?: string; command?: string;
 }
 
-const VALID_OPS = new Set(['start', 'status', 'cancel', 'inspect', 'merge-base', 'is-ancestor', 'merge-local', 'gc', 'host-probe', 'resolve-ref', 'ensure-worktree']);
+const VALID_OPS = new Set(['start', 'status', 'cancel', 'inspect', 'merge-base', 'is-ancestor', 'merge-local', 'gc', 'host-probe', 'resolve-ref', 'ensure-worktree', 'diff-overlap', 'publish-branch']);
 const INLINE_DIFF_SSH_TIMEOUT_MS = 26_000;
 const REMOTE_BOOT = `python3 -u -c "import json,sys;getattr(sys.stdout,'reconfigure',lambda **k:None)(encoding='utf-8');p=json.loads(sys.stdin.buffer.read().decode('utf-8'));exec(p['script'],{'__name__':'__main__','_P':p})"`;
 let workerSource: string | undefined, finalizeSource: string | undefined;
@@ -73,11 +73,23 @@ export function buildLaunch(req: Record<string, unknown>, spec: ExecutorSpec, ho
 export const buildInlinePrompt = (prompt: string, stat: string, diff: string, range: string, capBytes: number): string =>
   formatInlinePrompt(prompt, stat, diff, range, capBytes, (text) => redactInlineDiff(text).replaceAll('[REDACTED_SECRET]', '[REDACTED]'));
 
-export function finalizeRawResult(raw: RemoteRawResult): DispatchObservation {
+export function finalizeRawResult(raw: RemoteRawResult, writeReviewSummary = (file: string, text: string) => {
+  fs.writeFileSync(file, text, { encoding: 'utf8', mode: 0o600 });
+}): DispatchObservation {
   const did = String(raw.dispatch_id ?? '');
-  const summary = tailSummary(raw.combined || '', (s) => redactSecrets(redactInlineDiff(s)).text) || (raw.exit_code === 0 ? 'completed' : `exit ${raw.exit_code ?? 'error'}`);
-  const extracted = extractCliUsage(raw.combined || '', { cli: textField(raw.executor), family: textField(raw.family) });
-  const usage = extracted.usage ?? undefined, base: DispatchObservation = { schema_version: 1, dispatch_id: did, remote: 'dead' };
+  const combined = raw.combined || '', stderr = raw.stderr || '';
+  const output = combined || stderr || raw.stdout || '';
+  const hint = { cli: textField(raw.executor), family: textField(raw.family) };
+  // The worker appends stderr to combined. Keep diagnostics out of review verdicts.
+  const combinedStdout = !stderr ? combined : combined.endsWith(stderr) ? combined.slice(0, -stderr.length) : '';
+  const stdout = raw.stdout_full || raw.stdout?.trim() || combinedStdout;
+  const extracted = extractCliUsage(stdout, hint);
+  const recovered = !extracted.assistant_text?.trim() && combinedStdout && combinedStdout !== stdout ? extractCliUsage(combinedStdout, hint) : null;
+  const assistantText = extracted.assistant_text?.trim() || recovered?.assistant_text?.trim();
+  const cleanText = assistantText ? redactRunnerText(assistantText) : '';
+  const summary = runnerResultSummary(cleanText, output, stderr, raw.exit_code);
+  const usage = extracted.usage ?? recovered?.usage ?? extractCliUsage(stderr, hint).usage ?? undefined;
+  const base: DispatchObservation = { schema_version: 1, dispatch_id: did, remote: 'dead' };
   let obs: DispatchObservation;
   if (raw.spawn_error) obs = { ...base, kind: 'error', error_code: 'SPAWN_FAIL', summary: `CLI spawn failed: ${raw.command || 'cli'} (${raw.spawn_error})` };
   else if (raw.cancelled) obs = { ...base, kind: 'error', summary: 'cancelled' };
@@ -86,15 +98,18 @@ export function finalizeRawResult(raw: RemoteRawResult): DispatchObservation {
     const quota = quotaFromStderrTail(raw.stderr || '');
     obs = { ...base, kind: 'error', exit_code: raw.exit_code, ...(quota ? { error_code: 'QUOTA_FREEZE' as const, retry_after_sec: 120 } : {}), ...(usage ? { usage } : {}), summary };
   } else if (raw.role === 'review') {
+    const summaryPath = raw.run_dir ? path.join(raw.run_dir, 'review-summary.md') : '';
+    if (summaryPath) {
+      try { writeReviewSummary(summaryPath, cleanText || redactRunnerText(compactRunnerSignatures(raw.stdout || output)) || 'empty review output'); } catch { /* receipt can still be finalized */ }
+    }
     const real = typeof raw.head_sha === 'string' && /^[0-9a-f]{40}$/i.test(raw.head_sha) ? raw.head_sha.toLowerCase() : '';
     const want = typeof raw.want_head === 'string' ? raw.want_head : '';
     if (want && real && want !== real) obs = { ...base, kind: 'error', exit_code: 0, summary: 'worktree HEAD changed during review' };
     else {
-      let parsed = parseVerdict(raw.stdout || '');
-      if (parsed.verdict_invalid && extracted.assistant_text) { const ft = parseVerdict(extracted.assistant_text); if (!ft.verdict_invalid) parsed = ft; }
+      const parsed = parseVerdict(assistantText || raw.stdout || '');
       const passOk = parsed.verdict !== 'pass' || Boolean(real && real === (want || real));
       obs = real && passOk
-        ? { ...base, kind: 'done', exit_code: 0, ...(usage ? { usage } : {}), summary, review: { family: textField(raw.family), head_sha: real, verdict: parsed.verdict, verdict_invalid: parsed.verdict_invalid, summary_path: raw.run_dir ? path.join(raw.run_dir, 'review-summary.md') : '' } }
+        ? { ...base, kind: 'done', exit_code: 0, ...(usage ? { usage } : {}), summary, review: { family: textField(raw.family), head_sha: real, verdict: parsed.verdict, verdict_invalid: parsed.verdict_invalid, summary_path: summaryPath } }
         : { ...base, kind: 'error', exit_code: 0, summary: 'missing 40-char head_sha for review' };
     }
   } else {
@@ -140,13 +155,17 @@ const deadObs = (dispatchId: string, errorCode: 'SPAWN_FAIL' | 'UNSUPPORTED', su
 export async function runSshOp(op: string, req: Record<string, any>, runnerEnv: SshRunnerEnv = {}, execFn: SshExecFn = defaultSshExec): Promise<{ code: number; out: unknown }> {
   if (!VALID_OPS.has(op)) return { code: 1, out: { error: `unsupported op: ${op}` } };
   const hostKey = String(req.host ?? '').trim(), dispatchId = String(req.dispatch_id ?? '');
-  if (!hostKey || hostKey === 'local') return { code: 1, out: deadObs(dispatchId, 'UNSUPPORTED', `ssh-runner requires remote host (got ${hostKey || 'empty'})`) };
+  const unavailable = (summary: string, errorCode: 'SPAWN_FAIL' | 'UNSUPPORTED' = 'SPAWN_FAIL') => {
+    if (op === 'status' || op === 'cancel') return { code: 0, out: { schema_version: 1, dispatch_id: dispatchId, remote: 'unknown', summary } };
+    return { code: 1, out: op === 'start' ? deadObs(dispatchId, errorCode, summary) : { error: summary } };
+  };
+  if (!hostKey || hostKey === 'local') return unavailable(`ssh-runner requires remote host (got ${hostKey || 'empty'})`, 'UNSUPPORTED');
   const hosts = runnerEnv.sshHosts;
-  if (!hosts || !Object.hasOwn(hosts, hostKey)) return { code: 1, out: deadObs(dispatchId, 'SPAWN_FAIL', `unregistered ssh host: ${hostKey}`) };
+  if (!hosts || !Object.hasOwn(hosts, hostKey)) return unavailable(`unregistered ssh host: ${hostKey}`);
   const hostCfg = hosts[hostKey] ?? {}, sshTarget = hostCfg.ssh_host || hostKey;
-  if (/^-/.test(sshTarget) || /[\r\n\0]/.test(sshTarget)) return { code: 1, out: deadObs(dispatchId, 'SPAWN_FAIL', `invalid ssh target: ${sshTarget}`) };
+  if (typeof sshTarget !== 'string' || /^-|[\s\x00-\x1f\x7f]/.test(sshTarget)) return unavailable('invalid ssh target');
   let script = '';
-  try { script = loadRemoteWorkerSource(); } catch (e) { return { code: 1, out: deadObs(dispatchId, 'SPAWN_FAIL', (e as Error).message) }; }
+  try { script = loadRemoteWorkerSource(); } catch (e) { return unavailable((e as Error).message); }
   let promptText = '', contextText = '';
   const failBeforeStart = (summary: string) => { const err = deadObs(dispatchId, 'SPAWN_FAIL', summary); if (req.receipt_path) writeJsonAtomic(String(req.receipt_path), err); return { code: 0, out: err }; };
   if (op === 'start') {
@@ -189,7 +208,7 @@ export async function runSshOp(op: string, req: Record<string, any>, runnerEnv: 
     script, op, req, host_cfg: minHostCfg,
     ...(op === 'start' ? { executors: startExecutors ?? {}, families: startFamilies ?? {}, prompt_text: promptText, finalize_js: finalizeJs, ...(launch ? { launch } : {}), ...(inlineReady ? { inline_ready: true } : {}), ...(String(req.context_path ?? '') ? { context_text: contextText } : {}) } : {}),
   };
-  const res = await call(payload, op === 'start' ? 40000 : 20000);
+  const res = await call(payload, op === 'publish-branch' ? 130_000 : op === 'start' ? 40_000 : 20_000);
   if (res.timedOut || res.code === null || res.code !== 0) {
     const msg = (res.stderr || res.stdout || (res.timedOut ? `ssh ${op} timeout` : `ssh ${op} failed (${res.errCode ?? res.code})`)).trim().slice(0, 500);
     if (op === 'start' || op === 'status') {
@@ -202,7 +221,21 @@ export async function runSshOp(op: string, req: Record<string, any>, runnerEnv: 
   }
   const parsed = parseOut<Record<string, unknown>>(res.stdout);
   if (!parsed) return op === 'start' || op === 'status' ? { code: 0, out: { schema_version: 1, dispatch_id: dispatchId, remote: 'unknown', kind: 'error', summary: 'invalid json from ssh runner' } } : { code: 1, out: { error: 'invalid json from ssh runner' } };
-  const out = parsed.hufu_raw_result === true ? finalizeRawResult(parsed as RemoteRawResult) : parsed;
+  let out: Record<string, unknown> | DispatchObservation = parsed;
+  if (parsed.hufu_raw_result === true) {
+    let reviewText = '';
+    const obs = finalizeRawResult(parsed as RemoteRawResult, (_file, text) => { reviewText = text; });
+    if (op === 'status' && obs.dispatch_id === dispatchId && obs.review && reviewText) {
+      obs.review.summary_path = '';
+      // The SSH host resolves the artifact path from the dispatch ID.
+      try {
+        const saved = await call({ script, op: 'commit-receipt', req, host_cfg: minHostCfg, obs, review_text: reviewText }, 5000);
+        const receipt = saved.code === 0 ? parseOut<DispatchObservation>(saved.stdout) : null;
+        if (receipt?.dispatch_id === dispatchId && typeof receipt.review?.summary_path === 'string') obs.review.summary_path = receipt.review.summary_path;
+      } catch { /* the recovered observation is still usable */ }
+    }
+    out = obs;
+  }
   if ((op === 'start' || op === 'status') && req.receipt_path) {
     const obs = out as DispatchObservation;
     if (obs.remote === 'dead' || obs.remote === 'unknown' || op === 'start') writeJsonAtomic(String(req.receipt_path), obs);

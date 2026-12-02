@@ -432,13 +432,14 @@ test('v0.2.4 ssh-runner builds short BatchMode stdin bootstrap, enforces safety,
 
     // Unregistered hosts are refused before any ssh spawn. A registered host whose target starts with '-' is still rejected.
     const rMystery = await runSshOp('status', { dispatch_id: 'd9', host: 'mystery-box' }, envCfg, mockExec);
-    assert.equal((rMystery.out as { error_code: string }).error_code, 'SPAWN_FAIL');
+    assert.equal((rMystery.out as { remote: string }).remote, 'unknown');
     assert.match(String((rMystery.out as { summary?: string }).summary), /unregistered ssh host/);
     const rDash = await runSshOp('status', { dispatch_id: 'd2b', host: 'evil-box' }, { sshHosts: { 'evil-box': { ssh_host: '-oProxyCommand=evil' } } }, mockExec);
-    assert.equal((rDash.out as { error_code: string }).error_code, 'SPAWN_FAIL');
+    assert.equal((rDash.out as { remote: string }).remote, 'unknown');
     assert.match(String((rDash.out as { summary?: string }).summary), /invalid ssh target/);
     const rBad = await runSshOp('status', { dispatch_id: 'd2', host: '-oProxyCommand=evil' }, {}, mockExec);
-    assert.equal((rBad.out as { error_code: string }).error_code, 'SPAWN_FAIL');
+    assert.equal((rBad.out as { remote: string }).remote, 'unknown');
+    assert.match(String((rBad.out as { summary?: string }).summary), /unregistered ssh host/);
     const rLoc = await runSshOp('start', { dispatch_id: 'd3', host: 'local' }, {}, mockExec);
     assert.equal((rLoc.out as { error_code: string }).error_code, 'UNSUPPORTED');
   } finally {
@@ -1969,7 +1970,7 @@ console.log('TAIL_MARKER_LAST_LINE');
       adapter.start({ schema_version: 1, ticket_id: 'T-OBS2', dispatch_id: id, revision: 1, host: 'local', worktree: wt, branch: 'feat/local', prompt_path: promptPath, receipt_path: path.join(root, id, 'receipt.json'), executor, role, ...extra } as DispatchRequest);
     const waitDead = async (id: string, rPath: string) => {
       let obs: DispatchObservation = { schema_version: 1, dispatch_id: id, remote: 'alive' };
-      await waitUntil(async () => { obs = await adapter.status(id, 'local', rPath); return obs.remote === 'dead' || obs.remote === 'unknown'; }, 15000);
+      await waitUntil(async () => { obs = await adapter.status(id, 'local', rPath); return obs.remote === 'dead'; }, 15000);
       return obs;
     };
 

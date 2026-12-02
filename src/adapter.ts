@@ -5,8 +5,8 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { probeLocalHost } from './admission.ts';
 import { buildRemoteRunnerEnv, buildWorkerEnv } from './env.ts';
-import { isSha40, isValidTrackerProject, SHA40_RE, type DispatchObservation, type DispatchRequest, type ExecutorSpec, type HostHealthSnapshot, type HufuConfig, type MrDetail, type RemoveWorktreeResult, type RunnerAdapter, type Sha40, type TrackerSnapshot, type WorktreeInspection } from './types.ts';
-import { codexReviewArgs, dispatchCommandMark, hasDispatchMark, PRESETS, readPidFile, readProcessCommand } from './runner-shared.ts';
+import { isSha40, isValidTrackerProject, SHA40_RE, type DispatchObservation, type DispatchRequest, type ExecutorSpec, type HostHealthSnapshot, type HufuConfig, type MrDetail, type PublishMrResult, type RemoveWorktreeResult, type RunnerAdapter, type Sha40, type TrackerSnapshot, type WorktreeInspection } from './types.ts';
+import { codexReviewArgs, dispatchCommandMark, hasDispatchMark, PRESETS, readPidFile, readProcessCommand, redactRunnerText } from './runner-shared.ts';
 import { remoteHost } from './workspace.ts';
 export { buildWorkerEnv } from './env.ts';
 export { CODEX_REVIEW_ARGS_POSIX, CODEX_REVIEW_ARGS_WINDOWS, codexReviewArgs, dispatchCommandMark } from './runner-shared.ts';
@@ -96,7 +96,8 @@ export function defaultExec(bin: string, args: string[], opts: { cwd?: string; e
     let stdout = '', stderr = '', done = false; const finish = (r: RunResult) => { if (!done) { done = true; resolve(r); } };
     const child = spawn(bin, args, { shell: false, windowsHide: true, cwd: opts.cwd, env: opts.env });
     const timer = opts.timeoutMs ? setTimeout(() => { try { child.kill(); } catch {} finish({ code: null, stdout, stderr, timedOut: true }); }, opts.timeoutMs) : undefined;
-    child.stdout?.on('data', (c) => { stdout += c; }); child.stderr?.on('data', (c) => { stderr += c; });
+    child.stdout?.setEncoding('utf8').on('data', (c) => { stdout += c; });
+    child.stderr?.setEncoding('utf8').on('data', (c) => { stderr += c; });
     child.on('error', (err) => { if (timer) clearTimeout(timer); finish({ code: null, stdout, stderr: stderr + String((err as Error).message) }); });
     child.on('close', (code) => { if (timer) clearTimeout(timer); finish({ code, stdout, stderr }); });
   });
@@ -119,12 +120,19 @@ function detachLinks(root: string, tracked: Set<string>): string | null {
   return null;
 }
 function extraIgnored(payload: string, allow: readonly string[], root: string): string[] {
-  const found: string[] = [], isStatDir = (c: string) => { try { return fs.statSync(path.join(root, c)).isDirectory(); } catch { return false; } };
+  const found: string[] = [], allowBuildInfo = ['dist', 'build', '.cache'].some((name) => allow.includes(name));
   for (const rec of payload.split('\0')) {
     if (!rec.startsWith('!! ')) continue;
-    const raw = rec.slice(3).replace(/\\/g, '/'), clean = raw.replace(/\/+$/, ''), isDir = raw.endsWith('/') || (Boolean(clean) && isStatDir(clean));
-    const parts = clean.split('/').filter(Boolean), dirs = isDir ? parts : parts.slice(0, -1);
-    if (clean && !dirs.some((p) => allow.includes(p))) found.push(clean);
+    const raw = rec.slice(3), clean = raw.replace(/\/+$/, '');
+    if (!clean) continue;
+    const parts = clean.split('/'), name = parts.pop()!;
+    if (parts.some((p) => allow.includes(p)) || (allowBuildInfo && raw.endsWith('.tsbuildinfo'))) continue;
+    if (allow.includes(name)) {
+      if (raw.endsWith('/') || (!parts.length && (name === '.coverage' || name === '.eslintcache'))) continue;
+      // Git can report a directory symlink or junction without a trailing slash.
+      try { if (fs.statSync(path.join(root, clean)).isDirectory()) continue; } catch { /* keep unverifiable entries */ }
+    }
+    found.push(clean);
   }
   return found;
 }
@@ -178,7 +186,7 @@ function readObs(id: string, file: string | undefined, fallback: DispatchObserva
 }
 const errObs = (id: string, summary: string, error_code?: DispatchObservation['error_code'], exit_code?: number | null): DispatchObservation => ({ schema_version: 1, dispatch_id: id, remote: 'unknown', kind: 'error', summary, error_code, exit_code });
 const HUFU_DIRTY_OK = /^\?\? \.hufu\/(?:(?:STATE|HANDOFF)\.md|handoffs\/[0-9a-f]{6,24}\.md|states\/[A-Za-z0-9._-]{1,48}\.md)$/;
-const BAD_BRANCH = /^\s*$|^\-|[\0\r\n\s]|\.\./;
+const BAD_BRANCH = /^$|^[-/]|[\s\x00-\x20\x7f~^:?*\\\[]|\.\.|@\{|\/\/|[/.]$|(?:^|\/)\.|\.lock(?:\/|$)/;
 const finiteNum = (v: unknown): number | null => typeof v === 'number' && Number.isFinite(v) ? v : null;
 function asHealth(host: string, raw: unknown): HostHealthSnapshot | null {
   if (!raw || typeof raw !== 'object') return null;
@@ -212,7 +220,7 @@ export class LocalRunnerAdapter implements RunnerAdapter {
   private wEnv() { return buildWorkerEnv({ ...process.env, ...this.baseEnv }); }
   private gitReadEnv() { return { ...process.env, ...this.baseEnv, GIT_TERMINAL_PROMPT: '0' }; }
   private roEnv(passthrough?: readonly string[]) { return buildRemoteRunnerEnv({ ...process.env, ...this.baseEnv }, passthrough); }
-  private tRun(args: string[], cli = this.cfg.tracker.cli, timeoutMs?: number) { const [bin, full] = cliOf(cli, args); return this.exec(bin, full, { env: { ...process.env, ...this.baseEnv }, timeoutMs: timeoutMs ?? this.timeoutMs ?? 20000 }); }
+  private tRun(args: string[], cli = this.cfg.tracker.cli, timeoutMs?: number, cwd?: string) { const [bin, full] = cliOf(cli, args); return this.exec(bin, full, { cwd, env: { ...process.env, ...this.baseEnv }, timeoutMs: timeoutMs ?? this.timeoutMs ?? 20000 }); }
   private trackerCli(kind: 'gitlab' | 'github') { const cli = this.cfg.tracker.cli, custom = cli && cli !== 'auto' && cli !== 'git'; return kind === 'github' ? (custom ? cli : 'gh') : (custom ? cli : 'glab'); }
   private resolveRunner(host?: string): { bin: string; baseArgs: string[]; builtin: boolean } {
     const cmd = this.cfg.runner.command.trim();
@@ -260,13 +268,18 @@ export class LocalRunnerAdapter implements RunnerAdapter {
     fs.writeFileSync(file, JSON.stringify(payload), { mode: 0o600 });
     this.ownReqFiles.add(file);
     let timedOut = false;
-    try { const res = await this.exec(bin, [...baseArgs, op, '--request', file], { cwd, env: { ...runnerEnv, ...extraEnv }, timeoutMs: this.timeoutMs ?? (remote && op === 'start' ? 45000 : 20000) }); timedOut = Boolean(res.timedOut); return res; }
+    const timeoutMs = this.timeoutMs ?? (op === 'publish-branch' ? 140_000 : remote && op === 'start' ? 45_000 : 20_000);
+    try { const res = await this.exec(bin, [...baseArgs, op, '--request', file], { cwd, env: { ...runnerEnv, ...extraEnv }, timeoutMs }); timedOut = Boolean(res.timedOut); return res; }
     finally { if (!timedOut) { this.ownReqFiles.delete(file); try { fs.unlinkSync(file); } catch { /* transport file only */ } } }
   }
   async start(req: DispatchRequest): Promise<DispatchObservation> {
     this.receipts.set(req.dispatch_id, req.receipt_path); const run = await this.runner('start', { ...req }, req.host === 'local' ? req.worktree : undefined);
     if (run.timedOut) return readObs(req.dispatch_id, req.receipt_path, 'unknown') ?? errObs(req.dispatch_id, 'runner timeout');
     if (run.code === null) return errObs(req.dispatch_id, run.stderr.slice(0, 500), 'SPAWN_FAIL');
+    if (run.code !== 0 && req.host !== 'local') {
+      const rejected = toObs(req.dispatch_id, parseJson(run.stdout), 'unknown');
+      if (rejected?.remote === 'dead' && (rejected.error_code === 'SPAWN_FAIL' || rejected.error_code === 'UNSUPPORTED')) return rejected;
+    }
     return readObs(req.dispatch_id, req.receipt_path, run.code === 0 ? 'dead' : 'unknown') ?? errObs(req.dispatch_id, 'missing receipt', undefined, run.code);
   }
   async status(id: string, host: string, receiptPath?: string): Promise<DispatchObservation> {
@@ -451,11 +464,93 @@ export class LocalRunnerAdapter implements RunnerAdapter {
           ['mr', 'list', '--merged', '-R', project, '--source-branch', sourceBranch, '--target-branch', targetBranch, '-F', 'json'],
         ];
     for (const args of argSets) {
-      const r = await this.tRun(args, cli, 8000);
+      const r = await this.tRun(args, cli, 8000, this.repoDir);
       const hit = r.code === 0 ? pick(r.stdout) : null;
       if (hit) return hit;
     }
     return null;
+  }
+  private pushFailure(stderr: string, stdout: string): string {
+    const hooks = new Set<string>(), diagnostics: string[] = [];
+    let refused = false;
+    // Git reports a silent pre-push failure as a generic push error on stderr.
+    for (const line of stderr.split(/\r?\n/)) {
+      const event = line.startsWith('{"event":') ? parseJson(line) : null;
+      if (typeof event?.sid !== 'string') { diagnostics.push(line); continue; }
+      if (!Number.isInteger(event.child_id)) continue;
+      const child = `${event.sid}:${event.child_id}`;
+      if (event.event === 'child_start' && event.hook_name === 'pre-push') hooks.add(child);
+      if (event.event === 'child_exit' && hooks.has(child) && Number.isInteger(event.code) && event.code !== 0) refused = true;
+    }
+    const message = diagnostics.join('\n').trim() || stdout.trim();
+    return refused ? `pre-push hook declined${message ? `\n${message}` : ''}` : message;
+  }
+  async publishMr(host: string, worktree: string, project: string, branch: string, targetBranch: string, expectedSha: Sha40, title: string, body: string, guard?: () => boolean): Promise<PublishMrResult> {
+    const revoked = { ok: false, code: 'failed', error: 'auth_revoked' } as const;
+    const kind = await this.detectTracker(this.repoDir);
+    if (kind === 'local') return { ok: false, code: 'unsupported', error: 'local tracker does not support merge requests' };
+    if (!isValidTrackerProject(project) || BAD_BRANCH.test(branch) || BAD_BRANCH.test(targetBranch) || !isSha40(expectedSha)) {
+      return { ok: false, code: 'failed', error: 'invalid project, branch or expected_sha' };
+    }
+    if (guard && !guard()) return revoked;
+    const view = await this.inspectWorktree(host, worktree);
+    if (!view.clean) return { ok: false, code: 'dirty', error: 'worktree is not clean' };
+    if (view.head_sha !== expectedSha) return { ok: false, code: 'head_mismatch', error: 'worktree HEAD differs from reviewed SHA' };
+
+    let pushError = '';
+    if (host === 'local') {
+      const env: NodeJS.ProcessEnv = this.gitReadEnv(), ref = `refs/heads/${branch}`;
+      delete env.HUFU_WORKER;
+      delete env.HUFU_DISABLE_HOOKS;
+      const source = await this.exec('git', ['-C', worktree, 'rev-parse', '--verify', ref], { env, timeoutMs: this.timeoutMs });
+      if (source.code !== 0 || source.stdout.trim() !== expectedSha) return { ok: false, code: 'head_mismatch', error: 'branch differs from reviewed SHA' };
+      if (guard && !guard()) return revoked;
+      const r = await this.exec('git', ['-C', worktree, 'push', '-u', 'origin', `${ref}:${ref}`], { env: { ...env, GIT_TRACE2_EVENT: '2' }, timeoutMs: this.timeoutMs ?? 120_000 });
+      if (r.code !== 0) pushError = this.pushFailure(r.stderr, r.stdout) || (r.timedOut ? 'git push timed out' : 'git push failed');
+    } else {
+      if (guard && !guard()) return revoked;
+      const r = await this.runner('publish-branch', { host, worktree, branch, expected_sha: expectedSha });
+      const pushed = r.timedOut ? null : parseJson(r.stdout);
+      if (r.code === 0 && (pushed?.code === 'dirty' || pushed?.code === 'head_mismatch')) return { ok: false, code: pushed.code, error: pushed.error };
+      if (r.code !== 0 || pushed?.ok !== true) pushError = String(pushed?.error || r.stderr || (r.timedOut ? 'remote git push timed out' : 'remote git push failed'));
+    }
+    if (pushError) {
+      const error = redactRunnerText(pushError).slice(0, 500);
+      if (/pre-push|hook declined/i.test(pushError)) return { ok: false, code: 'hook_failed', error };
+      if (/permission (?:to .* )?denied|authentication failed|could not read username/i.test(pushError)) {
+        return { ok: false, code: 'push_auth', error, guidance: '运行 doctor 或 hufu-setup 配置执行主机的 Git 推送权限，或手工推送后调用 hufu_bind_mr。' };
+      }
+      return { ok: false, code: 'failed', error };
+    }
+
+    const mrHeadMismatch = { ok: false, code: 'head_mismatch', error: 'merge request source differs from reviewed SHA' } as const;
+    const find = async () => {
+      const hit = await this.findMrByBranch(project, branch, targetBranch);
+      if (hit?.source_sha && hit.source_sha !== expectedSha) return mrHeadMismatch;
+      return hit && Number.isInteger(hit.iid) && hit.iid > 0 && hit.url ? { ok: true, iid: hit.iid, url: hit.url } : null;
+    };
+    const existing = await find();
+    if (existing) return existing;
+    if (guard && !guard()) return revoked;
+    const gh = kind === 'github';
+    const endpoint = gh ? `repos/${this.encProject(project)}/pulls` : `projects/${encodeURIComponent(project)}/merge_requests`;
+    const args = gh ? ['-f', `title=${title}`, '-f', `head=${branch}`, '-f', `base=${targetBranch}`, '-f', `body=${body}`]
+      : ['-f', `source_branch=${branch}`, '-f', `target_branch=${targetBranch}`, '-f', `title=${title}`, '-f', `description=${body}`];
+    const res = await this.tRun(['api', '-X', 'POST', endpoint, ...args], this.trackerCli(kind), undefined, this.repoDir);
+    if (res.code === 0) {
+      const data = parseJson(res.stdout), iid = gh ? data?.number : data?.iid, url = gh ? data?.html_url : data?.web_url;
+      const sourceSha = gh ? shaOf(data?.head?.sha) : shaOf(data?.diff_refs?.head_sha) ?? shaOf(data?.sha);
+      if (sourceSha && sourceSha !== expectedSha) return mrHeadMismatch;
+      if (Number.isInteger(iid) && iid > 0 && typeof url === 'string' && url) return { ok: true, iid, url };
+      return { ok: false, code: 'failed', error: 'invalid tracker response' };
+    }
+    const failure = [res.stderr, res.stdout].filter(Boolean).join('\n').trim();
+    if (/already (?:exists|open|been taken)/i.test(failure)) { const hit = await find(); if (hit) return hit; }
+    const error = redactRunnerText(failure).slice(0, 500) || 'tracker API request failed';
+    if (/\b(?:401|403|unauthorized|forbidden)\b|bad credentials|authentication failed|auth login/i.test(failure)) {
+      return { ok: false, code: 'tracker_auth', error, guidance: `在控制面执行 ${gh ? 'gh' : 'glab'} auth login 后重试。` };
+    }
+    return { ok: false, code: 'failed', error };
   }
   async fetchMrDetail(project: string, iid: number): Promise<MrDetail | null> {
     const kind = await this.detectTracker(this.repoDir);
@@ -567,6 +662,20 @@ export class LocalRunnerAdapter implements RunnerAdapter {
     if (mrIid != null) { const f = await this.exec('git', ['-C', worktree, 'fetch', 'origin', `refs/merge-requests/${mrIid}/head`], { env: this.gitReadEnv(), timeoutMs: this.timeoutMs ?? 10000 }); if (f.code === 0) { const a = await this.exec('git', ['-C', worktree, 'merge-base', '--is-ancestor', headSha, 'FETCH_HEAD'], { env: this.wEnv() }); mrContains = a.code === 0; } }
     const mSha = mb.code === 0 ? mb.stdout.trim() : '';
     return { merge_base: isSha40(mSha) ? mSha : null, is_ancestor: anc.code === 0, mr_head_contains: mrContains };
+  }
+  async changedFilesOverlap(host: string, worktree: string, baseSha: Sha40, headA: Sha40, headB: Sha40): Promise<boolean | null> {
+    if (![baseSha, headA, headB].every((sha) => typeof sha === 'string' && /^[0-9a-f]{40}$/i.test(sha))) return null;
+    const base = baseSha.toLowerCase(), aHead = headA.toLowerCase(), bHead = headB.toLowerCase();
+    if (host !== 'local') {
+      const r = await this.runner('diff-overlap', { host, worktree, base_sha: base, head_a: aHead, head_b: bHead });
+      const overlap = r.code === 0 && !r.timedOut ? parseJson(r.stdout)?.overlap : null;
+      return typeof overlap === 'boolean' ? overlap : null;
+    }
+    const diff = (head: Sha40) => this.exec('git', ['-C', worktree, 'diff', '--no-renames', '--name-only', '-z', `${base}..${head}`, '--'], { env: this.wEnv(), timeoutMs: this.timeoutMs });
+    const [a, b] = await Promise.all([diff(aHead), diff(bHead)]);
+    if (a.code !== 0 || b.code !== 0) return null;
+    const files = new Set(a.stdout.split('\0').filter(Boolean));
+    return b.stdout.split('\0').some((file) => files.has(file));
   }
   async inspectWorktree(host: string, worktree: string, allowedIgnored?: string[]): Promise<WorktreeInspection> {
     const allowed = allowedIgnored ?? this.cfg.gc.allowed_ignored_dirs;

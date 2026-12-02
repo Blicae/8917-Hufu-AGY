@@ -6,7 +6,7 @@ import { performance } from 'node:perf_hooks';
 import { StringDecoder } from 'node:string_decoder';
 import { fileURLToPath } from 'node:url';
 import { buildWorkerEnv, redactInlineDiff, redactSecrets } from './env.ts';
-import { addModelFlag, diffCap, dispatchCommandMark, envJson, executorPreset, formatInlinePrompt, hasDispatchMark, launchedModel, parseVerdict, quotaFromStderrTail, readJson, readPidFile, readProcessCommand, resolvedThinking, tailSummary, textField, thinkingFromArgs, writeJsonAtomic } from './runner-shared.ts';
+import { addModelFlag, compactRunnerSignatures, diffCap, dispatchCommandMark, envJson, executorPreset, formatInlinePrompt, hasDispatchMark, launchedModel, parseVerdict, quotaFromStderrTail, readJson, readPidFile, readProcessCommand, redactRunnerText, resolvedThinking, runnerResultSummary, textField, thinkingFromArgs, writeJsonAtomic } from './runner-shared.ts';
 import { extractCliUsage } from './token-ledger.ts';
 import { isSha40, normalizeFamilyName, type DispatchObservation, type DispatchRequest, type ExecutorSpec } from './types.ts';
 
@@ -200,10 +200,11 @@ function handleStart(reqFile: string): number {
 
 function handleStatus(reqFile: string): number {
   const req = readJson<{ dispatch_id?: string; receipt_path?: string }>(reqFile), id = req?.dispatch_id ?? '', rPath = req?.receipt_path ?? '';
-  const receipt = rPath ? readJson<DispatchObservation>(rPath) : null;
-  if (receipt && (receipt.remote === 'dead' || receipt.remote === 'unknown')) { process.stdout.write(JSON.stringify(receipt)); return 0; }
   const runDir = rPath ? path.dirname(rPath) : '';
   const state = runDir ? readJson<StateFile>(path.join(runDir, 'state.json')) : null;
+  if (state?.req?.host && state.req.host !== 'local') { process.stdout.write(JSON.stringify({ schema_version: 1, dispatch_id: id, remote: 'unknown' } satisfies DispatchObservation)); return 0; }
+  const receipt = rPath ? readJson<DispatchObservation>(rPath) : null;
+  if (receipt && (receipt.remote === 'dead' || receipt.remote === 'unknown')) { process.stdout.write(JSON.stringify(receipt)); return 0; }
   const workerPidPath = runDir ? path.join(runDir, 'worker.pid') : '';
   if (state && state.req?.dispatch_id === id && (isAlive(workerPidPath ? readPidFile(workerPidPath) : null) || isAlive(runDir ? readPidFile(path.join(runDir, 'child.pid')) : null) || (workerPidPath && !fs.existsSync(workerPidPath) && Date.now() - Date.parse(state.started_at || '') < 15_000))) {
     const live = runDir ? readJson<{ activity?: unknown }>(path.join(runDir, 'live.json')) : null;
@@ -222,9 +223,10 @@ function handleStatus(reqFile: string): number {
 
 function handleCancel(reqFile: string): number {
   const req = readJson<{ dispatch_id?: string; receipt_path?: string }>(reqFile), id = req?.dispatch_id ?? '', rPath = req?.receipt_path ?? '';
+  const runDir = rPath ? path.dirname(rPath) : '', state = runDir ? readJson<StateFile>(path.join(runDir, 'state.json')) : null;
+  if (state?.req?.host && state.req.host !== 'local') { process.stdout.write(JSON.stringify({ schema_version: 1, dispatch_id: id, remote: 'unknown' } satisfies DispatchObservation)); return 0; }
   const receipt = rPath ? readJson<DispatchObservation>(rPath) : null;
   if (receipt?.remote === 'dead') { process.stdout.write(JSON.stringify({ schema_version: 1, dispatch_id: id, remote: 'dead' })); return 0; }
-  const runDir = rPath ? path.dirname(rPath) : '', state = runDir ? readJson<StateFile>(path.join(runDir, 'state.json')) : null;
   if (!state || state.req?.dispatch_id !== id) { process.stdout.write(JSON.stringify({ schema_version: 1, dispatch_id: id, remote: 'unknown' })); return 0; }
   const workerPid = runDir ? readPidFile(path.join(runDir, 'worker.pid')) : null, childPid = runDir ? readPidFile(path.join(runDir, 'child.pid')) : null;
   if (runDir) writeJsonAtomic(path.join(runDir, 'cancel.flag'), { cancelled_at: new Date().toISOString() });
@@ -301,6 +303,7 @@ async function handleWorker(statePath: string): Promise<number> {
   const checkMs = Math.min(1000, Math.max(50, Math.floor(Math.min(explicitTimeoutMs ?? SAFETY_CAP_MS, hardTimeoutMs ?? SAFETY_CAP_MS, silenceMs, tailGraceMs) / 4)));
   let spawnedPid: number | undefined, childStartedMs: number | null = null, childFinishedMs: number | null = null, firedLimit = hardTimeoutMs ?? explicitTimeoutMs ?? safetyCapMs, watcher: fs.FSWatcher | null = null;
   const startedAt = performance.now(), logPath = path.join(runDir, 'output.log');
+  let stdoutJsonLogTruncated = false;
   const asyncTaskkill = (pid: number, force: boolean) => { try { spawn('taskkill', [...(force ? ['/F'] : []), '/T', '/PID', String(pid)], { shell: false, windowsHide: true, stdio: 'ignore' }).on('error', () => {}); } catch {} };
 
   const res = await new Promise<{ code: number | null; stdout: string; stderr: string; stdoutJsonLog: string; stderrJsonLog: string; logWrittenBytes: number; errCode?: string; timedOut?: boolean; cancelled?: boolean; settled?: boolean; reaped?: boolean; sawProtocolError?: boolean; stdinErr?: string }>((resolve) => {
@@ -354,7 +357,7 @@ async function handleWorker(statePath: string): Promise<number> {
         const trimmed = line.trim();
         if (seesEndMarker(trimmed, req.role) && !markerArmed && !done && !killReason) { markerArmed = true; settleTimer = setTimeout(() => finishKill('settle'), tailGraceMs); }
         if (seesProtocolError(trimmed)) sawProtocolError = true;
-        if (trimmed.startsWith('{') && trimmed.endsWith('}')) onJsonLine(trimmed);
+        if (trimmed.startsWith('{') && trimmed.endsWith('}')) onJsonLine(compactRunnerSignatures(trimmed));
         const { step, keep, base64 } = liveStep(line, rawWindow, prevBase64);
         prevBase64 = base64;
         if (keep) { rawWindow.push(keep); if (rawWindow.length > LIVE_CONTEXT_LINES) rawWindow.splice(0, rawWindow.length - LIVE_CONTEXT_LINES); }
@@ -383,7 +386,10 @@ async function handleWorker(statePath: string): Promise<number> {
       });
       watcher.on('error', () => {});
     } catch { watcher = null; }
-    bindStream(child.stdout, (text) => { stdout = capTail(stdout, text); appendLog(text); }, (jl) => { if (stdoutJsonLog.length + jl.length + 1 <= MAX_JSON_LOG) stdoutJsonLog += `${jl}\n`; });
+    bindStream(child.stdout, (text) => { stdout = capTail(stdout, text); appendLog(text); }, (jl) => {
+      if (stdoutJsonLog.length + jl.length + 1 <= MAX_JSON_LOG) stdoutJsonLog += `${jl}\n`;
+      else stdoutJsonLogTruncated = true;
+    });
     bindStream(child.stderr, (text) => { stderr = capTail(stderr, text); appendLog(text); }, (jl) => { if (stderrJsonLog.length + jl.length + 1 <= MAX_JSON_LOG) stderrJsonLog += `${jl}\n`; });
     child.stdin?.on('error', (e) => { stdinErr = (e as NodeJS.ErrnoException).message || 'stdin error'; });
     child.on('error', (e) => { stderr = capTail(stderr, e.message); settle({ code: null, errCode: (e as NodeJS.ErrnoException).code, reaped: true }); });
@@ -410,10 +416,14 @@ async function handleWorker(statePath: string): Promise<number> {
   if (res.logWrittenBytes === 0 && !fs.existsSync(logPath) && combined) { try { fs.writeFileSync(logPath, combined, 'utf8'); } catch {} }
   const afterHead = gitHead(req.worktree), settleOk = Boolean(res.settled && res.reaped && !res.sawProtocolError);
   const exitCode = res.settled ? (settleOk ? 0 : (typeof res.code === 'number' && res.code !== 0 ? res.code : 1)) : res.code;
-  const summary = tailSummary(combined) || (exitCode === 0 ? 'completed' : `exit ${exitCode ?? 'error'}`);
   const fam = familyOfSpec(req.executor, spec);
-  const stdoutUsageExt = extractCliUsage(res.stdoutJsonLog || res.stdout, { cli: req.executor, family: fam });
-  const stdoutTextExt = res.stdout ? extractCliUsage(res.stdout, { cli: req.executor, family: fam }) : stdoutUsageExt;
+  const hint = { cli: req.executor, family: fam };
+  const stdoutUsageExt = extractCliUsage(res.stdoutJsonLog || res.stdout, hint);
+  const bufferedText = stdoutUsageExt.assistant_text?.trim();
+  const assistantText = res.stdout.length >= MAX_MEM && !stdoutJsonLogTruncated && bufferedText
+    ? bufferedText : extractCliUsage(res.stdout, hint).assistant_text?.trim() || bufferedText;
+  const cleanText = assistantText ? redactRunnerText(assistantText) : '';
+  const summary = runnerResultSummary(cleanText, combined, res.stderr, exitCode);
   const usage = stdoutUsageExt.usage ?? extractCliUsage(res.stderrJsonLog || res.stderr, { cli: req.executor, family: fam }).usage ?? undefined;
   let obs: DispatchObservation;
   if (res.cancelled || res.timedOut) {
@@ -431,12 +441,11 @@ async function handleWorker(statePath: string): Promise<number> {
       obs = { schema_version: 1, dispatch_id: req.dispatch_id, remote: 'dead', kind: 'error', ...(exitCode !== null ? { exit_code: exitCode } : {}), ...(error_code ? { error_code } : {}), ...(error_code === 'QUOTA_FREEZE' ? { retry_after_sec: 120 } : {}), ...(usage ? { usage } : {}), summary: spawnErr ? `CLI spawn failed (${res.errCode}): ${spec.command}` : summary };
     } else if (req.role === 'review') {
       const sumPath = path.join(runDir, 'review-summary.md');
-      fs.writeFileSync(sumPath, res.stdout || combined || 'empty review output', 'utf8');
+      fs.writeFileSync(sumPath, cleanText || redactRunnerText(compactRunnerSignatures(res.stdout || combined)) || 'empty review output', { encoding: 'utf8', mode: 0o600 });
       const realHead = afterHead && /^[0-9a-f]{40}$/i.test(afterHead) ? afterHead.toLowerCase() : '';
       if (req.head_sha && realHead && req.head_sha !== realHead) obs = { schema_version: 1, dispatch_id: req.dispatch_id, remote: 'dead', kind: 'error', exit_code: 0, summary: 'worktree HEAD changed during review' };
       else {
-        const verdictText = stdoutTextExt.assistant_text?.trim() ? stdoutTextExt.assistant_text : (stdoutUsageExt.assistant_text?.trim() ? stdoutUsageExt.assistant_text : (res.stdout || ''));
-        const parsed = parseVerdict(verdictText), passOk = parsed.verdict !== 'pass' || Boolean(realHead && realHead === (req.head_sha || realHead));
+        const parsed = parseVerdict(assistantText || res.stdout), passOk = parsed.verdict !== 'pass' || Boolean(realHead && realHead === (req.head_sha || realHead));
         obs = !(realHead && passOk)
           ? { schema_version: 1, dispatch_id: req.dispatch_id, remote: 'dead', kind: 'error', exit_code: 0, summary: 'missing 40-char head_sha for review' }
           : { schema_version: 1, dispatch_id: req.dispatch_id, remote: 'dead', kind: 'done', exit_code: 0, review: { family: fam, head_sha: realHead, verdict: parsed.verdict, verdict_invalid: parsed.verdict_invalid, summary_path: sumPath }, ...(usage ? { usage } : {}), summary };

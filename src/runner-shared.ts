@@ -52,11 +52,28 @@ export function quotaFromStderrTail(stderr: string): boolean {
   return kept.some((ln) => CLI_HEAD_RE.test(ln) && QUOTA_RE.test(ln));
 }
 
-export function tailSummary(text: string, redact: (text: string) => string = (s) => redactInlineDiff(redactSecrets(s).text)): string {
+// A wrapped quoted value can continue after the inline redactor has masked its first line.
+const WRAPPED_REDACTION = /(["'])\[REDACTED_SECRET\](?:\r?\n(?![+-])[ \t]*[A-Za-z0-9._~+/-]+={0,2})+\1(?=[ \t]*(?:[,}\]\r\n]|$))/g;
+
+export function redactRunnerText(text: string): string {
+  const joined = redactInlineDiff(text).replace(WRAPPED_REDACTION, '$1[REDACTED_SECRET]$1');
+  return redactSecrets(joined).text;
+}
+
+// Keep the key for CLI usage detection while excluding opaque signatures from the parse budget.
+export const compactRunnerSignatures = (text: string): string =>
+  text.replace(/("(?:signature|thinkingSignature)"\s*:\s*)"[A-Za-z0-9+/_=-]{256,}"/g, '$1""');
+
+export function tailSummary(text: string, redact: (text: string) => string = redactRunnerText): string {
   let slice = text.length > 8192 ? text.slice(-8192) : text;
   if (text.length > 8192) { const nl = slice.indexOf('\n'); slice = nl >= 0 && nl < 4096 ? slice.slice(nl + 1) : text.slice(-4096); }
   const clean = redact(slice).trim();
   return clean.length > 1200 ? clean.slice(-1200) : clean;
+}
+
+export function runnerResultSummary(cleanAssistantText: string, output: string, stderr: string, exitCode: number | null | undefined): string {
+  const fallback = (exitCode !== 0 && stderr.trim()) || output;
+  return tailSummary(cleanAssistantText || compactRunnerSignatures(fallback)) || (exitCode === 0 ? 'completed' : `exit ${exitCode ?? 'error'}`);
 }
 
 export const readPidFile = (file: string): number | null => { try { const n = Number(fs.readFileSync(file, 'utf8').trim()); return Number.isInteger(n) && n > 0 ? n : null; } catch { return null; } };
