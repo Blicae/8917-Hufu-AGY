@@ -96,6 +96,30 @@ test('v0.2.14 the campaign plan scopes the watcher: wave 1 finishing wakes while
   }
 });
 
+test('v0.2.14 a later wave landing while the lowest wave is still open is no milestone and never ends the watch', () => {
+  const { dir, dbPath } = campaignDb();
+  try {
+    const milestone = { alertStates: new Set(['failed']), finalStates: true };
+    const base = mustSnap(dbPath);
+    const db = new DatabaseSync(dbPath);
+    db.prepare('UPDATE tickets SET state=? WHERE id=?').run('stopped', 'W2-A');
+    db.close();
+    const cur = mustSnap(dbPath);
+    assert.deepEqual(detectWatchEvents(base, cur, milestone), [], 'wave 1 is the lowest open wave: stopping every wave 2 ticket is not a cleared wave');
+    assert.deepEqual(detectWatchEvents(base, cur), [], 'the early stop is not a wake in the legacy stream either');
+    assert.equal(cur.done < cur.total, true);
+
+    // Wave 1 finishing afterwards is still the milestone, even though wave 2 was already final in the baseline.
+    const db2 = new DatabaseSync(dbPath);
+    db2.prepare('UPDATE tickets SET state=? WHERE id IN (?, ?)').run('merged', 'W1-A', 'W1-B');
+    db2.close();
+    const last = mustSnap(dbPath);
+    assert.deepEqual(detectWatchEvents(cur, last, milestone), [{ type: 'all_idle', flying: 0 }, { type: 'wave_done', wave: 1, total: 2 }, { type: 'campaign_done', total: 3 }]);
+  } finally {
+    rm(dir);
+  }
+});
+
 test('v0.2.14 a plan that names no known ticket, or a missing wave column, never scopes or breaks the snapshot', () => {
   const { dir, dbPath } = gitDb(), db = new DatabaseSync(dbPath);
   db.exec('ALTER TABLE tickets DROP COLUMN wave');

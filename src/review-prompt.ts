@@ -28,6 +28,8 @@ export function trustedSummaryPath(summaryPath: string | null | undefined, recei
 const HEADING_RE = /^(#{1,6})\s+\S/;
 /** 阻塞项标记：`[P0]` / `[P1]` / `P0` / `P1` / `BLOCK`；块内正文里「阻塞发布」一类措辞不算下一项。 */
 const BLOCK_MARK_RE = /\[P[01]\]|\bP[01]\b|\bBLOCK\b/;
+/** 阻塞块正文里的下一阻塞项须以标记开头（可带列表符号）：句中提到的 `P0`（「此 P0 可在重试时触发」）仍是本块正文。 */
+const BLOCK_ITEM_RE = /^(?:[-*]|\d+[.)])?\s*(?:\[P[01]\]|P[01]\b|\bBLOCK\b)/;
 /** 标题行另认中文的「阻塞」「阻断」：`## 阻塞项` 也是一段阻塞块的开头。 */
 const BLOCK_HEADING_RE = /阻塞|阻断/;
 export function extractReviewBlockers(text: string, summaryPath?: string | null, maxChars: number = FULL_SUMMARY_MAX): string {
@@ -62,7 +64,7 @@ export function extractReviewBlockers(text: string, summaryPath?: string | null,
     if (!lv) continue;
     for (let j = i + 1; j < file.length && !taken.has(j); j++) {
       const jl = levels[j]!;
-      if (jl ? jl <= lv || BLOCK_MARK_RE.test(file[j]!) : BLOCK_MARK_RE.test(file[j]!)) break;
+      if ((jl && jl <= lv) || BLOCK_ITEM_RE.test(file[j]!)) break;
       order.push(j); taken.add(j);
     }
   }

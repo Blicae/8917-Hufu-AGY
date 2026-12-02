@@ -127,6 +127,7 @@ export function toObs(id: string, raw: unknown, fallback: DispatchObservation['r
   if (typeof row.thinking === 'string' && row.thinking) obs.thinking = row.thinking.slice(0, 24);
   if (isSha40(row.head_sha)) obs.head_sha = row.head_sha;
   if (typeof row.activity === 'string' && row.activity.trim()) obs.activity = row.activity.replace(/\s+/g, ' ').trim().slice(0, 120);
+  if (row.activity_recent === true) obs.activity_recent = true;
   if (row.usage && typeof row.usage === 'object') {
     const u = row.usage as Record<string, unknown>;
     const tok = (v: unknown) => typeof v === 'number' && Number.isFinite(v) && v >= 0 ? Math.floor(v) : null;
@@ -256,6 +257,9 @@ export class LocalRunnerAdapter extends TrackerOps implements RunnerAdapter {
     const judged = judgeMarkedLiveness(commandMarksFor(id, receipt), probes);
     if (judged === 'alive') return obs;
     if (judged === 'dead') return { schema_version: 1, dispatch_id: id, remote: 'dead', kind: 'error', summary: 'pid reused: command mark mismatch' };
+    // Windows 下 WMI / 命令行读取会瞬时失败：PID 确实存活、日志又刚更新过，且没有任何命令行与标记相悖的证据时仍按存活，
+    // 不再每次观测都刷一条 `liveness_unknown`；读到了命令行却不匹配仍按上面的 dead / unknown 处理。
+    if (obs.activity_recent === true && probes.some((p) => p.alive === true) && !probes.some((p) => p.alive === true && p.command != null)) return obs;
     // readProcessCommand（Windows 下启动 PowerShell 需数百毫秒）期间进程可能已正常退出，复核 PID 是否已全数消失并回读终态回执
     if (tracked.every(({ pid }) => this.probePid(pid) === false)) {
       const settled = readObs(id, receipt, 'unknown');

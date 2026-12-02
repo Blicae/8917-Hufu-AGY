@@ -689,7 +689,7 @@ export function migrationCheck(cfg: HufuConfig): DoctorCheck | null {
     const script = [tel.command, ...tel.args].find((part) => PROBE_SCRIPT_RE.test(part.split(/[\\/]/).pop() ?? ''));
     if (script) {
       // Name the replacement, not just the removal: "drop the probe" reads as "lose the quota source".
-      hints.push(`telemetry.command: external quota probe ${path.basename(script)}; switch to the built-in collector instead of removing the quota source: set command to node and args to ["scripts/telemetry-bridge.mjs"] — it reads orca account list --json locally and per ssh_hosts.<host>.orca_command / quota_snapshot_path`);
+      hints.push(`telemetry.command: external quota probe ${path.basename(script)}; switch to the built-in collector instead of removing the quota source: set telemetry.command to "builtin" — it reads orca account list --json locally and per ssh_hosts.<host>.orca_command / quota_snapshot_path`);
     }
   }
   return hints.length ? { id: 'migration', status: 'warn', summary: `${hints.length} retired setup(s) to migrate`, detail: hints.join('\n') } : null;

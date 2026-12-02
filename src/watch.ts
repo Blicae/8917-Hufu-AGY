@@ -129,11 +129,13 @@ export function detectWatchEvents(base: WatchSnapshot, cur: WatchSnapshot, opts:
     if (state !== prev && alert.has(state)) events.push({ type: 'state_change', id, from: prev ?? null, to: state });
   }
   if (base.flying > 0 && cur.flying === 0) events.push({ type: 'all_idle', flying: 0 });
-  // 整波完成: a wave that just landed whole, lowest active wave first, whether or not later waves are still queued.
+  // 整波完成: only the lowest wave that was still open counts, whether or not later waves are still queued.
+  // A later wave landing first (W1 running, every W2 ticket stopped early) is not a milestone and never ends the watch.
   if (opts.finalStates) {
-    const before = doneWaves(base);
-    for (const wave of [...doneWaves(cur)].filter((w) => !before.has(w)).sort((a, b) => a - b)) {
-      events.push({ type: 'wave_done', wave, total: [...cur.tickets].filter(([id]) => cur.waveOf.get(id) === wave).length });
+    const before = doneWaves(base), after = doneWaves(cur), openWaves = [...new Set(base.waveOf.values())].filter((w) => !before.has(w));
+    const lowest = openWaves.length ? Math.min(...openWaves) : null;
+    if (lowest != null && after.has(lowest)) {
+      events.push({ type: 'wave_done', wave: lowest, total: [...cur.tickets].filter(([id]) => cur.waveOf.get(id) === lowest).length });
     }
   }
   // 终局: every ticket just landed in a final state (merged / stopped).

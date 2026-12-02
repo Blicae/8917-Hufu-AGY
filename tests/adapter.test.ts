@@ -127,6 +127,15 @@ test('command mark keeps unknown inflight and treats a recycled worker pid as de
   assert.equal(unreadObs.kind, undefined);
   assert.equal(unreadObs.summary, 'command mark unverified; keep inflight');
 
+  // A live pid whose command line cannot be read right now, with the run log just written, stays alive: no liveness_unknown churn.
+  const busy = markAdapter({ id: 'd-busy', workerPid: 10, probePid: () => true, readProcessCommand: () => null, platform: 'win32', stdout: { schema_version: 1, dispatch_id: 'd-busy', remote: 'alive', activity_recent: true } });
+  const busyObs = await busy.ad.status(busy.id, 'local', busy.receipt);
+  assert.equal(busyObs.remote, 'alive');
+  assert.equal(busyObs.activity_recent, true);
+  // A read command line that contradicts the mark is still a recycled pid, whatever the log says.
+  const recycled = markAdapter({ id: 'd-busy-reuse', workerPid: 13, probePid: () => true, readProcessCommand: () => 'C:\\Windows\\System32\\notepad.exe', platform: 'win32', stdout: { schema_version: 1, dispatch_id: 'd-busy-reuse', remote: 'alive', activity_recent: true } });
+  assert.equal((await recycled.ad.status(recycled.id, 'local', recycled.receipt)).remote, 'dead');
+
   const signaled = markAdapter({ workerPid: 8, probePid: () => 'unknown' });
   const signaledObs = await signaled.ad.status(signaled.id, 'local', signaled.receipt);
   assert.equal(signaledObs.remote, 'unknown');

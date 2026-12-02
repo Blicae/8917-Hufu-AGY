@@ -1509,6 +1509,9 @@ test('v0.2.14 review feedback keeps the whole body of a `## [P0]` block ahead of
     assert.ok(feedback.startsWith('## [P0] 支付金额算错 复现步骤：下单 0 元商品后金额为负。 修复要求：必须修改 src/pay.ts 的金额计算。 ### 影响面 仅影响优惠卷叠加路径。 ## [P1] 日志缺少订单号 修复要求：补上 order_id。'), feedback);
     assert.ok(feedback.indexOf('## [P1] 日志缺少订单号') < feedback.indexOf('# 审查报告'), 'both blocker blocks precede the preamble');
     assert.ok([...feedback].length <= 500);
+    // A `P0` mentioned mid-sentence inside the block's first body line does not start a new item: the rest of the block still rides on top.
+    fs.writeFileSync(summaryPath, ['# 审查报告', preamble, '## [P0] 支付金额算错', '此 P0 可在重试时触发，并非偶现。', '复现步骤：下单 0 元商品后金额为负。', '修复要求：必须修改 src/pay.ts 的金额计算。'].join('\n'), 'utf8');
+    assert.ok(extractReviewBlockers('fix edge case', summaryPath, 500).startsWith('## [P0] 支付金额算错 此 P0 可在重试时触发，并非偶现。 复现步骤：下单 0 元商品后金额为负。 修复要求：必须修改 src/pay.ts 的金额计算。'));
     // A titled section counts as a block too; the rest follows in its original order, each line exactly once.
     fs.writeFileSync(summaryPath, ['## 阻塞项', '该问题阻塞发布，需先修复。', '- [P1] 次要问题', '## 其他建议', '建议补充注释。'].join('\n'), 'utf8');
     assert.equal(extractReviewBlockers('', summaryPath).split('（完整审查摘要：')[0], '## 阻塞项 该问题阻塞发布，需先修复。 - [P1] 次要问题 ## 其他建议 建议补充注释。');

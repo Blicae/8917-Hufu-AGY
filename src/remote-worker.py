@@ -1510,7 +1510,7 @@ def _is_dir_link(p: Path) -> bool:
     reparse_dir = bool(getattr(st, "st_file_attributes", 0) & 0x400) and getattr(st, "st_reparse_tag", 0) in (0xA0000003, 0xA000000C)
     return stat.S_ISLNK(st.st_mode) or reparse_dir
 
-def _drop_verifier(verifier: Path, holder: Path, wt: str, created: bool) -> bool:
+def _drop_verifier(verifier: Path, holder: Path, wt: str, created: bool, registered: bool = False) -> bool:
     # Windows 上 git worktree remove 不跟随 junction 却会留下链接骨架：先摘共享依赖链接，再移除登记，最后兜底清目录。
     for name in ("node_modules", ".venv"):
         link = verifier / name
@@ -1534,8 +1534,14 @@ def _drop_verifier(verifier: Path, holder: Path, wt: str, created: bool) -> bool
             if attempt < 3:
                 time.sleep(0.2 * (attempt + 1))
     shutil.rmtree(holder, ignore_errors=True)
-    if not created:
+    if not created and not registered:
         return not verifier.exists()
+    if not created:
+        # `worktree add` 写完登记、检出途中被预算掐断：目录已删，补跑 prune 清掉指向不存在目录的僵尸登记。
+        try:
+            _git(["git", "-C", wt, "worktree", "prune"], capture_output=True, text=True, errors="replace", timeout=VERIFY_GIT_TIMEOUT_S)
+        except Exception:
+            return False
     # 目录与 Git 工作树登记须双双移除才算清理干净：remove 失败后兜底删目录会留下登记；登记列表读不到同样按未清理处理，交给门禁阻断进审。
     try:
         lr = _git(["git", "-C", wt, "worktree", "list", "--porcelain"], capture_output=True, text=True, errors="replace", timeout=VERIFY_GIT_TIMEOUT_S)
@@ -1608,8 +1614,11 @@ def handle_verify_patch(payload: dict) -> dict:
     main_res = next((p for p, is_main, _ in _parse_worktrees(common_dir) if is_main), Path(common_dir).parent)
     result = fail("verify_patch: worktree_add_failed")
     created = False
+    # 登记由 git 在检出完成前写入：add 一经发出，即使被预算掐断（created 仍为 False）也可能残留登记，收尾须 prune。
+    registered = False
     try:
         holder.mkdir(parents=True, exist_ok=True)
+        registered = True
         add = vgit("worktree", "add", "--detach", str(verifier), base)
         if add.returncode != 0:
             result = fail("verify_patch: worktree_add_failed: " + (add.stderr or add.stdout).strip()[:300])
@@ -1631,7 +1640,7 @@ def handle_verify_patch(payload: dict) -> dict:
     except Exception as exc:
         result = fail(f"verify_patch: {str(exc)[:300]}")
     finally:
-        result["verifier_cleaned"] = _drop_verifier(verifier, holder, wt, created)
+        result["verifier_cleaned"] = _drop_verifier(verifier, holder, wt, created, registered)
     return result
 
 if __name__ == "__main__":
