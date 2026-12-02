@@ -8,6 +8,8 @@ import test from 'node:test';
 import { FACTS_FILE, FACTS_MAX_BYTES, advanceNotify, completeSignals, readStateSignals, renderMilestoneNotice, type BoardFacts } from '../src/hooks-notify.ts';
 import { clipUtf8, hookCursorPath, inspectHandoff, readSessionHealth, redactSecrets, runHook, sessionHealthPath } from '../src/hooks.ts';
 import { writeStateDocument } from '../src/mcp-bulletin.ts';
+import { extractReviewBlockers } from '../src/review-prompt.ts';
+import { HufuStore } from '../src/store.ts';
 import { loadConfig } from '../src/types.ts';
 
 const NOTE = '\n…[已截断：STATE.md 超过 2KB]';
@@ -1451,6 +1453,98 @@ test('v0.2.14 the cursor reads the complete facts: cards, failures and fuses fol
     if (prevUser === undefined) delete process.env.HUFU_USER_CONFIG; else process.env.HUFU_USER_CONFIG = prevUser;
     cleanupCursor(dir, 'conv-facts');
     cleanupCursor(dir, 'win-late');
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('v0.2.14 the milestone hook never reports a fuse row of a ticket that is already merged or stopped', () => {
+  const dir = tempDir();
+  const prevUser = process.env.HUFU_USER_CONFIG;
+  process.env.HUFU_USER_CONFIG = path.join(dir, 'absent-user.json');
+  try {
+    fs.mkdirSync(path.join(dir, '.git'), { recursive: true });
+    fs.mkdirSync(path.join(dir, '.hufu'), { recursive: true });
+    const pub = boardPublisher(dir), conv = 'conv-fuse-history';
+    const camp = ['W1-R1', 'W1-R2', 'W1-R3', 'W1-R4', 'W1-R5'];
+    // The last campaign's ticket hit its quota breaker and was merged afterwards; both rows are still inside the bulletin window.
+    const history = boardOf({ cards: [1], bulletin: [evOf(1, 'fuse', 'T13-S6-MERGE-AUTOPILOT'), evOf(2, 'merged', 'T13-S6-MERGE-AUTOPILOT'), evOf(3, 'fuse', 'T13-S6-STOPPED'), evOf(4, 'impl_done', 'W1-R1')] });
+    const plan = { goal: 'ship 0.2.14', campaign_id: 'camp-1', ticket_ids: camp };
+    const board = (tracks: ReturnType<typeof trackOf>[], p: unknown = plan): Record<string, unknown> => ({ ...history, plan: p, tracks: [...(history.tracks as ReturnType<typeof trackOf>[]).filter((t) => !tracks.some((x) => x.active_id === t.active_id)), ...tracks] });
+    const published = pub(board([trackOf('T13-S6-MERGE-AUTOPILOT', 'merged'), trackOf('T13-S6-STOPPED', 'stopped')]));
+    assert.doesNotMatch(published.md, /fuse T13/);
+    assert.deepEqual([published.facts.failed, published.facts.fuse], [[], []]);
+    assert.match(runHook('SessionStart', dir, undefined, conv), /Hufu Live State/);
+    assert.deepEqual(prePushes(dir, conv, 3), []);
+
+    // A failed ticket outside the campaign is the previous campaign's business, not this one's news.
+    pub(board([trackOf('T13-S6-MERGE-AUTOPILOT', 'merged'), trackOf('T13-S6-STOPPED', 'stopped'), trackOf('T13-OLD-FAIL', 'failed')], { ...plan, ticket_ids: [...camp, 'T13-S6-MERGE-AUTOPILOT', 'T13-S6-STOPPED'] }));
+    assert.deepEqual(prePushes(dir, conv, 2), []);
+
+    // The campaign's own breaker still pushes, merged tickets inside the plan stay silent.
+    const open = board([trackOf('T13-S6-MERGE-AUTOPILOT', 'merged'), trackOf('W1-R2', 'failed')]);
+    open.bulletin = [...(open.bulletin as ReturnType<typeof evOf>[]), evOf(5, 'fuse', 'W1-R2')];
+    const live = pub(open);
+    assert.deepEqual(live.facts.fuse, ['W1-R2']);
+    assert.match(live.md, /^- fuse W1-R2$/m);
+    assert.deepEqual(prePushes(dir, conv, 10), [`${NOTICE}\n- 失败/熔断 2：W1-R2, W1-R2(熔断)`]);
+    assert.deepEqual(prePushes(dir, conv, 3), []);
+  } finally {
+    if (prevUser === undefined) delete process.env.HUFU_USER_CONFIG; else process.env.HUFU_USER_CONFIG = prevUser;
+    cleanupCursor(dir, 'conv-fuse-history');
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('v0.2.14 review feedback keeps the whole body of a `## [P0]` block ahead of a long preamble', () => {
+  const dir = tempDir(), summaryPath = path.join(dir, 'review-summary.md');
+  try {
+    const preamble = Array.from({ length: 40 }, (_, i) => `背景说明第 ${i} 行：本次改动范围与审查过程的冗长前言。`).join('\n');
+    fs.writeFileSync(summaryPath, [
+      '# 审查报告', preamble,
+      '## [P0] 支付金额算错', '复现步骤：下单 0 元商品后金额为负。', '修复要求：必须修改 src/pay.ts 的金额计算。', '### 影响面', '仅影响优惠卷叠加路径。',
+      '## [P1] 日志缺少订单号', '修复要求：补上 order_id。',
+      '## 其他建议', '建议补充注释。', 'VERDICT: FAIL',
+    ].join('\n'), 'utf8');
+    const feedback = extractReviewBlockers('fix edge case', summaryPath, 500);
+    assert.ok(feedback.startsWith('## [P0] 支付金额算错 复现步骤：下单 0 元商品后金额为负。 修复要求：必须修改 src/pay.ts 的金额计算。 ### 影响面 仅影响优惠卷叠加路径。 ## [P1] 日志缺少订单号 修复要求：补上 order_id。'), feedback);
+    assert.ok(feedback.indexOf('## [P1] 日志缺少订单号') < feedback.indexOf('# 审查报告'), 'both blocker blocks precede the preamble');
+    assert.ok([...feedback].length <= 500);
+    // A titled section counts as a block too; the rest follows in its original order, each line exactly once.
+    fs.writeFileSync(summaryPath, ['## 阻塞项', '该问题阻塞发布，需先修复。', '- [P1] 次要问题', '## 其他建议', '建议补充注释。'].join('\n'), 'utf8');
+    assert.equal(extractReviewBlockers('', summaryPath).split('（完整审查摘要：')[0], '## 阻塞项 该问题阻塞发布，需先修复。 - [P1] 次要问题 ## 其他建议 建议补充注释。');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('v0.2.14 saveTicket and insertDispatch bind only the columns their statements declare: a row read from a newer schema never crashes the write', () => {
+  const dir = tempDir();
+  const store = new HufuStore(path.join(dir, 'hufu.sqlite'));
+  try {
+    const SHA = 'a'.repeat(40);
+    const ticket = { id: 'T-hot', title: 'hot upgrade', state: 'queued', revision: 1, host: 'local', worktree: '/wt/T-hot', branch: 'hufu/T-hot', target_branch: 'main', base_sha: SHA, head_sha: null, reviewed_sha: null, author_family: null, mr_iid: null, mr_url: null, start_fails: 0, review_fails: 0, hops: 0, pending_input_json: '[]', updated_at: '2026-12-03T00:00:00.000Z' } as const;
+    store.saveTicket({ ...ticket });
+    // A newer release added columns the running engine does not know: `SELECT *` hands them back on every row.
+    store.db.exec("ALTER TABLE tickets ADD COLUMN future_note TEXT; ALTER TABLE dispatches ADD COLUMN future_metric INTEGER;");
+    store.db.prepare('UPDATE tickets SET future_note=? WHERE id=?').run('from the next release', ticket.id);
+    const row = store.db.prepare('SELECT * FROM tickets WHERE id=?').get(ticket.id) as Record<string, unknown>;
+    assert.equal(row.future_note, 'from the next release');
+
+    assert.doesNotThrow(() => store.saveTicket({ ...row, state: 'running', revision: 2, stray_key: 'never bound' } as never));
+    const saved = store.getTicket(ticket.id)!;
+    assert.equal(saved.state, 'running');
+    assert.equal(saved.revision, 2);
+    assert.equal(saved.title, 'hot upgrade');
+    assert.equal(saved.wave, 1);
+    assert.equal(saved.updated_at.length > 0, true);
+
+    const dispatch = { dispatch_id: 'D-hot', ticket_id: ticket.id, revision: 2, role: 'impl', executor: 'x', family: 'f', host: 'local', state: 'open', remote_handle: 'h', exit_code: null, error_code: null, retry_after_at: null, receipt_path: '/run/D-hot/receipt.json', created_at: '2026-12-03T00:00:00.000Z', finished_at: null } as const;
+    assert.doesNotThrow(() => store.insertDispatch({ ...dispatch, future_metric: 7, another_unknown: true } as never));
+    assert.equal((store.db.prepare('SELECT future_metric FROM dispatches WHERE dispatch_id=?').get(dispatch.dispatch_id) as { future_metric: unknown }).future_metric, null, 'an unknown key is dropped, never written anywhere');
+    assert.equal(store.dispatch(dispatch.dispatch_id)?.state, 'open');
+    assert.equal((store.db.prepare(`SELECT value FROM meta WHERE key='schema_version'`).get() as { value: string }).value, '5', 'no schema bump');
+  } finally {
+    store.db.close();
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });

@@ -18,17 +18,19 @@ const GIT_PINS = ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_COMMON_DIR', 'GIT_INDEX_FILE'
 export const NOTIFY_MODES = new Set<NotifyMode>(['quiet', 'milestone', 'verbose']);
 
 export type WatchCard = { id: string; ticket_id: string; title: string };
-export type WatchSnapshot = { tickets: Map<string, string>; openCards: Set<string>; flying: number; failed: number; merged: number; done: number; total: number; cards: WatchCard[] };
+/** `waveOf` is filled from the `wave` column and `scoped` is set when the watcher follows the campaign plan only. */
+export type WatchSnapshot = { tickets: Map<string, string>; waveOf: Map<string, number>; scoped: boolean; openCards: Set<string>; flying: number; failed: number; merged: number; done: number; total: number; cards: WatchCard[] };
 export type WatchEvent =
   | { type: 'new_card'; id: string }
   | { type: 'state_change'; id: string; from: string | null; to: string }
   | { type: 'all_idle'; flying: number }
+  | { type: 'wave_done'; wave: number; total: number }
   | { type: 'campaign_done'; total: number };
 export type WatchDetectOpts = { alertStates?: ReadonlySet<string>; finalStates?: boolean };
 type ExistingWake = { cards: string[]; ready: string[] };
 type WatchRunOpts = { cwd: string; intervalMs: number; timeoutSec: number; ignoreExisting: boolean; jsonOnly: boolean; notifyMode: NotifyMode };
 
-const emptySnapshot = (): WatchSnapshot => ({ tickets: new Map(), openCards: new Set(), flying: 0, failed: 0, merged: 0, done: 0, total: 0, cards: [] });
+const emptySnapshot = (): WatchSnapshot => ({ tickets: new Map(), waveOf: new Map(), scoped: false, openCards: new Set(), flying: 0, failed: 0, merged: 0, done: 0, total: 0, cards: [] });
 const text = (v: unknown): string => (v == null ? '' : String(v));
 const isLockError = (err: unknown): boolean => {
   if (!err || typeof err !== 'object') return false;
@@ -62,12 +64,31 @@ function resolveWatchDb(cwd: string): string | null {
   return resolveDbPath(undefined, cwd);
 }
 
+/** Ticket ids of the current campaign plan; null without a usable plan (absent, damaged or empty `ticket_ids`). */
+function campaignScope(db: SqliteDatabaseSync): Set<string> | null {
+  try {
+    const row = db.prepare(`SELECT value FROM meta WHERE key='campaign_plan'`).get() as { value?: unknown } | undefined;
+    const ids = (JSON.parse(String(row?.value ?? 'null')) as { ticket_ids?: unknown } | null)?.ticket_ids;
+    return Array.isArray(ids) && ids.length ? new Set(ids.filter((id): id is string => typeof id === 'string')) : null;
+  } catch { return null; }
+}
+
 function readOpen(db: SqliteDatabaseSync): WatchSnapshot {
-  const snap = emptySnapshot();
-  for (const row of db.prepare('SELECT id, state FROM tickets').all()) {
+  const snap = emptySnapshot(), plan = campaignScope(db);
+  const hasWave = (db.prepare(`PRAGMA table_info(tickets)`).all() as Array<{ name: unknown }>).some((col) => col.name === 'wave');
+  const scoped = new Map<string, string>();
+  for (const row of db.prepare(`SELECT id, state${hasWave ? ', wave' : ''} FROM tickets`).all()) {
     const id = text(row['id']), state = text(row['state']);
     if (!id) continue;
     snap.tickets.set(id, state);
+    snap.waveOf.set(id, Number(row['wave']) || 1);
+    if (plan?.has(id)) scoped.set(id, state);
+  }
+  // With a campaign plan only its tickets decide waves and the final state: a queued later wave or a failed
+  // ticket left by the previous campaign never hides that this campaign's lowest wave just finished.
+  // A plan naming no known ticket scopes nothing (that would mute the watcher).
+  if (plan && scoped.size) { snap.tickets = scoped; snap.scoped = true; }
+  for (const [id, state] of snap.tickets) {
     snap.total += 1;
     if (FLYING.has(state)) snap.flying += 1;
     else if (state === 'failed') snap.failed += 1;
@@ -81,6 +102,13 @@ function readOpen(db: SqliteDatabaseSync): WatchSnapshot {
   return snap;
 }
 
+/** Wave numbers whose every ticket of the snapshot landed in a final state (merged / stopped). */
+const doneWaves = (s: WatchSnapshot): Set<number> => {
+  const done = new Set<number>(), open = new Set<number>();
+  for (const [id, state] of s.tickets) (FINAL_STATES.has(state) ? done : open).add(s.waveOf.get(id) ?? 1);
+  for (const w of open) done.delete(w);
+  return done;
+};
 export function readWatchSnapshot(dbPath: string): WatchSnapshot | null {
   if (!dbPath || !fs.existsSync(dbPath)) return emptySnapshot();
   const { DatabaseSync } = loadSqlite();
@@ -101,6 +129,13 @@ export function detectWatchEvents(base: WatchSnapshot, cur: WatchSnapshot, opts:
     if (state !== prev && alert.has(state)) events.push({ type: 'state_change', id, from: prev ?? null, to: state });
   }
   if (base.flying > 0 && cur.flying === 0) events.push({ type: 'all_idle', flying: 0 });
+  // 整波完成: a wave that just landed whole, lowest active wave first, whether or not later waves are still queued.
+  if (opts.finalStates) {
+    const before = doneWaves(base);
+    for (const wave of [...doneWaves(cur)].filter((w) => !before.has(w)).sort((a, b) => a - b)) {
+      events.push({ type: 'wave_done', wave, total: [...cur.tickets].filter(([id]) => cur.waveOf.get(id) === wave).length });
+    }
+  }
   // 终局: every ticket just landed in a final state (merged / stopped).
   if (opts.finalStates && cur.total > 0 && cur.done === cur.total && base.done < base.total) events.push({ type: 'campaign_done', total: cur.total });
   return events;
@@ -119,7 +154,7 @@ const emit = (human: string, json: unknown, jsonOnly: boolean) => { if (!jsonOnl
 const emitExisting = (hit: ExistingWake, jsonOnly: boolean) => emit(`【虎符 · 到态唤醒】[hufu-watch] IMMEDIATE cards=${hit.cards.length} ready=${hit.ready.length}`, { event: 'existing', cards: hit.cards, ready_to_merge: hit.ready }, jsonOnly);
 const emitWake = (events: WatchEvent[], cur: WatchSnapshot, jsonOnly: boolean) => emit(`【虎符 · 到态唤醒】[hufu-watch] WAKEUP ${events.map((e) => (e.type === 'all_idle' ? 'all_idle:' : wakeTag(e))).join(', ')}`, { event: 'transition', events, flying: cur.flying, openCards: [...cur.openCards] }, jsonOnly);
 const emitTimeout = (jsonOnly: boolean) => { console.log(jsonOnly ? JSON.stringify({ event: 'timeout' }) : '[hufu-watch] TIMEOUT'); };
-const wakeTag = (e: WatchEvent): string => (e.type === 'all_idle' ? 'all_idle' : e.type === 'campaign_done' ? `campaign_done:${e.total}` : `${e.type}:${e.id}`);
+const wakeTag = (e: WatchEvent): string => (e.type === 'all_idle' ? 'all_idle' : e.type === 'campaign_done' ? `campaign_done:${e.total}` : e.type === 'wave_done' ? `wave_done:W${e.wave}` : `${e.type}:${e.id}`);
 
 /**
  * `milestone` shapes the human wake line: only new cards, cleared waves, failures and the final state

@@ -993,6 +993,9 @@ def handle_gc(payload: dict) -> dict:
             gok = _git(["git", "-C", repo_dir, "rev-parse", "--git-dir"], capture_output=True, text=True)
             if gok.returncode != 0:
                 return {"removed": False, "missing": True, "error": gok.stderr.strip() or "invalid repo_dir"}
+            # 目录已不在而 git 登记可能还在：`worktree add` 写完登记后被预算掐断会留下僵尸条目，
+            # 它会让下面的分支清理误判「分支被其他工作树占用」。先 prune，再查分支。
+            _git(["git", "-C", repo_dir, "worktree", "prune"], capture_output=True, text=True)
             sr = _git(["git", "-C", repo_dir, "show-ref", "--verify", "--quiet", f"refs/heads/{br}"], capture_output=True, text=True)
             if sr.returncode == 1:
                 return {"removed": True, "already_gone": True}
@@ -1417,7 +1420,9 @@ def _test_runner_counts(output: str):
     found = PYTEST_SUMMARY_RE.search(output)
     if found:
         pairs = _count_pairs(found.group(1))
-        return {"run": sum(pairs.get(k, 0) for k in ("passed", "failed", "xfailed", "xpassed", "error")), "skipped": pairs.get("skipped", 0)}
+        # xfailed 是预期失败，`xfail(run=False)` 的用例根本没执行：没有 passed 佐证时（如 `1 xfailed in 0.05s`）不算执行证据。
+        judged = ("passed", "failed", "xpassed", "error") + (("xfailed",) if pairs.get("passed") else ())
+        return {"run": sum(pairs.get(k, 0) for k in judged), "skipped": pairs.get("skipped", 0)}
     found = VITEST_SUMMARY_RE.search(output) or JEST_SUMMARY_RE.search(output)
     if found:
         pairs = _count_pairs(found.group(1))

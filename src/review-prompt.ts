@@ -25,20 +25,49 @@ export function trustedSummaryPath(summaryPath: string | null | undefined, recei
 /** 审查回灌。正文预算（maxChars 扣掉路径提示）按优先级整行分配：
  *  ① 摘要文件里的完整阻塞段 ② 文件其余正文（原文顺序，没有显式标记时就是前序主体正文）③ 回执摘要里文件没有的行。
  *  回执摘要只是同一份审查的尾部，放在最后，长回执不再挤掉文件开头的阻塞项；文件不可读时才只回灌回执摘要。 */
+const HEADING_RE = /^(#{1,6})\s+\S/;
+/** 阻塞项标记：`[P0]` / `[P1]` / `P0` / `P1` / `BLOCK`；块内正文里「阻塞发布」一类措辞不算下一项。 */
+const BLOCK_MARK_RE = /\[P[01]\]|\bP[01]\b|\bBLOCK\b/;
+/** 标题行另认中文的「阻塞」「阻断」：`## 阻塞项` 也是一段阻塞块的开头。 */
+const BLOCK_HEADING_RE = /阻塞|阻断/;
 export function extractReviewBlockers(text: string, summaryPath?: string | null, maxChars: number = FULL_SUMMARY_MAX): string {
   const linesOf = (raw: string) => redactAuditText(raw).split(/\r?\n/).map((l) => l.replace(/\s+/g, ' ').trim()).filter((l) => l && !VERDICT_LINE_RE.test(l));
-  let file: string[] = [], hint = '';
+  const file: string[] = [], levels: number[] = [], order: number[] = [], taken = new Set<number>();
+  let hint = '';
   if (summaryPath) {
     try {
       if (fs.existsSync(summaryPath)) {
         const raw = fs.readFileSync(summaryPath, 'utf8');
-        if (raw.trim()) { file = linesOf(raw); hint = `（完整审查摘要：${summaryPath}）`; }
+        if (raw.trim()) {
+          for (const line of redactAuditText(raw).split(/\r?\n/)) {
+            const l = line.replace(/\s+/g, ' ').trim();
+            if (!l || VERDICT_LINE_RE.test(l)) continue;
+            levels.push(HEADING_RE.exec(l)?.[1]?.length ?? 0);
+            file.push(l);
+          }
+          hint = `（完整审查摘要：${summaryPath}）`;
+        }
       }
     } catch { /* 摘要文件不可读则只回灌回执摘要 */ }
   }
   // 回执尾部首行是被截断的半句：它是文件里某一整行的后缀，同样不算新内容。
   const lead = linesOf(text).filter((l) => !file.includes(l) && !file.some((f) => f.endsWith(l)));
-  const queue = [...file.filter((l) => BLOCKER_RE.test(l)), ...file.filter((l) => !BLOCKER_RE.test(l)), ...lead];
+  // 阻塞块 = 阻塞行 + 其标题下方直到下一个同级/更高级标题或下一个阻塞项之前的正文（更深的子标题属于本块），
+  // 这样 `## [P0]` 下的复现步骤与修复要求随标题一起置顶，不被长前言挤掉。
+  for (let i = 0; i < file.length; i++) {
+    if (taken.has(i)) continue;
+    const lv = levels[i]!;
+    if (!BLOCKER_RE.test(file[i]!) && !(lv && BLOCK_HEADING_RE.test(file[i]!))) continue;
+    order.push(i); taken.add(i);
+    if (!lv) continue;
+    for (let j = i + 1; j < file.length && !taken.has(j); j++) {
+      const jl = levels[j]!;
+      if (jl ? jl <= lv || BLOCK_MARK_RE.test(file[j]!) : BLOCK_MARK_RE.test(file[j]!)) break;
+      order.push(j); taken.add(j);
+    }
+  }
+  for (let i = 0; i < file.length; i++) if (!taken.has(i)) order.push(i);
+  const queue = [...order.map((i) => file[i]!), ...lead];
   const budget = Math.max(0, maxChars - [...hint].length), out: string[] = [];
   let used = 0;
   for (const line of queue) {

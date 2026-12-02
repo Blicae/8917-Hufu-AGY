@@ -9,6 +9,16 @@ import { isSelfPluginDir, nearestReal, normWtKey, pathHash, resolveWorkspace } f
 const PROTECTED_STATES = ['launching', 'running', 'reviewing', 'merging', 'waiting_human', 'cancel_uncertain'] as const;
 const PROTECTED_SQL = `(${PROTECTED_STATES.map((s) => `'${s}'`).join(',')})`;
 const asP = (row: object) => row as Record<string, SQLInputValue>;
+/** INSERT 语句声明的列，也是具名参数的白名单（语句与绑定共用同一份列清单）。 */
+const TICKET_COLS = 'id,title,state,revision,host,worktree,branch,target_branch,base_sha,head_sha,reviewed_sha,author_family,mr_iid,mr_url,start_fails,review_fails,hops,pending_input_json,updated_at,wave,depends_on_json,skills_json,tags_json,tips,allowed_files,verify_commands,review_group,stream_id,timeout_seconds';
+const DISPATCH_COLS = 'dispatch_id,ticket_id,revision,role,executor,family,host,state,remote_handle,exit_code,error_code,retry_after_at,receipt_path,created_at,finished_at,model_version,thinking,head_sha,input_tokens,output_tokens,cache_read_tokens,duration_ms,live_activity,run_id,parent_dispatch_id,target_dispatch_id';
+const colList = (cols: string) => cols.split(',');
+/** 只绑定语句声明的列：`SELECT *` 读出的行会带着未来版本新增的列，node:sqlite 对未声明的具名参数抛
+ *  `Unknown named parameter`，旧引擎读写新库（跨版本热升级）就会崩。行里没有的列照旧不传。 */
+const bindCols = (cols: string, row: object): Record<string, SQLInputValue> => Object.fromEntries(
+  colList(cols).filter((c) => c in row).map((c) => [c, (row as Record<string, unknown>)[c]]),
+) as Record<string, SQLInputValue>;
+const placeholders = (cols: string) => colList(cols).map((c) => `@${c}`).join(',');
 function fnv1a(text: string): string {
   let h = 0x811c9dc5;
   for (let i = 0; i < text.length; i++) {
@@ -115,9 +125,9 @@ CREATE TABLE IF NOT EXISTS audit_log (seq INTEGER PRIMARY KEY AUTOINCREMENT, tic
     const spec = normalizeTicketSpec(t);
     const stream_id = t.stream_id === undefined ? streamIdFromTagsJson(t.tags_json) : isStreamId(t.stream_id) ? t.stream_id : null;
     const row = { wave: t.wave ?? 1, depends_on_json: t.depends_on_json ?? '[]', skills_json: t.skills_json ?? '[]', tags_json: t.tags_json ?? '[]', tips: t.tips ?? null, ...t, stream_id, allowed_files: spec.allowed_files.length ? JSON.stringify(spec.allowed_files) : null, verify_commands: spec.verify_commands.length ? JSON.stringify(spec.verify_commands) : null, review_group: spec.review_group, timeout_seconds: spec.timeout_seconds ?? null, updated_at: this.now() };
-    this.db.prepare(`INSERT INTO tickets(id,title,state,revision,host,worktree,branch,target_branch,base_sha,head_sha,reviewed_sha,author_family,mr_iid,mr_url,start_fails,review_fails,hops,pending_input_json,updated_at,wave,depends_on_json,skills_json,tags_json,tips,allowed_files,verify_commands,review_group,stream_id,timeout_seconds)
-      VALUES(@id,@title,@state,@revision,@host,@worktree,@branch,@target_branch,@base_sha,@head_sha,@reviewed_sha,@author_family,@mr_iid,@mr_url,@start_fails,@review_fails,@hops,@pending_input_json,@updated_at,@wave,@depends_on_json,@skills_json,@tags_json,@tips,@allowed_files,@verify_commands,@review_group,@stream_id,@timeout_seconds)
-      ON CONFLICT(id) DO UPDATE SET title=excluded.title,state=excluded.state,revision=excluded.revision,host=excluded.host,worktree=excluded.worktree,branch=excluded.branch,target_branch=excluded.target_branch,base_sha=excluded.base_sha,head_sha=excluded.head_sha,reviewed_sha=excluded.reviewed_sha,author_family=excluded.author_family,mr_iid=excluded.mr_iid,mr_url=excluded.mr_url,start_fails=excluded.start_fails,review_fails=excluded.review_fails,hops=excluded.hops,pending_input_json=excluded.pending_input_json,updated_at=excluded.updated_at,wave=excluded.wave,depends_on_json=excluded.depends_on_json,skills_json=excluded.skills_json,tags_json=excluded.tags_json,tips=excluded.tips,allowed_files=excluded.allowed_files,verify_commands=excluded.verify_commands,review_group=excluded.review_group,stream_id=excluded.stream_id,timeout_seconds=excluded.timeout_seconds`).run(asP(row));
+    this.db.prepare(`INSERT INTO tickets(${TICKET_COLS})
+      VALUES(${placeholders(TICKET_COLS)})
+      ON CONFLICT(id) DO UPDATE SET title=excluded.title,state=excluded.state,revision=excluded.revision,host=excluded.host,worktree=excluded.worktree,branch=excluded.branch,target_branch=excluded.target_branch,base_sha=excluded.base_sha,head_sha=excluded.head_sha,reviewed_sha=excluded.reviewed_sha,author_family=excluded.author_family,mr_iid=excluded.mr_iid,mr_url=excluded.mr_url,start_fails=excluded.start_fails,review_fails=excluded.review_fails,hops=excluded.hops,pending_input_json=excluded.pending_input_json,updated_at=excluded.updated_at,wave=excluded.wave,depends_on_json=excluded.depends_on_json,skills_json=excluded.skills_json,tags_json=excluded.tags_json,tips=excluded.tips,allowed_files=excluded.allowed_files,verify_commands=excluded.verify_commands,review_group=excluded.review_group,stream_id=excluded.stream_id,timeout_seconds=excluded.timeout_seconds`).run(bindCols(TICKET_COLS, row));
   }
   putTicket(t: TicketRecord): TicketRecord { return this.tx(() => { this.saveTicket(t); this.audit(t.id, 'upsert', t.state); return t; }); }
   /** 与 putTicket 相同的 upsert，返回读回后的规范化票据。 */
@@ -160,7 +170,7 @@ CREATE TABLE IF NOT EXISTS audit_log (seq INTEGER PRIMARY KEY AUTOINCREMENT, tic
     });
   }
   insertDispatch(d: DispatchRecord): void {
-    this.db.prepare(`INSERT INTO dispatches(dispatch_id,ticket_id,revision,role,executor,family,host,state,remote_handle,exit_code,error_code,retry_after_at,receipt_path,created_at,finished_at,model_version,thinking,head_sha,input_tokens,output_tokens,cache_read_tokens,duration_ms,live_activity,run_id,parent_dispatch_id,target_dispatch_id) VALUES(@dispatch_id,@ticket_id,@revision,@role,@executor,@family,@host,@state,@remote_handle,@exit_code,@error_code,@retry_after_at,@receipt_path,@created_at,@finished_at,@model_version,@thinking,@head_sha,@input_tokens,@output_tokens,@cache_read_tokens,@duration_ms,@live_activity,@run_id,@parent_dispatch_id,@target_dispatch_id)`).run(asP({ model_version: null, thinking: null, head_sha: null, input_tokens: null, output_tokens: null, cache_read_tokens: null, duration_ms: null, live_activity: null, run_id: null, parent_dispatch_id: null, target_dispatch_id: null, ...d }));
+    this.db.prepare(`INSERT INTO dispatches(${DISPATCH_COLS}) VALUES(${placeholders(DISPATCH_COLS)})`).run(bindCols(DISPATCH_COLS, { model_version: null, thinking: null, head_sha: null, input_tokens: null, output_tokens: null, cache_read_tokens: null, duration_ms: null, live_activity: null, run_id: null, parent_dispatch_id: null, target_dispatch_id: null, ...d }));
   }
   patchDispatchMeta(id: string, meta: { model_version?: string | null; thinking?: string | null; head_sha?: string | null }): void {
     this.db.prepare(`UPDATE dispatches SET model_version=COALESCE(?,model_version), thinking=COALESCE(?,thinking), head_sha=COALESCE(?,head_sha) WHERE dispatch_id=?`).run(meta.model_version ?? null, meta.thinking ?? null, meta.head_sha ?? null, id);
