@@ -1,0 +1,134 @@
+import type { DisplayTerms, RunbookRule } from './types.ts';
+
+const ZH_TERMS: DisplayTerms = { autopilot: '夜巡', report: '战报', capsules: '兵书残页', sparks: '灵感匣', counsel: '虎符参谋', runbook: '值守手册' };
+const EN_TERMS: DisplayTerms = { autopilot: 'Autopilot', report: 'Report', capsules: 'Capsules', sparks: 'Sparks', counsel: 'Counsel', runbook: 'Runbook' };
+const TERM_KEYS = Object.keys(ZH_TERMS) as Array<keyof DisplayTerms>;
+const cleanLabel = (value: unknown): string | undefined => {
+  if (typeof value !== 'string') return undefined;
+  const label = value.trim();
+  return label && [...label].length <= 32 && !/[\x00-\x1f\x7f<>]/.test(label) ? label : undefined;
+};
+
+export function resolveDisplayTerms(overrides: Partial<DisplayTerms> = {}, locale = 'zh'): DisplayTerms {
+  const out = { ...(/^en(?:[-_]|$)/i.test(locale) ? EN_TERMS : ZH_TERMS) };
+  for (const key of TERM_KEYS) out[key] = cleanLabel(overrides?.[key]) ?? out[key];
+  return out;
+}
+
+export type RedlineCategory = 'credentials' | 'security' | 'destructive';
+export type RedlineResult = { blocked: false } | { blocked: true; category: RedlineCategory; reason: string };
+const CREDENTIAL_RE = /-----BEGIN [^-]*PRIVATE KEY-----|\b(?:access[ _-]?token|api[ _-]?key|secret[ _-]?key|private[ _-]?key|password|credentials?)\b|凭据|私钥|密钥|访问令牌|密码/i;
+const SECURITY_RE = /\b(?:security|bypass|injection|auth|authentication|authorization|signature)\b|安全漏洞|安全风险|越权|权限绕过|注入|签名(?:绕过|伪造)/i;
+const DESTRUCTIVE_RE = /\b(?:merge conflict|data loss|destructive operation|force push|rm\s+-rf|reset\s+--hard|drop\s+(?:table|database))\b|破坏性操作|合入冲突|合并冲突|数据丢失|不可恢复|删除[^\n]{0,24}数据/i;
+
+export function isHardRedlineBlocked(input: unknown): RedlineResult {
+  const text = typeof input === 'string' ? input : JSON.stringify(input) ?? '';
+  if (CREDENTIAL_RE.test(text)) return { blocked: true, category: 'credentials', reason: '凭据或密钥风险必须交人工处置' };
+  if (SECURITY_RE.test(text) || (/\[P0\]/i.test(text) && /安全|security/i.test(text))) return { blocked: true, category: 'security', reason: '明确安全漏洞必须交人工处置' };
+  if (DESTRUCTIVE_RE.test(text)) return { blocked: true, category: 'destructive', reason: '破坏性操作、合入冲突或数据丢失必须交人工处置' };
+  return { blocked: false };
+}
+
+export interface RunbookMatchContext {
+  trigger: RunbookRule['trigger']; text?: string; paths?: string[]; changed_files?: string[]; tags?: string[];
+  counts?: Record<string, number>; used_counts?: Record<string, number>;
+}
+const normPath = (value: string): string => value.replace(/\\/g, '/').replace(/^\.\//, '').replace(/\/+$/, '');
+const nonEmptyStrings = (value: unknown): string[] => Array.isArray(value) ? value.filter((x): x is string => typeof x === 'string' && Boolean(x.trim())).map((x) => x.trim()) : [];
+
+export function matchRunbookRule(rules: readonly RunbookRule[], ctx: RunbookMatchContext): RunbookRule | null {
+  if (isHardRedlineBlocked(ctx.text ?? '').blocked) return null;
+  const paths = (ctx.paths ?? ctx.changed_files ?? []).map(normPath), tags = new Set(ctx.tags ?? []);
+  const counts = ctx.counts ?? ctx.used_counts ?? {};
+  for (const rule of rules) {
+    if (rule.enabled === false || rule.trigger !== ctx.trigger) continue;
+    const used = Number(counts[rule.id] ?? 0);
+    if (rule.max_auto !== undefined && (!Number.isFinite(used) || used >= Math.max(0, rule.max_auto))) continue;
+    const prefixes = nonEmptyStrings(rule.path_prefixes).map(normPath);
+    if (prefixes.length && !prefixes.some((prefix) => paths.some((file) => file === prefix || file.startsWith(`${prefix}/`)))) continue;
+    const requiredTags = nonEmptyStrings(rule.tags);
+    if (requiredTags.length && !requiredTags.some((tag) => tags.has(tag))) continue;
+    return rule;
+  }
+  return null;
+}
+
+export interface CardAuditLike { event_type: string; summary: string; payload_json: string | Record<string, unknown>; created_at?: string; }
+export function runbookTriggerForCard(cardId: string, text = ''): RunbookRule['trigger'] | null {
+  if (/review_cap/i.test(cardId)) return 'review_cap_non_blocker';
+  if (/scope_violation/i.test(`${cardId}\n${text}`)) return 'scope_violation';
+  if (/verify_timeout|verification timed out|校验超时/i.test(`${cardId}\n${text}`)) return 'verify_timeout';
+  if (/review_stuck|review_error/i.test(cardId)) return 'review_error';
+  return null;
+}
+const ACTIONS = new Set<RunbookRule['action']>(['retry_review', 'retry_impl', 'escalate', 'approve_override']);
+function payloadOf(record: CardAuditLike): Record<string, unknown> {
+  if (typeof record.payload_json !== 'string') return record.payload_json;
+  try { const value = JSON.parse(record.payload_json) as unknown; return value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {}; }
+  catch { return {}; }
+}
+
+export function extractRunbookCandidates(records: readonly CardAuditLike[]): RunbookRule[] {
+  const out: RunbookRule[] = [], seen = new Set<string>();
+  for (const record of records) {
+    if (record.event_type !== 'decide_card' || !ACTIONS.has(record.summary as RunbookRule['action'])) continue;
+    const payload = payloadOf(record), id = typeof payload.id === 'string' ? payload.id : typeof payload.card_id === 'string' ? payload.card_id : '';
+    const body = [payload.title, payload.body, payload.text].filter((x): x is string => typeof x === 'string').join('\n');
+    const trigger = runbookTriggerForCard(id, body);
+    if (!trigger || isHardRedlineBlocked(body).blocked) continue;
+    const action = record.summary as RunbookRule['action'], path_prefixes = nonEmptyStrings(payload.path_prefixes ?? payload.paths), tags = nonEmptyStrings(payload.tags);
+    const key = JSON.stringify([trigger, action, path_prefixes, tags]);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push({ id: `candidate:${(id || record.created_at || String(out.length + 1)).replace(/[^A-Za-z0-9._:-]/g, '_').slice(0, 96)}`, trigger, action, max_auto: 1, ...(path_prefixes.length ? { path_prefixes } : {}), ...(tags.length ? { tags } : {}), ...(record.created_at ? { created_at: record.created_at } : {}) });
+  }
+  return out;
+}
+
+export function parseRunbookRules(value: unknown): RunbookRule[] {
+  const raw = Array.isArray(value) ? value : value && typeof value === 'object' && Array.isArray((value as { rules?: unknown }).rules) ? (value as { rules: unknown[] }).rules : [];
+  const out: RunbookRule[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue;
+    const rule = item as Record<string, unknown>, id = cleanLabel(rule.id), trigger = String(rule.trigger) as RunbookRule['trigger'], action = String(rule.action) as RunbookRule['action'];
+    if (!id || !['review_error', 'scope_violation', 'verify_timeout', 'review_cap_non_blocker'].includes(trigger) || !ACTIONS.has(action)) continue;
+    const maxAuto = typeof rule.max_auto === 'number' && Number.isInteger(rule.max_auto) && rule.max_auto >= 0 ? Math.min(rule.max_auto, 1000) : undefined;
+    out.push({ id, trigger, action, ...(maxAuto !== undefined ? { max_auto: maxAuto } : {}), ...(nonEmptyStrings(rule.path_prefixes).length ? { path_prefixes: nonEmptyStrings(rule.path_prefixes).slice(0, 32) } : {}), ...(nonEmptyStrings(rule.tags).length ? { tags: nonEmptyStrings(rule.tags).slice(0, 32) } : {}), ...(rule.enabled === false ? { enabled: false } : {}), ...(typeof rule.created_at === 'string' ? { created_at: rule.created_at } : {}) });
+  }
+  return out;
+}
+
+export function runbookAutoCounts(records: readonly CardAuditLike[]): Record<string, number> {
+  const counts: Record<string, number> = {};
+  for (const record of records) {
+    if (record.event_type !== 'runbook_auto') continue;
+    const id = payloadOf(record).rule_id;
+    if (typeof id === 'string') counts[id] = (counts[id] ?? 0) + 1;
+  }
+  return counts;
+}
+
+export interface EscalationChartInput {
+  ticket_id?: string; objective: string; allowed_files?: string[]; previous_executor: string; previous_family: string;
+  diff_stat?: string; gate_failures?: string[]; blocking_reviews: string[];
+}
+const clip = (value: unknown, max: number): string => [...String(value ?? '').trim()].slice(0, max).join('');
+const list = (items: readonly string[] | undefined, max: number): string => items?.length ? items.map((item) => `- ${clip(item, max)}`).join('\n') : '- （无）';
+
+export function buildEscalationChart(input: EscalationChartInput): string {
+  return [
+    `# 异族专家急诊病历本${input.ticket_id ? ` (${clip(input.ticket_id, 80)})` : ''}`,
+    `## 原工单最小目标与边界\n- 目标：${clip(input.objective, 1600)}\n- allowed_files：${input.allowed_files?.length ? input.allowed_files.map((x) => clip(x, 256)).join(', ') : '未额外限制（仍不得扩大工单范围）'}`,
+    `## 前任完整病历\n- 前任执行器 / 家族：${clip(input.previous_executor, 120)} / ${clip(input.previous_family, 80)}\n### git diff --stat 摘要\n${clip(input.diff_stat || '（不可用）', 5000)}\n### 门禁失败\n${list(input.gate_failures, 2400)}\n### 完整阻塞评审正文\n${list(input.blocking_reviews, 6000)}`,
+    '## 外科手术铁律\n- 禁止推倒重写，直击前任盲区做最小外科修补。\n- 严守原工单 allowed_files，不顺手重构、不扩大范围。\n- 通过定向校验并提交后立即退出，不做全仓回归或额外清理。',
+  ].join('\n\n');
+}
+
+export function buildArbitrationPrompt(input: { objective: string; blocking_review: string; expert_summary?: string; diff_stat?: string }): string {
+  return `# 第二阶只读会审仲裁\n\n- 原目标：${clip(input.objective, 1600)}\n- 专家处置摘要：${clip(input.expert_summary || '（无）', 3000)}\n- diff --stat：${clip(input.diff_stat || '（不可用）', 3000)}\n\n## 待仲裁阻塞原文\n${clip(input.blocking_review, 6000)}\n\n## 仲裁纪律\n- 只读、零改码：不得修改文件、提交代码或放行票据。\n- 核判原阻塞是否属于真实逻辑或安全漏洞（真逻辑/安全洞），还是过度挑刺。\n- 给出证据、结论与最小后续建议；安全红线始终优先，不得静默绕过。`;
+}
+
+export function formatRunbookCandidateSection(candidates: readonly RunbookRule[], label = '值守手册'): string {
+  if (!candidates.length) return '';
+  return [`## ${label}候选规则`, ...candidates.map((rule) => `- ${rule.trigger} → ${rule.action}（最多自动 ${rule.max_auto ?? '不限'} 次${rule.path_prefixes?.length ? `；路径 ${rule.path_prefixes.join(', ')}` : ''}）`)].join('\n');
+}

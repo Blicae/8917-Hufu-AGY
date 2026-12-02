@@ -1,12 +1,16 @@
 import { execFileSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { redactCommandArgv, redactInlineDiff, redactSecrets } from './env.ts';
 import { implDispatchArmed, isExternalAutopilotLive, quotaFreezeUntilMs, reviewTriggerReady, syncInflight } from './mcp-reconcile.ts';
 import { type Ctx, DONE, admissionFor, autoMergeEvidenceOk, depsOf, getKickPending, liveAuthorizedConfig, oneLine, openCtx, probeCached } from './mcp-snapshot.ts';
 import { isSha40, normalizeVerifyCommands, type AutopilotState, type AutopilotStatus, type CampaignPlan, type SessionPolicy, type TicketRecord } from './types.ts';
 import { resolveNotifyMode } from './watch.ts';
+import { decideCardAction, verifyApproveOverride } from './mcp-cards.ts';
+import { extractRunbookCandidates, formatRunbookCandidateSection, matchRunbookRule, parseRunbookRules, resolveDisplayTerms, runbookAutoCounts, runbookTriggerForCard } from './runbook.ts';
+import type { CardRecord, RunbookRule, Sha40 } from './types.ts';
 import { runVerifyCommand } from './verify-gate.ts';
 
 const LEASE_TTL_MS = 30_000, LEASE_RENEW_MS = 5_000;
@@ -141,12 +145,63 @@ async function remoteMergesConfirmed(c: Ctx, tickets: TicketRecord[], verifyDir:
   return true;
 }
 
+function readRunbookRules(): RunbookRule[] {
+  const file = process.env.HUFU_RUNBOOK_PATH || path.join(os.homedir(), '.hufu', 'runbook.json');
+  try {
+    if (!fs.lstatSync(file).isFile() || fs.statSync(file).size > 262144) return [];
+    return parseRunbookRules(JSON.parse(fs.readFileSync(file, 'utf8')) as unknown);
+  } catch { return []; }
+}
+
+export async function applyRunbookRules(c: Ctx, scope: { byId: ReadonlyMap<string, TicketRecord>; dead: ReadonlyMap<string, string> }, rules: readonly RunbookRule[]): Promise<boolean> {
+  if (!rules.length || !scope.dead.size) return false;
+  const cards = c.store.listOpenCards(), counts = runbookAutoCounts(c.store.recentAudit(10000));
+  let changed = false;
+  for (const [id, reason] of scope.dead) {
+    const t = scope.byId.get(id), card = cards.find((x) => x.ticket_id === id);
+    if (!t || !card) continue;
+    const text = `${reason}\n${card.title}\n${card.body}`, trigger = runbookTriggerForCard(card.id, text);
+    if (!trigger) continue;
+    let tags: string[] = [];
+    try { const raw = JSON.parse(t.tags_json || '[]') as unknown; if (Array.isArray(raw)) tags = raw.filter((x): x is string => typeof x === 'string'); } catch {}
+    const rule = matchRunbookRule(rules, { trigger, text, paths: t.allowed_files ?? [], tags, counts });
+    if (!rule || rule.action === 'escalate') continue;
+    let verifiedHead: Sha40 | undefined;
+    if (rule.action === 'approve_override') {
+      const verified = await verifyApproveOverride(c, card.id, rule.action);
+      if (verified.err) continue;
+      verifiedHead = verified.verifiedHead;
+    }
+    const result = c.store.tx(() => {
+      const decided = decideCardAction(c.store, card.id, rule.action, undefined, c.engine.maxHops, c.engine.maxReview, verifiedHead);
+      if (decided.ok) c.store.audit(id, 'runbook_auto', `${rule.id}:${rule.action}`, null, { rule_id: rule.id, card_id: card.id, action: rule.action, trigger, revision: c.store.getTicket(id)?.revision });
+      return decided;
+    });
+    if (!result.ok) continue;
+    counts[rule.id] = (counts[rule.id] ?? 0) + 1; changed = true;
+  }
+  return changed;
+}
+
+function runbookCandidateRecords(c: Ctx, ticketIds: readonly string[], startedAt: string): ReturnType<typeof extractRunbookCandidates> {
+  const ids = new Set(ticketIds);
+  const cards = c.store.db.prepare(`SELECT * FROM cards WHERE decision IS NOT NULL AND decided_at>=?`).all(startedAt) as unknown as CardRecord[];
+  const automated = new Set(c.store.recentAudit(10000).filter((e) => e.event_type === 'runbook_auto').map((e) => {
+    try { return String((JSON.parse(e.payload_json) as { card_id?: unknown }).card_id ?? ''); } catch { return ''; }
+  }));
+  return extractRunbookCandidates(cards.filter((card) => ids.has(card.ticket_id) && card.decision && !automated.has(card.id)).map((card) => ({
+    event_type: 'decide_card', summary: card.decision!, created_at: card.decided_at ?? undefined,
+    payload_json: JSON.stringify({ id: card.id, title: card.title, body: card.body }),
+  })));
+}
+
 export async function runAutopilot(argv: string[]): Promise<number> {
   const cwd = path.resolve(argVal(argv, '--cwd', process.cwd()));
   const intervalMs = Math.max(250, Number(argVal(argv, '--interval', '3000')) || 3000);
   const maxMin = Math.max(1, Number(argVal(argv, '--max-minutes', '360')) || 360);
   const jsonOnly = argv.includes('--json'), rawTickets = argVal(argv, '--tickets', '');
   const c = openCtx(cwd, '');
+  const terms = resolveDisplayTerms(c.cfg.display?.terms, process.env.HUFU_LOCALE ?? 'zh');
   // The final report is itself a milestone: `milestone` keeps the one-line summary plus a compact
   // machine line, `verbose` keeps the legacy payload with the full parked map, `quiet` prints the
   // machine line only. `--notify-mode` overrides `hooks.notify_mode`.
@@ -198,7 +253,8 @@ export async function runAutopilot(argv: string[]): Promise<number> {
       await syncInflight(c, 'autopilot');
       if (leaseLost) { c.stale = true; process.stderr.write('[hufu] autopilot lease_lost\n'); return 1; }
       if (Date.now() >= deadline) { outcome = 'timeout'; break; }
-      const cls = classifyPlanScope(c, ticketIds, { deadlineMs: deadline, mergeTries });
+      let cls = classifyPlanScope(c, ticketIds, { deadlineMs: deadline, mergeTries });
+      if (cls.dead.size && await applyRunbookRules(c, cls, readRunbookRules())) cls = classifyPlanScope(c, ticketIds, { deadlineMs: deadline, mergeTries });
       c.autopilotParked = new Set(cls.dead.keys());
       const maxSeq = ((c.store.db.prepare(`SELECT COALESCE(MAX(seq), 0) AS s FROM audit_log`).get() as { s: number } | undefined)?.s ?? 0);
       const quietNeedMs = Math.max(intervalMs * 2, admissionFor(c, 'impl', c.targetHost || 'local').paceMs || 0);
@@ -272,11 +328,15 @@ export async function runAutopilot(argv: string[]): Promise<number> {
     const effTotal = Math.max(0, ticketIds.length - finalCls.stopped), parkedEntries = [...finalCls.dead.entries()].map(([id, r]) => `${id}(${r})`);
     const sumLine = cleanNote(`${outcome.toUpperCase()} · 已合 ${finalCls.merged}/${effTotal}${parkedEntries.length ? ` · 泊车 ${parkedEntries.slice(0, 6).join(', ')}` : ''}${detailNote ? ` · ${detailNote}` : ''}`, 220);
     const dispStats = c.store.db.prepare(`SELECT COUNT(*) AS runs, COALESCE(SUM(input_tokens),0) AS in_tok, COALESCE(SUM(output_tokens),0) AS out_tok FROM dispatches WHERE ticket_id IN (${ticketIds.map(() => '?').join(',')})`).get(...ticketIds) as { runs: number; in_tok: number; out_tok: number };
+    const runbookEvents = c.store.recentAudit(1000).filter((e) => ticketIds.includes(e.ticket_id) && e.created_at >= startedAt && (e.event_type === 'runbook_auto' || e.event_type === 'escalation_arbitrate'));
+    const candidates = runbookCandidateRecords(c, ticketIds, startedAt);
     const reportMd = redactSecrets(redactInlineDiff([
-      `# 虎符无人值守晨报 (${path.basename(c.cwd)})`, `- 结论: **${outcome.toUpperCase()}**`, `- 起止: ${startedAt} → ${new Date().toISOString()}`,
+      `# 虎符${terms.autopilot}${terms.report} (${path.basename(c.cwd)})`, `- 结论: **${outcome.toUpperCase()}**`, `- 起止: ${startedAt} → ${new Date().toISOString()}`,
       `- 推进: 已合入 ${finalCls.merged}/${effTotal}（本轮新合 ${mergedNow.length}） · 泊车/受阻 ${finalCls.dead.size} · 已停止 ${finalCls.stopped}`,
       `- 调用账本: 共 ${dispStats.runs} 次派发 · Token 入 ${dispStats.in_tok} / 出 ${dispStats.out_tok}`,
       parkedEntries.length ? `- 泊车明细: ${parkedEntries.join('；')}` : '- 泊车明细: 无', detailNote ? `- 附注: ${detailNote}` : '',
+      ...runbookEvents.map((e) => `- ${e.event_type === 'runbook_auto' ? `${terms.runbook}自动处置` : '只读会审仲裁'}: ${e.ticket_id} · ${e.summary}`),
+      formatRunbookCandidateSection(candidates, terms.runbook),
     ].filter(Boolean).join('\n') + '\n')).text;
     if (!saveState({ status: outcome, merged_count: finalCls.merged, parked_count: finalCls.dead.size, chain_waiting: 0, summary: sumLine })) { process.stderr.write('[hufu] autopilot lease_lost\n'); return 1; }
     const tmp = `${reportPath}.tmp.${process.pid}`;

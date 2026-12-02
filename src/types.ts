@@ -35,10 +35,17 @@ export interface TrackerBinding {
 export interface DetectedTracker { kind: Exclude<TrackerKind, 'auto'>; project: string; cli: string; cli_ready: boolean; }
 export interface TodayWorkload { merged_tickets: number; dispatches: number; input_tokens: number; output_tokens: number; }
 export type ReviewMode = 'standard' | 'matt' | 'single' | 'dual' | 'none';
+export interface DisplayTerms { autopilot: string; report: string; capsules: string; sparks: string; counsel: string; runbook: string; }
+export interface RunbookRule {
+  id: string;
+  trigger: 'review_error' | 'scope_violation' | 'verify_timeout' | 'review_cap_non_blocker';
+  action: 'retry_review' | 'retry_impl' | 'escalate' | 'approve_override';
+  max_auto?: number; path_prefixes?: string[]; tags?: string[]; enabled?: boolean; created_at?: string;
+}
 export interface WorkflowConfig {
   review_mode: ReviewMode; review_executors: string[];
   auto_detect_skills: boolean; enabled_skills: string[]; extra_instructions: string[];
-  auto_merge?: boolean; auto_publish_mr?: boolean; final_verify_commands?: string[][];
+  auto_merge?: boolean; auto_publish_mr?: boolean; final_verify_commands?: string[][]; escalation_rounds?: 0 | 1 | 2;
 }
 export type AutopilotStatus = 'running' | 'verifying' | 'completed' | 'partial_parked' | 'verify_failed' | 'timeout' | 'stalled' | 'stale';
 export interface AutopilotState {
@@ -273,6 +280,7 @@ export interface HufuConfig {
   schema_version: 1; tracker: { kind: TrackerKind; cli: string; project: string; target_branch: string };
   runner: { command: string; args: string[]; target_host: string; hosts?: string[]; local_fallback?: boolean; worktrees_root?: string; coding_executors: string[]; review_executors: string[]; executors?: Record<string, ExecutorSpec>; ssh_hosts?: Record<string, SshHostSpec>; families?: Record<string, string>; admission?: AdmissionConfig; coding_tiers?: CodingTierMap; review_tiers?: ReviewTierMap };
   workflow?: WorkflowConfig; routing?: RoutingConfig; telemetry?: TelemetryConfig;
+  display?: { terms?: Partial<DisplayTerms> };
   budgets: { max_start_fails: number; max_review_fails: number; max_hops: number };
   hooks: { state_md_max_bytes: number; transcript_warn_bytes: number; compaction_warn_count?: number; notify_mode?: NotifyMode; handoff?: HandoffConfig };
   gc: GcConfig; config_meta?: ConfigMeta;

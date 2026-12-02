@@ -274,7 +274,10 @@ if (op === 'start') {
     assert.equal('parked' in payload, false);
     assert.equal(payload.summary, summaryLine!.replace('【虎符 · 无人值守战报】', ''));
     assert.equal(fs.existsSync(verifyMarker), true, 'trusted final_verify_commands must execute');
-    assert.equal(git(repo, ['status', '--porcelain']), '', 'main worktree must remain clean after morning report');
+    const report = fs.readFileSync(path.join(repo, '.git', 'hufu', 'autopilot-report.md'), 'utf8');
+    assert.match(report, /^# 虎符夜巡战报 \(repo\)/);
+    assert.doesNotMatch(report, /无人值守晨报/);
+    assert.equal(git(repo, ['status', '--porcelain']), '', 'main worktree must remain clean after report');
     assert.equal(fs.existsSync(path.join(repo, 't-api-1.txt')), true);
     assert.equal(fs.existsSync(path.join(repo, 't-api-2.txt')), true);
     assert.equal(fs.existsSync(path.join(repo, 't-ui-1.txt')), true);
