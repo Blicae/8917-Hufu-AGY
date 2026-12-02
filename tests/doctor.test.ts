@@ -7,18 +7,22 @@ import { describe, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { PLUGIN_FILES } from '../scripts/install-plugin.ts';
 import {
+  checkInstalledPlugin,
   checkPluginParity,
   commandForExecutor,
   createDoctorExec,
   formatDoctorReport,
   inspectRepoDir,
   inspectSshTarget,
-  main,
+  migrationCheck,
   parseDoctorArgs,
   pathLookupCommand,
   redactConfigWarning,
   resolveLocalLaunch,
+  reviewArgsCheck,
   runDoctor,
+  runDoctorCli,
+  sshProbeArgs,
   type DoctorExec,
   type DoctorReport,
   type DoctorSpawn,
@@ -425,8 +429,8 @@ describe('doctor', { concurrency: false }, () => {
       assert.match(human.stdout, /hufu doctor/);
       assert.match(human.stdout, /\[warn\] plugin/);
       assert.match(human.stdout, /0 fail,/);
-      const code = main(['--not-a-flag'], () => {}, () => {});
-      assert.equal(code, 2);
+      // The exported CLI returns the usage status and reports through the injected sinks only.
+      assert.equal(runDoctorCli(['--not-a-flag'], () => {}, () => {}), 2);
     } finally {
       fs.rmSync(cwd, { recursive: true, force: true });
     }
@@ -755,6 +759,207 @@ describe('doctor', { concurrency: false }, () => {
     } finally {
       (fs as any).statSync = origStatSync;
       fs.rmSync(cwd, { recursive: true, force: true });
+    }
+  });
+
+  test('review_args: a jailbreak flag fails closed, a POSIX-only sandbox flag warns on Windows, clean pools add no check', (t) => {
+    const cwd = makeRepo('hufu-doctor-review-args-');
+    const userFile = path.join(cwd, 'user.json');
+    t.after(() => fs.rmSync(cwd, { recursive: true, force: true }));
+    const { exec, calls } = recordingExec(new Set(['coder', 'reviewer']));
+    const run = (platform: NodeJS.Platform) => runDoctor({ cwd, offline: true, pluginDir: path.join(cwd, 'no-plugin'), exec, env: isolatedEnv({ HUFU_USER_CONFIG: userFile }) }, platform);
+    const coder = { command: 'coder' }, reviewer = (review_args: string[]) => ({ command: 'reviewer', review_args });
+    const config = (reviewArgs: string[], extra: Record<string, unknown> = {}) => ({
+      runner: { coding_executors: ['coder'], review_executors: ['reviewer'], executors: { coder, reviewer: reviewer(reviewArgs) }, ...extra },
+    });
+    const posix = ['exec', '--sandbox', 'read-only', '--ephemeral', '-'];
+    const jailbreak = ['exec', '--dangerously-bypass-approvals-and-sandbox', '--ephemeral', '-'];
+    const host = { ssh_host: 'compute.example', repo_dir: '/srv/repo' };
+    const remote = (reviewArgs: string[]) => ({ target_host: 'box', executors: { coder }, ssh_hosts: { box: { ...host, executors: { reviewer: reviewer(reviewArgs) } } } });
+    type Cfg = Parameters<typeof reviewArgsCheck>[0];
+
+    writeJson(userFile, config(['--mode', 'review']));
+    assert.equal(run('win32').checks.some((item) => item.id === 'review_args'), false);
+
+    // Only review_args is inspected: a coding executor is the writer and may bypass its own sandbox.
+    writeJson(userFile, config(['--mode', 'review'], { executors: { coder: { command: 'coder', args: jailbreak }, reviewer: reviewer(['--mode', 'review']) } }));
+    assert.equal(run('linux').checks.some((item) => item.id === 'review_args'), false);
+
+    writeJson(userFile, config(jailbreak));
+    for (const platform of ['linux', 'win32'] as const) {
+      const report = run(platform);
+      assert.equal(report.ok, false, platform);
+      assert.equal(check(report, 'review_args').status, 'fail');
+      assert.match(check(report, 'review_args').summary, /^1 reviewer executor\(s\) disable the review sandbox$/);
+      assert.match(check(report, 'review_args').detail ?? '', /^reviewer: review_args carries --dangerously-bypass-approvals-and-sandbox; reviewers must stay read-only/);
+    }
+
+    writeJson(userFile, config(posix));
+    assert.equal(run('linux').checks.some((item) => item.id === 'review_args'), false);
+    const win = run('win32');
+    assert.equal(win.ok, true, 'a POSIX-only sandbox flag on Windows degrades to a warning');
+    assert.equal(check(win, 'review_args').status, 'warn');
+    assert.match(check(win, 'review_args').summary, /^1 reviewer executor\(s\) carry a POSIX-only sandbox flag on Windows$/);
+    assert.match(check(win, 'review_args').detail ?? '', /^reviewer: --sandbox read-only is POSIX-only and fails on Windows/);
+
+    // The sandbox warning is for reviewers that can run on this box; a remote-only reviewer keeps the flag.
+    writeJson(userFile, config([], remote(posix)));
+    assert.equal(run('win32').checks.some((item) => item.id === 'review_args'), false);
+    writeJson(userFile, config([], remote(jailbreak)));
+    assert.match(check(run('linux'), 'review_args').detail ?? '', /^reviewer \(ssh_hosts\.box\): review_args carries/);
+    assert.equal(reviewArgsCheck({ runner: { command: 'builtin', target_host: 'local', coding_executors: [], review_executors: [] } } as unknown as Cfg, 'win32'), null);
+    assertNoSsh(calls);
+  });
+
+  test('migration hints name retired wrapper scripts and external quota probes by basename only', (t) => {
+    const cwd = makeRepo('hufu-doctor-migrate-');
+    const userFile = path.join(cwd, 'user.json');
+    t.after(() => fs.rmSync(cwd, { recursive: true, force: true }));
+    const { exec, calls } = recordingExec(new Set(['coder', 'rev-a', 'rev-b', 'gemini']));
+    const run = () => runDoctor({ cwd, offline: true, pluginDir: path.join(cwd, 'no-plugin'), exec, env: isolatedEnv({ HUFU_USER_CONFIG: userFile }) }, 'linux');
+    type Cfg = Parameters<typeof migrationCheck>[0];
+    const runner = { coding_executors: ['coder'], review_executors: ['rev-a', 'rev-b'] };
+    writeJson(userFile, { runner: { ...runner, executors: { coder: { command: 'coder' }, 'rev-a': { command: 'rev-a' }, 'rev-b': { command: 'rev-b', family: 'deepseek' } } } });
+    assert.equal(run().checks.some((item) => item.id === 'migration'), false, 'a clean setup has nothing to migrate');
+    assert.equal(migrationCheck({ runner: { ...runner, executors: { gemini: { command: 'gemini', args: ['--model', 'gemini-test'] } } } } as unknown as Cfg), null, 'a bare preset id with extra flags is the supported form');
+    assert.equal(migrationCheck({ runner: { ...runner, executors: { 'rev-b': { command: path.join(cwd, 'tools', 'wrap.mjs'), family: 'deepseek' } } } } as unknown as Cfg), null, 'a custom-family wrapper script is a legitimate alias');
+
+    writeJson(userFile, {
+      runner: {
+        ...runner,
+        executors: {
+          coder: { command: 'coder' },
+          'rev-a': { command: path.join(cwd, 'tools', 'rev-a.mjs') },
+          'rev-b': { command: 'rev-b', family: 'deepseek' },
+        },
+        ssh_hosts: { box: { ssh_host: 'compute.example', repo_dir: '/srv/repo', executors: { 'rev-a': { command: path.join(cwd, 'remote', 'rev-remote.sh'), family: 'grok' } } } },
+      },
+      telemetry: { mode: 'gate', command: 'python3', args: [path.join(cwd, 'probes', 'my_quota_probe.py'), 'status'] },
+    });
+    const report = run();
+    assert.equal(report.ok, true, 'migration is advice, never a failure');
+    const migration = check(report, 'migration');
+    assert.equal(migration.status, 'warn');
+    assert.equal(migration.summary, '2 retired setup(s) to migrate');
+    assert.deepEqual((migration.detail ?? '').split('\n'), [
+      'executors.rev-a (ssh_hosts.box): wrapper script rev-remote.sh around a built-in CLI family; set command to the preset id and move flags into args / review_args',
+      'telemetry.command: external quota probe my_quota_probe.py; the built-in collector reads orca account list --json locally and per ssh_hosts.<host>.orca_command / quota_snapshot_path — drop the probe or keep only scripts/telemetry-bridge.mjs',
+    ]);
+    assert.doesNotMatch(migration.detail ?? '', /[\\/](?:tools|remote|probes)[\\/]/, 'script locations stay private: basenames only');
+    const bridge = { command: process.execPath, args: [path.join(repoRoot, 'scripts', 'telemetry-bridge.mjs')], ttl_ms: 1000, mode: 'gate' as const };
+    assert.equal(migrationCheck({ runner, telemetry: bridge } as unknown as Cfg), null, 'the bundled bridge is not a legacy probe');
+    assert.equal(migrationCheck({ runner, telemetry: { ...bridge, mode: 'off' } } as unknown as Cfg), null, 'a disabled probe needs no migration');
+    assertNoSsh(calls);
+  });
+
+  test('online SSH probe: reachable hosts report ok, failures degrade to warn, offline never opens ssh', (t) => {
+    const cwd = makeRepo('hufu-doctor-ssh-probe-');
+    const userFile = path.join(cwd, 'user.json');
+    t.after(() => fs.rmSync(cwd, { recursive: true, force: true }));
+    assert.deepEqual(sshProbeArgs({ ssh_args: ['-p', '2222'] }, 'compute.example'), [
+      '-o', 'BatchMode=yes', '-o', 'StrictHostKeyChecking=yes', '-o', 'ConnectTimeout=5', '-p', '2222', '--', 'compute.example', 'true',
+    ]);
+    const sshCalls: string[][] = [];
+    const exec: DoctorExec = (cmd, args) => {
+      if (cmd === 'ssh') {
+        sshCalls.push([...args]);
+        return args.includes('down.example')
+          ? { ok: false, stdout: '', stderr: 'ssh: connect to host down.example port 22: Connection timed out' }
+          : { ok: true, stdout: '', stderr: '' };
+      }
+      return { ok: true, stdout: 'git version 2.test\n', stderr: '' };
+    };
+    const run = (offline: boolean) => runDoctor({ cwd, offline, pluginDir: path.join(cwd, 'no-plugin'), exec, env: isolatedEnv({ HUFU_USER_CONFIG: userFile }) });
+    const box = { ssh_host: 'compute.example', repo_dir: '/srv/repo', ssh_args: ['-p', '2222', '-i', '/keys/id_test'] };
+    writeJson(userFile, { runner: { ssh_hosts: { box, other: { ssh_host: 'compute2.example', repo_dir: '/srv/other' }, broken: { ssh_host: 'down.example', repo_dir: '/srv/down' }, unsafe: { ssh_host: '-oProxyCommand=evil', repo_dir: '/srv/x' } } } });
+
+    const offline = run(true);
+    assert.equal(sshCalls.length, 0);
+    assert.equal(check(offline, 'ssh').status, 'fail');
+    assert.match(check(offline, 'ssh').summary, /^4 ssh host\(s\); 1 fail, 0 warn$/);
+    assert.match(check(offline, 'ssh').detail ?? '', /^box: target syntax ok$/m);
+
+    const online = run(false);
+    assert.equal(online.ok, false, 'the unsafe target still fails the report');
+    assert.equal(sshCalls.length, 3, 'one probe per distinct sound target');
+    assert.equal(sshCalls.some((args) => args.includes('-oProxyCommand=evil')), false, 'an unsafe target is never probed');
+    assert.deepEqual(sshCalls.map((args) => args.at(-1)), ['true', 'true', 'true']);
+    assert.deepEqual(sshCalls.find((args) => args.includes('compute.example')), ['-o', 'BatchMode=yes', '-o', 'StrictHostKeyChecking=yes', '-o', 'ConnectTimeout=5', '-p', '2222', '-i', '/keys/id_test', '--', 'compute.example', 'true']);
+    assert.equal(check(online, 'ssh').status, 'fail');
+    assert.match(check(online, 'ssh').summary, /^4 ssh host\(s\); 1 fail, 1 warn$/);
+    assert.match(check(online, 'ssh').detail ?? '', /^box: reachable$/m);
+    assert.match(check(online, 'ssh').detail ?? '', /^other: reachable$/m);
+    assert.match(check(online, 'ssh').detail ?? '', /^broken: ssh probe failed \(ssh: connect to host down\.example port 22: Connection timed out\)$/m);
+    assert.doesNotMatch(check(online, 'ssh').detail ?? '', /box: target syntax ok/, 'a probed host reports its live result instead of the syntax placeholder');
+
+    writeJson(userFile, { runner: { ssh_hosts: { broken: { ssh_host: 'down.example', repo_dir: '/srv/down' } } } });
+    const degraded = run(false);
+    assert.equal(degraded.ok, true, 'an unreachable host is a warning, not a failure');
+    assert.equal(check(degraded, 'ssh').status, 'warn');
+    assert.equal(check(degraded, 'ssh').summary, '1 ssh host(s); 0 fail, 1 warn');
+
+    writeJson(userFile, { runner: { ssh_hosts: { box } } });
+    const allGood = run(false);
+    assert.equal(check(allGood, 'ssh').status, 'ok');
+    assert.equal(check(allGood, 'ssh').summary, '1 ssh host(s) probed');
+    assert.equal(check(allGood, 'ssh').detail, 'box: reachable');
+    assert.match(formatDoctorReport(allGood), /\[ok\] ssh\s+1 ssh host\(s\) probed/);
+  });
+
+  test('hooks.mjs doctor: the bundled CLI neither self-starts nor trips install-plugin, and an installed plugin reports ready', () => {
+    const bundle = path.join(repoRoot, 'dist', 'hooks.mjs');
+    assert.equal(fs.existsSync(bundle), true, 'run npm run build first');
+    const cwd = makeRepo('hufu-doctor-bundle-');
+    const userFile = path.join(cwd, 'user.json');
+    writeJson(userFile, { schema_version: 1 });
+    const env = childEnv({ HUFU_USER_CONFIG: userFile });
+    delete env.HUFU_WORKER;
+    delete env.HUFU_DISABLE_HOOKS;
+    const run = (entry: string, args: string[], stdin = '', extra: Record<string, string | undefined> = {}) => {
+      const res = spawnSync(process.execPath, [entry, ...args], { cwd: repoRoot, env: { ...env, ...extra }, input: stdin, encoding: 'utf8', shell: false, windowsHide: true, timeout: 30_000 });
+      return { status: res.status ?? 1, stdout: res.stdout ?? '', stderr: res.stderr ?? '' };
+    };
+    try {
+      // Plain hook events never load the doctor module.
+      const stop = run(bundle, ['--event', 'Stop'], JSON.stringify({ cwd }));
+      assert.equal(stop.status, 0, stop.stderr);
+      assert.equal(stop.stdout, '');
+      assert.equal(stop.stderr, '');
+
+      // From the source checkout the forwarded CLI still reports source-side plugin parity.
+      const source = run(bundle, ['doctor', '--offline', '--json', '--cwd', cwd], '', { HUFU_PLUGIN_DIR: path.join(cwd, 'not-installed') });
+      assert.equal(source.status, 0, `${source.stdout}\n${source.stderr}`);
+      assert.equal(source.stderr, '');
+      const sourceReport = JSON.parse(source.stdout) as DoctorReport;
+      assert.equal(sourceReport.cwd, path.resolve(cwd));
+      assert.equal(sourceReport.offline, true);
+      assert.deepEqual(sourceReport.checks.map((item) => item.id), ['node', 'git', 'config', 'executors', 'ssh', 'plugin']);
+      assert.match(check(sourceReport, 'plugin').summary, /not installed/);
+
+      // Installed layout: <dir>/dist/hooks.mjs without a scripts/ tree reports its own completeness, never source drift.
+      const pluginDir = path.join(cwd, 'plugin');
+      for (const rel of PLUGIN_FILES) {
+        const dst = path.join(pluginDir, rel);
+        fs.mkdirSync(path.dirname(dst), { recursive: true });
+        fs.copyFileSync(path.join(repoRoot, rel), dst);
+      }
+      const installedEntry = path.join(pluginDir, 'dist', 'hooks.mjs');
+      const installed = run(installedEntry, ['doctor', '--offline', '--json', '--cwd', cwd]);
+      assert.equal(installed.status, 0, `${installed.stdout}\n${installed.stderr}`);
+      assert.equal(installed.stderr, '');
+      const installedReport = JSON.parse(installed.stdout) as DoctorReport;
+      assert.equal(installedReport.ok, true);
+      assert.equal(check(installedReport, 'plugin').status, 'ok');
+      assert.equal(check(installedReport, 'plugin').summary, `installed plugin ready at ${pluginDir} (${PLUGIN_FILES.length}/${PLUGIN_FILES.length} present)`);
+      assert.equal(checkInstalledPlugin(path.join(cwd, 'nope')).status, 'warn');
+
+      fs.rmSync(path.join(pluginDir, 'dist', 'app.html'));
+      const incomplete = JSON.parse(run(installedEntry, ['doctor', '--offline', '--json', '--cwd', cwd]).stdout) as DoctorReport;
+      assert.equal(check(incomplete, 'plugin').status, 'warn');
+      assert.match(check(incomplete, 'plugin').summary, new RegExp(`^installed plugin incomplete at .*\\(${PLUGIN_FILES.length - 1}/${PLUGIN_FILES.length} present\\)$`));
+      assert.equal(check(incomplete, 'plugin').detail, 'dist/app.html');
+    } finally {
+      fs.rmSync(cwd, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
     }
   });
 });

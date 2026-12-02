@@ -265,6 +265,14 @@ if (op === 'start') {
     const res = await runCli(path.join(process.cwd(), 'dist', 'hooks.mjs'), ['autopilot', '--cwd', repo, '--interval', '250', '--max-minutes', '2'], env);
     assert.equal(res.code, 0, `stdout=${res.stdout}\nstderr=${res.stderr}`);
     assert.match(res.stdout, /【虎符 · 无人值守战报】COMPLETED · 已合 3\/3/);
+    // Default notify_mode "milestone": one summary line plus one compact machine line (no parked map).
+    const [summaryLine, payloadLine, ...extraLines] = res.stdout.trimEnd().split(/\r?\n/);
+    assert.equal(extraLines.length, 0, `milestone prints exactly two lines:\n${res.stdout}`);
+    const payload = JSON.parse(payloadLine!) as Record<string, unknown>;
+    assert.equal(payload.event, 'autopilot_done');
+    assert.deepEqual([payload.outcome, payload.merged, payload.merged_in_run, payload.total, payload.parked_count], ['completed', 3, 3, 3, 0]);
+    assert.equal('parked' in payload, false);
+    assert.equal(payload.summary, summaryLine!.replace('【虎符 · 无人值守战报】', ''));
     assert.equal(fs.existsSync(verifyMarker), true, 'trusted final_verify_commands must execute');
     assert.equal(git(repo, ['status', '--porcelain']), '', 'main worktree must remain clean after morning report');
     assert.equal(fs.existsSync(path.join(repo, 't-api-1.txt')), true);
@@ -328,15 +336,30 @@ if (op === 'start') {
       });
     } finally { store2.db.close(); }
 
-    const res2 = await runCli(path.join(process.cwd(), 'dist', 'mcp-server.mjs'), ['autopilot', '--cwd', repo, '--tickets', 'T-CONF,T-DOWN,T-DRAFT', '--interval', '250', '--max-minutes', '1'], env);
+    // "verbose" keeps the legacy payload: the human line plus the full parked map.
+    const res2 = await runCli(path.join(process.cwd(), 'dist', 'mcp-server.mjs'), ['autopilot', '--cwd', repo, '--tickets', 'T-CONF,T-DOWN,T-DRAFT', '--interval', '250', '--max-minutes', '1', '--notify-mode', 'verbose'], env);
     assert.equal(res2.code, 1, `stdout=${res2.stdout}\nstderr=${res2.stderr}`);
     assert.match(res2.stdout, /PARTIAL_PARKED/);
+    assert.match(res2.stdout, /【虎符 · 无人值守战报】/);
+    const verbosePayload = JSON.parse(res2.stdout.trimEnd().split(/\r?\n/).at(-1)!) as { outcome: string; parked: Record<string, string> };
+    assert.equal(verbosePayload.outcome, 'partial_parked');
+    assert.ok(verbosePayload.parked['T-CONF'], 'verbose keeps the parked map in the machine line');
+    assert.ok(verbosePayload.parked['T-DRAFT'] && verbosePayload.parked['T-DOWN']);
     assert.equal(git(repo, ['status', '--porcelain']), '', 'merge conflict must abort cleanly leaving main clean');
     const checkStore = new HufuStore(path.join(repo, '.git', 'hufu', 'hufu.sqlite'));
     try {
       assert.equal(checkStore.getTicket('T-CONF')?.state, 'waiting_human');
       assert.ok(checkStore.listOpenCards().some((c) => c.id === 'card:T-CONF:merge_conflict:1'));
     } finally { checkStore.db.close(); }
+
+    // "quiet" prints the compact machine line only: the result of an explicit command, without human prose.
+    const res3 = await runCli(path.join(process.cwd(), 'dist', 'mcp-server.mjs'), ['autopilot', '--cwd', repo, '--tickets', 'T-CONF,T-DOWN,T-DRAFT', '--interval', '250', '--max-minutes', '1', '--notify-mode', 'quiet'], env);
+    assert.equal(res3.code, 1, `stdout=${res3.stdout}\nstderr=${res3.stderr}`);
+    assert.equal(res3.stdout.trimEnd().split(/\r?\n/).length, 1, `quiet prints exactly one line:\n${res3.stdout}`);
+    assert.doesNotMatch(res3.stdout, /【虎符/);
+    const quietPayload = JSON.parse(res3.stdout.trim()) as { outcome: string; parked_count: number };
+    assert.equal(quietPayload.outcome, 'partial_parked');
+    assert.equal(quietPayload.parked_count, Object.keys(verbosePayload.parked).length);
   } finally {
     if (prevUser === undefined) delete process.env.HUFU_USER_CONFIG; else process.env.HUFU_USER_CONFIG = prevUser;
     try { fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); } catch {}

@@ -6,13 +6,13 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { PLUGIN_FILES } from './install-plugin.ts';
-import { effectiveExecutors, loadConfigWithSig, type ExecutorSpec, type HufuConfig, type SshHostSpec } from '../src/types.ts';
+import { effectiveExecutors, loadConfigWithSig, normalizeFamilyName, type ExecutorSpec, type HufuConfig, type SshHostSpec } from '../src/types.ts';
 import { parseOriginTracker, resolveWorkspace } from '../src/workspace.ts';
 
 export type DoctorStatus = 'ok' | 'warn' | 'fail';
 
 export interface DoctorCheck {
-  id: 'node' | 'git' | 'config' | 'executors' | 'ssh' | 'telemetry' | 'tracker_auth' | 'plugin';
+  id: 'node' | 'git' | 'config' | 'executors' | 'ssh' | 'telemetry' | 'tracker_auth' | 'review_args' | 'migration' | 'plugin';
   status: DoctorStatus;
   summary: string;
   detail?: string;
@@ -89,6 +89,26 @@ const require = createRequire(import.meta.url);
 
 function repoRoot(): string {
   return path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+}
+
+/** An installed plugin is `<dir>/dist/hooks.mjs` with no `scripts/` source tree next to it. */
+function installedPluginRoot(): string | null {
+  const root = repoRoot();
+  return !fs.existsSync(path.join(root, 'scripts', 'doctor.ts')) && fs.existsSync(path.join(root, 'dist', 'hooks.mjs')) ? root : null;
+}
+
+/** Running from the installed plugin itself: report its own completeness, never source drift. */
+export function checkInstalledPlugin(dir: string): DoctorCheck {
+  const missing = PLUGIN_FILES.filter((rel) => !fs.existsSync(path.join(dir, rel)));
+  if (missing.length) {
+    return {
+      id: 'plugin',
+      status: 'warn',
+      summary: `installed plugin incomplete at ${dir} (${PLUGIN_FILES.length - missing.length}/${PLUGIN_FILES.length} present)`,
+      detail: missing.join('\n'),
+    };
+  }
+  return { id: 'plugin', status: 'ok', summary: `installed plugin ready at ${dir} (${PLUGIN_FILES.length}/${PLUGIN_FILES.length} present)` };
 }
 
 function textOf(value: string | Buffer | null | undefined): string {
@@ -525,8 +545,15 @@ function sshHostLines(alias: string, spec: SshHostSpec): { status: DoctorStatus;
   return lines;
 }
 
-/** Syntax and required fields only. No spawn handle is accepted, so this cannot open SSH. */
-function sshCheck(cfg: HufuConfig): DoctorCheck {
+const SSH_PROBE_OPTS = ['-o', 'BatchMode=yes', '-o', 'StrictHostKeyChecking=yes', '-o', 'ConnectTimeout=5'];
+
+/** Light live probe: one BatchMode round trip running `true`, with the option discipline of ssh-runner. */
+export function sshProbeArgs(spec: SshHostSpec, target: string): string[] {
+  return [...SSH_PROBE_OPTS, ...(spec.ssh_args ?? []), '--', target, 'true'];
+}
+
+/** Syntax and required fields always; online, each sound host additionally gets one live probe. */
+function sshCheck(cfg: HufuConfig, exec: DoctorExec, offline: boolean): DoctorCheck {
   const hosts = cfg.runner.ssh_hosts ?? {};
   const aliases = Object.keys(hosts).sort();
   const host = cfg.runner.target_host || 'local';
@@ -535,10 +562,14 @@ function sshCheck(cfg: HufuConfig): DoctorCheck {
     lines.push({ status: 'warn', line: `target_host ${oneLine(host)} is not a configured ssh host` });
   }
   const targets = new Map<string, string>();
+  const probes = new Map<string, { alias: string; spec: SshHostSpec }>();
   for (const alias of aliases) {
     const spec = hosts[alias] ?? {};
-    lines.push(...sshHostLines(alias, spec));
     const target = spec.ssh_host?.trim() || alias, repoDir = spec.repo_dir?.trim();
+    const probeable = repoDir ? inspectSshTarget(target).ok && inspectRepoDir(repoDir).ok : false;
+    // Online, a sound host reports its live result instead of the syntax placeholder.
+    lines.push(...sshHostLines(alias, spec).filter((line) => offline || !probeable || !line.line.endsWith('target syntax ok')));
+    if (probeable && !probes.has(target)) probes.set(target, { alias, spec });
     if (repoDir && inspectSshTarget(target).ok && inspectRepoDir(repoDir).ok) {
       const key = JSON.stringify([target, repoDir.replace(/\/+$/, '')]);
       const first = targets.get(key);
@@ -546,14 +577,22 @@ function sshCheck(cfg: HufuConfig): DoctorCheck {
       else targets.set(key, alias);
     }
   }
+  if (!offline) {
+    for (const [target, { alias, spec }] of probes) {
+      const res = exec('ssh', sshProbeArgs(spec, target));
+      lines.push(res.ok
+        ? { status: 'ok', line: `${alias}: reachable` }
+        : { status: 'warn', line: `${alias}: ssh probe failed (${oneLine(res.stderr || res.stdout) || 'ssh client unavailable'})` });
+    }
+  }
   if (!lines.length) {
     return { id: 'ssh', status: 'ok', summary: 'no ssh_hosts configured' };
   }
   let status: DoctorStatus = 'ok';
   for (const line of lines) status = raise(status, line.status);
-  const checked = aliases.length;
+  const checked = aliases.length, probed = offline ? 0 : probes.size;
   const summary = status === 'ok'
-    ? `${checked} ssh host(s) syntax-checked`
+    ? `${checked} ssh host(s) ${probed ? 'probed' : 'syntax-checked'}`
     : `${checked} ssh host(s); ${lines.filter((line) => line.status === 'fail').length} fail, ${lines.filter((line) => line.status === 'warn').length} warn`;
   return { id: 'ssh', status, summary, detail: lines.map((line) => line.line).join('\n') };
 }
@@ -593,6 +632,65 @@ function normForCompare(p: string): string {
   let real = abs;
   try { real = fs.realpathSync(abs); } catch { /* dest may not exist yet */ }
   return process.platform === 'win32' ? real.toLowerCase() : real;
+}
+
+const BYPASS_FLAG = '--dangerously-bypass-approvals-and-sandbox';
+
+/**
+ * Reviewers must stay read-only. A jailbreak flag in `review_args` fails closed; a POSIX-only
+ * sandbox flag on a reviewer that can run on Windows only warns (it dies with ACL Error 5 there).
+ */
+export function reviewArgsCheck(cfg: HufuConfig, platform: string): DoctorCheck | null {
+  const pool = engineReviewPool(cfg), bypass: string[] = [], posix: string[] = [];
+  const locallyRun = (cfg.runner.target_host || 'local') === 'local' || cfg.runner.local_fallback === true;
+  const scan = (label: string, spec: ExecutorSpec | undefined, local: boolean): void => {
+    const args = spec?.review_args ?? [];
+    if (args.includes(BYPASS_FLAG)) bypass.push(label);
+    if (local && platform === 'win32' && args.some((arg) => arg === '--sandbox' || arg.startsWith('--sandbox='))) posix.push(label);
+  };
+  for (const name of pool) scan(name, cfg.runner.executors?.[name], locallyRun);
+  for (const [alias, host] of Object.entries(cfg.runner.ssh_hosts ?? {})) {
+    for (const name of pool) scan(`${name} (ssh_hosts.${alias})`, host.executors?.[name], false);
+  }
+  if (!bypass.length && !posix.length) return null;
+  return {
+    id: 'review_args',
+    status: bypass.length ? 'fail' : 'warn',
+    summary: bypass.length
+      ? `${bypass.length} reviewer executor(s) disable the review sandbox${posix.length ? ` · ${posix.length} POSIX sandbox warning(s)` : ''}`
+      : `${posix.length} reviewer executor(s) carry a POSIX-only sandbox flag on Windows`,
+    detail: [
+      ...bypass.map((label) => `${label}: review_args carries ${BYPASS_FLAG}; reviewers must stay read-only — use --sandbox read-only on POSIX hosts, or review_diff_mode: "inline" with read-only tools`),
+      ...posix.map((label) => `${label}: --sandbox read-only is POSIX-only and fails on Windows; run this reviewer on an SSH host or use review_diff_mode: "inline"`),
+    ].join('\n'),
+  };
+}
+
+const WRAPPER_RE = /\.(?:mjs|cjs|js|sh|py|ps1)$/i, PROBE_SCRIPT_RE = /\.(?:py|sh|ps1)$/i;
+const BUILTIN_FAMILIES = new Set(['claude', 'openai', 'gemini', 'grok', 'pi']);
+
+/** Generic migration hints for retired setups. Advice only, worded with public paths and preset ids. */
+export function migrationCheck(cfg: HufuConfig): DoctorCheck | null {
+  const hints: string[] = [];
+  const wrappers = (specs: Record<string, ExecutorSpec> | undefined, where: string): void => {
+    for (const [name, spec] of Object.entries(specs ?? {})) {
+      const base = path.basename(spec.command.trim());
+      const builtin = [name, spec.family ?? ''].some((label) => BUILTIN_FAMILIES.has(normalizeFamilyName(label)));
+      if (WRAPPER_RE.test(base) && builtin) {
+        hints.push(`executors.${name}${where}: wrapper script ${base} around a built-in CLI family; set command to the preset id and move flags into args / review_args`);
+      }
+    }
+  };
+  wrappers(cfg.runner.executors, '');
+  for (const [alias, host] of Object.entries(cfg.runner.ssh_hosts ?? {})) wrappers(host.executors, ` (ssh_hosts.${alias})`);
+  const tel = cfg.telemetry;
+  if (tel?.command && tel.mode !== 'off') {
+    const script = [tel.command, ...tel.args].find((part) => PROBE_SCRIPT_RE.test(part.split(/[\\/]/).pop() ?? ''));
+    if (script) {
+      hints.push(`telemetry.command: external quota probe ${path.basename(script)}; the built-in collector reads orca account list --json locally and per ssh_hosts.<host>.orca_command / quota_snapshot_path — drop the probe or keep only scripts/telemetry-bridge.mjs`);
+    }
+  }
+  return hints.length ? { id: 'migration', status: 'warn', summary: `${hints.length} retired setup(s) to migrate`, detail: hints.join('\n') } : null;
 }
 
 function sha256File(filePath: string): string | null {
@@ -668,7 +766,8 @@ function restoreEnv(prev: Map<string, string | undefined> | null): void {
   }
 }
 
-function safeCheck(id: DoctorCheck['id'], fn: () => DoctorCheck): DoctorCheck {
+/** Runs one check; a thrown error becomes a `fail` row instead of aborting the report. */
+function safeCheck(id: DoctorCheck['id'], fn: () => DoctorCheck | null): DoctorCheck | null {
   try {
     return fn();
   } catch (err) {
@@ -682,10 +781,14 @@ export function runDoctor(opts: DoctorOptions, platform = process.platform): Doc
     const cwd = path.resolve(opts.cwd);
     const exec = opts.exec ?? createDoctorExec();
     const homeDir = opts.homeDir ?? os.homedir();
-    const checks: DoctorCheck[] = [
-      safeCheck('node', () => nodeCheck()),
-      safeCheck('git', () => gitCheck(exec)),
-    ];
+    const checks: DoctorCheck[] = [];
+    // Conditional checks (telemetry, review_args, migration, tracker_auth) only appear when they have something to say.
+    const add = (id: DoctorCheck['id'], fn: () => DoctorCheck | null): void => {
+      const hit = safeCheck(id, fn);
+      if (hit) checks.push(hit);
+    };
+    add('node', () => nodeCheck());
+    add('git', () => gitCheck(exec));
     let cfg: HufuConfig | null = null;
     if (!fs.existsSync(cwd)) {
       checks.push({ id: 'config', status: 'fail', summary: `cwd does not exist: ${cwd}` });
@@ -705,16 +808,18 @@ export function runDoctor(opts: DoctorOptions, platform = process.platform): Doc
       );
     } else {
       const loaded = cfg;
-      checks.push(
-        safeCheck('executors', () => executorCheck(loaded, exec, platform, homeDir)),
-        safeCheck('ssh', () => sshCheck(loaded)),
-      );
-      if (loaded.telemetry && loaded.telemetry.mode !== 'off') checks.push(telemetryCheck(loaded));
-      const auth = trackerAuthCheck(loaded, cwd, exec, opts.offline === true);
-      if (auth) checks.push(auth);
+      add('executors', () => executorCheck(loaded, exec, platform, homeDir));
+      add('ssh', () => sshCheck(loaded, exec, opts.offline === true));
+      add('telemetry', () => (loaded.telemetry && loaded.telemetry.mode !== 'off' ? telemetryCheck(loaded) : null));
+      add('review_args', () => reviewArgsCheck(loaded, platform));
+      add('migration', () => migrationCheck(loaded));
+      add('tracker_auth', () => trackerAuthCheck(loaded, cwd, exec, opts.offline === true));
     }
     const pluginDir = defaultPluginDir(process.env, opts.pluginDir);
-    checks.push(safeCheck('plugin', () => checkPluginParity(repoRoot(), pluginDir)));
+    add('plugin', () => {
+      const installed = installedPluginRoot();
+      return installed ? checkInstalledPlugin(installed) : checkPluginParity(repoRoot(), pluginDir);
+    });
     return {
       ok: checks.every((check) => check.status !== 'fail'),
       cwd,
@@ -745,7 +850,11 @@ export function formatDoctorReport(report: DoctorReport): string {
   return lines.join('\n');
 }
 
-export function main(argv: readonly string[] = process.argv.slice(2), log: (line: string) => void = console.log, err: (line: string) => void = console.error): number {
+/**
+ * The whole doctor CLI with no import-time side effect: `src/hooks.ts` forwards `hooks.mjs doctor`
+ * here. Returns the exit code and leaves printing to the injected sinks, so tests never touch stdout.
+ */
+export function runDoctorCli(argv: readonly string[] = process.argv.slice(2), log: (line: string) => void = console.log, err: (line: string) => void = console.error): number {
   let args: DoctorArgs;
   try {
     args = parseDoctorArgs(argv);
@@ -758,7 +867,15 @@ export function main(argv: readonly string[] = process.argv.slice(2), log: (line
   return report.ok ? 0 : 1;
 }
 
-const invoked = process.argv[1] ? path.resolve(process.argv[1]) : '';
-const self = fileURLToPath(import.meta.url);
-const isMain = Boolean(invoked) && (process.platform === 'win32' ? invoked.toLowerCase() === self.toLowerCase() : invoked === self);
-if (isMain) process.exitCode = main();
+/**
+ * True only for `node scripts/doctor.ts …`. A bundle such as dist/hooks.mjs inlines this module, so
+ * argv[1] and import.meta.url both name the bundle; the raw-source extension is what keeps them apart.
+ */
+function invokedDirectly(): boolean {
+  const invoked = process.argv[1] ? path.resolve(process.argv[1]) : '';
+  const self = path.resolve(fileURLToPath(import.meta.url));
+  const same = Boolean(invoked) && (process.platform === 'win32' ? invoked.toLowerCase() === self.toLowerCase() : invoked === self);
+  return same && self.endsWith('.ts');
+}
+
+if (invokedDirectly()) process.exitCode = runDoctorCli();

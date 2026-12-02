@@ -5,7 +5,9 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
+import { advanceNotify, readStateSignals, renderMilestoneNotice } from '../src/hooks-notify.ts';
 import { clipUtf8, hookCursorPath, inspectHandoff, readSessionHealth, redactSecrets, runHook, sessionHealthPath } from '../src/hooks.ts';
+import { writeStateDocument } from '../src/mcp-bulletin.ts';
 import { loadConfig } from '../src/types.ts';
 
 const NOTE = '\n…[已截断：STATE.md 超过 2KB]';
@@ -15,6 +17,14 @@ const hook = path.join(root, 'src', 'hooks.ts');
 
 function tempDir(): string {
   return fs.mkdtempSync(path.join(os.tmpdir(), 'hufu-hooks-'));
+}
+
+/** Pins `hooks.notify_mode` through an isolated user config for the duration of `fn` (CLI children inherit it). */
+function withNotifyMode<T>(file: string, mode: string, fn: () => T): T {
+  fs.writeFileSync(file, JSON.stringify({ hooks: { notify_mode: mode } }), 'utf8');
+  const prev = process.env.HUFU_USER_CONFIG;
+  process.env.HUFU_USER_CONFIG = file;
+  try { return fn(); } finally { if (prev === undefined) delete process.env.HUFU_USER_CONFIG; else process.env.HUFU_USER_CONFIG = prev; }
 }
 
 function runCli(args: string[], stdin: string): Promise<{ code: number; stdout: string; stderr: string; ms: number }> {
@@ -239,7 +249,7 @@ test('camelCase and snake_case fields both drive SessionStart, Stop, and PreInvo
   }
 });
 
-test('PreInvocation is silent on the same version and emits a compact delta outside the worktree', async () => {
+test('notify_mode verbose: PreInvocation is silent on the same version and emits a compact delta outside the worktree', async () => {
   const { main, wt } = linkedWorktree();
   const state = path.join(wt, '.hufu', 'STATE.md');
   const body = (version: number, bulletin: string) => [
@@ -257,6 +267,12 @@ test('PreInvocation is silent on the same version and emits a compact delta outs
     'NOISE_SHOULD_SKIP',
     '',
   ].join('\n');
+  // 0.2.14 defaults to "milestone"; the legacy hash/version delta is the explicit "verbose" contract.
+  const userCfg = path.join(main, 'user-verbose.json');
+  fs.writeFileSync(userCfg, JSON.stringify({ hooks: { notify_mode: 'verbose' } }), 'utf8');
+  const prevUser = process.env.HUFU_USER_CONFIG;
+  process.env.HUFU_USER_CONFIG = userCfg;
+  assert.equal(loadConfig(wt).hooks.notify_mode, 'verbose');
   try {
     fs.writeFileSync(state, '# Hufu\n- 待拍板: 0\n');
     const unmarked = await runCli(['--event', 'PreInvocation'], JSON.stringify({ hookEventName: 'PreInvocation', conversationId: 'conv-0', cwd: wt }));
@@ -315,6 +331,7 @@ test('PreInvocation is silent on the same version and emits a compact delta outs
     assert.equal(fs.existsSync(planted), false);
     for (const file of fs.readdirSync(path.join(wt, '.hufu'))) assert.equal(file, 'STATE.md');
   } finally {
+    if (prevUser === undefined) delete process.env.HUFU_USER_CONFIG; else process.env.HUFU_USER_CONFIG = prevUser;
     cleanupCursor(wt, 'conv-0');
     cleanupCursor(wt, 'conv-1');
     fs.rmSync(main, { recursive: true, force: true });
@@ -485,8 +502,9 @@ test('v0.2.2 semantic handoff: fence + secret redaction + symlink guard + multi-
     fs.writeFileSync(handoff, handoffOwnerA, 'utf8');
 
     // >4 MiB single-line CHECKPOINT (split across MAX_SCAN_DELTA) AND metadata-after-content CHECKPOINT must both detect!
+    // (SessionStart of conv-b above moved the active-window pin; only a new prompt in window a takes it back.)
     fs.appendFileSync(txA, row({ type: 'GENERIC', content: `prefix ${'"type":"CHECKPOINT"'.repeat(2)} ${'g'.repeat(270000)}` }), 'utf8');
-    runHook('PreInvocation', wt, txA, 'conv-a');
+    runHook('PreInvocation', wt, txA, 'conv-a', { lastUserInput: 'continue in window a' });
     assert.equal(readSessionHealth(wt).compactions, 2);
     fs.appendFileSync(txA, `${'{"type":"CHECKPOINT","source":"SYSTEM","content":"'}${'c'.repeat(4500000)}"}\n`, 'utf8');
     assert.doesNotMatch(runHook('PreInvocation', wt, txA, 'conv-a'), /防偏移重锚/);
@@ -748,12 +766,13 @@ test('warn band soft-reminds at 70% of the 512k default and stays quiet below it
     assert.equal(readSessionHealth(dir).context_level, 'warn');
     const hit = writeTx('hit.jsonl', 2, 358400);
     assert.equal(runHook('Stop', dir, hit, 'conv-hit'), '');
-    const prompted = runHook('PreInvocation', dir, hit, 'conv-hit');
+    // A new prompt makes conv-hit the active window again (Stop and loop steps never take the pin over).
+    const prompted = runHook('PreInvocation', dir, hit, 'conv-hit', { lastUserInput: 'keep going' });
     assert.match(messageOf(prompted), /【虎符滚动检查点（软提醒）】/);
     assert.doesNotMatch(prompted, /新开一个窗口/);
     assert.equal(readSessionHealth(dir).context_tokens, 358400);
     assert.equal(readSessionHealth(dir).context_level, 'warn');
-    assert.equal(readSessionHealth(dir).user_turns, 2);
+    assert.equal(readSessionHealth(dir).user_turns, 3);
   } finally {
     if (prevUser === undefined) delete process.env.HUFU_USER_CONFIG; else process.env.HUFU_USER_CONFIG = prevUser;
     if (prevOp === undefined) delete process.env.HUFU_CONFIG; else process.env.HUFU_CONFIG = prevOp;
@@ -800,7 +819,8 @@ test('redactSecrets covers gldt, glrt, AKIA, and AIza before STATE.md injection'
     assert.equal(started.split('[REDACTED_SECRET]').length - 1, 4);
     assert.doesNotMatch(started, /gldt-|glrt-|AKIA|AIza/);
 
-    const pre = messageOf(runHook('PreInvocation', dir, undefined, 'conv-redact-pre'));
+    // Bulletin prose only reaches a conversation through the legacy "verbose" delta — and redacted there too.
+    const pre = messageOf(withNotifyMode(path.join(dir, 'user-verbose.json'), 'verbose', () => runHook('PreInvocation', dir, undefined, 'conv-redact-pre')));
     assert.match(pre, /## Latest Bulletin/);
     assert.match(pre, /\[REDACTED_SECRET\]/);
     assert.doesNotMatch(pre, /gldt-|glrt-|AKIA|AIza/);
@@ -988,4 +1008,315 @@ test('shrink clears stale context tokens, rearms the 90% reminder, and workspace
     cleanupCursor(cfgDir, 'conv-bound');
     fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+
+/** STATE.md in the 0.2.14 folded layout: structured anchors plus whatever bulletin prose is passed in. */
+function foldedState(v: number, lines: { cards?: string[]; waves?: string; failed?: string[]; bulletin?: string[] }): string {
+  return [
+    `<!-- hufu:v=${v} -->`, '# Hufu Live State',
+    `- 待拍板: ${(lines.cards ?? []).length} | 待合入: 0 | 在飞: 1 | 待清理: 0${v % 2 ? ' | 待清理阻塞: 1' : ''}`,
+    '- 目标: demo',
+    `- 方向: 2（已合 1 · 待合 0 · 推进 1 · 待裁 0）| 波次: ${lines.waves ?? 'W1:1/3 W2:0/2'}`,
+    ...(lines.cards ?? []), ...(lines.failed ?? []).map((id) => `- [failed] ${id} (2轮) worker stdout fragment`),
+    '## Latest Bulletin', ...(lines.bulletin ?? []),
+  ].join('\n');
+}
+/** Routine process events in their legacy prose form. None of them may ever reach the main conversation. */
+const ROUTINE = [
+  '- T1 已合入（done）', '- T4 清理提醒（工作树未提交干净或未产生新提交）', '- T4 暂缓清理（auth_revoked）', '- T1 基线已同步',
+  '- T2 bind_mr', '- T1 追加需求', '- T1 claim_worktree', '- T1 impl_done', '- T1 enter_review', '- T2 自动重试',
+];
+const PROCESS_PROSE = /清理提醒|暂缓清理|基线已同步|bind_mr|追加需求|claim_worktree|impl_done|enter_review|已合入|自动重试/;
+type HealthLike = { active_conv?: string | null; compactions: number; sessions?: Record<string, { compactions: number }> };
+
+test('v0.2.14 milestone notify (default): routine churn is 0 bytes, each signal pushes once, no process prose leaks', async () => {
+  const dir = tempDir();
+  const prevUser = process.env.HUFU_USER_CONFIG;
+  process.env.HUFU_USER_CONFIG = path.join(dir, 'absent-user.json');
+  const conv = 'conv-milestone', state = path.join(dir, '.hufu', 'STATE.md');
+  const write = (v: number, lines: Parameters<typeof foldedState>[1]): void => { fs.writeFileSync(state, foldedState(v, lines), 'utf8'); };
+  const pre = (): string => runHook('PreInvocation', dir, undefined, conv);
+  try {
+    fs.mkdirSync(path.join(dir, '.git'), { recursive: true });
+    fs.mkdirSync(path.join(dir, '.hufu'), { recursive: true });
+    assert.equal(loadConfig(dir).hooks.notify_mode, 'milestone');
+    write(1, { bulletin: ROUTINE.slice(0, 2) });
+    assert.match(runHook('SessionStart', dir, undefined, conv), /Hufu Live State/);
+
+    // 10 consecutive tool calls without a blocker: version stamp, hash and bulletin all change, nothing actionable does.
+    let bytes = 0;
+    for (let i = 2; i < 12; i++) { write(i, { bulletin: ROUTINE.slice(i % 5, i % 5 + 4) }); bytes += pre().length; }
+    assert.equal(bytes, 0);
+    write(12, { bulletin: ROUTINE.slice(0, 4) });
+    const cli = await runCli(['--event', 'PreInvocation'], JSON.stringify({ conversationId: conv, cwd: dir }));
+    assert.equal(cli.stdout, '', 'a real hook process must write 0 bytes');
+
+    // The same pending card seen 10 times pushes exactly once, keyed by card id.
+    const card = '- [CARD ask] T9 (card:T9:ask:1): 清理提醒 基线已同步 bind_mr 追加需求';
+    let pushes = 0, first = '';
+    for (let i = 13; i < 23; i++) {
+      write(i, { cards: [card], bulletin: ROUTINE.slice(i % 5, i % 5 + 4) });
+      const out = pre();
+      if (out) { pushes += 1; first = first || out; }
+    }
+    assert.equal(pushes, 1);
+    const cardPush = messageOf(first);
+    assert.match(cardPush, /【虎符 · 里程碑】详情见 hufu_board_summary\(\{ compact: true \}\)/);
+    assert.match(cardPush, /- 待拍板 \+1：card:T9:ask:1$/m);
+    assert.doesNotMatch(cardPush, new RegExp(`${PROCESS_PROSE.source}|Hufu Live State|Latest Bulletin`));
+    assert.deepEqual(JSON.parse(fs.readFileSync(hookCursorPath(dir, conv), 'utf8')).notified_card_ids, ['card:T9:ask:1']);
+
+    // failed + fuse: one push naming tickets only, silent afterwards; a later second failure is new, the first is not repeated.
+    write(23, { cards: [card], failed: ['T3'], bulletin: ['- fuse T3', ...ROUTINE.slice(0, 2)] });
+    const failPush = messageOf(pre());
+    assert.match(failPush, /- 失败\/熔断 2：T3, T3\(熔断\)$/m);
+    assert.doesNotMatch(failPush, new RegExp(`card:T9:ask:1|worker stdout|${PROCESS_PROSE.source}`));
+    assert.equal(pre(), '');
+    write(24, { cards: [card], failed: ['T3', 'T5'], bulletin: ['- fuse T3', '- verify_failed T5'] });
+    assert.match(messageOf(pre()), /- 失败\/熔断 1：T5$/m);
+    assert.equal(pre(), '');
+
+    // Wave completion and campaign final each push once.
+    write(25, { cards: [card], failed: ['T3', 'T5'], waves: 'W1:3/3 W2:0/2', bulletin: ['- fuse T3'] });
+    assert.match(messageOf(pre()), /- 整波完成：W1$/m);
+    assert.equal(pre(), '');
+    write(26, { cards: [card], failed: ['T3', 'T5'], waves: 'W1:3/3 W2:2/2', bulletin: ['- fuse T3'] });
+    assert.match(messageOf(pre()), /- 整波完成：W2, 战役终局$/m);
+    assert.equal(pre(), '');
+
+    // Recovery re-arms: T3 fixed, card decided, then a fresh card is news again. A version bump alone never is.
+    write(27, { failed: ['T5'], waves: 'W1:3/3 W2:2/2', bulletin: [] });
+    assert.equal(pre(), '');
+    write(28, { cards: ['- [CARD error] T7 (card:T7:error:1): needs a decision'], failed: ['T5'], waves: 'W1:3/3 W2:2/2', bulletin: [] });
+    assert.match(messageOf(pre()), /- 待拍板 \+1：card:T7:error:1$/m);
+    write(29, { cards: ['- [CARD error] T7 (card:T7:error:1): needs a decision'], failed: ['T5'], waves: 'W1:3/3 W2:2/2', bulletin: [] });
+    assert.equal(pre(), '');
+    const cursor = JSON.parse(fs.readFileSync(hookCursorPath(dir, conv), 'utf8')) as Record<string, unknown>;
+    assert.deepEqual(cursor.notified_card_ids, ['card:T7:error:1']);
+    assert.deepEqual(cursor.notified_failures, ['failed:T5']);
+    assert.deepEqual(cursor.notified_milestones, ['wave:W1', 'wave:W2', 'campaign:done']);
+  } finally {
+    if (prevUser === undefined) delete process.env.HUFU_USER_CONFIG; else process.env.HUFU_USER_CONFIG = prevUser;
+    cleanupCursor(dir, conv);
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('v0.2.14 milestone cursor is per conversation: SessionStart seeds, first sight announces once, windows never silence each other', () => {
+  const dir = tempDir();
+  const prevUser = process.env.HUFU_USER_CONFIG;
+  process.env.HUFU_USER_CONFIG = path.join(dir, 'absent-user.json');
+  const state = path.join(dir, '.hufu', 'STATE.md');
+  const write = (v: number, lines: Parameters<typeof foldedState>[1]): void => { fs.writeFileSync(state, foldedState(v, lines), 'utf8'); };
+  const card = '- [CARD ask] T9 (card:T9:ask:1): review cap';
+  try {
+    fs.mkdirSync(path.join(dir, '.git'), { recursive: true });
+    fs.mkdirSync(path.join(dir, '.hufu'), { recursive: true });
+    write(1, { waves: 'W1:3/3 W2:0/2', bulletin: [] });
+    assert.match(runHook('SessionStart', dir, undefined, 'win-a'), /Hufu Live State/);
+    assert.equal(runHook('PreInvocation', dir, undefined, 'win-a'), '');
+    // A window that never saw SessionStart treats finished waves as history: nothing to announce.
+    assert.equal(runHook('PreInvocation', dir, undefined, 'win-d'), '');
+    assert.equal(runHook('PreInvocation', dir, undefined, 'win-d'), '');
+
+    write(2, { cards: [card], waves: 'W1:3/3 W2:0/2', bulletin: [] });
+    assert.match(messageOf(runHook('PreInvocation', dir, undefined, 'win-a')), /card:T9:ask:1/);
+    assert.match(messageOf(runHook('PreInvocation', dir, undefined, 'win-d')), /card:T9:ask:1/);
+    assert.equal(runHook('PreInvocation', dir, undefined, 'win-a'), '');
+    // A window opened after the card appeared gets the full document at SessionStart and is never pushed it again.
+    assert.match(runHook('SessionStart', dir, undefined, 'win-b'), /card:T9:ask:1/);
+    assert.equal(runHook('PreInvocation', dir, undefined, 'win-b'), '');
+    assert.match(messageOf(runHook('PreInvocation', dir, undefined, 'win-c')), /card:T9:ask:1/);
+    assert.equal(runHook('PreInvocation', dir, undefined, 'win-c'), '');
+
+    // Each window keeps its own cursor: the same campaign final is news to every window that watched it finish.
+    write(3, { cards: [card], waves: 'W1:3/3 W2:2/2', bulletin: [] });
+    for (const win of ['win-a', 'win-b', 'win-c', 'win-d']) assert.match(messageOf(runHook('PreInvocation', dir, undefined, win)), /战役终局/);
+    for (const win of ['win-a', 'win-b', 'win-c', 'win-d']) {
+      assert.equal(runHook('PreInvocation', dir, undefined, win), '');
+      assert.deepEqual(JSON.parse(fs.readFileSync(hookCursorPath(dir, win), 'utf8')).notified_milestones, ['wave:W1', 'wave:W2', 'campaign:done']);
+    }
+  } finally {
+    if (prevUser === undefined) delete process.env.HUFU_USER_CONFIG; else process.env.HUFU_USER_CONFIG = prevUser;
+    for (const win of ['win-a', 'win-b', 'win-c', 'win-d']) cleanupCursor(dir, win);
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('v0.2.14 quiet mutes every board push and the checkpoint nag but keeps re-anchor, explicit resume and health warnings', () => {
+  const row = (obj: Record<string, unknown>) => `${JSON.stringify(obj)}\n`;
+  const card = '- [CARD ask] T9 (card:T9:ask:1): review cap';
+  for (const mode of ['milestone', 'quiet'] as const) {
+    const dir = tempDir(), tx = path.join(dir, 'tx.jsonl'), conv = `conv-${mode}`;
+    const prevUser = process.env.HUFU_USER_CONFIG;
+    process.env.HUFU_USER_CONFIG = path.join(dir, 'absent-user.json');
+    try {
+      fs.mkdirSync(path.join(dir, '.git'), { recursive: true });
+      fs.mkdirSync(path.join(dir, '.hufu'), { recursive: true });
+      const owner = crypto.createHash('sha256').update(conv).digest('hex').slice(0, 8);
+      fs.writeFileSync(path.join(dir, '.hufu', 'HANDOFF.md'), `<!-- hufu-handoff:v=1 owner=${owner} -->\n## 1. 当前主线与未完目标\n- MODE_GOAL\n`, 'utf8');
+      fs.writeFileSync(tx, row({ type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'start' }), 'utf8');
+      const scenario = (): void => {
+        assert.equal(loadConfig(dir).hooks.notify_mode, mode);
+        const state = path.join(dir, '.hufu', 'STATE.md');
+        fs.writeFileSync(state, foldedState(1, { bulletin: [] }), 'utf8');
+        assert.match(runHook('SessionStart', dir, tx, conv), /Hufu Live State/);
+        assert.equal(runHook('PreInvocation', dir, tx, conv), '');
+        // New card, failed ticket, fuse and campaign final all at once.
+        fs.writeFileSync(state, foldedState(2, { cards: [card], failed: ['T3'], waves: 'W1:3/3 W2:2/2', bulletin: ['- fuse T3'] }), 'utf8');
+        const board = runHook('PreInvocation', dir, tx, conv);
+        if (mode === 'quiet') assert.equal(board, '');
+        else assert.match(board, /待拍板 \+1/);
+        // The rolling checkpoint nag fires in milestone mode and is muted in quiet mode.
+        for (let i = 0; i < 6; i++) fs.appendFileSync(tx, row({ type: 'USER_INPUT', source: 'USER_EXPLICIT', content: `turn ${i}` }), 'utf8');
+        fs.appendFileSync(tx, row({ type: 'GENERIC', content: 'q'.repeat(420000) }), 'utf8');
+        assert.equal(runHook('Stop', dir, tx, conv), '');
+        assert.equal(runHook('PreInvocation', dir, tx, conv).includes('【虎符滚动检查点（软提醒）】'), mode === 'milestone');
+        // Compaction re-anchor, explicit 接棒 and the 90% health warning survive in every mode.
+        fs.appendFileSync(tx, row({ type: 'CHECKPOINT', source: 'SYSTEM', content: '# compacted' }), 'utf8');
+        assert.match(runHook('PreInvocation', dir, tx, conv), /防偏移重锚/);
+        assert.match(runHook('PreInvocation', dir, tx, conv, { lastUserInput: '接棒' }), /<hufu_handoff_snapshot[^>]*>[\s\S]*MODE_GOAL/);
+        fs.appendFileSync(tx, row({ type: 'PLANNER_RESPONSE', input_tokens: 1000, cache_read_tokens: 469000 }), 'utf8');
+        const warned = JSON.parse(runHook('PreInvocation', dir, tx, conv)) as { injectSteps: Array<{ systemMessage: { metadata?: { user_markdown?: string } } }> };
+        assert.match(warned.injectSteps[0]?.systemMessage.metadata?.user_markdown ?? '', /新开一个窗口/);
+      };
+      if (mode === 'quiet') withNotifyMode(path.join(dir, 'user-quiet.json'), 'quiet', scenario);
+      else scenario();
+    } finally {
+      if (prevUser === undefined) delete process.env.HUFU_USER_CONFIG; else process.env.HUFU_USER_CONFIG = prevUser;
+      cleanupCursor(dir, conv);
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  }
+});
+
+test('v0.2.14 two interleaved windows keep independent compaction slots and never overwrite each other', () => {
+  const dir = tempDir();
+  const row = (obj: Record<string, unknown>) => `${JSON.stringify(obj)}\n`;
+  const txA = path.join(dir, 'tx-a.jsonl'), txB = path.join(dir, 'tx-b.jsonl');
+  const prevUser = process.env.HUFU_USER_CONFIG;
+  process.env.HUFU_USER_CONFIG = path.join(dir, 'absent-user.json');
+  try {
+    fs.mkdirSync(path.join(dir, '.git'), { recursive: true });
+    fs.mkdirSync(path.join(dir, '.hufu'), { recursive: true });
+    fs.writeFileSync(path.join(dir, '.hufu', 'STATE.md'), foldedState(1, { bulletin: [] }), 'utf8');
+    const hp = sessionHealthPath(dir);
+    const slotOf = (conv: string): string => path.join(path.dirname(hp), 'sessions', `${crypto.createHash('sha256').update(conv).digest('hex').slice(0, 24)}.json`);
+    const health = (): HealthLike => readSessionHealth(dir) as unknown as HealthLike;
+    const pinned = (): string | null => (JSON.parse(fs.readFileSync(path.join(path.dirname(hp), 'active-conv.json'), 'utf8')) as { active_conv?: string }).active_conv ?? null;
+
+    // The user drives window A through two compactions.
+    fs.writeFileSync(txA, row({ type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'start a' }), 'utf8');
+    runHook('SessionStart', dir, txA, 'win-a');
+    for (let i = 0; i < 2; i++) {
+      fs.appendFileSync(txA, row({ type: 'CHECKPOINT', source: 'SYSTEM' }), 'utf8');
+      runHook('PreInvocation', dir, txA, 'win-a', { lastUserInput: `go ${i}` });
+    }
+    assert.equal(health().active_conv, 'win-a');
+    assert.equal(health().compactions, 2);
+
+    // Window B opens: it becomes the active window with its own zeroed projection.
+    runHook('SessionStart', dir, txB, 'win-b');
+    assert.equal(pinned(), 'win-b');
+    assert.equal(health().active_conv, 'win-b');
+    assert.equal(health().compactions, 0);
+    const slotA = fs.readFileSync(slotOf('win-a'), 'utf8');
+
+    // Interleaved: A's loop steps and late Stop, B's own compaction. Neither touches the other's slot or the pin.
+    for (let i = 0; i < 3; i++) { fs.appendFileSync(txA, row({ type: 'GENERIC', content: `step ${i}` }), 'utf8'); runHook('PreInvocation', dir, txA, 'win-a'); }
+    assert.equal(runHook('Stop', dir, txA, 'win-a'), '');
+    fs.appendFileSync(txB, row({ type: 'CHECKPOINT', source: 'SYSTEM' }), 'utf8');
+    runHook('PreInvocation', dir, txB, 'win-b');
+    assert.equal(pinned(), 'win-b');
+    assert.equal(health().compactions, 1);
+    assert.equal(health().sessions?.['win-a']?.compactions, 2);
+    assert.equal(health().sessions?.['win-b']?.compactions, 1);
+    // The shared top-level projection always equals the pinned window's own slot.
+    const top = JSON.parse(fs.readFileSync(hp, 'utf8')) as { active_conv?: string; compactions: number };
+    assert.deepEqual([top.active_conv, top.compactions], ['win-b', 1]);
+
+    // A new prompt in A takes the pin back with A's own counts, not B's.
+    fs.appendFileSync(txA, row({ type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'back in a' }), 'utf8');
+    runHook('PreInvocation', dir, txA, 'win-a');
+    assert.equal(health().active_conv, 'win-a');
+    assert.equal(health().compactions, 2);
+    // B's background loop cannot steal it afterwards.
+    fs.appendFileSync(txB, row({ type: 'CHECKPOINT', source: 'SYSTEM' }), 'utf8');
+    runHook('PreInvocation', dir, txB, 'win-b');
+    assert.equal(health().active_conv, 'win-a');
+    assert.equal(health().compactions, 2);
+    assert.equal(health().sessions?.['win-b']?.compactions, 2);
+    assert.notEqual(fs.readFileSync(slotOf('win-a'), 'utf8'), slotA, 'slot A advanced only through its own hooks');
+    // A pinned window whose slot went missing projects as itself at zero — never another window's counts.
+    fs.rmSync(slotOf('win-a'), { force: true });
+    assert.equal(health().active_conv, 'win-a');
+    assert.equal(health().compactions, 0);
+    assert.equal(health().sessions?.['win-b']?.compactions, 2);
+  } finally {
+    if (prevUser === undefined) delete process.env.HUFU_USER_CONFIG; else process.env.HUFU_USER_CONFIG = prevUser;
+    cleanupCursor(dir, 'win-a');
+    cleanupCursor(dir, 'win-b');
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('v0.2.14 STATE.md folding keeps every anchor, folds GC blockers into the header, and lists only event codes', () => {
+  const dir = tempDir();
+  try {
+    fs.mkdirSync(path.join(dir, '.hufu'), { recursive: true });
+    const meta = new Map<string, unknown>();
+    const ctx = { cwd: dir, maxBytes: 2048, stateVersion: 0, store: { getMetaJson: () => 0, setMetaJson: (k: string, v: unknown) => { meta.set(k, v); } } } as unknown as Parameters<typeof writeStateDocument>[0];
+    const track = (id: string, state: string, wave = 1) => ({ key: id, wave, title: `title ${id}`, state, active_id: id, attempts: 1, mr_iid: null, mr_url: null, branch: `feat/${id}`, executor: null, model_version: null, thinking: null, progress_pct: 0, merge_gate: null, history: [] });
+    const gc = (id: string, state: string, reason: string | null) => ({ ticket_id: id, host: 'local', worktree: `/very/long/path/to/worktrees/${id}`, branch: `feat/${id}`, state, reason, attempts: 0, updated_at: '' });
+    const entry = (seq: number, code: string, ticket_id: string) => ({ seq, code, ts: '', ticket_id, title: ticket_id, label: code, host: '', executor: '', level: 'info', text: `${ticket_id} ${code}（worker stdout fragment）` });
+    const snap = {
+      guard: { prior_debt: 0, prior_debt_ids: [] }, release: null,
+      plan: { goal: 'ship 0.2.14', campaign_id: 'camp-1' },
+      tracks: [track('T1', 'merged'), track('T2', 'running'), track('T3', 'failed', 2), track('T4', 'reviewing', 2)],
+      waves: [{ wave: 1, total: 1, merged: 1, ready: 0, active: 0, attention: 0, failed: 0 }, { wave: 2, total: 2, merged: 0, ready: 0, active: 1, attention: 0, failed: 1 }],
+      cards: [{ id: 'card:T9:ask:1', ticket_id: 'T9', kind: 'ask', title: 'needs a decision', expected_revision: 1, body: '', options_json: null, decision: null, decided_at: null }],
+      ready: [], flying: [{ id: 'T2' }, { id: 'T4' }],
+      gc_queue: [gc('T5', 'ready', null), gc('T6', 'blocked', 'clean_commit'), gc('T7', 'blocked', 'clean_commit')],
+      bulletin: [entry(1, 'impl_done', 'T2'), entry(2, 'merged', 'T1'), entry(3, 'fuse', 'T3'), entry(4, 'fuse', 'T3'), entry(5, 'gc', 'T6'), entry(6, 'auto_gc_skip', 'T6'), entry(7, 'verify_failed', 'T4'), entry(8, 'base_synced', 'T2')],
+    };
+    writeStateDocument(ctx, (() => snap) as never);
+    const md = fs.readFileSync(path.join(dir, '.hufu', 'STATE.md'), 'utf8');
+    assert.match(md, /^<!-- hufu:v=1 campaign=camp-1 -->\n# Hufu Live State\n/);
+    assert.match(md, /^- 待拍板: 1 \| 待合入: 0 \| 在飞: 2 \| 待清理: 3 \| 待清理阻塞: 2$/m);
+    assert.match(md, /^- 目标: ship 0\.2\.14$/m);
+    assert.match(md, /波次: W1:1\/1 W2:0\/2/);
+    assert.match(md, /^- \[CARD ask\] T9 \(card:T9:ask:1\): needs a decision$/m);
+    assert.match(md, /^- \[failed\] T3 \(1轮\) title T3$/m);
+    assert.match(md, /^- \[GC blocked\] T6, T7（工作树未提交干净或未产生新提交）$/m);
+    assert.deepEqual(md.split('## Latest Bulletin\n')[1]?.trim().split('\n'), ['- fuse T3', '- verify_failed T4']);
+    assert.doesNotMatch(md, /worktrees\/T[567]|worker stdout|编码完成|清理提醒|基线已同步|已合入/);
+    assert.ok(Buffer.byteLength(md, 'utf8') <= 2048);
+    assert.equal(meta.get('state_version'), 1);
+    assert.equal(fs.readFileSync(path.join(dir, '.hufu', 'states', 'camp-1.md'), 'utf8'), md);
+    // The hook reads the same structured facts back out of the document.
+    const signals = readStateSignals(md);
+    assert.deepEqual(signals, { cards: ['card:T9:ask:1'], milestones: ['wave:W1'], failures: ['failed:T3', 'fuse:T3'] });
+    const cursor = {};
+    assert.deepEqual(advanceNotify(cursor, signals, 'seed'), { cards: [], failures: [], milestones: [] });
+    assert.equal(renderMilestoneNotice(advanceNotify(cursor, signals, 'delta')), '');
+
+    // Idle board: the exact anchors tests/mcp-e2e.test.ts relies on, with no blocker suffix.
+    writeStateDocument(ctx, (() => ({ ...snap, plan: null, tracks: [], cards: [], flying: [], gc_queue: [], waves: [], bulletin: [] })) as never);
+    const idle = fs.readFileSync(path.join(dir, '.hufu', 'STATE.md'), 'utf8');
+    assert.equal(idle, '<!-- hufu:v=2 -->\n# Hufu Live State\n- 待拍板: 0 | 待合入: 0 | 在飞: 0 | 待清理: 0\n## Latest Bulletin\n');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('readStateSignals reads wave progress from the wave line only and never trusts a clipped list', () => {
+  const doc = (waves: string) => `<!-- hufu:v=7 campaign=c-1 -->\n# Hufu Live State\n- 待拍板: 0 | 待合入: 0 | 在飞: 1 | 待清理: 0\n- 目标: ship\n- 方向: 9（已合 4 · 待合 0 · 推进 5 · 待裁 0）| 波次: ${waves}\n## Latest Bulletin\n`;
+  assert.deepEqual(readStateSignals(doc('W1:2/2 W2:0/3')).milestones, ['wave:W1']);
+  assert.deepEqual(readStateSignals(doc('W1:2/2 W2:3/3')).milestones, ['wave:W1', 'wave:W2', 'campaign:done']);
+  // The last entry was cut by the STATE.md line budget: the finished waves are still news, the campaign is not "done".
+  assert.deepEqual(readStateSignals(doc('W1:2/2 W2:3/3 W3:0/')).milestones, ['wave:W1', 'wave:W2']);
+  assert.deepEqual(readStateSignals(doc('W1:0/0')).milestones, []);
+  assert.deepEqual(readStateSignals('<!-- hufu:v=8 -->\n# Hufu Live State\n- 待拍板: 0 | 待合入: 0 | 在飞: 0 | 待清理: 0\n## Latest Bulletin\n'), { cards: [], milestones: [], failures: [] });
+  // Progress-looking text outside the wave line (a card title, bulletin prose) is not a signal.
+  assert.deepEqual(readStateSignals('- [CARD ask] T9 (card:T9:ask:1): W1:1/1 done\n## Latest Bulletin\n- merged T9 W2:1/1'), { cards: ['card:T9:ask:1'], milestones: [], failures: [] });
 });

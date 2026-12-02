@@ -7,7 +7,8 @@ import { fileURLToPath } from 'node:url';
 import { DEFAULT_HANDOFF, loadConfig } from './config.ts';
 import { redactSecrets } from './env.ts';
 import { bindSessionHealthReader, formatHandoffIndex, inspectHandoff, maybeHandoffPrompt, readFencedHandoff, shortConv, syncHandoffMtime } from './handoff.ts';
-import type { HandoffConfig, HufuConfig } from './types.ts';
+import { VER, advanceNotify, bulletinDelta, readStateSignals, renderMilestoneNotice, type NotifyCursor } from './hooks-notify.ts';
+import type { HandoffConfig, HufuConfig, NotifyMode } from './types.ts';
 import { runWatch } from './watch.ts';
 import { clipUtf8, inspectSafeFile, isInsideReal, isSelfPluginDir, recordRecentWorkspace, resolveWorkspace } from './workspace.ts';
 
@@ -15,14 +16,13 @@ export { clipUtf8, inspectHandoff };
 
 const MAX = 2048, WARN = 2 * 1024 * 1024, MAX_SCAN_TAIL = 262144, MAX_SCAN_DELTA = 4 * 1024 * 1024;
 const NOTE = '\n…[已截断：STATE.md 超过 2KB]';
-const VER = /<!-- hufu:v=(\d+)(?:\s+campaign=([A-Za-z0-9._-]{1,48}))? -->/;
 const RESUME_RE = /^\s*(?:接棒(?:\s+([0-9a-f]{6,24}))?|resume\s+handoff(?:\s+([0-9a-f]{6,24}))?)(?:$|[\s\p{P}])/iu;
 
 type LongJsonState = {
   t?: string; sub?: string; src?: string; inp?: number; cache?: number;
   key?: string; inVal?: boolean; num?: string; inStr?: boolean; esc?: boolean; depth: number; buf?: number[]; drop?: boolean;
 };
-type Cursor = {
+type Cursor = NotifyCursor & {
   version: number; hash: string; tx_bytes?: number; scan_offset?: number; long_state?: LongJsonState;
   pending_reanchor?: boolean; compactions?: number; reanchors?: number; last_reanchor_at?: string | null;
   last_compaction_tx_bytes?: number;
@@ -58,15 +58,16 @@ export type SessionHealth = {
   sessions?: Record<string, SessionHealthSlot>;
 };
 const DEFAULT_COMPACT_CEILING = 512000;
-function safeHooksCfg(cwd: string): HufuConfig['hooks'] & { handoff: HandoffConfig; compaction_warn_count: number; contextCeiling: number | null } {
+function safeHooksCfg(cwd: string): HufuConfig['hooks'] & { notify_mode: NotifyMode; handoff: HandoffConfig; compaction_warn_count: number; contextCeiling: number | null } {
   try {
     const { hooks: h, config_meta: meta } = loadConfig(cwd), th = h.handoff?.context_token_threshold;
     return {
+      notify_mode: h.notify_mode ?? 'milestone',
       state_md_max_bytes: h.state_md_max_bytes || MAX, transcript_warn_bytes: h.transcript_warn_bytes || WARN,
       compaction_warn_count: h.compaction_warn_count || 4, handoff: { ...DEFAULT_HANDOFF, ...(h.handoff ?? {}) },
       contextCeiling: meta?.handoff_context_threshold_explicit && th !== undefined ? Math.floor(th) : null,
     };
-  } catch { return { state_md_max_bytes: MAX, transcript_warn_bytes: WARN, compaction_warn_count: 4, handoff: { ...DEFAULT_HANDOFF }, contextCeiling: null }; }
+  } catch { return { notify_mode: 'milestone', state_md_max_bytes: MAX, transcript_warn_bytes: WARN, compaction_warn_count: 4, handoff: { ...DEFAULT_HANDOFF }, contextCeiling: null }; }
 }
 const finiteToken = (v: unknown): number | null => (typeof v === 'number' && Number.isFinite(v) && v > 0 && v < 1e9 ? Math.floor(v) : null);
 function medianTokens(samples: number[]): number | null {
@@ -216,8 +217,10 @@ export function readSessionHealth(cwd: string): SessionHealth {
     .map(([conv, sl]) => ({ conv, updated_at: String(sl.updated_at ?? ''), compactions: sl.compactions ?? 0, turns: sl.user_turns ?? 0 }))
     .sort((a, b) => b.updated_at.localeCompare(a.updated_at))
     .slice(0, 5);
-  if (pinnedConv && sessions[pinnedConv]) {
-    const normalized = normalizeHealthRecord(sessions[pinnedConv], pinnedConv);
+  if (pinnedConv) {
+    // The pinned window projects from its own slot only. A missing slot reads as that window at
+    // zero — the shared top-level file may already hold another window's counts.
+    const normalized = normalizeHealthRecord(sessions[pinnedConv] ?? {}, pinnedConv);
     if (normalized) {
       return {
         ...normalized,
@@ -235,7 +238,21 @@ export function readSessionHealth(cwd: string): SessionHealth {
   };
 }
 
-function projectHealth(cwd: string, convId: string | undefined, c: Cursor, water: Water, promoteActive: boolean): void {
+const readPinnedConv = (hp: string): string | null => {
+  try {
+    const ac = JSON.parse(fs.readFileSync(activeConvPath(hp), 'utf8')) as { active_conv?: unknown };
+    return typeof ac?.active_conv === 'string' && ac.active_conv ? ac.active_conv : null;
+  } catch { return null; }
+};
+
+/**
+ * Every conversation only ever rewrites its own `sessions/<id>.json` slot. The shared top-level
+ * projection and the `active-conv.json` pin belong to one window at a time: `promote` (SessionStart,
+ * or a PreInvocation that carries a new user prompt) hands them over, and afterwards only that
+ * window's own non-Stop hooks may refresh them. Loop steps and Stop events never take the pin over
+ * from another window and never overwrite its counts.
+ */
+function projectHealth(cwd: string, convId: string | undefined, c: Cursor, water: Water, promote: boolean, stop = false): void {
   const hp = sessionHealthPath(cwd);
   const nowIso = new Date().toISOString();
   const convKey = convId || 'default';
@@ -262,21 +279,13 @@ function projectHealth(cwd: string, convId: string | undefined, c: Cursor, water
     }
   } catch {}
 
-  let pinnedConv: string | null = null;
-  if (promoteActive && isRealConv) {
+  let pinnedConv = readPinnedConv(hp);
+  if (promote && isRealConv) {
     pinnedConv = convId!;
     writeAtomicJson(activeConvPath(hp), { active_conv: pinnedConv, updated_at: nowIso });
-  } else {
-    try {
-      const ac = JSON.parse(fs.readFileSync(activeConvPath(hp), 'utf8')) as { active_conv?: unknown };
-      if (typeof ac?.active_conv === 'string' && ac.active_conv) pinnedConv = ac.active_conv;
-    } catch {}
-  }
+  } else if (isRealConv ? stop || pinnedConv !== convId : Boolean(pinnedConv)) return;
 
   // 具名会话的 Stop 事件仅落盘独立槽文件，绝不写共享顶层 session-health.json，彻底消除并发覆盖与 recent_convs 丢失
-  if (!promoteActive && isRealConv) return;
-  if (!promoteActive && pinnedConv) return;
-
   let prevConvs: NonNullable<SessionHealth['recent_convs']> = [];
   try {
     const parsed = JSON.parse(fs.readFileSync(hp, 'utf8')) as Partial<SessionHealth>;
@@ -477,28 +486,6 @@ function readCursor(cwd: string, conversationId?: string): Cursor | null {
   } catch { return null; }
 }
 
-
-function bulletinDelta(text: string): string {
-  const lines = text.split(/\r?\n/), picked: string[] = [];
-  const start = lines.findIndex((line) => line.trim() === '## Latest Bulletin');
-  const first = lines.findIndex((line) => { const t = line.trim(); return t.length > 0 && !VER.test(t); });
-  if (first >= 0 && (start < 0 || first < start)) {
-    picked.push(lines[first]!);
-    for (let i = first + 1; i < lines.length; i++) {
-      const t = lines[i]!.trim();
-      if (!t) continue;
-      if (t.startsWith('- ')) picked.push(lines[i]!);
-      break;
-    }
-  }
-  if (start >= 0) {
-    let end = lines.length;
-    for (let i = start + 1; i < lines.length; i++) if (lines[i]!.startsWith('## ')) { end = i; break; }
-    picked.push(lines.slice(start, end).join('\n').trimEnd());
-  }
-  return clipUtf8(Buffer.from(start >= 0 && picked.length > 0 ? picked.join('\n') : text, 'utf8'));
-}
-
 function inject(text: string, userMarkdown?: string): string {
   const sys: { systemMessage: string; metadata?: { user_markdown: string } } = { systemMessage: text };
   if (userMarkdown) sys.metadata = { user_markdown: userMarkdown };
@@ -560,9 +547,11 @@ export function runHook(event: string, cwd: string, transcriptPath?: string, con
   }
   let wantsResume = false;
   let resumeOwner: string | undefined;
+  let newInput = false;
   if (extra?.lastUserInput) {
     const uHash = crypto.createHash('sha256').update(extra.lastUserInput).digest('hex').slice(0, 16);
     if (cur.last_user_hash !== uHash) {
+      newInput = true;
       cur.last_user_hash = uHash;
       if (!tx || tx.userTurns === 0) cur.user_turns = (cur.user_turns ?? 0) + 1;
       const rm = RESUME_RE.exec(extra.lastUserInput);
@@ -574,6 +563,9 @@ export function runHook(event: string, cwd: string, transcriptPath?: string, con
   }
   syncHandoffMtime(anchorRoot, cur, conversationId);
   const water = waterOf(cur, cfg);
+  // Only a real user turn moves the active-window pin: a new prompt in the hook body, a fresh
+  // USER_INPUT row in the transcript, or the first time this conversation is ever seen.
+  const promote = event === 'SessionStart' || (event === 'PreInvocation' && (newInput || !prev || (tx?.userTurns ?? 0) > 0));
 
   if (event === 'SessionStart' || event === 'PreInvocation') {
     const stateRaw = readSafeFile(anchorRoot, path.join(anchorRoot, '.hufu', 'STATE.md'), cfg.state_md_max_bytes + 64)
@@ -582,17 +574,24 @@ export function runHook(event: string, cwd: string, transcriptPath?: string, con
     const stateText = stateRaw ? redactThenClip(stateRaw, cfg.state_md_max_bytes, NOTE) : '';
     const version = stateText ? (VER.exec(stateText)?.[1] ? Number(VER.exec(stateText)![1]) : 0) : 0;
     const hash = stateText ? crypto.createHash('sha256').update(stateText).digest('hex') : '';
+    if (event === 'SessionStart') advanceNotify(cur, readStateSignals(stateText), 'seed');
 
     if (event === 'PreInvocation') {
       const mustReanchor = Boolean(cur.pending_reanchor);
       const userMd = warnPrompt(cur, cfg, conversationId, water);
       const resumeRes = wantsResume && cfg.handoff.enabled ? readFencedHandoff(anchorRoot, cfg.handoff.max_bytes, conversationId, true, resumeOwner) : { block: '', over: false };
+      // Board pushes key on structured signals tracked per window, never on the STATE.md version or
+      // hash: a re-anchor injects the whole document (nothing left to announce), "milestone" announces
+      // only what is new to this window, "verbose" keeps the legacy compact delta, "quiet" stays mute
+      // (it also skips the rolling-checkpoint nag; re-anchor, explicit 接棒 and health warnings remain).
+      const delta = advanceNotify(cur, readStateSignals(stateText), mustReanchor ? 'seed' : prev ? 'delta' : 'first');
       const stateChanged = Boolean(stateText) && (!prev || prev.hash !== hash || (version > 0 && prev.version !== version));
-      const checkpointTip = mustReanchor ? '' : maybeHandoffPrompt(anchorRoot, ws, cfg, cur, conversationId, tx, Boolean(resumeRes.block), water.level);
-      if (!mustReanchor && !stateChanged && !userMd && !resumeRes.block && !checkpointTip) {
+      const board = cfg.notify_mode === 'quiet' ? '' : cfg.notify_mode === 'verbose' ? (stateChanged ? bulletinDelta(stateText) : '') : renderMilestoneNotice(delta);
+      const checkpointTip = mustReanchor || cfg.notify_mode === 'quiet' ? '' : maybeHandoffPrompt(anchorRoot, ws, cfg, cur, conversationId, tx, Boolean(resumeRes.block), water.level);
+      if (!mustReanchor && !board && !userMd && !resumeRes.block && !checkpointTip) {
         if (tx || prev || (conversationId && conversationId !== 'default')) {
           writeAtomicJson(hookCursorPath(anchorRoot, conversationId), cur);
-          projectHealth(anchorRoot, conversationId, cur, water, true);
+          projectHealth(anchorRoot, conversationId, cur, water, promote);
         }
         return '';
       }
@@ -611,20 +610,20 @@ export function runHook(event: string, cwd: string, transcriptPath?: string, con
             ? '【防偏移重锚】检测到对话压缩，已重新注入工作区语义交接快照：'
             : (userMd ? '【虎符换窗提醒】检测到对话压缩，请留意下方会话健康提示。' : '');
         writeAtomicJson(hookCursorPath(anchorRoot, conversationId), cur);
-        projectHealth(anchorRoot, conversationId, cur, water, true);
+        projectHealth(anchorRoot, conversationId, cur, water, promote);
         const out = `${anchored}${slimTip}${ho.block}`.trimStart();
         return (out || userMd) ? inject(out || '【防偏移重锚】', userMd) : '';
       }
       writeAtomicJson(hookCursorPath(anchorRoot, conversationId), cur);
-      projectHealth(anchorRoot, conversationId, cur, water, true);
-      const delta = [stateChanged ? bulletinDelta(stateText) : '', resumeRes.block.trimStart(), checkpointTip].filter(Boolean).join('\n\n') || '【虎符换窗提醒】请留意下方会话健康提示。';
-      return inject(delta, userMd);
+      projectHealth(anchorRoot, conversationId, cur, water, promote);
+      const out = [board, resumeRes.block.trimStart(), checkpointTip].filter(Boolean).join('\n\n') || '【虎符换窗提醒】请留意下方会话健康提示。';
+      return inject(out, userMd);
     }
 
     if (!stateText) {
       if (tx || prev || (conversationId && conversationId !== 'default')) {
         writeAtomicJson(hookCursorPath(anchorRoot, conversationId), cur);
-        projectHealth(anchorRoot, conversationId, cur, water, true);
+        projectHealth(anchorRoot, conversationId, cur, water, promote);
       }
       return hIndex ? inject(hIndex.trimStart()) : '';
     }
@@ -633,12 +632,12 @@ export function runHook(event: string, cwd: string, transcriptPath?: string, con
     cur.reanchors = (cur.reanchors ?? 0) + 1;
     cur.last_reanchor_at = new Date().toISOString();
     writeAtomicJson(hookCursorPath(anchorRoot, conversationId), cur);
-    projectHealth(anchorRoot, conversationId, cur, water, true);
+    projectHealth(anchorRoot, conversationId, cur, water, promote);
     return inject(`${stateText}${hIndex}`);
   }
 
   if (event === 'Stop') {
-    if (tx || prev) { writeAtomicJson(hookCursorPath(anchorRoot, conversationId), cur); projectHealth(anchorRoot, conversationId, cur, water, false); }
+    if (tx || prev) { writeAtomicJson(hookCursorPath(anchorRoot, conversationId), cur); projectHealth(anchorRoot, conversationId, cur, water, false, true); }
     return '';
   }
   return '';
@@ -672,6 +671,16 @@ async function main(): Promise<void> {
     const entry = path.join(path.dirname(here), `mcp-server${ext}`);
     const r = spawnSync(process.execPath, [entry, 'autopilot', ...argv.slice(1)], { stdio: 'inherit', shell: false, windowsHide: true });
     process.exit(r.status ?? 1);
+  }
+  if (argv[0] === 'doctor') {
+    // doctor.ts pulls in install-plugin.ts, whose direct-run guard compares argv[1] with import.meta.url.
+    // Inside dist/hooks.mjs both name this bundle, so argv[1] is blanked for the lazy module init:
+    // only runDoctorCli may start here. Hook events never load this module at all.
+    const entry = process.argv[1];
+    process.argv[1] = '';
+    const mod = await import('../scripts/doctor.ts').finally(() => { if (entry !== undefined) process.argv[1] = entry; });
+    process.exitCode = mod.runDoctorCli(argv.slice(1));
+    return;
   }
   if (process.env.HUFU_DISABLE_HOOKS === '1' || process.env.HUFU_WORKER === '1') return;
   const chunks: Buffer[] = [];

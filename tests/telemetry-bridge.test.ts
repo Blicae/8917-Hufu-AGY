@@ -6,6 +6,8 @@ import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { HufuEngine } from '../src/engine.ts';
+import { collectBuiltinOrcaTelemetry, remoteOrcaProbes, type OrcaRun } from '../src/orca-telemetry.ts';
+import type { HufuConfig, TelemetrySnapshot } from '../src/types.ts';
 
 const SECRET_EMAIL = 'person@example.com';
 const SECRET_TOKEN = 'sk-test-fixture';
@@ -628,5 +630,125 @@ test('pool aliases keep working while malformed fallback snapshots fail-open', a
     });
     assert.equal(res.source, 'unmetered');
     assert.deepEqual(res.pools, {});
+  }
+});
+
+type HostSpec = NonNullable<HufuConfig['runner']['ssh_hosts']>[string];
+const cfgWithHosts = (hosts: Record<string, HostSpec>): HufuConfig => ({ runner: { ssh_hosts: hosts } } as unknown as HufuConfig);
+const cfgNoHosts = (): HufuConfig => cfgWithHosts({});
+const SSH_OPTS = ['-o', 'BatchMode=yes', '-o', 'StrictHostKeyChecking=yes', '-o', 'ConnectTimeout=5'];
+const UNMETERED: TelemetrySnapshot = { source: 'builtin-orca', stale: false, checked_at: '2026-12-01T00:00:00.000Z', pools: {} };
+const RESET_AT = Date.parse('2026-12-01T03:00:00.000Z');
+
+test('collectBuiltinOrcaTelemetry merges local Orca and remote hosts on the highest water level', async () => {
+  const calls: Array<[string, string[]]> = [];
+  const run: OrcaRun = async (command, args) => {
+    calls.push([command, [...args]]);
+    if (command === 'orca') {
+      return { ok: true, stdout: JSON.stringify({ accounts: [{ provider: 'codex', used_pct: 40, cap_pct: 100, hours_to_reset: 5, email: SECRET_EMAIL, token: SECRET_TOKEN }] }) };
+    }
+    if (args.at(-1)?.endsWith(' account list --json')) {
+      return {
+        ok: true,
+        stdout: JSON.stringify({
+          ok: true,
+          _meta: { email: SECRET_EMAIL },
+          result: {
+            rateLimits: {
+              codex: { status: 'ok', email: SECRET_EMAIL, token: SECRET_TOKEN, weekly: { usedPercent: 96, resetsAt: RESET_AT } },
+              gemini: { status: 'ok', weekly: { usedPercent: 12, resetsAt: RESET_AT } },
+            },
+          },
+        }),
+      };
+    }
+    return {
+      ok: true,
+      stdout: JSON.stringify({
+        source: 'custom', stale: true, checked_at: '2000-01-01T00:00:00.000Z', email: SECRET_EMAIL, token: SECRET_TOKEN,
+        pools: { gemini: { pool: 'gemini', decision: 'blocked', used_pct: 84, cap_pct: 80, hours_to_reset: 9, soft_warn: true, reason: `owner ${SECRET_EMAIL} ${SECRET_TOKEN}` } },
+      }),
+    };
+  };
+  const cfg = cfgWithHosts({
+    gpu: { ssh_host: 'gpu-box.example', orca_command: '/opt/tools/orca', ssh_args: ['-p', '2222'] },
+    lab: { quota_snapshot_path: '/srv/quota/pools.json' },
+    idle: {},
+  });
+  const snap = await collectBuiltinOrcaTelemetry(cfg, { run, now });
+  assert.equal(snap.source, 'builtin-orca');
+  assert.equal(snap.stale, false);
+  assert.equal(snap.checked_at, '2026-12-01T00:00:00.000Z');
+  assert.deepEqual(calls, [
+    ['orca', ['account', 'list', '--json']],
+    ['ssh', [...SSH_OPTS, '-p', '2222', '--', 'gpu-box.example', '/opt/tools/orca account list --json']],
+    ['ssh', [...SSH_OPTS, '--', 'lab', 'cat -- /srv/quota/pools.json']],
+  ]);
+  assert.deepEqual(Object.keys(snap.pools).sort(), ['codex', 'gemini']);
+  // Remote 96 beats local 40 for the same pool; the snapshot file's 84 beats the live window's 12.
+  assert.equal(snap.pools.codex?.used_pct, 96);
+  assert.equal(snap.pools.codex?.decision, 'blocked');
+  assert.equal(snap.pools.codex?.soft_warn, true);
+  assert.equal(snap.pools.codex?.hours_to_reset, 3);
+  assert.equal(snap.pools.gemini?.used_pct, 84);
+  assert.equal(snap.pools.gemini?.decision, 'blocked');
+  assert.equal(snap.pools.gemini?.soft_warn, true);
+  assert.equal(snap.pools.gemini?.hours_to_reset, 9);
+  // Free text never leaves the collector: the snapshot's reason is dropped, Orca's email/token never copied.
+  assert.equal(snap.pools.gemini?.reason, undefined);
+  assertRedacted(JSON.stringify(snap));
+  assert.equal(JSON.stringify(snap).includes('owner'), false);
+});
+
+test('collectBuiltinOrcaTelemetry degrades to an unmetered snapshot and never throws', async () => {
+  const cfg = cfgWithHosts({ box: { orca_command: 'orca' } });
+  assert.deepEqual(await collectBuiltinOrcaTelemetry(cfg, { now, run: async () => { throw new Error(SECRET_TOKEN); } }), UNMETERED);
+  assert.deepEqual(await collectBuiltinOrcaTelemetry(cfg, { now, run: () => { throw new Error('spawn failed'); } }), UNMETERED);
+  assert.deepEqual(await collectBuiltinOrcaTelemetry(cfg, { now, run: async () => ({ ok: false, stdout: JSON.stringify({ accounts: [{ provider: 'codex', used_pct: 99 }] }) }) }), UNMETERED);
+  for (const stdout of ['', 'not json', 'null', '[]', '42', '"codex"', JSON.stringify({ accounts: [{ provider: SECRET_EMAIL, token: SECRET_TOKEN, used_pct: 99 }] }), JSON.stringify({ pools: { [SECRET_EMAIL]: { used_pct: 99 } } })]) {
+    assert.deepEqual(await collectBuiltinOrcaTelemetry(cfgNoHosts(), { now, run: async () => ({ ok: true, stdout }) }), UNMETERED, stdout);
+  }
+  // The real clock is used when `now` is not injected.
+  const live = await collectBuiltinOrcaTelemetry(cfg, { run: async () => ({ ok: false, stdout: '' }) });
+  assert.equal(live.source, 'builtin-orca');
+  assert.equal(Number.isNaN(Date.parse(live.checked_at)), false);
+});
+
+test('remoteOrcaProbes only builds read-only probes for sound host specs', () => {
+  assert.deepEqual(remoteOrcaProbes(cfgNoHosts()), []);
+  const probes = remoteOrcaProbes(cfgWithHosts({
+    ok: { orca_command: '/opt/tools/orca' },
+    snap: { ssh_host: 'snap-box.example', quota_snapshot_path: '/srv/quota/pools.json' },
+    dash: { ssh_host: '-oProxyCommand=never', orca_command: 'orca' },
+    space: { ssh_host: 'two words', orca_command: 'orca' },
+    cmdSemicolon: { orca_command: 'orca; id' },
+    cmdDash: { orca_command: '-oProxyCommand=never' },
+    cmdExpansion: { orca_command: 'orca $(cat key)' },
+    relSnap: { quota_snapshot_path: 'etc/passwd' },
+    dotDotSnap: { quota_snapshot_path: '/srv/../etc/passwd' },
+    both: { orca_command: 'tools/orca', quota_snapshot_path: '/x.json' },
+  }));
+  assert.deepEqual(probes, [
+    { host: 'ok', args: [...SSH_OPTS, '--', 'ok', '/opt/tools/orca account list --json'] },
+    { host: 'snap', args: [...SSH_OPTS, '--', 'snap-box.example', 'cat -- /srv/quota/pools.json'] },
+    { host: 'both', args: [...SSH_OPTS, '--', 'both', 'tools/orca account list --json'] },
+  ]);
+});
+
+test('the default runner fails open when neither orca nor ssh is resolvable', async () => {
+  const isolated = isolatedEnv();
+  const prevPath = process.env.PATH, prevWindowsPath = process.env.Path;
+  try {
+    process.env.PATH = isolated.dir;
+    process.env.Path = isolated.dir;
+    const snap = await collectBuiltinOrcaTelemetry(cfgWithHosts({ box: { orca_command: 'orca' }, lab: { quota_snapshot_path: '/srv/quota/pools.json' } }));
+    assert.equal(snap.source, 'builtin-orca');
+    assert.equal(snap.stale, false);
+    assert.deepEqual(snap.pools, {});
+    assert.ok(Math.abs(Date.now() - Date.parse(snap.checked_at)) < 60_000);
+  } finally {
+    process.env.PATH = prevPath;
+    process.env.Path = prevWindowsPath;
+    fs.rmSync(isolated.dir, { recursive: true, force: true });
   }
 });

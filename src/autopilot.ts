@@ -6,6 +6,7 @@ import { redactCommandArgv, redactInlineDiff, redactSecrets } from './env.ts';
 import { implDispatchArmed, isExternalAutopilotLive, quotaFreezeUntilMs, reviewTriggerReady, syncInflight } from './mcp-reconcile.ts';
 import { type Ctx, DONE, admissionFor, autoMergeEvidenceOk, depsOf, getKickPending, liveAuthorizedConfig, oneLine, openCtx, probeCached } from './mcp-snapshot.ts';
 import { isSha40, normalizeVerifyCommands, type AutopilotState, type AutopilotStatus, type CampaignPlan, type SessionPolicy, type TicketRecord } from './types.ts';
+import { resolveNotifyMode } from './watch.ts';
 import { runVerifyCommand } from './verify-gate.ts';
 
 const LEASE_TTL_MS = 30_000, LEASE_RENEW_MS = 5_000;
@@ -146,6 +147,10 @@ export async function runAutopilot(argv: string[]): Promise<number> {
   const maxMin = Math.max(1, Number(argVal(argv, '--max-minutes', '360')) || 360);
   const jsonOnly = argv.includes('--json'), rawTickets = argVal(argv, '--tickets', '');
   const c = openCtx(cwd, '');
+  // The final report is itself a milestone: `milestone` keeps the one-line summary plus a compact
+  // machine line, `verbose` keeps the legacy payload with the full parked map, `quiet` prints the
+  // machine line only. `--notify-mode` overrides `hooks.notify_mode`.
+  const notifyMode = resolveNotifyMode(argv, c.cfg.hooks.notify_mode);
   let hbTimer: ReturnType<typeof setInterval> | undefined, leaseLost = false;
   try {
     if (isExternalAutopilotLive(c.store)) { process.stderr.write('[hufu] autopilot already_running\n'); return 1; }
@@ -276,8 +281,10 @@ export async function runAutopilot(argv: string[]): Promise<number> {
     if (!saveState({ status: outcome, merged_count: finalCls.merged, parked_count: finalCls.dead.size, chain_waiting: 0, summary: sumLine })) { process.stderr.write('[hufu] autopilot lease_lost\n'); return 1; }
     const tmp = `${reportPath}.tmp.${process.pid}`;
     fs.writeFileSync(tmp, reportMd, { mode: 0o600 }); fs.renameSync(tmp, reportPath);
-    const payload = { event: 'autopilot_done', outcome, merged: finalCls.merged, merged_in_run: mergedNow.length, total: effTotal, parked: Object.fromEntries(finalCls.dead), report_path: reportPath, summary: sumLine };
-    if (!jsonOnly) process.stdout.write(`【虎符 · 无人值守战报】${sumLine}\n`);
+    const payload = notifyMode === 'verbose'
+      ? { event: 'autopilot_done', outcome, merged: finalCls.merged, merged_in_run: mergedNow.length, total: effTotal, parked: Object.fromEntries(finalCls.dead), report_path: reportPath, summary: sumLine }
+      : { event: 'autopilot_done', outcome, merged: finalCls.merged, merged_in_run: mergedNow.length, total: effTotal, parked_count: finalCls.dead.size, report_path: reportPath, summary: sumLine };
+    if (notifyMode !== 'quiet' && !jsonOnly) process.stdout.write(`【虎符 · 无人值守战报】${sumLine}\n`);
     process.stdout.write(`${JSON.stringify(payload)}\n`);
     return outcome === 'completed' ? 0 : outcome === 'timeout' ? 2 : 1;
   } finally {
