@@ -8,12 +8,27 @@
         "command": "builtin",
         "target_host": "local",
         "hosts": ["local"],
-        "worktrees_root": "/abs/path/to/local-worktrees",
-        "coding_executors": ["claude", "codex"],
-        "review_executors": ["codex", "claude", "gemini"]
+        "worktrees_root": "/path/to/local-worktrees",
+        "coding_executors": ["claude", "codex", "gemini", "grok"],
+        "review_executors": ["codex", "claude", "gemini"],
+        "coding_tiers": {
+          "tier1": ["claude", "codex"],
+          "tier2": ["gemini"],
+          "escalation": ["grok"]
+        },
+        "review_tiers": {
+          "tier1": ["codex", "claude"],
+          "tier2": ["gemini"]
+        }
       },
       "workflow": {
         "review_mode": "single"
+      },
+      "telemetry": {
+        "command": "builtin",
+        "args": [],
+        "ttl_ms": 60000,
+        "mode": "gate"
       }
     }
   }

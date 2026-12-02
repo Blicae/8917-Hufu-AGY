@@ -2,6 +2,23 @@
 
 本文件按 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.0.0/) 与三段式语义版本（`X.Y.Z`）记录 `hufu-AGY` 的发布变更。
 
+## [0.2.14] - 2026-12-02
+
+### 新增
+
+- **四大核心算法直接导入核验（[patent-algorithms.test.ts](./tests/patent-algorithms.test.ts)）**：以固定输入覆盖 P-01 测试断言计数与既有 `parkOnGateCap()` 两轮门禁熔断、P-02 贝叶斯平滑 / Pass³ / 确定性路由、P-03 Ed25519 DSSE 防篡改 / 纪元重算 / 600 字节与 5ms 匹配预算 / 180 天 Stale 归档，以及 P-04 写集冲突 / 错峰端口 / 目录 Merkle 确定性指纹。
+- **黄金插槽与双层兵书残页口径**：文档明确 worker / orchestrator 经验胶囊、声明式并行模板、Git / 目录双快照与当前运行时边界，不夸大未纳入本版的内核能力。
+
+### 变更
+
+- **新装与存量无损升级统一指南（[hufu-setup](./skills/hufu-setup/SKILL.md)）**：补齐本机 CLI 扫描、SSH 子账号无头登录态冒烟、三梯队配置、永久 `State → Plan → Stream → Ticket` + 横向 `Wave`、60 秒首票闭环与 0.2.11–0.2.13 升级流程；明确 SQLite `schema_version=5` 自动迁移、MCP Server / 面板 / 窗口重载和 doctor 复检。升级时强制清理所有存量执行器的高权限 `review_args`，并明确 Windows 物理只读审查需使用经过验证的隔离执行环境。
+- **遥测与原生 CLI 示例收敛**：四份 JSON 示例默认展示 `hooks.notify_mode: "milestone"`、`telemetry.command: "builtin"`、通用 `orca_command` / `quota_snapshot_path` 和编码三梯队；移除退役包装器、旧外部额度脚本与不安全的审查隔离示例。
+- **0.2.14 架构与开源门面封版**：刷新中英文 README、[ARCHITECTURE.md](./docs/ARCHITECTURE.md)、项目 / 参谋规则和版本清单，统一「看板看过程，主会话只收里程碑与真裁决」零过程污染纪律。
+
+### 验证
+
+- `npm run loc`、`npm run typecheck`、`npm run build` 与 `node --test tests/hygiene.test.ts tests/install-plugin.test.ts tests/patent-algorithms.test.ts` 定向门禁全部通过；插件交付清单保持 `13/13`，运行时 `dependencies` 为 `{}`。
+
 ## [0.2.13] - 2026-12-02
 
 ### 新增

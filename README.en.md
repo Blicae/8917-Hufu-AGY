@@ -21,7 +21,7 @@ Run parallel coding worktrees off-thread, enforce cross-family review on exact 4
 
 [Why Hufu](#what-problem-does-it-solve) · [See It Work](#see-it-in-action) · [By the Numbers](#by-the-numbers) · [QuickStart](#3-minute-quickstart) · [Doctor](#environment-self-check) · [Docs](#documentation)
 
-<sub>Works with Claude Code · Codex · Gemini CLI · Grok CLI · Pi · Local &amp; Remote Linux SSH</sub>
+<sub>Works with Claude Code · Codex · Gemini CLI · Grok CLI · Native Headless CLIs · Local &amp; Remote Linux SSH</sub>
 
 <br />
 
@@ -40,7 +40,7 @@ Running multiple coding agents in parallel rarely fails because models cannot wr
 2. **Same-family self-review turns into rubber-stamping**
    One model family reviewing its own patch misses its own blind spots. Hufu enforces a strict **coding family ≠ review family** lock bound to the exact 40-char `HEAD SHA`, runs local `verify_commands` before review, and caps anti-nitpick loops at 2 incremental rounds before surfacing an owner decision card.
 3. **Long chats compact and forget what is in flight**
-   Every ticket, dependency edge, and dispatch state persists in per-repo `node:sqlite` (WAL short transactions) plus `.hufu/STATE.md` delta re-anchoring. A zero-token `hooks.mjs watch` background listener wakes your main session only on blockers or when a wave settles.
+   The permanent **`State → Plan → Stream → Ticket`** model, horizontal `Wave` schedule, dependency edges, and dispatch state persist in per-repo `node:sqlite` (WAL short transactions) plus `.hufu/STATE.md` delta re-anchoring. A zero-token `hooks.mjs watch` listener wakes your main session only for milestones or real decisions.
 
 ---
 
@@ -64,7 +64,7 @@ The control plane prepares missing base refs and worktrees, throttles launches v
                [hufu-watch] WAKEUP · decision card card:T3:review_cap (approve_override / retry_review / stop)
 ```
 
-Open either the left global plugin sidebar or the project-locked side panel to watch the **4 read-only tabs (Overview / Feed / Scorecard / Policy)** in warm-paper or warm-dark mode—zero mutating buttons, eliminating UI prompt-injection escalation.
+Open either the left global plugin sidebar or the project-locked side panel for **4 read-only tabs (Overview / Feed / Scorecard / Policy)**, list and ink-flow panorama views, and 7-day model evidence. The default `milestone` hook keeps process noise off the main chat; the panel has zero mutating buttons.
 
 ---
 
@@ -78,7 +78,7 @@ Open either the left global plugin sidebar or the project-locked side panel to w
 | **Merge & worktree safety** | Manual cleanup or raw `rm -rf` | **`7` merge gates** + **`8` worktree GC safety gates** |
 | **Dashboard & worker trust boundary** | Mutating UI / full host env passthrough | **Strictly read-only 4-tab panel** + **zero-trust env stripping** + `shell: false` + **`4`-layer config isolation** |
 
-> **Built by dogfooding Hufu**: `hufu-AGY` itself is continuously hardened through multi-wave Hufu dispatches with cross-family reviews (catching real concurrency races, dirty-worktree edge cases, and package boundaries), backed by **`204` passing automated tests** (`node --test`).
+> **Built by dogfooding Hufu**: `hufu-AGY` itself is hardened through multi-wave dispatches and cross-family reviews. Real command fixtures plus direct module tests pin the four algorithm contracts: assertion invariants, deterministic routing, signed capsules, and deterministic snapshots.
 
 <details>
 <summary>Expand full capability matrix &amp; 5-dimension engineering comparison</summary>
@@ -97,8 +97,9 @@ Open either the left global plugin sidebar or the project-locked side panel to w
 
 - **Multi-Workspace Isolation & Dual-Surface Dashboard**: Isolates `<git-common-dir>/hufu/hufu.sqlite` per repository root, follows `roots/list_changed`, locks conversation-scoped side panes (`aux_pane`) to the active repo, and offers a read-only workspace switcher in the global plugin sidebar.
 - **Deterministic Orchestration Guards**: Enforces `allowed_files` scope/wave collision checks, `verify_commands` pre-review gates with cross-process `verify_lock`, `review_group` coordination, fast-forward base alignment for untouched `depends_on` worktrees (with ignored-file collision detection), 1-shot `clean_commit` auto-nudge recovery, and atomic `stop_intent` cancellation.
-- **Local + Remote Linux SSH Headless Execution**: `dist/local-runner.mjs` and `dist/ssh-runner.mjs` + stateless `dist/remote-worker.py` centralize verdict parsing, redaction, and quota detection in TypeScript (`finalizeRawResult`); ships presets for `claude`, `codex`, `gemini`, `grok`, and `pi`, keeping shared remote `PATH` / `CODEX_HOME` once on `runner.ssh_hosts.<host>.env`.
-- **5-CLI Usage Ledger & 7-Day Causal Scorecard**: `token-ledger` records verifiable token counts across 5 CLIs and scores models by version + thinking effort while isolating infra timeouts/slots/429s; optionally integrates `telemetry.command` quota probes.
+- **Local + Remote Linux SSH Headless Execution**: `dist/local-runner.mjs` and `dist/ssh-runner.mjs` + stateless `dist/remote-worker.py` centralize verdict parsing, redaction, and quota detection (`finalizeRawResult`); presets cover `claude`, `codex`, `gemini`, and `grok`, while other native CLIs use separate coding and read-only review arguments. Shared remote `PATH` / `CODEX_HOME` stays once on `runner.ssh_hosts.<host>.env`.
+- **Multi-CLI Usage Ledger & 7-Day Causal Scorecard**: `token-ledger` records only verifiable token counts and scores models by version + thinking effort while isolating infra timeouts/slots/429s. Bayesian smoothing and Pass³ feed deterministic three-tier routing; `telemetry.command: "builtin"` reads Orca or redacted snapshots directly.
+- **Two-Layer Experience Capsules & Golden Slots**: worker / orchestrator capsules support Ed25519 DSSE attestation, deterministic Top-3 matching, a 600-byte budget, and 180-day stale archival. Declarative slots reject overlapping write sets, schedule `depends_on`, and stagger ports; Git and folder snapshots provide reproducible workspace fingerprints.
 
 </details>
 
@@ -150,12 +151,12 @@ Link or copy `plugin.json`, `hooks.json`, `mcp_config.json`, `assets/`, `rules/`
 
 ### 2. Guided Setup & Two Ready-to-Use Topologies
 
-Hufu ships built-in presets for `claude`, `codex`, `gemini`, `grok`, and `pi`, so you usually **do not need custom `executors` entries**. Ask Antigravity to run `hufu-setup` (scan, probe, configure, self-check), or choose one of the two templates in `~/.hufu/config.json`:
+Hufu ships presets for `claude`, `codex`, `gemini`, and `grok`, so you usually **do not need custom `executors` entries**. Other native CLIs use their official headless options directly rather than a retired wrapper. Ask Antigravity to run `hufu-setup` (scan, probe, configure, self-check), or choose one of the two templates in `~/.hufu/config.json`:
 
 | Topology | Who it's for | Template (`~/.hufu/config.json`) | Prerequisites |
 |---|---|---|---|
 | **Scenario A: Local Machine Only** | Parallel worktree coding & cross-family review directly on your desktop/laptop | [user-config-local.example.json](./examples/user-config-local.example.json) (`target_host: "local"` + `worktrees_root`) | Node >= 24, writable `worktrees_root`, and >=2 signed-in cross-family CLIs |
-| **Scenario B: Local Advisor + Own Linux SSH Box** | Antigravity UI on macOS/Windows, workers executing headless on your Linux workstation/GPU server | [user-config-remote-ssh.example.json](./examples/user-config-remote-ssh.example.json) (`target_host: "gpu-box"` + `ssh_hosts`) | Key-based `ssh -o BatchMode=yes` + `known_hosts`; remote `node >= 24`, `python3`, `git`, signed-in CLIs, and non-login `PATH` in `ssh_hosts.<host>.env` |
+| **Scenario B: Local Advisor + Own Linux SSH Box** | Antigravity UI on macOS/Windows, workers executing headless on your Linux workstation/GPU server | [user-config-remote-ssh.example.json](./examples/user-config-remote-ssh.example.json) (`target_host: "remote-linux"` + `ssh_hosts`) | Key-based `ssh -o BatchMode=yes` + `known_hosts`; remote `node >= 24`, `python3`, `git`, signed-in CLIs, and non-login `PATH` in `ssh_hosts.<host>.env` |
 
 1. **Trusted User Layer** (`~/.hufu/config.json`, also see [examples/user-config.example.json](./examples/user-config.example.json)): holds `profiles`, `workspace_bindings`, `tracker`, `runner.command` / `executors` / `ssh_hosts`, allowed `hosts`, and optional `telemetry.command` probes. Put shared remote variables on `ssh_hosts.<host>.env` once, plus `worktrees_root`. `admission` is optional and uses safe built-in defaults when omitted.
 2. **Repo Declarative Layer** (`<repo>/.hufu/config.json`, see [examples/config.example.json](./examples/config.example.json)): holds shareable `workflow.review_mode`, `budgets`, and `hooks` settings. Omit `gc.allowed_ignored_dirs` and `hooks.handoff.max_bytes` to inherit the current plugin defaults; add directories with `gc.extra_allowed_ignored_dirs`. Unless listed in `trusted_workspaces`, executable commands, `tracker`, `gc.allowed_ignored_dirs`, and silent `auto_merge` / `gc.auto_delete` inside that repo file are stripped. Local grants go in an untracked `.hufu/config.local.json` (add `.hufu/` to `.gitignore` first):
@@ -171,9 +172,13 @@ Hufu ships built-in presets for `claude`, `codex`, `gemini`, `grok`, and `pi`, s
 }
 ```
 
-### 3. Dispatch & Daily Control
+### 3. Lossless Upgrade to 0.2.14
 
-Submit with slim `hufu_submit_ticket` (title + branch) or one-shot `hufu_submit_wave`. The control plane fills a missing `base_sha` and worktree, then paces starts with `host_probe` and Paced Burst. Re-queue a `failed` ticket with `hufu_append_input(..., retry: true)`.
+Follow `hufu-setup` to sync the 13 delivery files and record a baseline with `node <plugin_dir>/dist/hooks.mjs doctor --cwd <repo> --json`. Replace legacy external quota scripts with `telemetry.command: "builtin"`, move retired wrappers and misplaced repo executors back to native CLIs and `~/.hufu/config.json`. Audit every existing executor's `review_args`, remove privileged options, and restore the CLI's official read-only review mode; on Windows, use a verified isolated execution environment when filesystem-level read-only isolation is required. SQLite `schema_version=5` migrates without data loss—**do not delete the database**. Restart `hufu-agy` under Antigravity `Customizations → Installed`, reopen the panel, reload the window, then recheck with `doctor --offline --json`.
+
+### 4. Dispatch & Daily Control
+
+Persist decisions as **`State → Plan → Stream → Ticket`**, with `Wave` as the horizontal schedule; choose remote binding or `local_only` before the first GitHub / GitLab campaign. Submit with slim `hufu_submit_ticket` (title + branch) or one-shot `hufu_submit_wave`. The control plane fills a missing `base_sha` and worktree, then paces starts with `host_probe` and Paced Burst. Re-queue a `failed` ticket with `hufu_append_input(..., retry: true)`; use `hooks.mjs autopilot` for bounded plan-level progress or `watch` for settle-only wakeups.
 
 ---
 
@@ -201,7 +206,7 @@ npm run doctor -- --cwd <repo> --offline
 
 ## Documentation
 
-- [Architecture Map & Security Boundaries (0.2.11)](./docs/ARCHITECTURE.md)
+- [Architecture Map & Security Boundaries (0.2.14)](./docs/ARCHITECTURE.md)
 - [Runner & Telemetry Protocol](./docs/RUNNER-PROTOCOL.md)
 - [Advisor Rules](./rules/AGENTS.md)
 - [Repo Config Example](./examples/config.example.json), [User Config Example](./examples/user-config.example.json), [Local Example](./examples/user-config-local.example.json) & [Remote SSH Example](./examples/user-config-remote-ssh.example.json)

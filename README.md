@@ -21,7 +21,7 @@
 
 [它解决什么痛点](#它解决什么痛点) · [真实跑一遍长什么样](#真实跑一遍长什么样) · [硬核反差](#硬核反差为什么靠得住) · [3 分钟上手](#3-分钟本地上手) · [环境自检](#环境自检) · [文档与安全](#文档与安全)
 
-<sub>Works with Claude Code · Codex · Gemini CLI · Grok CLI · Pi · Local &amp; Remote Linux SSH</sub>
+<sub>Works with Claude Code · Codex · Gemini CLI · Grok CLI · Native Headless CLIs · Local &amp; Remote Linux SSH</sub>
 
 <br />
 
@@ -40,7 +40,7 @@
 2. **让同一家模型自己审自己，永远橡皮图章**
    同源模型很容易放过自己的隐性假设和并发漏洞。虎符用硬规则锁死「编码家族 ≠ 审查家族」+ 完整 40 位 `HEAD SHA` 强绑定：审前先过本地构建与单测，发现问题按增量 diff 最多复核 2 轮，仍卡住就弹裁决卡给你拍板。
 3. **对话一压缩，前面拆的活全失忆**
-   状态全部落盘在仓内独立 SQLite（WAL 短事务）与 `.hufu/STATE.md` 增量锚点；后台用零 Token 事件脚本 `hooks.mjs watch` 守望，**没出事不耗 1 个主会话 Token**，出卡点或全波闲下来再叫醒你。
+   永久四级 **`State → Plan → Stream → Ticket`** 与横向 `Wave` 全部落盘在仓级独立 SQLite（WAL 短事务）与 `.hufu/STATE.md` 增量锚点；后台用零 Token 事件脚本 `hooks.mjs watch` 守望，**没出事不耗 1 个主会话 Token**，出里程碑或真裁决再叫醒你。
 
 ---
 
@@ -64,7 +64,7 @@
              [hufu-watch] WAKEUP · 待拍板卡 card:T3:review_cap（approve_override / retry_review / stop）
 ```
 
-打开 Antigravity 左侧全局总看板或右侧当前项目只读面板，就能直接看到**四页签（总览 / 战报 / 评分 / 策略）**的实时进度与近 7 日各模型真实战绩，面板没有任何写按钮，外部仓库内容无法通过界面诱导越权。
+打开 Antigravity 左侧全局总看板或右侧当前项目只读面板，就能看到**四页签（总览 / 战报 / 评分 / 策略）**、列表与水墨合流全景双形态沙盘，以及近 7 日各模型真实战绩。`milestone` Hook 默认静默，过程只留在看板；面板没有任何写按钮，外部仓库内容无法通过界面诱导越权。
 
 ---
 
@@ -78,7 +78,7 @@
 | **合入与清理防炸树** | 人工手动收尾，或直接 `rm -rf` | **`7` 道合入门禁** + **`8` 道 Worktree 安全清理门禁**（防误删未提交/错分支/Stash） |
 | **面板与环境安全边界** | 面板带写按钮 / 完整透传宿主环境变量 | **纯只读四页签面板** + **Worker 凭据零信任剥离** + `shell: false` + **`4` 层配置信任隔离** |
 
-> **吃自己的狗粮（Dogfooding）**：`hufu-AGY` 自身的大量并发重构与硬化补丁，就是通过虎符拆波次、跨模型家族互相审查（真抓出过未提交覆写、停止竞态、跨包构建盲区等真实并发问题）一路迭代收口，并保持 **`204` 条自动化测试全绿**。
+> **吃自己的狗粮（Dogfooding）**：`hufu-AGY` 自身的大量并发重构与硬化补丁，通过虎符拆波次、跨模型家族互相审查收口；真实命令样本与四大核心算法直接核验单测持续守住断言计数、确定性路由、经验胶囊和快照边界。
 
 <details>
 <summary>展开查看完整能力矩阵与 5 维工程对比</summary>
@@ -97,8 +97,9 @@
 
 - **多工作区物理隔离与双面看板**：每个仓库读写独立 `<git-common-dir>/hufu/hufu.sqlite`，响应 `roots/list_changed` 自动跟随；右侧面板锁定当前项目，左侧全局栏提供只读切换器，暖纸 / 暖暗双主题随活跃状态自适应节流。
 - **确定性编排护栏**：支持 `allowed_files` 改文件越界与同波写冲突守卫、`verify_commands` 审前本地验证与跨进程 `verify_lock`、`review_group` 同域批次协调；`depends_on` 解锁后对干净下游 worktree 自动 fast-forward 对齐基线（前置忽略文件碰撞检测）；支持 `clean_commit` 一次性自救与原子 `stop_intent` 停票保护。
-- **本机 + 远端 Linux SSH 无头调度**：本机 `dist/local-runner.mjs` 与远端 `dist/ssh-runner.mjs` + 无状态哑执行器 `dist/remote-worker.py` 协同，统一在控制面完成 `finalizeRawResult` 裁决与脱敏；内置 `claude`、`codex`、`gemini`、`grok`、`pi` 五套预设，远端共用 `PATH` / `CODEX_HOME` 等只填在 `runner.ssh_hosts.<host>.env`。
-- **真实 5-CLI 用量账本与 7 日因果评分卡**：`token-ledger` 精确采集 5 类 CLI 真实 Token，按「模型版本 + 思考档位」聚合可靠度、少返工、质量分与效率分，自动剥离超时/满槽/429 基建故障，并支持可选 `telemetry.command` 额度探针。
+- **本机 + 远端 Linux SSH 无头调度**：本机 `dist/local-runner.mjs` 与远端 `dist/ssh-runner.mjs` + 无状态哑执行器 `dist/remote-worker.py` 协同，统一在控制面完成 `finalizeRawResult` 裁决与脱敏；内置 `claude`、`codex`、`gemini`、`grok` 预设，其他原生 CLI 通过独立编码 / 只读审查参数接入，远端共用 `PATH` / `CODEX_HOME` 等只填在 `runner.ssh_hosts.<host>.env`。
+- **真实多 CLI 用量账本与 7 日因果评分卡**：`token-ledger` 精确采集可确认的真实 Token，按「模型版本 + 思考档位」聚合可靠度、少返工、质量分与效率分，自动剥离超时 / 满槽 / 429 基建故障；贝叶斯平滑与 Pass³ 进入确定性三梯队路由，`telemetry.command: "builtin"` 直接复用 Orca 或脱敏快照。
+- **双层兵书残页与黄金插槽**：worker / orchestrator 经验胶囊提供 Ed25519 DSSE 封签、确定性 Top 3 匹配、600 字节预算和 180 天 Stale 归档；声明式黄金插槽校验同波写集、编排 `depends_on` 并分配错峰端口。Git / 非 Git 双快照为真实工作区状态提供可复现指纹。
 
 </details>
 
@@ -150,12 +151,12 @@ git pull && npm ci && npm run install:plugin
 
 ### 2. 环境引导与两类开箱场景（先扫 · 先探 · 再配 · 自检）
 
-插件内置 `claude`、`codex`、`gemini`、`grok`、`pi` 五套非交互编码与只读审查预设，通常**无需手写 `executors`**。可直接向 Antigravity 主对话下达 `按 hufu-setup 引导我配置虎符环境`，或在 `~/.hufu/config.json` 按自己所属场景二选一配置：
+插件内置 `claude`、`codex`、`gemini`、`grok` 非交互编码与只读审查预设，通常**无需手写 `executors`**；其他原生 CLI 按其官方无头参数接入，不再通过退役包装器转调。可直接向 Antigravity 主对话下达 `按 hufu-setup 引导我配置虎符环境`，或在 `~/.hufu/config.json` 按自己所属场景二选一配置：
 
 | 场景 | 适用人群 | 核心配置 (`~/.hufu/config.json`) | 上手关键点 |
 |---|---|---|---|
 | **场景 A：纯本机开发** | 仅在本机跑多 worktree 并行编码 + 异家族审查 | 参考 [本机示例](./examples/user-config-local.example.json)（`target_host: "local"` + `worktrees_root`） | 本机安装并登录 ≥2 个不同家族 CLI，保证 `node >= 24` 与可写 `worktrees_root` |
-| **场景 B：本机控盘 + 自有 Linux SSH 算力机** | Windows/macOS 本机运行 Antigravity，编码与大并发跑在远端 Linux 工作站/GPU 机 | 参考 [远端 SSH 示例](./examples/user-config-remote-ssh.example.json)（`target_host: "gpu-box"` + `ssh_hosts`） | 本机与算力机事先配通 SSH 免密 + `known_hosts`；远端需 `node >= 24`、`python3`、`git` 与已登录 CLI；把非登录 `PATH`/`CODEX_HOME` 等填进 `ssh_hosts.<host>.env` |
+| **场景 B：本机控盘 + 自有 Linux SSH 算力机** | Windows/macOS 本机运行 Antigravity，编码与大并发跑在远端 Linux 工作站/GPU 机 | 参考 [远端 SSH 示例](./examples/user-config-remote-ssh.example.json)（`target_host: "remote-linux"` + `ssh_hosts`） | 本机与算力机事先配通 SSH 免密 + `known_hosts`；远端需 `node >= 24`、`python3`、`git` 与已登录 CLI；把非登录 `PATH`/`CODEX_HOME` 等填进 `ssh_hosts.<host>.env` |
 
 1. **受信任用户层**（`~/.hufu/config.json`，另见完整字段参考 [user-config.example.json](./examples/user-config.example.json)）：存放个人 `profiles`、`workspace_bindings`、`tracker`、`runner.command` / `executors` / `ssh_hosts`、主机允许列表及可选 `telemetry.command` 探针。远端共用环境写在 `ssh_hosts.<host>.env`（不要按执行器复制），并写上 `worktrees_root`。`admission` 可省略，省略即自动使用安全默认。
 2. **仓库声明层**（`<repo>/.hufu/config.json`，见 [examples/config.example.json](./examples/config.example.json)）：存放可共享的 `workflow.review_mode`、`budgets`、`hooks`。省略 `gc.allowed_ignored_dirs` 与 `hooks.handoff.max_bytes` 即跟随插件当前默认；只需追加忽略目录时写 `gc.extra_allowed_ignored_dirs`。未列入 `trusted_workspaces` 时，仓内可执行命令、`tracker`、`gc.allowed_ignored_dirs` 及静默 `auto_merge` / `gc.auto_delete` 会被剥离。本机授权写入未跟踪的 `.hufu/config.local.json`（建议先将 `.hufu/` 加入 `.gitignore`）：
@@ -171,9 +172,13 @@ git pull && npm ci && npm run install:plugin
 }
 ```
 
-### 3. 派发与日常控制
+### 3. 0.2.14 存量无损升级
 
-主对话调用瘦身后的 `hufu_submit_ticket`（标题 + 分支）或一次提交一波的 `hufu_submit_wave`。省略的 `base_sha` 与 worktree 由控制面补齐，实际起派受 `host_probe` 与 Paced Burst 限制。`failed` 票用 `hufu_append_input(..., retry: true)` 原地重开。
+按 `hufu-setup` 更新 13 个交付文件，运行 `node <plugin_dir>/dist/hooks.mjs doctor --cwd <repo> --json` 留基线；将旧外部额度脚本切到 `telemetry.command: "builtin"`，把退役包装器与仓内误写执行器迁回原生 CLI 和 `~/.hufu/config.json`。逐一清理所有存量执行器 `review_args` 中的高权限参数并重配官方只读审查；Windows 需要物理只读隔离时，使用经过验证的隔离执行环境。SQLite `schema_version=5` 自动无损迁移，**不要删库**。最后在 Antigravity `Customizations → Installed` 中重启 `hufu-agy`、重开面板并重载窗口，再跑 `doctor --offline --json` 复检。
+
+### 4. 派发与日常控制
+
+定案按 **`State → Plan → Stream → Ticket`** 落盘，横向以 `Wave` 组织依赖；GitHub / GitLab 首次立项先确认远端绑定或 `local_only`。主对话调用瘦身后的 `hufu_submit_ticket`（标题 + 分支）或一次提交一波的 `hufu_submit_wave`。省略的 `base_sha` 与 worktree 由控制面补齐，实际起派受 `host_probe` 与 Paced Burst 限制。`failed` 票用 `hufu_append_input(..., retry: true)` 原地重开；整盘无人值守可挂 `hooks.mjs autopilot`，只需到态唤醒则挂 `watch`。
 
 ---
 
@@ -201,7 +206,7 @@ npm run doctor -- --cwd <repo> --offline
 
 ## 文档与安全
 
-- [架构说明与安全边界（0.2.11）](./docs/ARCHITECTURE.md)（含四层配置隔离表与 Worker 零信任环境剥离清单）
+- [架构说明与安全边界（0.2.14）](./docs/ARCHITECTURE.md)（含永久四级模型、四大算法底座、四层配置隔离与 Worker 零信任边界）
 - [Runner 与额度遥测接入协议](./docs/RUNNER-PROTOCOL.md)（自定义 CLI 模板 / 远端 Runner / `telemetry.command`）
 - [Antigravity 参谋协作规则](./rules/AGENTS.md)
 - [示例仓库配置](./examples/config.example.json)、[示例用户环境配置](./examples/user-config.example.json)、[本机示例](./examples/user-config-local.example.json) & [远端 SSH 示例](./examples/user-config-remote-ssh.example.json)

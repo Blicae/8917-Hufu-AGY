@@ -1,45 +1,87 @@
 ---
 name: hufu-setup
-description: Guide users through scanning local headless agent CLIs, probing optional SSH compute hosts/telemetry probes, generating safe two-layer Hufu configs (~/.hufu/config.json trusted user profile + clean repo .hufu/config.json), and running a quick self-check. Use when initializing Hufu in a new machine or repository.
+description: Guide users through installing Hufu, scanning native headless CLIs, probing optional SSH compute hosts, generating safe two-layer configs, upgrading without data loss, and running a first-ticket self-check. Use when initializing or upgrading Hufu.
 ---
 
-# `hufu-setup` · 先扫、先探、再配、自检四步初始化向导
+# `hufu-setup` · 新装与无损升级统一指南
 
-当用户在全新机器或仓库要求初始化、配置、接管算力机或排查虎符环境时，严格按以下四步交互执行（全面兼容**场景 A：纯本机**与**场景 B：自有远端 Linux SSH 算力机**）：
+适用于**全新安装**与**0.2.11–0.2.13 → 0.2.14+ 存量升级**，兼容纯本机和本机控盘 + 远端 Linux SSH 两种拓扑。全程不写凭据，不读取私钥正文，不把个人执行器、主机或额度配置写进项目 Git。
 
-1. **先扫（只读勘测，不改任何文件）**：
-   - 检查本机已安装且可执行的无头智能体 CLI（`claude`、`codex`、`gemini`、`grok`、`pi` 已内置 Orca 对齐的非交互编码与只读审查预设，**无需重复写进 `executors`**；仅在需要固定模型、思考档位或新增第三方 CLI 时才写 `executors`）；
-   - 读取用户本机 `~/.ssh/config`（仅列主机别名，不碰私钥）及是否已有 `~/.hufu/config.json`；
-   - 检测当前仓库类型（Git 仓库 / Linked Worktree / 非 Git 目录）、`origin` 远端归属（GitHub / GitLab / 本地）以及是否已有 `.hufu/`。
+## 一、全新安装：先扫、先探、再配、自检
 
-2. **先探（确认后轻探，分流 A/B 场景）**：
-   - 询问或识别用户属于哪类使用场景（模板见 `examples/user-config-local.example.json` 与 `examples/user-config-remote-ssh.example.json`）：
-     - **场景 A（纯本机开发）**：`runner.command = "builtin"`、`target_host = "local"`、`hosts = ["local"]`，直接调用本机无头 CLI。必填项只有 `runner.worktrees_root`（可写绝对路径，且与主仓库不在同一包含父子覆盖关系的冲突目录下），以及至少 2 个不同家族且已完成登录的 CLI（放入 `coding_executors` / `review_executors`）。
-     - **场景 B（本机控盘 + 自有远端 Linux SSH 算力机）**：`runner.command = "builtin"`、`target_host = "<host-alias>"` + 配置 `runner.ssh_hosts.<host-alias>`（`ssh_host`、`repo_dir`、`worktrees_root`、`runs_dir`、`env`），由内置零依赖 `ssh-runner` 直连远端执行，无需在远端另装任何插件；可开启 `local_fallback: true` 允许本机兜底。
-   - 若选用场景 B，经用户确认后执行 **1 条只读非登录 SSH 冒烟探测**（`ssh -o BatchMode=yes` 走**非登录、非交互 shell**，不加载 `~/.bashrc` / `~/.profile`，严禁改用 `bash -lc` 掩盖环境缺失）：
-     ```bash
-     ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=8 <ssh_host> 'echo "PATH=$PATH"; command -v node pnpm uv git python3 claude codex gemini; node -v; python3 --version; ls -ld "<repo_dir>" "${PI_CODING_AGENT_DIR:-$HOME/.pi/agent}" "${CODEX_HOME:-$HOME/.codex}" 2>&1'
-     ```
-   - 核对要点：① 远端需 `node >= 24`、`git`、`python3` 与目标 CLI；② 若交互终端里有而 `BatchMode=yes` 下找不到，把对应目录写进宿主级 `runner.ssh_hosts.<host>.env.PATH`（与 `PI_CODING_AGENT_DIR`、`CODEX_HOME` 一起放，不要按执行器复制）；③ `repo_dir` 必须是远端已存在的真实 Git 仓库，且配置好 `~/.ssh/known_hosts`（`StrictHostKeyChecking=yes` 要求主机指纹已信任）。
-   - 若用户还需接入自定义额度探针（`telemetry.command`），验证其标准输出符合 `docs/RUNNER-PROTOCOL.md` JSON 契约；
-   - 若用户希望过审后全自动创建并合入 MR，先核验目标执行主机对该仓库源分支的 `git push` 权限，再核验控制端对应实例的登录态（GitHub 用 `gh auth status`，GitLab 用 `glab auth status`）。权限齐备且用户选择启用后，配置 `workflow.auto_publish_mr` 和 `workflow.auto_merge`。权限未配齐时，保留手工推送、创建 MR 后调用 `hufu_bind_mr` 的流程。
-   - `admission` 省略即使用内置安全默认（`host_probe` + Paced Burst）；严禁把私有主机名、凭据、私钥或个人路径写入开源项目仓的 `.hufu/config.json`。
+### 1. 先扫（只读，不改文件）
 
-3. **再配（安全双层落盘，先展示 diff 再写入）**：
-   - **受信任用户层**（`~/.hufu/config.json`）：存放 `profiles`、`workspace_bindings`、`trusted_workspaces`、`runner.command`、`runner.ssh_hosts`、`runner.executors`、`telemetry.command` 与默认 `hosts`；若需覆写自定义 `executors`（例如固定模型或接入国产模型），推荐沿用一致的无审批 + 流式参数以打通实时观测与 `token-ledger`：
-     - `codex`：在 `args` 与 `review_args` 中包含 `--dangerously-bypass-approvals-and-sandbox --json --ephemeral -`；
-     - `grok`：包含 `--always-approve --output-format streaming-json`（审查侧加 `--tools Read,Grep,Glob --disallowed-tools Write`）；
-     - 国产模型经 `pi` 调度（MiniMax / GLM / Kimi 等）：包含 `-p --no-session --no-mcp --no-skills --no-approve`（审查侧加 `--tools read,grep,find,ls`）。
-   - **仓库声明层**（`<repo>/.hufu/config.json`）存放可入库共享的 `workflow.review_mode`、`budgets`（`max_review_fails` 上限为 2）与 `hooks`。本机个人授权（`workflow.auto_publish_mr`、`workflow.auto_merge`、`gc.auto_delete`）可写入未跟踪且被 Git 忽略的 `.hufu/config.local.json`。
-   - **默认值继承**：写入用户层或仓库层时，省略 `admission`、`gc.allowed_ignored_dirs` 与 `hooks.handoff.max_bytes` 即跟随插件当前校准默认值；只需追加忽略目录时写 `gc.extra_allowed_ignored_dirs`。
+- 检查本机已安装、已登录且支持无头模式的原生 CLI。`claude`、`codex`、`gemini`、`grok` 已有内置编码与审查预设，通常无需重写 `executors`；`zcode`、`mcode`、`kimi` 等其他原生 CLI 只有在确认其官方无头参数后才新增配置。
+- 仅列出 `~/.ssh/config` 中的主机别名，不读取私钥；检查是否已有 `~/.hufu/config.json`。
+- 识别 Git 仓库 / Linked Worktree / 非 Git 目录、`origin` 类型与现有 `.hufu/`。
+- 安装或更新插件时使用源码 `npm ci && npm run install:plugin`，或解压对应 Release 预构建包；完整交付清单为 13 个文件。
 
-4. **收尾自检（一轮通检）**：
-   - 运行 `npm run --silent doctor -- --cwd "<repo>" --offline --json` 验证 Node.js 24、Git、配置分层、本机/SSH 执行器可达性、Windows `.cmd` 启动合规性与已安装插件一致性（`13/13`）；
-   - 开启自动 MR 后，去掉 `--offline` 再运行 doctor，确认 `tracker_auth` 通过。执行主机的推送权限按第 2 步单独核验。
-   - 调用 `hufu_board_summary({ cwd: "<repo>", compact: true })` 验证以下 4 项：
-     1. `config_meta.sources` 包含预期的 `~/.hufu/config.json` 与仓内 `.hufu/config.json`，无非预期 `warnings` 或剥离告警；
-     2. `executors.coding` 与 `executors.review` 至少存在跨家族组合；
-     3. `host_health.zone` 在场景 A/B 目标主机上正常可探测（非长期 `probe_unavailable` 或配置错主机名）；
-     4. `tracker_kind` 与目标分支（如 `main`）符合当前仓库预期。
+### 2. 先探（用户确认后再执行）
 
-审查达到上限出现 `review_cap` 卡片时，可选 `retry_impl` 让实现方按复核反馈返工。只需重新审查时选 `retry_review`。
+**场景 A：纯本机**
+
+- 使用 `runner.command: "builtin"`、`target_host: "local"`、`hosts: ["local"]`。
+- 配置不与主仓库形成父子覆盖冲突的 `runner.worktrees_root`。
+- 至少准备两个不同家族且已登录的 CLI，分别进入 `coding_executors` 与 `review_executors`。
+
+**场景 B：自有远端 Linux SSH 算力机**
+
+- 使用专用子账号，设置 `target_host` 与 `runner.ssh_hosts.<host>` 的 `ssh_host`、`repo_dir`、`worktrees_root`、`runs_dir` 和必要的 `env`；远端无需另装虎符插件。
+- 先跑一条只读、非登录 shell 冒烟，不用登录 shell 掩盖环境缺失：
+
+```bash
+ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=8 <ssh_host> 'echo "PATH=$PATH"; command -v node git python3 claude codex gemini grok; node -v; python3 --version; ls -ld "<repo_dir>" "${CODEX_HOME:-$HOME/.codex}" 2>&1'
+```
+
+- 核对远端 `node >= 24`、`git`、`python3`、目标 CLI 与已信任的 `known_hosts`。非登录 shell 找不到 CLI 时，把目录写进宿主级 `runner.ssh_hosts.<host>.env.PATH`，不要逐执行器复制。
+- 对每个入选 CLI，再以该子账号执行一次其官方最小无头登录态冒烟：确认命令退出为 0、出现正常助手响应且没有登录提示。只用无敏感内容的最小提示，不打印环境变量或凭据；失败时先修登录态，不派真实工单。
+- 若启用自动发布 / 合入，核验执行主机的 `git push` 权限和控制端 `gh auth status` / `glab auth status`；缺权限时保留手工推送与 `hufu_bind_mr`。
+
+### 3. 再配（先展示 diff，再落盘）
+
+- **受信任用户层 `~/.hufu/config.json`**：保存 `profiles`、`workspace_bindings`、`trusted_workspaces`、`runner.executors`、`runner.ssh_hosts`、梯队、`telemetry` 和主机列表。参考 `examples/user-config-local.example.json`、`examples/user-config-remote-ssh.example.json` 与 `examples/user-config.example.json`。
+- **仓库声明层 `<repo>/.hufu/config.json`**：只放可共享的 `workflow.review_mode`、`budgets`、`hooks` 等声明。个人授权放未跟踪的 `.hufu/config.local.json`；不要把仓内误写的执行器、SSH、遥测命令或授权字段留在项目 Git。
+- **三梯队**：编码用 `coding_tiers.tier1` 主力注水、`tier2` 溢位补位、`escalation` 压轴救场；审查按当前实现配置 `review_tiers.tier1 / tier2`。梯队成员必须同时出现在对应执行器池中。
+- **内置额度遥测**：优先 `telemetry.command: "builtin"`。本机自动尝试 Orca；远端主机可按需配置通用 `runner.ssh_hosts.<host>.orca_command`（默认 `orca`）或 `quota_snapshot_path`（预脱敏快照的绝对路径）。只有自定义探针才需符合 `docs/RUNNER-PROTOCOL.md` 的 JSON 契约。
+- 省略 `admission`、`gc.allowed_ignored_dirs` 与 `hooks.handoff.max_bytes` 即继承安全默认；追加忽略目录使用 `gc.extra_allowed_ignored_dirs`。
+- `hooks.notify_mode: "milestone"` 让平时保持 0 字节静默，仅注入里程碑与真裁决，过程留在看板。
+
+#### 审查参数必须与编码参数分离
+
+- `args` 用于编码；`review_args` 用于只读审查。不得把编码侧的全权限自动化参数复制到审查侧。
+- Codex 在 macOS / Linux 的只读审查参数为 `['exec', '--sandbox', 'read-only', '--ephemeral', '-']`；Windows 内置预设为 `['exec', '--ephemeral', '-']`，省略该平台不兼容的沙箱参数，**不宣称与 POSIX 具有等价 OS 沙箱**，仍由内联脱敏 diff、异家族审查和进审门禁约束。Windows 上需要物理只读隔离时，必须改用经过验证的隔离执行环境承载审查，不能把内联 diff 或提示词约束当作文件系统写保护。
+- Claude 审查使用 `--permission-mode plan`；Grok 审查只开放 `Read,Grep,Glob` 并禁止 `Write,Edit,Bash`。
+- 接入其他原生 CLI 时，先查其官方 `--help`：编码侧配置官方无头参数与 `{prompt_file}` / stdin；审查侧单独配置官方只读模式，只保留读取、搜索和内联 diff 所需能力。不要用退役包装器转调，也不要为省事关闭审查隔离。
+
+### 4. 自检与永久四层模型
+
+运行：
+
+```bash
+node <plugin_dir>/dist/hooks.mjs doctor --cwd <repo> --offline --json
+```
+
+需要联机核验 Tracker 时去掉 `--offline`。确认 Node 24、Git、配置分层、执行器可达性、Windows 启动合规性与插件 `13/13` 一致性均通过，再用 `hufu_board_summary({ cwd: "<repo>", compact: true })` 核对配置来源、跨家族执行器、主机健康与 Tracker。
+
+虎符永久采用 **`State → Plan → Stream → Ticket`** 四级领域模型，横向以 **`Wave`** 表示执行节拍：State 是当前事实快照，Plan 是定案目标，Stream 是计划路线，Ticket 是最小执行单元，Wave 只组织先后与并行关系。可执行 Plan 持久化在 `<git-common-dir>/hufu/hufu.sqlite`，不是聊天附件。
+
+## 二、老版本平滑升级（0.2.11–0.2.13 → 0.2.14+）
+
+1. **更新 13 个交付文件**：源码执行 `git pull && npm ci && npm run install:plugin`；预构建包则校验 SHA256 后覆盖安装。先运行 `node <plugin_dir>/dist/hooks.mjs doctor --cwd <repo> --json` 留下升级前基线。
+2. **保留数据**：SQLite `schema_version=5` 会无损自动迁移，无需删库、重建 Plan 或清空 `runs/`；不要删除 `<git-common-dir>/hufu/`。
+3. **切换内置遥测**：把旧外部额度脚本的 `telemetry.command / args` 替换为 `command: "builtin"`、`args: []`，按需补齐通用 `orca_command` 或 `quota_snapshot_path`；自定义脚本不再是默认链路。
+4. **替换退役包装器**：把旧转调执行器迁到对应原生 CLI 的官方无头配置，分别核实 `args` 与只读 `review_args`；不要沿用包装器名称充当执行器预设。
+5. **清理所有存量审查权限**：逐项检查用户层、仓库声明层和本机授权层中每个执行器的 `review_args`，包括从未使用包装器的原生 Codex 等内置预设，不得只检查刚替换的执行器。删除任何绕过审批或沙箱、开放工作区写入、自动执行命令或继承编码侧全权限的参数；macOS / Linux 的 Codex 审查重置为 `['exec', '--sandbox', 'read-only', '--ephemeral', '-']`，其他 CLI 按其官方只读模式重配。Windows 的 Codex 内置参数 `['exec', '--ephemeral', '-']` 不提供等价 OS 沙箱；需要物理只读隔离时，选用经过验证的隔离执行环境承载审查，确认审查进程不能写入源码工作树后再恢复派票。
+6. **迁回私有执行配置**：将仓内 `.hufu/config.json` 误写的 `runner.command / executors / ssh_hosts / telemetry.command` 等迁回 `~/.hufu/config.json`；仓内只留声明式配置，本机自动合入授权留在被忽略的 `config.local.json`。
+7. **重载生效**：在 Antigravity `Customizations → Installed` 中关闭再开启 `hufu-agy` 以重启 MCP Server，重开 Hufu 面板，并重载当前窗口；不要沿用旧进程判断新版本能力。
+8. **升级后复检**：运行 `node <plugin_dir>/dist/hooks.mjs doctor --cwd <repo> --offline --json`，再用紧凑看板摘要确认计划、票据、评分与历史战报仍在。异常按输出修复，不以删库作为迁移手段。
+
+## 三、装完后 60 秒跑通第一张真实工单
+
+1. 对主会话说：「用虎符建立一个 `local_only` 计划，把 <一个明确小任务> 落成一张工单；写集只含 <文件>，验证命令为 <命令>。」GitHub / GitLab 首次立项时先明确选择远端绑定或 `local_only`。
+2. 需要模板时选择黄金插槽：常规特性双审、安全重构、并行补测或三路分诊；单票保持小写集、明确 `allowed_files` 与 `verify_commands`。
+3. 用 `hufu_submit_ticket` 或 `hufu_submit_wave` 入队，确认返回的 Plan / Stream / Ticket 与 Wave 已落盘；整盘多票优先一次声明 `depends_on`。
+4. 后台运行 `node <plugin_dir>/dist/hooks.mjs watch --cwd <repo>`，看板只读观察过程；主会话只接收里程碑、失败熔断和待拍板裁决。
+5. 工单完成后核对真实提交、异家族审查与验证结果；手工合入或整合作业分支收尾后，用 `hufu_reconcile` / `hufu_close_ticket` 清账。
+
+审查达到两轮上限出现 `review_cap` 时，由用户裁决；需要带意见返工时使用 `hufu_answer_card({ card_id, decision: "retry_impl", note })`，只需重审时选择 `retry_review`。
