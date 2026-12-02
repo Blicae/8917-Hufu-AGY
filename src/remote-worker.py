@@ -1315,6 +1315,7 @@ VERIFY_GIT_TIMEOUT_S = 60.0
 VERIFY_CMD_TIMEOUT_S = 120.0
 VERIFY_ERR_RE = re.compile(r"^\s*(?:✖|FAIL\b|FAILED\b|ERROR\b|AssertionError\b|Error:|SyntaxError:|TypeError:|ReferenceError:|.*\berror TS\d+:)", re.I)
 TEST_EXACT_RE = re.compile(r"^--test$")
+SCRIPT_LIKE_RE = re.compile(r"[\\/]|\.[cm]?js$|\.ts$", re.I)
 TEST_BIN_RE = re.compile(r"^(?:pytest|py\.test)\d*(?:\.\d+)*(?:\.exe)?$|^(?:vitest|jest)(?:\.mjs|\.cjs|\.js|\.ts)?$", re.I)
 NODE_BIN_RE = re.compile(r"^node(?:\.exe)?$", re.I)
 PYTHON_BIN_RE = re.compile(r"^python\d*(?:\.\d+)?(?:\.exe)?$", re.I)
@@ -1330,6 +1331,16 @@ def _clip_failure(output: str) -> str:
     tail = " ".join(output[-4000:].split())[-500:]
     return (f"{hit_text} || {tail}" if hit_text and hit_text not in tail else tail)[:850]
 
+def _node_runs_tests(args) -> bool:
+    # node 自身选项里的 `--test` 才算数：脚本路径之后的参数属于脚本（`node scripts/smoke.js --test` 不是测试命令）；选项值（`--require tsx`）不是脚本。
+    for a in args:
+        s = str(a)
+        if TEST_EXACT_RE.fullmatch(s):
+            return True
+        if not s.startswith("-") and SCRIPT_LIKE_RE.search(s):
+            return False
+    return False
+
 def _test_command(argv) -> bool:
     # “明显是测试命令”的判定与 verify-gate.ts 同构：node --test、pytest、vitest、jest；构建命令不在其列。
     if not argv:
@@ -1337,7 +1348,7 @@ def _test_command(argv) -> bool:
     head = str(argv[0]).replace("\\", "/").rsplit("/", 1)[-1].lower()
     if TEST_BIN_RE.match(head):
         return True
-    if NODE_BIN_RE.match(head) and any(TEST_EXACT_RE.match(str(a)) for a in argv[1:]):
+    if NODE_BIN_RE.match(head) and _node_runs_tests(argv[1:]):
         return True
     return bool(PYTHON_BIN_RE.match(head) and len(argv) > 2 and argv[1] == "-m" and str(argv[2]).lower() in ("pytest", "py.test"))
 

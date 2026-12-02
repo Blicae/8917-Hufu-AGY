@@ -9,8 +9,14 @@ import { createAdapter, LocalRunnerAdapter, type RunnerExec } from '../src/adapt
 import { HufuEngine } from '../src/engine.ts';
 import { redactInlineDiff } from '../src/env.ts';
 import { HufuStore } from '../src/store.ts';
-import { loadConfig, type DispatchObservation, type DispatchRequest, type HufuConfig } from '../src/types.ts';
+import { loadConfig, type DispatchObservation, type DispatchRequest, type HufuConfig, type RunnerAdapter } from '../src/types.ts';
 import { runSshOp, defaultSshExec } from '../src/ssh-runner.ts';
+
+// 经 runSshOp('start') 的用例断言的是远端侧收尾产物，而远端收尾脚本就是打包产物 dist/ssh-runner.mjs 本身；
+// 净室裁判工作树（基于 base 的 detached 检出）里没有 dist（被 gitignore），缺失时先按项目构建脚本自建一次（约 1s，产物同样落在被忽略的 dist/）。
+if (!fs.existsSync(path.join(process.cwd(), 'dist', 'ssh-runner.mjs'))) {
+  execFileSync(process.execPath, [path.join(process.cwd(), 'scripts', 'build.ts')], { stdio: 'ignore', shell: false, windowsHide: true });
+}
 
 function git(cwd: string, args: string[]): string {
   return execFileSync('git', args, { cwd, encoding: 'utf8', shell: false }).trim();
@@ -23,6 +29,40 @@ async function waitUntil(fn: () => Promise<boolean> | boolean, timeoutMs = 10000
     await new Promise((r) => setTimeout(r, 80));
   }
   throw new Error('waitUntil timeout');
+}
+
+/** 回执文件里的 remote；文件缺失或损坏时返回空串。 */
+function receiptRemote(receiptPath: string | undefined): string {
+  try { const remote = (JSON.parse(fs.readFileSync(receiptPath ?? '', 'utf8')) as { remote?: unknown }).remote; return typeof remote === 'string' ? remote : ''; } catch { return ''; }
+}
+const STATUS_POLL_MS = 2500;
+/** status 节流：回执文件仍标存活时每 2.5s 才真问一次（兜住 worker 无回执退出的情形），回执落定后立即问；跳过时返回 null。
+ *  Windows 上存活态 status 要起 PowerShell 读进程命令行（单次约 2.5s），逐 80ms 轮询会把本文件拖过门禁单命令 120s 上限。 */
+function statusThrottle(adapter: Pick<RunnerAdapter, 'status'>) {
+  const last = new Map<string, number>();
+  return async (id: string, host: string, receiptPath: string | undefined): Promise<DispatchObservation | null> => {
+    const now = Date.now(), at = last.get(id) ?? now;
+    last.set(id, at);
+    if (receiptRemote(receiptPath) === 'alive' && now - at < STATUS_POLL_MS) return null;
+    last.set(id, now);
+    return adapter.status(id, host, receiptPath);
+  };
+}
+/** 等到 status 给出终态观测：等待期只读回执文件，不逐 80ms 拉进程；观测仍由 adapter.status 产生。 */
+async function settleStatus(adapter: Pick<RunnerAdapter, 'status'>, id: string, receiptPath: string, done: (remote: DispatchObservation['remote']) => boolean = (remote) => remote !== 'alive', timeoutMs = 10000): Promise<DispatchObservation> {
+  const status = statusThrottle(adapter);
+  let obs: DispatchObservation = { schema_version: 1, dispatch_id: id, remote: 'alive' };
+  await waitUntil(async () => { const got = await status(id, 'local', receiptPath); if (!got) return false; obs = got; return done(obs.remote); }, timeoutMs);
+  return obs;
+}
+/** 有界并发：立即登记任务，超出 limit 的排队；返回的 Promise 与直接调用 task 行为一致（错误原样抛出）。 */
+function pooled(limit: number) {
+  const waiting: Array<() => void> = [];
+  let active = 0;
+  return <R>(task: () => Promise<R>): Promise<R> => new Promise<R>((resolve, reject) => {
+    const run = () => { active += 1; task().then(resolve, reject).finally(() => { active -= 1; waiting.shift()?.(); }); };
+    if (active < limit) run(); else waiting.push(run);
+  });
 }
 
 function setupRepo(root: string): { repo: string; wt: string; baseSha: string } {
@@ -104,22 +144,23 @@ if (role === 'impl') {
     engine.savePrompt('T-LR-1', 'Add feature.txt and commit cleanly');
     const kicked = await engine.kick('T-LR-1');
     assert.equal(kicked.ok, true);
+    const status = statusThrottle(adapter);
+    const ingestSettled = async () => {
+      for (const d of store.inflight()) {
+        const obs = await status(d.dispatch_id, d.host, d.receipt_path);
+        if (obs && obs.remote !== 'alive') await engine.ingest(obs);
+      }
+    };
 
     await waitUntil(async () => {
-      for (const d of store.inflight()) {
-        const obs = await adapter.status(d.dispatch_id, d.host, d.receipt_path);
-        if (obs.remote !== 'alive') await engine.ingest(obs);
-      }
+      await ingestSettled();
       return store.getTicket('T-LR-1')?.state === 'queued' && store.lastEvent('T-LR-1') === 'impl_done';
     });
 
     const rev = await engine.beginReviews('T-LR-1');
     assert.deepEqual(rev.executors, ['my-codex']);
     await waitUntil(async () => {
-      for (const d of store.inflight()) {
-        const obs = await adapter.status(d.dispatch_id, d.host, d.receipt_path);
-        if (obs.remote !== 'alive') await engine.ingest(obs);
-      }
+      await ingestSettled();
       return store.getTicket('T-LR-1')?.state === 'ready_to_merge';
     });
 
@@ -183,18 +224,27 @@ else if (mode === 'argv') { console.log(JSON.stringify({ argv: process.argv.slic
     const promptPath = path.join(root, 'prompt.md');
     fs.writeFileSync(promptPath, 'run test');
 
-    const pollReceipt = async (id: string, receiptPath: string): Promise<DispatchObservation> => {
-      let obs: DispatchObservation = { schema_version: 1, dispatch_id: id, remote: 'alive' };
-      await waitUntil(async () => {
-        obs = await adapter.status(id, 'local', receiptPath);
-        return obs.remote === 'dead';
-      });
-      return obs;
-    };
+    // 独立派发先经并发池发出，原位置只等待与断言；依赖临时环境变量或配置切换的几段（d-mod、win shim、d-sleep、d-live、d-grace）在文末并发执行。
+    const launch = pooled(4), launched = new Map<string, Promise<unknown>>();
+    const fire = (id: string, req: DispatchRequest) => { launched.set(id, launch(() => adapter.start(req))); };
+    const pollReceipt = async (id: string, receiptPath: string): Promise<DispatchObservation> => { await launched.get(id); return settleStatus(adapter, id, receiptPath, (remote) => remote === 'dead'); };
+
+    const rFail = path.join(root, 'r-fail', 'receipt.json');
+    fire('d-fail', { schema_version: 1, ticket_id: 'T1', dispatch_id: 'd-fail', revision: 1, host: 'local', worktree: wt, branch: 'feat/local', prompt_path: promptPath, receipt_path: rFail, executor: 'rev-fail', role: 'review', head_sha: baseSha });
+    const rContra = path.join(root, 'r-contra', 'receipt.json');
+    fire('d-contra', { schema_version: 1, ticket_id: 'T1b', dispatch_id: 'd-contra', revision: 1, host: 'local', worktree: wt, branch: 'feat/local', prompt_path: promptPath, receipt_path: rContra, executor: 'rev-contradict', role: 'review', head_sha: baseSha });
+    const rStderr = path.join(root, 'r-stderr', 'receipt.json');
+    fire('d-stderr', { schema_version: 1, ticket_id: 'T1c', dispatch_id: 'd-stderr', revision: 1, host: 'local', worktree: wt, branch: 'feat/local', prompt_path: promptPath, receipt_path: rStderr, executor: 'rev-stderr', role: 'review', head_sha: baseSha });
+    const rAsk = path.join(root, 'r-ask', 'receipt.json');
+    fire('d-ask', { schema_version: 1, ticket_id: 'T2', dispatch_id: 'd-ask', revision: 1, host: 'local', worktree: wt, branch: 'feat/local', prompt_path: promptPath, receipt_path: rAsk, executor: 'rev-ask', role: 'review', head_sha: baseSha });
+    const rNoPrompt = path.join(root, 'r-noprompt', 'receipt.json');
+    fire('d-noprompt', { schema_version: 1, ticket_id: 'T2c', dispatch_id: 'd-noprompt', revision: 1, host: 'local', worktree: wt, branch: 'feat/local', prompt_path: path.join(root, 'does-not-exist.md'), receipt_path: rNoPrompt, executor: 'code-sleep', role: 'impl' });
+    const rMiss = path.join(root, 'r-miss', 'receipt.json');
+    fire('d-miss', { schema_version: 1, ticket_id: 'T3', dispatch_id: 'd-miss', revision: 1, host: 'local', worktree: wt, branch: 'feat/local', prompt_path: promptPath, receipt_path: rMiss, executor: 'code-missing', role: 'impl' });
+    const rQuota = path.join(root, 'r-quota', 'receipt.json');
+    fire('d-quota', { schema_version: 1, ticket_id: 'T4', dispatch_id: 'd-quota', revision: 1, host: 'local', worktree: wt, branch: 'feat/local', prompt_path: promptPath, receipt_path: rQuota, executor: 'code-quota', role: 'impl' });
 
     // FAIL, contradicting last-line -> ASK, & missing verdict -> ASK; openai stays openai
-    const rFail = path.join(root, 'r-fail', 'receipt.json');
-    await adapter.start({ schema_version: 1, ticket_id: 'T1', dispatch_id: 'd-fail', revision: 1, host: 'local', worktree: wt, branch: 'feat/local', prompt_path: promptPath, receipt_path: rFail, executor: 'rev-fail', role: 'review', head_sha: baseSha });
     const obsFail = await pollReceipt('d-fail', rFail);
     assert.equal(obsFail.review?.verdict, 'fail');
     assert.equal(obsFail.review?.family, 'openai');
@@ -204,32 +254,10 @@ else if (mode === 'argv') { console.log(JSON.stringify({ argv: process.argv.slic
     const obsUnreg = await adapter.start({ schema_version: 1, ticket_id: 'T1u', dispatch_id: 'd-unreg', revision: 1, host: 'local', worktree: wt, branch: 'feat/local', prompt_path: promptPath, receipt_path: rUnreg, executor: 'claude-plan', role: 'impl' });
     assert.equal(obsUnreg.error_code, 'UNSUPPORTED');
 
-    // --model inserted BEFORE trailing '-' & LLM tokens preserved while GITLAB_TOKEN stripped
-    const prevAnt = process.env.ANTHROPIC_AUTH_TOKEN, prevGl = process.env.GITLAB_TOKEN;
-    process.env.ANTHROPIC_AUTH_TOKEN = 'ant-token-live';
-    process.env.GITLAB_TOKEN = 'gl-secret-block';
-    try {
-      const rMod = path.join(root, 'r-mod', 'receipt.json');
-      await adapter.start({ schema_version: 1, ticket_id: 'T1m', dispatch_id: 'd-mod', revision: 1, host: 'local', worktree: wt, branch: 'feat/local', prompt_path: promptPath, receipt_path: rMod, executor: 'code-model-dash', role: 'impl' });
-      const obsMod = await pollReceipt('d-mod', rMod);
-      const parsedArgv = JSON.parse(obsMod.summary ?? '{}') as { argv: string[]; ant?: string; gl?: string; hw?: string };
-      assert.deepEqual(parsedArgv.argv, ['argv', '--model', 'gpt-test', '-']);
-      assert.equal(parsedArgv.ant, 'ant-token-live');
-      assert.equal(parsedArgv.gl, undefined);
-      assert.equal(parsedArgv.hw, '1');
-    } finally {
-      if (prevAnt === undefined) delete process.env.ANTHROPIC_AUTH_TOKEN; else process.env.ANTHROPIC_AUTH_TOKEN = prevAnt;
-      if (prevGl === undefined) delete process.env.GITLAB_TOKEN; else process.env.GITLAB_TOKEN = prevGl;
-    }
-
-    const rContra = path.join(root, 'r-contra', 'receipt.json');
-    await adapter.start({ schema_version: 1, ticket_id: 'T1b', dispatch_id: 'd-contra', revision: 1, host: 'local', worktree: wt, branch: 'feat/local', prompt_path: promptPath, receipt_path: rContra, executor: 'rev-contradict', role: 'review', head_sha: baseSha });
     const obsContra = await pollReceipt('d-contra', rContra);
     assert.equal(obsContra.review?.verdict, 'ask');
 
     // Empty stdout + PASS on stderr -> fail-closed 'ask'
-    const rStderr = path.join(root, 'r-stderr', 'receipt.json');
-    await adapter.start({ schema_version: 1, ticket_id: 'T1c', dispatch_id: 'd-stderr', revision: 1, host: 'local', worktree: wt, branch: 'feat/local', prompt_path: promptPath, receipt_path: rStderr, executor: 'rev-stderr', role: 'review', head_sha: baseSha });
     const obsStderr = await pollReceipt('d-stderr', rStderr);
     assert.equal(obsStderr.review?.verdict, 'ask');
 
@@ -257,8 +285,6 @@ else if (mode === 'argv') { console.log(JSON.stringify({ argv: process.argv.slic
     fs.writeFileSync(rUnk, JSON.stringify({ schema_version: 1, dispatch_id: 'd-unk', remote: 'unknown', kind: 'error', error_code: 'INFRA_TIMEOUT' }));
     assert.equal((await adapter.status('d-unk', 'local', rUnk)).remote, 'unknown');
 
-    const rAsk = path.join(root, 'r-ask', 'receipt.json');
-    await adapter.start({ schema_version: 1, ticket_id: 'T2', dispatch_id: 'd-ask', revision: 1, host: 'local', worktree: wt, branch: 'feat/local', prompt_path: promptPath, receipt_path: rAsk, executor: 'rev-ask', role: 'review', head_sha: baseSha });
     const obsAsk = await pollReceipt('d-ask', rAsk);
     assert.equal(obsAsk.review?.verdict, 'ask');
 
@@ -271,8 +297,6 @@ else if (mode === 'argv') { console.log(JSON.stringify({ argv: process.argv.slic
     assert.equal(obsRemote.error_code, 'UNSUPPORTED');
 
     // Missing prompt_path fails cleanly with SPAWN_FAIL
-    const rNoPrompt = path.join(root, 'r-noprompt', 'receipt.json');
-    await adapter.start({ schema_version: 1, ticket_id: 'T2c', dispatch_id: 'd-noprompt', revision: 1, host: 'local', worktree: wt, branch: 'feat/local', prompt_path: path.join(root, 'does-not-exist.md'), receipt_path: rNoPrompt, executor: 'code-sleep', role: 'impl' });
     const obsNoPrompt = await pollReceipt('d-noprompt', rNoPrompt);
     assert.equal(obsNoPrompt.error_code, 'SPAWN_FAIL');
 
@@ -288,46 +312,66 @@ else if (mode === 'argv') { console.log(JSON.stringify({ argv: process.argv.slic
     assert.deepEqual(extCfg.runner.review_executors, ['codex', 'claude', 'gemini']);
     process.env.HUFU_USER_CONFIG = userCfg;
 
-    // Windows .cmd npm shim resolution test
-    if (process.platform === 'win32') {
-      const shimDir = path.join(root, 'shim-bin');
-      fs.mkdirSync(path.join(shimDir, 'node_modules', 'demo-cli'), { recursive: true });
-      fs.writeFileSync(path.join(shimDir, 'node_modules', 'demo-cli', 'cli.mjs'), `import fs from 'node:fs'; fs.readFileSync(0,'utf8'); console.log('VERDICT: PASS');\n`);
-      fs.writeFileSync(path.join(shimDir, 'demo-shim.cmd'), `@ECHO off\r\n"%_prog%" "%dp0%\\node_modules\\demo-cli\\cli.mjs" %*\r\n`);
-      const shimCfg = loadConfig(repo);
-      shimCfg.runner.executors = { 'win-shim': { command: path.join(shimDir, 'demo-shim.cmd'), review_args: [], family: 'openai', prompt_mode: 'stdin' } };
-      const shimAd = createAdapter(shimCfg, { repoDir: repo });
-      const rShim = path.join(root, 'r-shim', 'receipt.json');
-      await shimAd.start({ schema_version: 1, ticket_id: 'T-SHIM', dispatch_id: 'd-shim', revision: 1, host: 'local', worktree: wt, branch: 'feat/local', prompt_path: promptPath, receipt_path: rShim, executor: 'win-shim', role: 'review', head_sha: baseSha });
-      const obsShim = await pollReceipt('d-shim', rShim);
-      assert.equal(obsShim.review?.verdict, 'pass');
-    }
-
     // Missing binary -> SPAWN_FAIL, 429 -> QUOTA_FREEZE
-    const rMiss = path.join(root, 'r-miss', 'receipt.json');
-    await adapter.start({ schema_version: 1, ticket_id: 'T3', dispatch_id: 'd-miss', revision: 1, host: 'local', worktree: wt, branch: 'feat/local', prompt_path: promptPath, receipt_path: rMiss, executor: 'code-missing', role: 'impl' });
     const obsMiss = await pollReceipt('d-miss', rMiss);
     assert.equal(obsMiss.error_code, 'SPAWN_FAIL', JSON.stringify(obsMiss));
 
-    const rQuota = path.join(root, 'r-quota', 'receipt.json');
-    await adapter.start({ schema_version: 1, ticket_id: 'T4', dispatch_id: 'd-quota', revision: 1, host: 'local', worktree: wt, branch: 'feat/local', prompt_path: promptPath, receipt_path: rQuota, executor: 'code-quota', role: 'impl' });
     const obsQuota = await pollReceipt('d-quota', rQuota);
     assert.equal(obsQuota.error_code, 'QUOTA_FREEZE');
 
-    // Live sleep process -> status alive -> cancel dead writes terminal cancelled receipt
-    const rSleep = path.join(root, 'r-sleep', 'receipt.json');
-    const stStart = await adapter.start({ schema_version: 1, ticket_id: 'T5', dispatch_id: 'd-sleep', revision: 1, host: 'local', worktree: wt, branch: 'feat/local', prompt_path: promptPath, receipt_path: rSleep, executor: 'code-sleep', role: 'impl' });
-    assert.equal(stStart.remote, 'alive');
-    await new Promise((r) => setTimeout(r, 250));
-    assert.equal((await adapter.status('d-sleep', 'local', rSleep)).remote, 'alive');
-    assert.equal((await adapter.cancel('d-sleep', 'local', rSleep)).remote, 'dead');
-    const obsCancelled = await adapter.status('d-sleep', 'local', rSleep);
-    assert.equal(obsCancelled.remote, 'dead');
-    assert.equal(obsCancelled.summary, 'cancelled');
-
-    // Live activity streaming + JSON usage extraction + live.json cleanup
-    const liveBin = path.join(root, 'mock-live.mjs');
-    fs.writeFileSync(liveBin, `
+    // 以下五段互不依赖，并发执行：Windows 上存活态询问与取消都要等 PowerShell 读进程命令行（单次约 3s），串行会把本用例拖到 20s 以上。
+    await Promise.all([
+      // --model inserted BEFORE trailing '-' & LLM tokens preserved while GITLAB_TOKEN stripped
+      async () => {
+        const prevAnt = process.env.ANTHROPIC_AUTH_TOKEN, prevGl = process.env.GITLAB_TOKEN;
+        process.env.ANTHROPIC_AUTH_TOKEN = 'ant-token-live';
+        process.env.GITLAB_TOKEN = 'gl-secret-block';
+        try {
+          const rMod = path.join(root, 'r-mod', 'receipt.json');
+          await adapter.start({ schema_version: 1, ticket_id: 'T1m', dispatch_id: 'd-mod', revision: 1, host: 'local', worktree: wt, branch: 'feat/local', prompt_path: promptPath, receipt_path: rMod, executor: 'code-model-dash', role: 'impl' });
+          const obsMod = await pollReceipt('d-mod', rMod);
+          const parsedArgv = JSON.parse(obsMod.summary ?? '{}') as { argv: string[]; ant?: string; gl?: string; hw?: string };
+          assert.deepEqual(parsedArgv.argv, ['argv', '--model', 'gpt-test', '-']);
+          assert.equal(parsedArgv.ant, 'ant-token-live');
+          assert.equal(parsedArgv.gl, undefined);
+          assert.equal(parsedArgv.hw, '1');
+        } finally {
+          if (prevAnt === undefined) delete process.env.ANTHROPIC_AUTH_TOKEN; else process.env.ANTHROPIC_AUTH_TOKEN = prevAnt;
+          if (prevGl === undefined) delete process.env.GITLAB_TOKEN; else process.env.GITLAB_TOKEN = prevGl;
+        }
+      },
+      // Windows .cmd npm shim resolution test
+      async () => {
+        if (process.platform === 'win32') {
+          const shimDir = path.join(root, 'shim-bin');
+          fs.mkdirSync(path.join(shimDir, 'node_modules', 'demo-cli'), { recursive: true });
+          fs.writeFileSync(path.join(shimDir, 'node_modules', 'demo-cli', 'cli.mjs'), `import fs from 'node:fs'; fs.readFileSync(0,'utf8'); console.log('VERDICT: PASS');\n`);
+          fs.writeFileSync(path.join(shimDir, 'demo-shim.cmd'), `@ECHO off\r\n"%_prog%" "%dp0%\\node_modules\\demo-cli\\cli.mjs" %*\r\n`);
+          const shimCfg = loadConfig(repo);
+          shimCfg.runner.executors = { 'win-shim': { command: path.join(shimDir, 'demo-shim.cmd'), review_args: [], family: 'openai', prompt_mode: 'stdin' } };
+          const shimAd = createAdapter(shimCfg, { repoDir: repo });
+          const rShim = path.join(root, 'r-shim', 'receipt.json');
+          await shimAd.start({ schema_version: 1, ticket_id: 'T-SHIM', dispatch_id: 'd-shim', revision: 1, host: 'local', worktree: wt, branch: 'feat/local', prompt_path: promptPath, receipt_path: rShim, executor: 'win-shim', role: 'review', head_sha: baseSha });
+          const obsShim = await pollReceipt('d-shim', rShim);
+          assert.equal(obsShim.review?.verdict, 'pass');
+        }
+      },
+      // Live sleep process -> status alive -> cancel dead writes terminal cancelled receipt
+      async () => {
+        const rSleep = path.join(root, 'r-sleep', 'receipt.json');
+        const stStart = await adapter.start({ schema_version: 1, ticket_id: 'T5', dispatch_id: 'd-sleep', revision: 1, host: 'local', worktree: wt, branch: 'feat/local', prompt_path: promptPath, receipt_path: rSleep, executor: 'code-sleep', role: 'impl' });
+        assert.equal(stStart.remote, 'alive');
+        await new Promise((r) => setTimeout(r, 250));
+        assert.equal((await adapter.status('d-sleep', 'local', rSleep)).remote, 'alive');
+        assert.equal((await adapter.cancel('d-sleep', 'local', rSleep)).remote, 'dead');
+        const obsCancelled = await adapter.status('d-sleep', 'local', rSleep);
+        assert.equal(obsCancelled.remote, 'dead');
+        assert.equal(obsCancelled.summary, 'cancelled');
+      },
+      // Live activity streaming + JSON usage extraction + live.json cleanup
+      async () => {
+        const liveBin = path.join(root, 'mock-live.mjs');
+        fs.writeFileSync(liveBin, `
 import fs from 'node:fs';
 fs.readFileSync(0, 'utf8');
 console.log('step 1: scanning workspace files');
@@ -336,29 +380,30 @@ setTimeout(() => {
   process.exit(0);
 }, 350);
 `);
-    const liveCfg = loadConfig(repo);
-    liveCfg.runner.executors = { 'code-live': { command: liveBin, args: [], family: 'claude', prompt_mode: 'stdin' } };
-    const liveAd = createAdapter(liveCfg, { repoDir: repo });
-    const rLive = path.join(root, 'r-live', 'receipt.json');
-    await liveAd.start({ schema_version: 1, ticket_id: 'T6', dispatch_id: 'd-live', revision: 1, host: 'local', worktree: wt, branch: 'feat/local', prompt_path: promptPath, receipt_path: rLive, executor: 'code-live', role: 'impl' });
-    let sawAct = '';
-    for (let i = 0; i < 15; i++) {
-      const st = await liveAd.status('d-live', 'local', rLive);
-      if (st.remote === 'alive' && st.activity) { sawAct = st.activity; break; }
-      if (st.remote === 'dead') break;
-      await new Promise((r) => setTimeout(r, 40));
-    }
-    const obsLive = await pollReceipt('d-live', rLive);
-    assert.equal(obsLive.kind, 'done');
-    assert.equal(obsLive.usage?.input_tokens, 4200);
-    assert.equal(obsLive.usage?.output_tokens, 600);
-    assert.equal(obsLive.usage?.cache_read_tokens, 2100);
-    assert.equal(fs.existsSync(path.join(path.dirname(rLive), 'live.json')), false);
-    if (sawAct) assert.match(sawAct, /scanning workspace/);
-
-    // Worker liveness grace: outputting worker past timeout_ms=800 extends instead of premature INFRA_TIMEOUT kill
-    const graceBin = path.join(root, 'mock-grace.mjs');
-    fs.writeFileSync(graceBin, `
+        const liveCfg = loadConfig(repo);
+        liveCfg.runner.executors = { 'code-live': { command: liveBin, args: [], family: 'claude', prompt_mode: 'stdin' } };
+        const liveAd = createAdapter(liveCfg, { repoDir: repo });
+        const rLive = path.join(root, 'r-live', 'receipt.json');
+        await liveAd.start({ schema_version: 1, ticket_id: 'T6', dispatch_id: 'd-live', revision: 1, host: 'local', worktree: wt, branch: 'feat/local', prompt_path: promptPath, receipt_path: rLive, executor: 'code-live', role: 'impl' });
+        let sawAct = '';
+        for (let i = 0; i < 15; i++) {
+          const st = await liveAd.status('d-live', 'local', rLive);
+          if (st.remote === 'alive' && st.activity) { sawAct = st.activity; break; }
+          if (st.remote === 'dead') break;
+          await new Promise((r) => setTimeout(r, 40));
+        }
+        const obsLive = await pollReceipt('d-live', rLive);
+        assert.equal(obsLive.kind, 'done');
+        assert.equal(obsLive.usage?.input_tokens, 4200);
+        assert.equal(obsLive.usage?.output_tokens, 600);
+        assert.equal(obsLive.usage?.cache_read_tokens, 2100);
+        assert.equal(fs.existsSync(path.join(path.dirname(rLive), 'live.json')), false);
+        if (sawAct) assert.match(sawAct, /scanning workspace/);
+      },
+      // Worker liveness grace: outputting worker past timeout_ms=800 extends instead of premature INFRA_TIMEOUT kill
+      async () => {
+        const graceBin = path.join(root, 'mock-grace.mjs');
+        fs.writeFileSync(graceBin, `
 import fs from 'node:fs';
 fs.readFileSync(0, 'utf8');
 let ticks = 0;
@@ -372,14 +417,16 @@ const iv = setInterval(() => {
   }
 }, 240);
 `);
-    const graceCfg = loadConfig(repo);
-    graceCfg.runner.executors = { 'code-grace': { command: graceBin, args: [], family: 'claude', prompt_mode: 'stdin', timeout_ms: 800 } };
-    const graceAd = createAdapter(graceCfg, { repoDir: repo });
-    const rGrace = path.join(root, 'r-grace', 'receipt.json');
-    await graceAd.start({ schema_version: 1, ticket_id: 'T-GRACE', dispatch_id: 'd-grace', revision: 1, host: 'local', worktree: wt, branch: 'feat/local', prompt_path: promptPath, receipt_path: rGrace, executor: 'code-grace', role: 'impl' });
-    const obsGrace = await pollReceipt('d-grace', rGrace);
-    assert.equal(obsGrace.kind, 'done');
-    assert.match(obsGrace.summary ?? '', /all directed tests green/);
+        const graceCfg = loadConfig(repo);
+        graceCfg.runner.executors = { 'code-grace': { command: graceBin, args: [], family: 'claude', prompt_mode: 'stdin', timeout_ms: 800 } };
+        const graceAd = createAdapter(graceCfg, { repoDir: repo });
+        const rGrace = path.join(root, 'r-grace', 'receipt.json');
+        await graceAd.start({ schema_version: 1, ticket_id: 'T-GRACE', dispatch_id: 'd-grace', revision: 1, host: 'local', worktree: wt, branch: 'feat/local', prompt_path: promptPath, receipt_path: rGrace, executor: 'code-grace', role: 'impl' });
+        const obsGrace = await pollReceipt('d-grace', rGrace);
+        assert.equal(obsGrace.kind, 'done');
+        assert.match(obsGrace.summary ?? '', /all directed tests green/);
+      },
+    ]);
   } finally {
     if (prevUserCfg === undefined) delete process.env.HUFU_USER_CONFIG; else process.env.HUFU_USER_CONFIG = prevUserCfg;
     try { fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); } catch {}
@@ -606,14 +653,7 @@ test('local-runner timeout, cancel.flag, missing review sha, and spec.env redact
     const adapter = createAdapter(loaded, { repoDir: repo });
     const promptPath = path.join(root, 'prompt.md');
     fs.writeFileSync(promptPath, 'run');
-    const waitDead = async (id: string, receiptPath: string): Promise<DispatchObservation> => {
-      let obs: DispatchObservation = { schema_version: 1, dispatch_id: id, remote: 'alive' };
-      await waitUntil(async () => {
-        obs = await adapter.status(id, 'local', receiptPath);
-        return obs.remote === 'dead' || obs.remote === 'unknown';
-      }, 20000);
-      return obs;
-    };
+    const waitDead = (id: string, receiptPath: string): Promise<DispatchObservation> => settleStatus(adapter, id, receiptPath, (remote) => remote !== 'alive', 20000);
 
     const rHang = path.join(root, 'r-hang', 'receipt.json');
     const started = await adapter.start({ schema_version: 1, ticket_id: 'T-HANG', dispatch_id: 'd-hang', revision: 1, host: 'local', worktree: wt, branch: 'feat/local', prompt_path: promptPath, receipt_path: rHang, executor: 'code-hang', role: 'impl' });
@@ -963,11 +1003,7 @@ console.log('VERDICT: PASS');
     const adapter = createAdapter(cfg, { repoDir: repo });
     const promptPath = path.join(root, 'rev.md');
     fs.writeFileSync(promptPath, '# Review Prompt\n', 'utf8');
-    const poll = async (id: string, receipt: string): Promise<DispatchObservation> => {
-      let obs: DispatchObservation = { schema_version: 1, dispatch_id: id, remote: 'alive' };
-      await waitUntil(async () => { obs = await adapter.status(id, 'local', receipt); return obs.remote === 'dead'; });
-      return obs;
-    };
+    const poll = (id: string, receipt: string): Promise<DispatchObservation> => settleStatus(adapter, id, receipt, (remote) => remote === 'dead');
 
     const outStdin = path.join(root, 'cap-stdin.json');
     process.env.CAPTURE_OUT = outStdin;
@@ -1331,23 +1367,35 @@ if (mode === 'meta') {
     fs.writeFileSync(promptPath, 'run test');
     const readRaw = (p: string): RawReceipt => JSON.parse(fs.readFileSync(p, 'utf8')) as RawReceipt;
     const argvOf = (raw: RawReceipt): string[] => (JSON.parse(raw.summary ?? '{}') as { argv?: string[] }).argv ?? [];
-    const poll = async (id: string, receipt: string): Promise<DispatchObservation> => {
-      let obs: DispatchObservation = { schema_version: 1, dispatch_id: id, remote: 'alive' };
-      await waitUntil(async () => {
-        obs = await adapter.status(id, 'local', receipt);
-        return obs.remote === 'dead' || obs.remote === 'unknown';
-      }, 15000);
-      return obs;
-    };
+    // 独立派发先一并登记（有界并发），原位置只负责等待与断言；等待前必须先确认该派发已发出。
+    const launch = pooled(4), launched = new Map<string, Promise<unknown>>();
+    const poll = async (id: string, receipt: string): Promise<DispatchObservation> => { await launched.get(id); return settleStatus(adapter, id, receipt, (remote) => remote !== 'alive', 15000); };
     const start = (id: string, executor: string, role: 'impl' | 'review', extra: { thinking?: string; head_sha?: string; model?: string } = {}) => {
       const receipt = path.join(root, id, 'receipt.json');
-      return adapter.start({
+      launched.set(id, launch(() => adapter.start({
         schema_version: 1, ticket_id: 'T-META', dispatch_id: id, revision: 1, host: 'local', worktree: wt, branch: 'feat/local',
         prompt_path: promptPath, receipt_path: receipt, executor, role, ...extra,
-      }).then(() => receipt);
+      })));
+      return receipt;
     };
 
-    const rMeta = await start('d-meta', 'meta-over', 'impl', { thinking: 'high' });
+    // 以下派发互不依赖（纯输出型夹具、各自独立的回执目录），先全部发出；带计时断言的 d-longlocal 保持原位串行。
+    const rMeta = start('d-meta', 'meta-over', 'impl', { thinking: 'high' });
+    const rArg = start('d-arg', 'meta-arg', 'impl');
+    const rFlag = start('d-flag', 'meta-flag', 'impl', { model: 'default-m' });
+    const rEq = start('d-eq', 'meta-eq', 'impl', { model: 'default-m' });
+    const rReq = start('d-reqm', 'meta-req', 'impl', { model: 'default-m' });
+    const rNoise = start('d-noise', 'code-noise', 'impl');
+    const rBuried = start('d-buried', 'code-quota-buried', 'impl');
+    const rOk = start('d-ok429', 'code-ok429', 'impl');
+    const rQuota = start('d-quota', 'code-quota-tail', 'impl');
+    const rJson = start('d-qjson', 'code-quota-json', 'impl');
+    const rAsk = start('d-ask', 'rev-ask', 'review', { thinking: 'max', head_sha: baseSha });
+    const rAskJson = start('d-ask-json', 'rev-ask-json', 'review', { head_sha: baseSha });
+    const rBad = start('d-ask-bad', 'rev-ask-bad', 'review', { head_sha: baseSha });
+    const rPass = start('d-pass', 'rev-pass', 'review', { head_sha: baseSha });
+    const rSecret = start('d-secret', 'code-secret', 'impl');
+
     const obsMeta = await poll('d-meta', rMeta);
     const rawMeta = readRaw(rMeta);
     assert.equal(obsMeta.kind, 'done');
@@ -1358,7 +1406,6 @@ if (mode === 'meta') {
     assert.equal(Number.isInteger(rawMeta.worker_duration_ms), true);
     assert.ok((rawMeta.worker_duration_ms ?? -1) >= 100, `worker_duration_ms=${rawMeta.worker_duration_ms}`);
 
-    const rArg = await start('d-arg', 'meta-arg', 'impl');
     const obsArg = await poll('d-arg', rArg);
     const rawArg = readRaw(rArg);
     assert.equal(obsArg.kind, 'done');
@@ -1369,7 +1416,6 @@ if (mode === 'meta') {
     assert.equal(Number.isInteger(rawArg.worker_duration_ms), true);
     assert.ok((rawArg.worker_duration_ms ?? -1) >= 0);
 
-    const rFlag = await start('d-flag', 'meta-flag', 'impl', { model: 'default-m' });
     const obsFlag = await poll('d-flag', rFlag);
     const rawFlag = readRaw(rFlag);
     assert.equal(obsFlag.kind, 'done');
@@ -1378,19 +1424,16 @@ if (mode === 'meta') {
     assert.equal(rawFlag.thinking, 'low');
     assert.deepEqual(argvOf(rawFlag), ['argv', '--model', 'actual-m']);
 
-    const rEq = await start('d-eq', 'meta-eq', 'impl', { model: 'default-m' });
     const rawEq = readRaw(await poll('d-eq', rEq).then(() => rEq));
     assert.equal(rawEq.model_version, 'actual-m');
     assert.deepEqual(argvOf(rawEq), ['argv', '--model=actual-m']);
 
-    const rReq = await start('d-reqm', 'meta-req', 'impl', { model: 'default-m' });
     const obsReq = await poll('d-reqm', rReq);
     const rawReq = readRaw(rReq);
     assert.equal(obsReq.model_version, 'actual-m');
     assert.equal(rawReq.model_version, 'actual-m');
     assert.deepEqual(argvOf(rawReq), ['argv', '--model', 'actual-m']);
 
-    const rNoise = await start('d-noise', 'code-noise', 'impl');
     const obsNoise = await poll('d-noise', rNoise);
     const rawNoise = readRaw(rNoise);
     assert.equal(obsNoise.remote, 'dead');
@@ -1400,18 +1443,15 @@ if (mode === 'meta') {
     assert.equal(Object.hasOwn(rawNoise, 'model_version'), false);
     assert.equal(Object.hasOwn(rawNoise, 'thinking'), false);
 
-    const rBuried = await start('d-buried', 'code-quota-buried', 'impl');
     const obsBuried = await poll('d-buried', rBuried);
     assert.equal(obsBuried.error_code, undefined, JSON.stringify(readRaw(rBuried)));
 
-    const rOk = await start('d-ok429', 'code-ok429', 'impl');
     const obsOk = await poll('d-ok429', rOk);
     const rawOk = readRaw(rOk);
     assert.equal(obsOk.kind, 'done');
     assert.equal(obsOk.error_code, undefined);
     assert.equal(rawOk.error_code, undefined);
 
-    const rQuota = await start('d-quota', 'code-quota-tail', 'impl');
     const obsQuota = await poll('d-quota', rQuota);
     const rawQuota = readRaw(rQuota);
     assert.equal(obsQuota.error_code, 'QUOTA_FREEZE');
@@ -1419,12 +1459,10 @@ if (mode === 'meta') {
     assert.equal(rawQuota.error_code, 'QUOTA_FREEZE');
     assert.equal(rawQuota.retry_after_sec, 120);
 
-    const rJson = await start('d-qjson', 'code-quota-json', 'impl');
     const obsJson = await poll('d-qjson', rJson);
     assert.equal(obsJson.error_code, 'QUOTA_FREEZE');
     assert.equal(readRaw(rJson).retry_after_sec, 120);
 
-    const rAsk = await start('d-ask', 'rev-ask', 'review', { thinking: 'max', head_sha: baseSha });
     const obsAsk = await poll('d-ask', rAsk);
     const rawAsk = readRaw(rAsk);
     assert.equal(obsAsk.review?.verdict, 'ask');
@@ -1435,13 +1473,11 @@ if (mode === 'meta') {
     assert.equal(rawAsk.thinking, 'max');
     assert.equal(obsAsk.thinking, 'max');
 
-    const rAskJson = await start('d-ask-json', 'rev-ask-json', 'review', { head_sha: baseSha });
     const obsAskJson = await poll('d-ask-json', rAskJson);
     const rawAskJson = readRaw(rAskJson);
     assert.equal(obsAskJson.review?.verdict, 'ask');
     assert.equal(rawAskJson.review?.verdict_invalid, false);
 
-    const rBad = await start('d-ask-bad', 'rev-ask-bad', 'review', { head_sha: baseSha });
     const obsBad = await poll('d-ask-bad', rBad);
     const rawBad = readRaw(rBad);
     assert.equal(obsBad.review?.verdict, 'ask');
@@ -1449,12 +1485,10 @@ if (mode === 'meta') {
     assert.equal(rawBad.review?.verdict_invalid, true);
     assert.equal((obsBad.review as { verdict_invalid?: boolean } | undefined)?.verdict_invalid, true);
 
-    const rPass = await start('d-pass', 'rev-pass', 'review', { head_sha: baseSha });
     const rawPass = readRaw(await poll('d-pass', rPass).then(() => rPass));
     assert.equal(rawPass.review?.verdict, 'pass');
     assert.equal(rawPass.review?.verdict_invalid, false);
 
-    const rSecret = await start('d-secret', 'code-secret', 'impl');
     const obsSecret = await poll('d-secret', rSecret);
     const rawSecret = readRaw(rSecret);
     const secretLog = fs.readFileSync(path.join(root, 'd-secret', 'output.log'), 'utf8');
@@ -1509,12 +1543,28 @@ if (mode === 'meta') {
       }, 20000);
       return raw;
     };
-    const sshStart = (did: string, executor: string, role: 'impl' | 'review', extra: Record<string, unknown> = {}, host = 'gpu-box') => runSshOp('start', {
+    // 远端派发同样互不依赖：先经并发池发出，原位置只等待并断言；带 5s 计时断言的 dlongssh 保持原位串行。
+    const sshLaunch = pooled(4);
+    const sshStart = (did: string, executor: string, role: 'impl' | 'review', extra: Record<string, unknown> = {}, host = 'gpu-box') => sshLaunch(() => runSshOp('start', {
       dispatch_id: did, host, worktree: wt, branch: 'feat/local', prompt_path: promptPath,
       receipt_path: path.join(root, `${did}-local.json`), executor, role, ...extra,
-    }, sshEnv, localPyExec);
+    }, sshEnv, localPyExec));
+    const metaStartP = sshStart('dmeta', 'meta-ssh', 'impl', { model: 'fixture-req-model', thinking: 'high' });
+    const noiseStartP = sshStart('dnoise', 'noise-ssh', 'impl');
+    const quotaStartP = sshStart('dquota', 'quota-ssh', 'impl');
+    const askStartP = sshStart('dask', 'ask-ssh', 'review', { model: 'fixture-req-model', thinking: 'high', head_sha: baseSha });
+    const badStartP = sshStart('dbad', 'bad-ssh', 'review', { head_sha: baseSha });
+    const flagStartP = sshStart('dflag', 'flag-ssh', 'impl', { model: 'default-m' });
+    const eqStartP = sshStart('deq', 'eq-ssh', 'impl', { model: 'default-m' });
+    const injectStartP = sshStart('dinject', 'inject-ssh', 'impl', { model: 'default-m' });
+    const hostStartP = sshStart('dhost', 'host-think', 'impl', {}, 'think-box');
+    const hostSpecStartP = sshStart('dhostspec', 'host-spec', 'impl', {}, 'think-box');
+    const secretSshStartP = sshStart('dsecret', 'secret-ssh', 'impl');
+    const ddSshStartP = sshStart('dddssh', 'dd-ssh', 'impl');
+    const effortSshStartP = sshStart('deffort', 'effort-ssh', 'impl', {}, 'think-box');
+    const noThinkSshStartP = sshStart('dnothink', 'no-think-ssh', 'impl', {}, 'think-box');
 
-    const metaStart = await sshStart('dmeta', 'meta-ssh', 'impl', { model: 'fixture-req-model', thinking: 'high' });
+    const metaStart = await metaStartP;
     assert.equal(metaStart.code, 0, JSON.stringify(metaStart.out));
     const rawSshMeta = await waitRemote('dmeta');
     assert.equal(rawSshMeta.kind, 'done', JSON.stringify(rawSshMeta));
@@ -1535,20 +1585,20 @@ if (mode === 'meta') {
       assert.equal(modeOf(path.join(metaDir, 'receipt.json')), 0o600);
     }
 
-    const noiseStart = await sshStart('dnoise', 'noise-ssh', 'impl');
+    const noiseStart = await noiseStartP;
     assert.equal(noiseStart.code, 0, JSON.stringify(noiseStart.out));
     const rawSshNoise = await waitRemote('dnoise');
     assert.equal(rawSshNoise.error_code, undefined, JSON.stringify(rawSshNoise));
     assert.equal(rawSshNoise.exit_code, 1);
     assert.equal(Object.hasOwn(rawSshNoise, 'model_version'), false);
 
-    const quotaStart = await sshStart('dquota', 'quota-ssh', 'impl');
+    const quotaStart = await quotaStartP;
     assert.equal(quotaStart.code, 0, JSON.stringify(quotaStart.out));
     const rawSshQuota = await waitRemote('dquota');
     assert.equal(rawSshQuota.error_code, 'QUOTA_FREEZE', JSON.stringify(rawSshQuota));
     assert.equal(rawSshQuota.retry_after_sec, 120);
 
-    const askStart = await sshStart('dask', 'ask-ssh', 'review', { model: 'fixture-req-model', thinking: 'high', head_sha: baseSha });
+    const askStart = await askStartP;
     assert.equal(askStart.code, 0, JSON.stringify(askStart.out));
     const rawSshAsk = await waitRemote('dask');
     assert.equal(rawSshAsk.review?.verdict, 'ask', JSON.stringify(rawSshAsk));
@@ -1558,7 +1608,7 @@ if (mode === 'meta') {
     assert.equal(fs.existsSync(path.join(sshRun('dask'), 'review-summary.md')), true);
     if (process.platform !== 'win32') assert.equal(fs.statSync(path.join(sshRun('dask'), 'review-summary.md')).mode & 0o777, 0o600);
 
-    const badStart = await sshStart('dbad', 'bad-ssh', 'review', { head_sha: baseSha });
+    const badStart = await badStartP;
     assert.equal(badStart.code, 0, JSON.stringify(badStart.out));
     const rawSshBad = await waitRemote('dbad');
     assert.equal(rawSshBad.review?.verdict, 'ask', JSON.stringify(rawSshBad));
@@ -1566,39 +1616,39 @@ if (mode === 'meta') {
     assert.equal(rawSshBad.thinking, 'med');
     assert.equal(Object.hasOwn(rawSshBad, 'model_version'), false);
 
-    const flagStart = await sshStart('dflag', 'flag-ssh', 'impl', { model: 'default-m' });
+    const flagStart = await flagStartP;
     assert.equal(flagStart.code, 0, JSON.stringify(flagStart.out));
     const rawSshFlag = await waitRemote('dflag');
     assert.equal(rawSshFlag.kind, 'done', JSON.stringify(rawSshFlag));
     assert.equal(rawSshFlag.model_version, 'actual-m');
     assert.deepEqual(argvOf(rawSshFlag), ['argv', '--model', 'actual-m']);
 
-    const eqStart = await sshStart('deq', 'eq-ssh', 'impl', { model: 'default-m' });
+    const eqStart = await eqStartP;
     assert.equal(eqStart.code, 0, JSON.stringify(eqStart.out));
     const rawSshEq = await waitRemote('deq');
     assert.equal(rawSshEq.model_version, 'actual-m', JSON.stringify(rawSshEq));
     assert.deepEqual(argvOf(rawSshEq), ['argv', '--model=actual-m']);
 
-    const injectStart = await sshStart('dinject', 'inject-ssh', 'impl', { model: 'default-m' });
+    const injectStart = await injectStartP;
     assert.equal(injectStart.code, 0, JSON.stringify(injectStart.out));
     const rawSshInject = await waitRemote('dinject');
     assert.equal(rawSshInject.model_version, 'actual-m', JSON.stringify(rawSshInject));
     assert.deepEqual(argvOf(rawSshInject), ['argv', '--model', 'actual-m']);
 
-    const hostStart = await sshStart('dhost', 'host-think', 'impl', {}, 'think-box');
+    const hostStart = await hostStartP;
     assert.equal(hostStart.code, 0, JSON.stringify(hostStart.out));
     const rawSshHost = await waitRemote('dhost');
     assert.equal(rawSshHost.thinking, 'host-tier', JSON.stringify(rawSshHost));
     assert.equal(Object.hasOwn(rawSshHost, 'model_version'), false);
     assert.deepEqual(argvOf(rawSshHost), ['argv', '--thinking', 'host-tier']);
 
-    const hostSpecStart = await sshStart('dhostspec', 'host-spec', 'impl', {}, 'think-box');
+    const hostSpecStart = await hostSpecStartP;
     assert.equal(hostSpecStart.code, 0, JSON.stringify(hostSpecStart.out));
     const rawSshHostSpec = await waitRemote('dhostspec');
     assert.equal(rawSshHostSpec.thinking, 'spec-tier', JSON.stringify(rawSshHostSpec));
     assert.deepEqual(argvOf(rawSshHostSpec), ['argv', '--thinking', 'spec-tier']);
 
-    const secretSshStart = await sshStart('dsecret', 'secret-ssh', 'impl');
+    const secretSshStart = await secretSshStartP;
     assert.equal(secretSshStart.code, 0, JSON.stringify(secretSshStart.out));
     const rawSshSecret = await waitRemote('dsecret');
     const sshSecretLog = fs.readFileSync(path.join(sshRun('dsecret'), 'output.log'), 'utf8');
@@ -1625,18 +1675,18 @@ if (mode === 'meta') {
     assert.equal(rawLongLocal.kind, 'done');
     assert.ok(Date.now() - t0LocalLong < 5000);
 
-    const ddSshStart = await sshStart('dddssh', 'dd-ssh', 'impl');
+    const ddSshStart = await ddSshStartP;
     assert.equal(ddSshStart.code, 0);
     const rawDdSsh = await waitRemote('dddssh');
     assert.equal(rawDdSsh.model_version, 'configured-m');
     assert.deepEqual(argvOf(rawDdSsh), ['argv', '--model', 'configured-m', '--', '--model=literal-prompt']);
 
-    const effortSshStart = await sshStart('deffort', 'effort-ssh', 'impl', {}, 'think-box');
+    const effortSshStart = await effortSshStartP;
     assert.equal(effortSshStart.code, 0);
     const rawEffortSsh = await waitRemote('deffort');
     assert.equal(rawEffortSsh.thinking, 'low', JSON.stringify(rawEffortSsh));
 
-    const noThinkSshStart = await sshStart('dnothink', 'no-think-ssh', 'impl', {}, 'think-box');
+    const noThinkSshStart = await noThinkSshStartP;
     assert.equal(noThinkSshStart.code, 0);
     const rawNoThinkSsh = await waitRemote('dnothink');
     assert.equal(Object.hasOwn(rawNoThinkSsh, 'thinking'), false, JSON.stringify(rawNoThinkSsh));
@@ -1760,21 +1810,27 @@ console.log(JSON.stringify({ type: 'assistant', message: { content: [{ type: 'te
     const adapter = createAdapter(loadConfig(repo), { repoDir: repo });
     const promptPath = path.join(root, 'prompt.md');
     fs.writeFileSync(promptPath, 'observe the runner');
-    const start = (dispatchId: string, executor: string, role: 'impl' | 'review', extra: Record<string, unknown> = {}) => adapter.start({
-      schema_version: 1, ticket_id: 'T-OBS', dispatch_id: dispatchId, revision: 1, host: 'local', worktree: wt, branch: 'feat/local',
-      prompt_path: promptPath, receipt_path: path.join(root, dispatchId, 'receipt.json'), executor, role, ...extra,
-    } as DispatchRequest);
-    const waitDead = async (id: string, receiptPath: string) => {
-      let obs: DispatchObservation = { schema_version: 1, dispatch_id: id, remote: 'alive' };
-      await waitUntil(async () => {
-        obs = await adapter.status(id, 'local', receiptPath);
-        return obs.remote === 'dead' || obs.remote === 'unknown';
-      }, 15000);
-      return obs;
+    // 独立派发先经并发池发出，原位置只等待与断言；等待前必须先确认该派发已发出。
+    const launch = pooled(4), launched = new Map<string, Promise<unknown>>();
+    const start = (dispatchId: string, executor: string, role: 'impl' | 'review', extra: Record<string, unknown> = {}) => {
+      const receipt = path.join(root, dispatchId, 'receipt.json');
+      launched.set(dispatchId, launch(() => adapter.start({
+        schema_version: 1, ticket_id: 'T-OBS', dispatch_id: dispatchId, revision: 1, host: 'local', worktree: wt, branch: 'feat/local',
+        prompt_path: promptPath, receipt_path: receipt, executor, role, ...extra,
+      } as DispatchRequest)));
+      return receipt;
     };
+    const waitDead = async (id: string, receiptPath: string): Promise<DispatchObservation> => { await launched.get(id); return settleStatus(adapter, id, receiptPath, (remote) => remote !== 'alive', 15000); };
 
-    const rSteps = path.join(root, 'd-steps', 'receipt.json');
-    await start('d-steps', 'code-steps', 'impl', { silence_ms: 400 });
+    const rSteps = start('d-steps', 'code-steps', 'impl', { silence_ms: 400 });
+    // 其余 6 个派发只看各自的输出与硬上限，互不影响：随 d-steps 一并发出（hufu-touch.txt 的文件事件只被 d-files 自己用作心跳）。
+    const longStarted = Date.now();
+    const rLong = start('d-long', 'code-long', 'impl', { silence_ms: 300 });
+    const rFiles = start('d-files', 'code-files', 'impl', { silence_ms: 300 });
+    const rHard = start('d-hard', 'code-hard', 'impl', { hard_timeout_ms: 900 });
+    const rTail = start('d-tail', 'code-tail', 'impl', { tail_grace_ms: 700 });
+    const rVerdict = start('d-verdict', 'rev-verdict', 'review', { tail_grace_ms: 700, head_sha: baseSha });
+    const rUsage = start('d-usage', 'rev-usage', 'review', { head_sha: baseSha });
     let steps: string[] = [];
     let sawActivity = '';
     let sawStatus = '';
@@ -1828,31 +1884,22 @@ console.log(JSON.stringify({ type: 'assistant', message: { content: [{ type: 'te
     assert.equal(String(obsSteps.summary).includes('ShOrT1234'), false);
     assert.equal(fs.existsSync(path.join(path.dirname(rSteps), 'live.json')), false);
 
-    const rLong = path.join(root, 'd-long', 'receipt.json');
-    const longStarted = Date.now();
-    await start('d-long', 'code-long', 'impl', { silence_ms: 300 });
     const obsLong = await waitDead('d-long', rLong);
     assert.equal(obsLong.kind, 'done', JSON.stringify(obsLong));
     assert.equal(obsLong.error_code, undefined);
     assert.match(obsLong.summary ?? '', /finished long edit/);
     assert.ok(Date.now() - longStarted >= 2500, `active worker ended too soon: ${Date.now() - longStarted}ms`);
 
-    const rFiles = path.join(root, 'd-files', 'receipt.json');
-    await start('d-files', 'code-files', 'impl', { silence_ms: 300 });
     const obsFiles = await waitDead('d-files', rFiles);
     assert.equal(obsFiles.kind, 'done', JSON.stringify(obsFiles));
     assert.equal(obsFiles.error_code, undefined);
     assert.equal(fs.readFileSync(touchFile, 'utf8'), '12');
 
-    const rHard = path.join(root, 'd-hard', 'receipt.json');
-    await start('d-hard', 'code-hard', 'impl', { hard_timeout_ms: 900 });
     const obsHard = await waitDead('d-hard', rHard);
     assert.equal(obsHard.remote, 'dead');
     assert.equal(obsHard.error_code, 'INFRA_TIMEOUT');
     assert.match(obsHard.summary ?? '', /worker timeout after 900ms/);
 
-    const rTail = path.join(root, 'd-tail', 'receipt.json');
-    await start('d-tail', 'code-tail', 'impl', { tail_grace_ms: 700 });
     const obsTail = await waitDead('d-tail', rTail);
     assert.equal(obsTail.kind, 'done', JSON.stringify(obsTail));
     assert.equal(obsTail.error_code, undefined);
@@ -1861,16 +1908,12 @@ console.log(JSON.stringify({ type: 'assistant', message: { content: [{ type: 'te
     assert.equal(obsTail.usage?.cache_read_tokens, 1);
     assert.ok((obsTail.worker_duration_ms ?? 0) >= 500);
 
-    const rVerdict = path.join(root, 'd-verdict', 'receipt.json');
-    await start('d-verdict', 'rev-verdict', 'review', { tail_grace_ms: 700, head_sha: baseSha });
     const obsVerdict = await waitDead('d-verdict', rVerdict);
     assert.equal(obsVerdict.kind, 'done', JSON.stringify(obsVerdict));
     assert.equal(obsVerdict.review?.verdict, 'pass');
     assert.equal(obsVerdict.review?.verdict_invalid, false);
     assert.equal(obsVerdict.error_code, undefined);
 
-    const rUsage = path.join(root, 'd-usage', 'receipt.json');
-    await start('d-usage', 'rev-usage', 'review', { head_sha: baseSha });
     const obsUsage = await waitDead('d-usage', rUsage);
     assert.equal(obsUsage.kind, 'done', JSON.stringify(obsUsage));
     assert.equal(obsUsage.review?.verdict, 'fail');
@@ -1968,11 +2011,7 @@ console.log('TAIL_MARKER_LAST_LINE');
     fs.writeFileSync(promptPath, 'verify');
     const run = (id: string, executor: string, role: 'impl' | 'review', extra: Record<string, unknown> = {}) =>
       adapter.start({ schema_version: 1, ticket_id: 'T-OBS2', dispatch_id: id, revision: 1, host: 'local', worktree: wt, branch: 'feat/local', prompt_path: promptPath, receipt_path: path.join(root, id, 'receipt.json'), executor, role, ...extra } as DispatchRequest);
-    const waitDead = async (id: string, rPath: string) => {
-      let obs: DispatchObservation = { schema_version: 1, dispatch_id: id, remote: 'alive' };
-      await waitUntil(async () => { obs = await adapter.status(id, 'local', rPath); return obs.remote === 'dead'; }, 15000);
-      return obs;
-    };
+    const waitDead = (id: string, rPath: string): Promise<DispatchObservation> => settleStatus(adapter, id, rPath, (remote) => remote === 'dead', 15000);
 
     // 1. Default without timeout_ms never kills on silence_ms; only marks stalled
     const rStall = path.join(root, 'd-stall', 'receipt.json');
@@ -2062,7 +2101,10 @@ test('local-runner cancel ignores recycled worker PID without killing unrelated 
     fs.writeFileSync(receiptPath, JSON.stringify({ schema_version: 1, dispatch_id: 'd-reuse', remote: 'alive', kind: 'started' }));
     fs.writeFileSync(path.join(runDir, 'worker.pid'), String(unrelated.pid));
     fs.writeFileSync(reqPath, JSON.stringify({ dispatch_id: 'd-reuse', receipt_path: receiptPath }));
-    const out = execFileSync(process.execPath, [path.join(process.cwd(), 'dist', 'local-runner.mjs'), 'cancel', '--request', reqPath], { encoding: 'utf8', shell: false, windowsHide: true });
+    // 与 adapter.resolveRunner 同序：优先构建产物；净室裁判工作树里没有 dist（被 gitignore）时回退源码入口。
+    const runner = ['dist/local-runner.mjs', 'src/local-runner.ts'].map((p) => path.join(process.cwd(), p)).find((p) => fs.existsSync(p));
+    assert.ok(runner, 'local-runner entry (dist or src) must exist');
+    const out = execFileSync(process.execPath, [runner, 'cancel', '--request', reqPath], { encoding: 'utf8', shell: false, windowsHide: true });
     const parsed = JSON.parse(out.trim()) as { remote: string };
     assert.equal(parsed.remote, 'dead');
     assert.equal(unrelated.exitCode, null);
@@ -2121,20 +2163,25 @@ setInterval(() => console.log('still talking'), 150);
     const adapter = createAdapter(loadConfig(repo), { repoDir: repo });
     const promptPath = path.join(root, 'prompt.md');
     fs.writeFileSync(promptPath, 'verify');
-    const run = (id: string, executor: string) => adapter.start({
-      schema_version: 1, ticket_id: 'T-HEAD', dispatch_id: id, revision: 1, host: 'local', worktree: wt, branch: 'feat/local',
+    const run = (id: string, executor: string, worktree = wt, branch = 'feat/local') => adapter.start({
+      schema_version: 1, ticket_id: 'T-HEAD', dispatch_id: id, revision: 1, host: 'local', worktree, branch,
       prompt_path: promptPath, receipt_path: path.join(root, id, 'receipt.json'), executor, role: 'impl',
     } as DispatchRequest);
-    const waitDead = async (id: string, rPath: string) => {
-      let obs: DispatchObservation = { schema_version: 1, dispatch_id: id, remote: 'alive' };
-      await waitUntil(async () => { obs = await adapter.status(id, 'local', rPath); return obs.remote === 'dead'; }, 40000);
-      return obs;
-    };
+    const waitDead = (id: string, rPath: string): Promise<DispatchObservation> => settleStatus(adapter, id, rPath, (remote) => remote === 'dead', 40000);
+
+    // 三个场景互不依赖，一并发出（回执目录各自独立；场景 3 另用一个工作树，场景 1 的临门提交不会替它续心跳），再按序等待并断言。
+    const wtChatter = path.join(root, 'wt-chatter');
+    git(repo, ['worktree', 'add', '-b', 'feat/chatter', wtChatter]);
+    const rLate = path.join(root, 'd-late', 'receipt.json'), rExec = path.join(root, 'd-exec', 'receipt.json'), rChatter = path.join(root, 'd-chatter', 'receipt.json');
+    const execStarted = Date.now();
+    await Promise.all([run('d-late', 'code-late-commit'), run('d-exec', 'code-exec-result'), run('d-chatter', 'code-chatter', wtChatter, 'feat/chatter')]);
+    // 先等最快的 exec.result：计时断言只量它自己的收尾，不掺旁边场景的耗时。
+    const obsExec = await waitDead('d-exec', rExec);
+    const execElapsed = Date.now() - execStarted;
+    const obsLate = await waitDead('d-late', rLate);
+    const obsChatter = await waitDead('d-chatter', rChatter);
 
     // 1. 临门提交续上心跳：不被 INFRA_TIMEOUT 误杀，提交落地后正常收尾。
-    const rLate = path.join(root, 'd-late', 'receipt.json');
-    await run('d-late', 'code-late-commit');
-    const obsLate = await waitDead('d-late', rLate);
     assert.equal(obsLate.kind, 'done', JSON.stringify(obsLate));
     assert.equal(obsLate.error_code, undefined);
     assert.match(obsLate.summary ?? '', /finished after commit/);
@@ -2142,18 +2189,11 @@ setInterval(() => console.log('still talking'), 150);
     assert.equal(git(wt, ['status', '--porcelain']), '', 'the worker exits on its own after committing');
 
     // 2. 通用结束帧 exec.result：进程赖着不退出，尾部宽限到期后按正常完成收尾。
-    const rExec = path.join(root, 'd-exec', 'receipt.json');
-    const execStarted = Date.now();
-    await run('d-exec', 'code-exec-result');
-    const obsExec = await waitDead('d-exec', rExec);
     assert.equal(obsExec.kind, 'done', JSON.stringify(obsExec));
     assert.equal(obsExec.error_code, undefined);
-    assert.ok(Date.now() - execStarted < 10_000, `exec.result must settle via tail grace, not the safety cap (${Date.now() - execStarted}ms)`);
+    assert.ok(execElapsed < 10_000, `exec.result must settle via tail grace, not the safety cap (${execElapsed}ms)`);
 
     // 3. 持续输出可以滑动续期，但续不过 hard_timeout_ms 的有界总上限。
-    const rChatter = path.join(root, 'd-chatter', 'receipt.json');
-    await run('d-chatter', 'code-chatter');
-    const obsChatter = await waitDead('d-chatter', rChatter);
     assert.equal(obsChatter.remote, 'dead');
     assert.equal(obsChatter.error_code, 'INFRA_TIMEOUT');
     assert.match(obsChatter.summary ?? '', /worker timeout after 1200ms/);

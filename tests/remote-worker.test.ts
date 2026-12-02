@@ -680,6 +680,11 @@ test('remote worker mirrors the TS assertion invariant, zombie state, and generi
     { argv: ['npm', 'run', 'build'], output: '' },
     { argv: ['node', 'scripts/loc.ts'], output: ' TOTAL 12900' },
     { argv: ['node', 'dist/cli.js', '--test-mode'], output: '' },
+    // 只有 node 自身选项里的 --test 才算：脚本参数 `--test` 不是测试命令，选项值（--require tsx）不是脚本。
+    { argv: ['node', 'scripts/smoke.js', '--test'], output: '' },
+    { argv: ['node', 'smoke.js', '--test'], output: '' },
+    { argv: ['node', '--require', 'tsx', '--test', 'a.test.ts'], output: '' },
+    { argv: ['node', '--test'], output: '' },
   ];
   const lines = [
     '{"type":"exec.result","usage":{"input_tokens":7}}', '{"type":"result","is_error":true}', '{"type":"turn.completed"}', '{"type":"end"}',

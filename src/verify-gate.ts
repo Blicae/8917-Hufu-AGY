@@ -201,12 +201,20 @@ export function parseTestRunnerCounts(output: string): { run: number; skipped: n
   return null;
 }
 
-const TEST_EXACT_RE = /^--test$/;
+const TEST_EXACT_RE = /^--test$/, SCRIPT_LIKE_RE = /[\\/]|\.[cm]?js$|\.ts$/i;
+/** node 自身选项里的 `--test` 才算数：脚本路径之后的参数属于脚本（`node scripts/smoke.js --test` 不是测试命令）；选项值（`--require tsx`）不是脚本。 */
+const nodeRunsTests = (args: readonly string[]): boolean => {
+  for (const a of args) {
+    if (TEST_EXACT_RE.test(a)) return true;
+    if (!a.startsWith('-') && SCRIPT_LIKE_RE.test(a)) return false;
+  }
+  return false;
+};
 /** “明显是测试命令”的判定：node --test、pytest、vitest、jest；tsc / build / loc 等构建命令不在其列。 */
 export const isTestCommand = (argv: readonly string[]): boolean => {
   const head = (argv[0] ?? '').replace(/\\/g, '/').split('/').pop()!.toLowerCase();
   return /^(?:pytest|py\.test)\d*(?:\.\d+)*(?:\.exe)?$/.test(head) || /^(?:vitest|jest)(?:\.mjs|\.cjs|\.js|\.ts)?$/.test(head)
-    || (/^node(?:\.exe)?$/.test(head) && argv.slice(1).some((a) => TEST_EXACT_RE.test(a)))
+    || (/^node(?:\.exe)?$/.test(head) && nodeRunsTests(argv.slice(1)))
     || (/^python\d*(?:\.\d+)?(?:\.exe)?$/.test(head) && argv[1] === '-m' && /^(?:pytest|py\.test)$/.test(argv[2] ?? ''));
 };
 

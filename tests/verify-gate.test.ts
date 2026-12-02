@@ -121,6 +121,11 @@ test('assertion invariant flags zero-test and skipped runs for known runners but
   assert.equal(isTestCommand(['C:\\tools\\node.exe', '--test', 'a.test.ts']), true);
   assert.equal(isTestCommand(['python3.12', '-m', 'pytest']), true);
   assert.equal(isTestCommand(['node', 'dist/cli.js', '--test-mode']), false);
+  // 只有 node 自身选项里的 --test 才算：脚本参数 `--test` 不是测试命令，选项值（--require tsx）不是脚本。
+  assert.equal(isTestCommand(['node', 'scripts/smoke.js', '--test']), false);
+  assert.equal(isTestCommand(['node', 'smoke.js', '--test']), false);
+  assert.equal(isTestCommand(['node', '--require', 'tsx', '--test', 'a.test.ts']), true);
+  assert.equal(isTestCommand(['node', '--test']), true);
 });
 
 test('verifyPatchResponse normalizes runner receipts and fails closed on transport errors', () => {
