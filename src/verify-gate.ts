@@ -757,9 +757,9 @@ export class EngineGates {
       const isConflict = /conflict/i.test(errTxt);
       this.store.tx(() => {
         const cur = this.store.getTicket(id);
-        if (!cur) return; if (cur.state !== 'merging') { this.store.releaseBranchMerge(id, cur.target_branch); return; }
-        cur.state = isConflict ? 'waiting_human' : 'ready_to_merge'; this.store.saveTicket(cur);
-        this.store.releaseBranchMerge(id, cur.target_branch);
+        if (!cur || cur.state !== 'merging') return;
+        cur.state = isConflict ? 'waiting_human' : 'ready_to_merge';
+        this.store.saveTicket(cur);
         if (isConflict) {
           const safe = redactAuditText(errTxt).replace(/\s+/g, ' ').trim().slice(0, 240);
           this.audit(id, 'merge_conflict', safe);
@@ -771,7 +771,6 @@ export class EngineGates {
     }
     this.store.tx(() => {
       const cur = this.store.getTicket(id)!; cur.state = 'merged'; this.store.saveTicket(cur);
-      this.store.releaseBranchMerge(id, cur.target_branch);
       this.store.putGc({ ticket_id: id, host: cur.host, worktree: cur.worktree, branch: cur.branch, state: 'ready', reason: null, attempts: 0, updated_at: this.store.now() });
       this.audit(id, 'merged', expectedSha);
     });

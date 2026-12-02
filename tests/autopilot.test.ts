@@ -7,7 +7,7 @@ import test from 'node:test';
 import { classifyPlanScope, renewAutopilotLeaseHeartbeat } from '../src/autopilot.ts';
 import { loadConfig } from '../src/config.ts';
 import { isExternalAutopilotLive, syncInflight } from '../src/mcp-reconcile.ts';
-import { openCtx, setCampaign, setKickPending, snapshot } from '../src/mcp-snapshot.ts';
+import { openCtx, probeIdentityOf, setCampaign, setKickPending, snapshot } from '../src/mcp-snapshot.ts';
 import { HufuStore } from '../src/store.ts';
 
 const git = (cwd: string, args: string[]): string =>
@@ -37,6 +37,56 @@ test('autopilot heartbeat tolerates transient SQLITE_BUSY and loses the lease on
   assert.equal(renewAutopilotLeaseHeartbeat(() => true, failures), true);
   assert.equal(failures.count, 0);
   assert.equal(renewAutopilotLeaseHeartbeat(() => false, failures), false, 'ownership loss is immediately terminal');
+});
+
+test('auto_publish_skip is revision-scoped and successful publishing or source catch-up heals parking', (t) => {
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'hufu-ap-publish-')));
+  const previousUser = process.env.HUFU_USER_CONFIG;
+  t.after(() => {
+    if (previousUser === undefined) delete process.env.HUFU_USER_CONFIG; else process.env.HUFU_USER_CONFIG = previousUser;
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+  git(root, ['init', '-b', 'main']);
+  git(root, ['config', 'user.email', 'ap@example.com']); git(root, ['config', 'user.name', 'ap']);
+  fs.writeFileSync(path.join(root, 'README.md'), 'base\n'); git(root, ['add', 'README.md']); git(root, ['commit', '-m', 'base']);
+  git(root, ['remote', 'add', 'origin', 'https://github.com/fixture/repo.git']);
+  const base = git(root, ['rev-parse', 'HEAD']), head = 'a'.repeat(40), project = 'fixture/repo', url = 'https://github.com/fixture/repo/pull/7';
+  const userConfig = path.join(root, 'user.json');
+  fs.writeFileSync(userConfig, JSON.stringify({
+    schema_version: 1, trusted_workspaces: [root],
+    tracker: { kind: 'github', project, target_branch: 'main' },
+    runner: { families: { reviewer: 'claude' } }, workflow: { review_mode: 'single', auto_merge: true },
+  }));
+  process.env.HUFU_USER_CONFIG = userConfig;
+  const c = openCtx(root, '');
+  try {
+    c.store.putTicket({
+      id: 'T-publish', title: 'publish', state: 'ready_to_merge', revision: 1, host: 'local', worktree: path.join(root, 'wt'),
+      branch: 'feat/publish', target_branch: 'main', base_sha: base, head_sha: head, reviewed_sha: head, author_family: 'openai',
+      mr_iid: 7, mr_url: url, start_fails: 0, review_fails: 0, hops: 1, pending_input_json: '[]', updated_at: c.store.now(),
+    });
+    c.store.insertDispatch({
+      dispatch_id: 'D-publish-review', ticket_id: 'T-publish', revision: 1, role: 'review', executor: 'reviewer', family: 'claude', host: 'local',
+      state: 'pass', remote_handle: 'round', exit_code: 0, error_code: null, retry_after_at: null,
+      receipt_path: path.join(root, '.git', 'review.json'), created_at: c.store.now(), finished_at: c.store.now(), head_sha: head,
+    });
+    c.store.audit('T-publish', 'review_bound', 'single', 'D-publish-review', {
+      head_sha: head, merge_base: base, target_branch: 'main', review_mode: 'single', executors: ['reviewer'], round_handle: 'round', tracker_kind: 'github', project,
+    });
+    c.store.audit('T-publish', 'bind_mr', '#7');
+    c.store.audit('T-publish', 'auto_publish_skip', 'older revision', null, { rev: 0 });
+    assert.equal(classifyPlanScope(c, ['T-publish']).dead.has('T-publish'), false);
+    c.store.audit('T-publish', 'auto_publish_skip', 'current failure', null, { revision: 1 });
+    assert.equal(classifyPlanScope(c, ['T-publish']).dead.get('T-publish'), 'current failure');
+    c.store.audit('T-publish', 'auto_publish_mr', '#7');
+    assert.equal(classifyPlanScope(c, ['T-publish']).dead.has('T-publish'), false);
+    c.store.audit('T-publish', 'auto_publish_skip', 'waiting for source update', null, { rev: 1 });
+    c.probeCache = new Map([[`${probeIdentityOf(c)}:7`, { at: Date.now(), snap: {
+      schema_version: 1, project, iid: 7, url, state: 'opened', source_sha: head,
+      result_sha: null, target_tip: base, target_branch: 'main', ci_state: 'success', ci_head_sha: head,
+    } }]]);
+    assert.equal(classifyPlanScope(c, ['T-publish']).dead.has('T-publish'), false, 'a live MR at reviewed_sha heals the skip');
+  } finally { c.stale = true; c.store.db.close(); }
 });
 
 test('MCP reconciliation rechecks an external autopilot lease after every await boundary', async () => {

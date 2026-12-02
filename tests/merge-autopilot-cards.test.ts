@@ -9,7 +9,7 @@ import { classifyPlanScope, runAutopilot } from '../src/autopilot.ts';
 import { HufuEngine } from '../src/engine.ts';
 import { decideCardAction } from '../src/mcp-cards.ts';
 import { bindMr } from '../src/mcp-reconcile.ts';
-import { openCtx, probeIdentityOf } from '../src/mcp-snapshot.ts';
+import { openCtx } from '../src/mcp-snapshot.ts';
 import { HufuStore } from '../src/store.ts';
 import { loadConfig, type AutopilotState, type RunnerAdapter, type TicketRecord, type TrackerSnapshot } from '../src/types.ts';
 
@@ -231,32 +231,8 @@ test('auto_publish_skip after the latest MR bind is a permanent parking reason',
   } finally { ctx.stale = true; ctx.store.db.close(); }
 });
 
-test('auto_publish_skip is revision-scoped and a later successful publish heals parking', (t) => {
-  const { root, base, store, row } = mrCampaign(t, { bound: true });
-  const ctx = openCtx(root, '');
-  try {
-    store.audit(row.id, 'bind_mr', '#7');
-    store.audit(row.id, 'auto_publish_skip', 'older revision', null, { rev: row.revision - 1 });
-    assert.equal(classifyPlanScope(ctx, [row.id]).dead.has(row.id), false);
-    store.audit(row.id, 'auto_publish_skip', 'current failure', null, { revision: row.revision });
-    assert.equal(classifyPlanScope(ctx, [row.id]).dead.get(row.id), 'current failure');
-    store.audit(row.id, 'auto_publish_mr', '#7');
-    assert.equal(classifyPlanScope(ctx, [row.id]).dead.has(row.id), false);
-    store.audit(row.id, 'auto_publish_skip', 'waiting for source update', null, { rev: row.revision });
-    ctx.probeCache = new Map([[`${probeIdentityOf(ctx)}:7`, { at: Date.now(), snap: {
-      schema_version: 1, project: 'fixture/repo', iid: 7, url: row.mr_url!, state: 'opened', source_sha: row.reviewed_sha,
-      result_sha: null, target_tip: base, target_branch: 'main', ci_state: 'success', ci_head_sha: row.reviewed_sha,
-    } }]]);
-    assert.equal(classifyPlanScope(ctx, [row.id]).dead.has(row.id), false, 'a live MR at reviewed_sha heals the skip');
-  } finally { ctx.stale = true; ctx.store.db.close(); }
-});
-
 test('autopilot honors a recorded publish blocker before its first merge attempt', async (t) => {
-  const { root, store, row, merge, base } = mrCampaign(t, { bound: true });
-  t.mock.method(LocalRunnerAdapter.prototype, 'probeTracker', async (): Promise<TrackerSnapshot> => ({
-    schema_version: 1, project: 'fixture/repo', iid: 7, url: row.mr_url!, state: 'opened', source_sha: null,
-    result_sha: null, target_tip: base, target_branch: 'main', source_branch: row.branch, ci_state: 'success', ci_head_sha: null,
-  }));
+  const { root, store, row, merge } = mrCampaign(t, { bound: true });
   store.audit(row.id, 'bind_mr', '#7');
   store.audit(row.id, 'auto_publish_skip', 'push_auth');
   assert.equal(await runAutopilot(['--cwd', root, '--tickets', row.id, '--interval', '250', '--json']), 1);
@@ -431,27 +407,6 @@ test('review_stuck retry_review and clean_commit retry_impl report annotated onl
   const cleanId = askCard(store, clean, 'clean_commit');
   assert.deepEqual(decideCardAction(store, cleanId, 'retry_impl', 'advisor', 8, 2, undefined, { note: '记得提交' }), { ok: true, annotated: true });
   assert.deepEqual(JSON.parse(store.getTicket(clean.id)!.pending_input_json), ['clean_commit_nudge: 请检查 git status 并执行 git add / git commit 提交当前改动（如未完成请先补齐并验证）。', 'advisor_note: 记得提交']);
-});
-
-test('card preflight rejects non-waiting tickets and clean/gate retries with inflight dispatches before decideCard', (t) => {
-  const { root, base, store } = fixture(t);
-  t.mock.method(store, 'decideCard', () => { throw new Error('decideCard must not be entered'); });
-  for (const [i, kind] of ['review_cap', 'review_stuck', 'clean_commit', 'merge_conflict', 'gate_cap'].entries()) {
-    const row = ticket(root, base, base, { id: `T-preflight-state-${i}`, state: 'queued' });
-    const id = askCard(store, row, kind);
-    const decision = kind === 'review_stuck' ? 'retry_review' : 'retry_impl';
-    assert.equal(decideCardAction(store, id, decision).ok, false, kind);
-  }
-  for (const kind of ['clean_commit', 'gate_cap']) {
-    const row = ticket(root, base, base, { id: `T-preflight-fly-${kind}`, state: 'waiting_human' });
-    const id = askCard(store, row, kind);
-    store.insertDispatch({
-      dispatch_id: `D-${kind}`, ticket_id: row.id, revision: row.revision, role: 'impl', executor: 'codex', family: 'openai', host: 'local',
-      state: 'inflight', remote_handle: null, exit_code: null, error_code: null, retry_after_at: null,
-      receipt_path: path.join(root, '.git', `${kind}.json`), created_at: row.updated_at, finished_at: null,
-    });
-    assert.equal(decideCardAction(store, id, 'retry_impl').ok, false, kind);
-  }
 });
 
 test('the merge gate insists on MR source_sha === ci_head_sha === reviewed_sha before touching the remote', async (t) => {

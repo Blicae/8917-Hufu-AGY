@@ -136,6 +136,10 @@ CREATE TABLE IF NOT EXISTS audit_log (seq INTEGER PRIMARY KEY AUTOINCREMENT, tic
     this.db.prepare(`INSERT INTO tickets(${TICKET_COLS})
       VALUES(${placeholders(TICKET_COLS)})
       ON CONFLICT(id) DO UPDATE SET title=excluded.title,state=excluded.state,revision=excluded.revision,host=excluded.host,worktree=excluded.worktree,branch=excluded.branch,target_branch=excluded.target_branch,base_sha=excluded.base_sha,head_sha=excluded.head_sha,reviewed_sha=excluded.reviewed_sha,author_family=excluded.author_family,mr_iid=excluded.mr_iid,mr_url=excluded.mr_url,start_fails=excluded.start_fails,review_fails=excluded.review_fails,hops=excluded.hops,pending_input_json=excluded.pending_input_json,updated_at=excluded.updated_at,wave=excluded.wave,depends_on_json=excluded.depends_on_json,skills_json=excluded.skills_json,tags_json=excluded.tags_json,tips=excluded.tips,allowed_files=excluded.allowed_files,verify_commands=excluded.verify_commands,review_group=excluded.review_group,stream_id=excluded.stream_id,timeout_seconds=excluded.timeout_seconds`).run(bindCols(TICKET_COLS, row));
+    if (t.state !== 'merging') {
+      const key = `merge_lock:${t.target_branch}`, lock = this.getMetaJson<{ ticket_id?: unknown }>(key);
+      if (lock?.ticket_id === t.id) this.db.prepare(`DELETE FROM meta WHERE key=?`).run(key);
+    }
   }
   putTicket(t: TicketRecord): TicketRecord { return this.tx(() => { this.saveTicket(t); this.audit(t.id, 'upsert', t.state); return t; }); }
   /** 与 putTicket 相同的 upsert，返回读回后的规范化票据。 */

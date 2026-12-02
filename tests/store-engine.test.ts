@@ -10,6 +10,7 @@ import { configSignature, DEFAULT_ALLOWED_IGNORED_DIRS, loadConfig, loadConfigWi
 import { HufuEngine, executorFreezeKey, familyOf, reviewExecutors } from '../src/engine.ts';
 import { HufuStore, resolveDbPath } from '../src/store.ts';
 import { implDispatchArmed, workerConfirmedGone } from '../src/mcp-reconcile.ts';
+import { decideCardAction } from '../src/mcp-cards.ts';
 import { buildWorkerEnv, codexReviewArgs, commandMarksFor, dispatchCommandMark, judgeMarkedLiveness, LocalRunnerAdapter, toObs, withDefaultCodexReview, CODEX_REVIEW_ARGS_POSIX, CODEX_REVIEW_ARGS_WINDOWS, type RunnerExec } from '../src/adapter.ts';
 import { isSelfPluginDir } from '../src/workspace.ts';
 
@@ -203,6 +204,28 @@ test('a queued first-round ticket with pending input is armed even at hops zero'
     store.putTicket(row);
     assert.equal(row.hops, 0);
     assert.equal(implDispatchArmed({ store, engine } as never, store.getTicket('t1')!), true);
+  } finally { store.db.close(); }
+});
+
+test('card preflight rejects invalid states and inflight clean/gate retries before deciding', (t) => {
+  const { store, engine } = boot();
+  try {
+    t.mock.method(store, 'decideCard', () => { throw new Error('decideCard must not be entered'); });
+    for (const [i, kind] of ['review_cap', 'review_stuck', 'clean_commit', 'merge_conflict', 'gate_cap'].entries()) {
+      const id = `T-preflight-state-${i}`;
+      store.putTicket(ticket({ id, state: 'queued', worktree: `/wt/${id}` }));
+      const cardId = `card:${id}:${kind}:1`;
+      store.putCard({ id: cardId, ticket_id: id, expected_revision: 1, kind: 'ask', title: 'q', body: 'b', options_json: null, decision: null, decided_at: null });
+      assert.equal(decideCardAction(store, cardId, kind === 'review_stuck' ? 'retry_review' : 'retry_impl').ok, false, kind);
+    }
+    for (const kind of ['clean_commit', 'gate_cap']) {
+      const id = `T-preflight-fly-${kind}`, row = ticket({ id, state: 'waiting_human', worktree: `/wt/${id}` });
+      store.putTicket(row);
+      const cardId = `card:${id}:${kind}:1`;
+      store.putCard({ id: cardId, ticket_id: id, expected_revision: 1, kind: 'ask', title: 'q', body: 'b', options_json: null, decision: null, decided_at: null });
+      const d = engine.blank(row, 'impl', 'codex', 'openai'); d.dispatch_id = `D-${kind}`; store.insertDispatch(d);
+      assert.equal(decideCardAction(store, cardId, 'retry_impl').ok, false, kind);
+    }
   } finally { store.db.close(); }
 });
 
@@ -414,6 +437,7 @@ test('approveMerge rechecks sha, ci, merge_base, source; gc runs eight gates', a
   const good = mk();
   assert.equal((await good.engine.approveMerge('t1')).ok, true);
   assert.equal(good.store.getTicket('t1')!.state, 'merged');
+  assert.equal(good.store.getMetaJson('merge_lock:main'), null, 'completed merges release their branch lock');
 
   const early = boot();
   early.store.putTicket(ticket({ state: 'queued' }));
