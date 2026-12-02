@@ -43,13 +43,23 @@ test('a new quoted assignment is redacted even after an unclosed quote in assist
   assert.equal(obs.review?.verdict, 'pass');
 });
 
-test('SSH status recovers raw review output without writing to the reported remote path', async (t) => {
+test('SSH status saves a recovered raw review on its execution host', async (t) => {
   const runDir = tmp(t), summaryPath = path.join(runDir, 'review-summary.md');
   fs.writeFileSync(summaryPath, 'controller fixture');
   const result = { hufu_raw_result: true, executor: 'grok', dispatch_id: 'd1', role: 'review', exit_code: 0, head_sha: sha, stdout: stream, run_dir: runDir };
-  const status = await runSshOp('status', { host: 'remote', dispatch_id: 'd1' }, { sshHosts: { remote: {} } }, async () => ok(JSON.stringify(result)));
+  const remoteRoot = tmp(t), remoteDir = path.join(remoteRoot, 'd1');
+  fs.mkdirSync(remoteDir);
+  fs.writeFileSync(path.join(remoteDir, 'state.json'), JSON.stringify({ req: { dispatch_id: 'd1' } }));
+  fs.writeFileSync(path.join(remoteDir, 'result.json'), JSON.stringify(result));
+  const status = await runSshOp('status', { host: 'remote', dispatch_id: 'd1' }, { sshHosts: { remote: { runs_dir: remoteRoot } } }, async (_bin, _args, { stdinText }) => {
+    const py = process.platform === 'win32' ? 'python' : 'python3';
+    return ok(run(py, [path.resolve('src/remote-worker.py')], remoteRoot, stdinText));
+  });
   assert.equal((status.out as { summary: string }).summary, reviewText);
   assert.equal(fs.readFileSync(summaryPath, 'utf8'), 'controller fixture');
+  const remoteSummary = path.join(remoteDir, 'review-summary.md');
+  assert.equal((status.out as { review: { summary_path: string } }).review.summary_path, remoteSummary);
+  assert.equal(fs.readFileSync(remoteSummary, 'utf8'), reviewText);
 });
 
 test('SSH finalization recovers assistant text from a legacy combined log', () => {
@@ -245,6 +255,7 @@ test('controlled publish reports hook, push and tracker auth errors and recovers
   fs.writeFileSync(path.join(dir, 'change.txt'), 'reviewed');
   const head = commit('reviewed');
   let push = failed('error: pre-push hook declined'), create = failed('gh: HTTP 401: Bad credentials'), existing = false;
+  let existingHead: string | undefined;
   const url = 'https://github.example.test/group/project/pull/7';
   const adapter = makeAdapter(dir, async (bin, args, opts) => {
     if (bin === 'git' && args[2] === 'push') {
@@ -253,7 +264,7 @@ test('controlled publish reports hook, push and tracker auth errors and recovers
       assert.equal(opts.env?.HUFU_DISABLE_HOOKS, undefined);
       return push;
     }
-    if (bin === 'gh' && args[0] === 'pr') return ok(JSON.stringify(existing ? [{ number: 7, url }] : []));
+    if (bin === 'gh' && args[0] === 'pr') return ok(JSON.stringify(existing ? [{ number: 7, url, headRefOid: existingHead }] : []));
     if (bin === 'gh') {
       assert.deepEqual(args, ['api', '-X', 'POST', 'repos/group/project/pulls', '-f', 'title=Review', '-f', 'head=feature', '-f', 'base=main', '-f', 'body=Body']);
       if (/already exists/.test(create.stderr)) existing = true;
@@ -278,4 +289,9 @@ test('controlled publish reports hook, push and tracker auth errors and recovers
   assert.deepEqual(await publish(), { ok: true, iid: 7, url });
   create = failed('gh: A pull request already exists for group:feature (HTTP 422)');
   assert.deepEqual(await publish(), { ok: true, iid: 7, url });
+  existingHead = base;
+  assert.equal((await publish()).code, 'head_mismatch');
+  existing = false;
+  create = ok(JSON.stringify({ number: 7, html_url: url, head: { sha: base } }));
+  assert.equal((await publish()).code, 'head_mismatch');
 });

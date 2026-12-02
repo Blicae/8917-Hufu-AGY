@@ -584,6 +584,16 @@ def handle_commit(payload: dict) -> dict:
         rdir = run_dir_for(host_cfg, did, fallback_legacy=True)
     except Exception as exc:
         return {"error": str(exc)}
+    review_text = payload.get("review_text")
+    if isinstance(review_text, str) and isinstance(obs.get("review"), dict) and (rdir / "result.json").is_file():
+        summary_path = rdir / "review-summary.md"
+        try:
+            if not summary_path.is_symlink():
+                summary_path.write_bytes(review_text.encode("utf-8"))
+                _mode(summary_path, 0o600)
+                obs["review"]["summary_path"] = str(summary_path)
+        except OSError:
+            pass
     atomic_write(rdir / "receipt.json", obs)
     return obs
 

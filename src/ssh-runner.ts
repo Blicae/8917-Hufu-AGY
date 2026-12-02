@@ -73,7 +73,9 @@ export function buildLaunch(req: Record<string, unknown>, spec: ExecutorSpec, ho
 export const buildInlinePrompt = (prompt: string, stat: string, diff: string, range: string, capBytes: number): string =>
   formatInlinePrompt(prompt, stat, diff, range, capBytes, (text) => redactInlineDiff(text).replaceAll('[REDACTED_SECRET]', '[REDACTED]'));
 
-export function finalizeRawResult(raw: RemoteRawResult, writeReviewSummary = true): DispatchObservation {
+export function finalizeRawResult(raw: RemoteRawResult, writeReviewSummary = (file: string, text: string) => {
+  fs.writeFileSync(file, text, { encoding: 'utf8', mode: 0o600 });
+}): DispatchObservation {
   const did = String(raw.dispatch_id ?? '');
   const output = raw.combined || raw.stderr || raw.stdout || '';
   const hint = { cli: textField(raw.executor), family: textField(raw.family) };
@@ -92,8 +94,8 @@ export function finalizeRawResult(raw: RemoteRawResult, writeReviewSummary = tru
     obs = { ...base, kind: 'error', exit_code: raw.exit_code, ...(quota ? { error_code: 'QUOTA_FREEZE' as const, retry_after_sec: 120 } : {}), ...(usage ? { usage } : {}), summary };
   } else if (raw.role === 'review') {
     const summaryPath = raw.run_dir ? path.join(raw.run_dir, 'review-summary.md') : '';
-    if (writeReviewSummary && summaryPath) {
-      try { fs.writeFileSync(summaryPath, cleanText || redactRunnerText(raw.stdout || output) || 'empty review output', { encoding: 'utf8', mode: 0o600 }); } catch { /* receipt can still be finalized */ }
+    if (summaryPath) {
+      try { writeReviewSummary(summaryPath, cleanText || redactRunnerText(raw.stdout || output) || 'empty review output'); } catch { /* receipt can still be finalized */ }
     }
     const real = typeof raw.head_sha === 'string' && /^[0-9a-f]{40}$/i.test(raw.head_sha) ? raw.head_sha.toLowerCase() : '';
     const want = typeof raw.want_head === 'string' ? raw.want_head : '';
@@ -214,8 +216,21 @@ export async function runSshOp(op: string, req: Record<string, any>, runnerEnv: 
   }
   const parsed = parseOut<Record<string, unknown>>(res.stdout);
   if (!parsed) return op === 'start' || op === 'status' ? { code: 0, out: { schema_version: 1, dispatch_id: dispatchId, remote: 'unknown', kind: 'error', summary: 'invalid json from ssh runner' } } : { code: 1, out: { error: 'invalid json from ssh runner' } };
-  // The remote run directory belongs to the SSH host, not the controller's filesystem.
-  const out = parsed.hufu_raw_result === true ? finalizeRawResult(parsed as RemoteRawResult, false) : parsed;
+  let out: Record<string, unknown> | DispatchObservation = parsed;
+  if (parsed.hufu_raw_result === true) {
+    let reviewText = '';
+    const obs = finalizeRawResult(parsed as RemoteRawResult, (_file, text) => { reviewText = text; });
+    if (op === 'status' && obs.dispatch_id === dispatchId && obs.review && reviewText) {
+      obs.review.summary_path = '';
+      // The SSH host resolves the artifact path from the dispatch ID.
+      try {
+        const saved = await call({ script, op: 'commit-receipt', req, host_cfg: minHostCfg, obs, review_text: reviewText }, 5000);
+        const receipt = saved.code === 0 ? parseOut<DispatchObservation>(saved.stdout) : null;
+        if (receipt?.dispatch_id === dispatchId && typeof receipt.review?.summary_path === 'string') obs.review.summary_path = receipt.review.summary_path;
+      } catch { /* the recovered observation is still usable */ }
+    }
+    out = obs;
+  }
   if ((op === 'start' || op === 'status') && req.receipt_path) {
     const obs = out as DispatchObservation;
     if (obs.remote === 'dead' || obs.remote === 'unknown' || op === 'start') writeJsonAtomic(String(req.receipt_path), obs);

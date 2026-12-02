@@ -502,8 +502,10 @@ export class LocalRunnerAdapter implements RunnerAdapter {
       return { ok: false, code: 'failed', error };
     }
 
+    const mrHeadMismatch = { ok: false, code: 'head_mismatch', error: 'merge request source differs from reviewed SHA' } as const;
     const find = async () => {
       const hit = await this.findMrByBranch(project, branch, targetBranch);
+      if (hit?.source_sha && hit.source_sha !== expectedSha) return mrHeadMismatch;
       return hit && Number.isInteger(hit.iid) && hit.iid > 0 && hit.url ? { ok: true, iid: hit.iid, url: hit.url } : null;
     };
     const existing = await find();
@@ -516,6 +518,8 @@ export class LocalRunnerAdapter implements RunnerAdapter {
     const res = await this.tRun(['api', '-X', 'POST', endpoint, ...args], this.trackerCli(kind), undefined, this.repoDir);
     if (res.code === 0) {
       const data = parseJson(res.stdout), iid = gh ? data?.number : data?.iid, url = gh ? data?.html_url : data?.web_url;
+      const sourceSha = gh ? shaOf(data?.head?.sha) : shaOf(data?.diff_refs?.head_sha) ?? shaOf(data?.sha);
+      if (sourceSha && sourceSha !== expectedSha) return mrHeadMismatch;
       if (Number.isInteger(iid) && iid > 0 && typeof url === 'string' && url) return { ok: true, iid, url };
       return { ok: false, code: 'failed', error: 'invalid tracker response' };
     }

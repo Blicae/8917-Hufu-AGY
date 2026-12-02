@@ -420,7 +420,7 @@ async function handleWorker(statePath: string): Promise<number> {
   const hint = { cli: req.executor, family: fam };
   const stdoutUsageExt = extractCliUsage(res.stdoutJsonLog || res.stdout, hint);
   const bufferedText = stdoutUsageExt.assistant_text?.trim();
-  const assistantText = !stdoutJsonLogTruncated && bufferedText
+  const assistantText = res.stdout.length >= MAX_MEM && !stdoutJsonLogTruncated && bufferedText
     ? bufferedText : extractCliUsage(res.stdout, hint).assistant_text?.trim() || bufferedText;
   const cleanText = assistantText ? redactRunnerText(assistantText) : '';
   const summary = runnerResultSummary(cleanText, combined, res.stderr, exitCode);
