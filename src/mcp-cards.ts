@@ -36,8 +36,9 @@ export function decideCardAction(store: HufuStore, cardId: string, decision: str
   if (meta?.kind === 'cancel_uncertain' && !CANCEL_OK.has(decision) && !cuStop) return { ok: false, err: 'cancel_uncertain requires confirmed_dead or confirmed_dead_stop after verifying remote exited' };
   const isRevCap = Boolean(meta && /^card:.+:review_cap:\d+$/.test(cardId));
   const isRevStuck = Boolean(meta && /^card:.+:review_stuck:\d+$/.test(cardId));
-  const isCleanOrConflict = Boolean(meta && /^card:.+:(?:clean_commit|merge_conflict):\d+$/.test(cardId));
+  const isCleanOrConflict = Boolean(meta && /^card:.+:(?:clean_commit|merge_conflict|gate_cap):\d+$/.test(cardId));
   const isMergeConflict = Boolean(meta && /^card:.+:merge_conflict:\d+$/.test(cardId));
+  const isGateCap = Boolean(meta && /^card:.+:gate_cap:\d+$/.test(cardId));
   const retryRevCap = decision === 'retry_review' || decision === 'retry_impl';
   if (isRevCap && !retryRevCap && decision !== 'approve_override' && decision !== 'stop') return { ok: false, err: 'review_cap card requires approve_override, retry_impl, retry_review, or stop' };
   if (isRevStuck && decision !== 'retry_review' && decision !== 'stop') return { ok: false, err: 'review_stuck card requires retry_review or stop' };
@@ -101,7 +102,7 @@ export function decideCardAction(store: HufuStore, cardId: string, decision: str
       if (isMergeConflict) {
         t.reviewed_sha = null;
         arr.push(`merge_conflict: 请 rebase ${t.target_branch} 解决合并冲突、跑通验证并提交新 commit。`);
-      } else if (!arr.some((x) => typeof x === 'string' && x.startsWith('clean_commit_nudge:'))) {
+      } else if (!isGateCap && !arr.some((x) => typeof x === 'string' && x.startsWith('clean_commit_nudge:'))) {
         arr.push('clean_commit_nudge: 请检查 git status 并执行 git add / git commit 提交当前改动（如未完成请先补齐并验证）。');
       }
       t.pending_input_json = JSON.stringify(arr); t.state = 'queued'; store.saveTicket(t); store.audit(t.id, 'retry_impl', cardId);

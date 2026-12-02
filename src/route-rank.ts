@@ -2,7 +2,7 @@ import type { ExecutorSpec, RoutingConfig, TelemetryPool, TelemetrySnapshot } fr
 
 export interface RankContext {
   host?: string; tags?: readonly string[]; pin?: string; boost?: string;
-  authorFams?: ReadonlySet<string>; includeFrozen?: boolean;
+  authorFams?: ReadonlySet<string>; includeFrozen?: boolean; ignoreCooldown?: boolean;
   inFlight?: Readonly<Record<string, number>>;
   ticketTimedOut?: ReadonlySet<string>;
   hostTimeouts?: Readonly<Record<string, { n: number; lastTimeoutAt?: string | null; lastSuccessAt?: string | null }>>;
@@ -10,9 +10,11 @@ export interface RankContext {
   now?: number;
 }
 export interface RankResult {
-  ordered: string[]; telCapped: Array<{ ex: string; used: number }>; frozen: string[]; skips: string[]; concurrencyCapped: string[];
+  ordered: string[]; telCapped: Array<{ ex: string; used: number }>; frozen: string[];
+  skips: string[]; concurrencyCapped: string[]; cooldownUntil?: string | null;
 }
 const CAP_DEC = new Set(['DENY', 'BLOCK', 'FREEZE', 'EXHAUSTED']);
+const COOLDOWN_MS = 600_000;
 
 /** 票据标签覆盖 thinking。`thinking:<tier>` 优先于 `complexity:high|low`。 */
 export function parseTicketThinkingTag(tags: readonly string[]): string | undefined {
@@ -49,15 +51,16 @@ function baseTier(role: 'impl' | 'review', spec?: ExecutorSpec): number {
   if (spec?.coding_tier === 'escalation') return 3;
   return 1;
 }
-function hostPenalty(ex: string, ctx: RankContext, now: number): { pen: number; cool: boolean } {
+function hostPenalty(ex: string, ctx: RankContext, now: number): { pen: number; cool: boolean; untilMs: number | null } {
   const row = ctx.hostTimeouts?.[ex];
-  if (!row || row.n < 2) return { pen: 0, cool: false };
+  if (!row || row.n < 2) return { pen: 0, cool: false, untilMs: null };
   const lastT = row.lastTimeoutAt ? Date.parse(row.lastTimeoutAt) : NaN;
   const lastS = row.lastSuccessAt ? Date.parse(row.lastSuccessAt) : NaN;
-  if (!Number.isFinite(lastT) || (Number.isFinite(lastS) && lastS >= lastT)) return { pen: 0, cool: false };
-  return { pen: row.n, cool: now - lastT < 600_000 };
+  if (!Number.isFinite(lastT) || (Number.isFinite(lastS) && lastS >= lastT)) return { pen: 0, cool: false, untilMs: null };
+  const cool = now - lastT < COOLDOWN_MS;
+  return { pen: row.n, cool, untilMs: cool ? lastT + COOLDOWN_MS : null };
 }
-type Cand = { ex: string; idx: number; prio: number; tagHits: number; effPressure: number; effTier: number; base: number; timedOut: boolean; cool: boolean };
+type Cand = { ex: string; idx: number; prio: number; tagHits: number; effPressure: number; effTier: number; base: number; timedOut: boolean; cool: boolean; untilMs: number | null };
 
 /** 纯排序：梯队、注水压力、并发上限、同票超时与主机冷却。调用方负责查库。 */
 export function rankCandidates(role: 'impl' | 'review', rawPool: readonly string[], ctx: RankContext, executors: Record<string, ExecutorSpec> | undefined, routing: RoutingConfig, tel: TelemetrySnapshot | null, family: (ex: string) => string, isFrozen: (ex: string) => boolean): RankResult {
@@ -86,30 +89,43 @@ export function rankCandidates(role: 'impl' | 'review', rawPool: readonly string
       }
     }
     const inFlight = ctx.inFlight?.[ex] ?? 0;
-    if (spec?.max_concurrency != null && inFlight >= spec.max_concurrency && ex !== ctx.pin) {
+    if (!ctx.ignoreCooldown && spec?.max_concurrency != null && inFlight >= spec.max_concurrency && ex !== ctx.pin) {
       concurrencyCapped.push(ex); skips.push(`${ex}:max_concurrency(${inFlight}/${spec.max_concurrency})`); return;
     }
     const timedOut = Boolean(ctx.ticketTimedOut?.has(ex) && ex !== ctx.pin);
-    const { pen, cool } = hostPenalty(ex, ctx, now);
+    const { pen, cool, untilMs } = hostPenalty(ex, ctx, now);
     const raw = tel && !tel.stale ? poolPressure(pool, routing) : 0;
     const effPressure = raw > 0 ? (raw / (1 + 0.35 * inFlight)) / (1 + pen) : raw;
-    const prio = ex === ctx.pin ? 3 : ex === ctx.boost ? 2 : 0;
+    const prio = ex === ctx.pin ? 3 : (!timedOut && ex === ctx.boost ? 2 : 0);
     const tagHits = (spec?.tags ?? []).reduce((n, tg) => n + (tagSet.has(tg.toLowerCase()) ? 1 : 0), 0);
-    rows.push({ ex, idx, prio, tagHits, effPressure, effTier: (timedOut ? 4 : base) + (pen > 0 ? 1 : 0), base, timedOut, cool });
+    rows.push({ ex, idx, prio, tagHits, effPressure, effTier: (timedOut ? 10 : base) + (pen > 0 ? 1 : 0), base, timedOut, cool, untilMs });
   });
-  const cooling = rows.filter((r) => r.cool && r.ex !== ctx.pin);
-  const staying = rows.filter((r) => !r.cool || r.ex === ctx.pin);
-  const kept = staying.length ? staying : rows;
-  if (staying.length) for (const r of cooling) skips.push(`${r.ex}:timeout_cooldown`);
+  const cooling = ctx.ignoreCooldown ? [] : rows.filter((r) => r.cool && r.ex !== ctx.pin);
+  const cooldownUntil = cooling.length
+    ? new Date(Math.min(...cooling.map((r) => r.untilMs ?? (now + COOLDOWN_MS)))).toISOString()
+    : null;
+  const untriedStay = rows.filter((r) => !r.timedOut && (!r.cool || r.ex === ctx.pin || ctx.ignoreCooldown));
+  const hasUntriedAny = rows.some((r) => !r.timedOut);
+  let kept: Cand[];
+  if (role === 'review' || untriedStay.length > 0) {
+    kept = rows.filter((r) => !r.cool || r.ex === ctx.pin || ctx.ignoreCooldown);
+    for (const r of cooling) skips.push(`${r.ex}:timeout_cooldown`);
+  } else if (hasUntriedAny) {
+    kept = rows;
+  } else {
+    const nonCool = rows.filter((r) => !r.cool || r.ex === ctx.pin || ctx.ignoreCooldown);
+    kept = nonCool.length ? nonCool : rows;
+    if (nonCool.length) for (const r of cooling) skips.push(`${r.ex}:timeout_cooldown`);
+  }
   const fails = ctx.ticketState;
   const unlockFail = (fails?.start_fails ?? 0) >= 2 || (fails?.review_fails ?? 0) >= 1;
   const tier12Open = kept.some((r) => r.base < 3 && !r.timedOut);
   const eligible = kept.filter((r) => {
     if (role !== 'impl' || r.base !== 3 || r.ex === ctx.pin || unlockFail) return true;
     if (tier12Open) { skips.push(`${r.ex}:escalation_locked`); return false; }
-    if (!r.timedOut) r.effTier = 3;
+    if (!r.timedOut) r.effTier = 3 + (r.effTier - r.base);
     return true;
   });
   eligible.sort((a, b) => (b.prio - a.prio) || (a.effTier - b.effTier) || (b.tagHits - a.tagHits) || (b.effPressure - a.effPressure) || (a.idx - b.idx));
-  return { ordered: eligible.map((x) => x.ex), telCapped, frozen, skips, concurrencyCapped };
+  return { ordered: eligible.map((x) => x.ex), telCapped, frozen, skips, concurrencyCapped, cooldownUntil };
 }

@@ -470,7 +470,7 @@ function executorCheck(cfg: HufuConfig, exec: DoctorExec, platform: string, home
   }
   const hits = [
     ...extra.map((item) => probeCommand(item.name, item.command, exec, platform, homeDir, true)),
-    ...names.map((name) => probeCommand(name, commandForExecutor(name, cfg.runner.executors, cfg.runner.ssh_hosts, cfg.runner.target_host), exec, platform, homeDir, false)),
+    ...names.map((name) => probeCommand(name, commandForExecutor(name, cfg.runner.executors), exec, platform, homeDir, false)),
   ];
   let status: DoctorStatus = 'ok';
   for (const hit of hits) {

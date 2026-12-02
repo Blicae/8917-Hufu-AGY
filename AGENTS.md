@@ -28,7 +28,7 @@
 - **四层领域模型与水墨合流沙盘**：落盘 `State → Plan → Stream → Ticket` 四层关系、跨进程只追加 `usage-ledger.jsonl` 与审查效率独立口径（`90s~480s`），总览支持列表与纯只读 SVG 水墨合流全景沙盘一键切换。
 - **零串仓物理隔离与面板无感重连**：未绑定工作区返回显式 `unbound` 快照，新会话重置 `session-health` 压缩计数；持久化 `~/.hufu/ui-token` 并在 `token_stale` 时自动重读 `ui://hufu/panel` 刷新令牌恢复轮询。
 - **活跃工作区自适应与计划路线可选绑定**。未绑定的看板可自动预览唯一活跃工作区。GitHub / GitLab 仓库可由 Origin 识别，立项时按用户选择绑定四层计划路线，并按需幂等同步远端 Milestone 与 `stream:*` 标签。
-- **动态健康准入与瘦提交**：派发前做 `host_probe` 按 Paced Burst 小批放行；`hufu_submit_ticket` / `hufu_submit_wave` 自动补齐 `base_sha` 与隔离 worktree；`failed` 票用 `hufu_append_input(..., retry: true)` 重新入队。
+- **动态健康准入、3 梯队注水路由与防空转瘦提交**：派发前做 `host_probe` 按 Paced Burst 小批放行；`route-rank.ts` 合并主机级 `ssh_hosts.<host>.executors` 并执行 3 梯队（主力注水 + `max_concurrency` 溢出 → 溢位补位 → `escalation` 压轴救场）与 `INFRA_TIMEOUT` 同票换人/滑窗冷却；`ensureWorktree` 自动挂载已忽略的 `node_modules`/`.venv` 软链，门禁提取报错尾部且返修硬封顶防空转；`failed` 票用 `hufu_append_input(..., retry: true)` 重新入队。
 
 ## 常用命令
 

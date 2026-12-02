@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -478,7 +478,7 @@ describe('route-rank', { concurrency: false }, () => {
       assert.equal(store.dispatch(recovered.dispatch_id!)?.executor, 'hot');
       store.finishDispatch(recovered.dispatch_id!, 'cancelled', null, 0, null);
 
-      timeout('cool-1', ago(6 * 60_000));
+      timeout('cool-1', ago(4 * 60_000));
       timeout('cool-2', ago(3 * 60_000));
       store.putTicket(ticket({ id: 'cool', host: 'lab', worktree: '/wt/cool' }));
       const cool = await engine.kick('cool');
@@ -589,6 +589,118 @@ describe('route-rank', { concurrency: false }, () => {
           assert.match(check(report, 'config').detail ?? '', /coding_executors_shadowed:dropped=alpha,gamma;effective=warm,mid/);
         } finally { fs.rmSync(repo, { recursive: true, force: true }); }
       });
+    } finally { fs.rmSync(cwd, { recursive: true, force: true }); }
+  });
+
+  test('partial ssh executor overrides, streak reset after success, dual cooldown freeze, and worktree dep junction + gate cap', async () => {
+    const cwd = makeRepo('hufu-rr-eff-');
+    const userFile = path.join(cwd, 'user.json');
+    try {
+      withConfigEnv({ HUFU_USER_CONFIG: userFile }, () => {
+        writeJson(userFile, {
+          runner: {
+            coding_executors: ['warm', 'codex'],
+            executors: { warm: { command: 'warm-bin', coding_tier: 2 } },
+            ssh_hosts: { box: { executors: { warm: { telemetry_pool: 'pool-warm', max_concurrency: 5 } } } },
+            coding_tiers: { tier1: ['warm', 'codex'] },
+          },
+        });
+        const cfg = loadConfig(cwd);
+        assert.equal(cfg.runner.executors?.warm?.coding_tier, 2);
+        assert.equal(cfg.runner.executors?.codex?.coding_tier, 1);
+        assert.equal(cfg.runner.ssh_hosts?.box?.executors?.warm?.coding_tier, 2);
+        assert.equal(cfg.runner.ssh_hosts?.box?.executors?.warm?.max_concurrency, 5);
+        assert.equal(cfg.runner.ssh_hosts?.box?.executors?.warm?.telemetry_pool, 'pool-warm');
+      });
+
+      // ensureWorktree auto-links gitignored node_modules/ (directory rule) and keeps worktree clean
+      fs.writeFileSync(path.join(cwd, '.gitignore'), 'node_modules/\n');
+      spawnSync('git', ['-C', cwd, 'add', '.gitignore'], { shell: false, windowsHide: true });
+      spawnSync('git', ['-C', cwd, '-c', 'user.name=T', '-c', 'user.email=t@e.test', 'commit', '-m', 'ignore nm'], { shell: false, windowsHide: true });
+      const baseSha = spawnSync('git', ['-C', cwd, 'rev-parse', 'HEAD'], { encoding: 'utf8', shell: false, windowsHide: true }).stdout.trim();
+      fs.mkdirSync(path.join(cwd, 'node_modules', 'pkg'), { recursive: true });
+      fs.writeFileSync(path.join(cwd, 'node_modules', 'pkg', 'index.js'), 'export default 1;\n');
+      const { createAdapter } = await import('../src/adapter.ts');
+      const realAd = createAdapter(loadConfig(cwd), { repoDir: cwd });
+      const wtPath = path.join(cwd, '.git', 'hufu', 'worktrees', 'T-NM');
+      const ens = await realAd.ensureWorktree!('local', wtPath, 'hufu/T-NM', baseSha);
+      assert.equal(ens.ok, true);
+      assert.equal(fs.existsSync(path.join(wtPath, 'node_modules', 'pkg', 'index.js')), true);
+      const insp = await realAd.inspectWorktree('local', wtPath);
+      assert.equal(insp.clean, true);
+      assert.deepEqual(insp.extra_ignored, []);
+
+      // summarizeVerifyFailure extracts ✖ / Error lines + tail instead of passing ✔ header
+      const { summarizeVerifyFailure } = await import('../src/verify-gate.ts');
+      const noisy = `${Array.from({ length: 40 }, (_, i) => `✔ passing suite ${i} (1.2ms)`).join('\n')}\n✖ critical assertion broke\nAssertionError: expected 2 to equal 3`;
+      const sum = summarizeVerifyFailure(noisy);
+      assert.match(sum, /✖ critical assertion broke/);
+      assert.match(sum, /AssertionError: expected 2 to equal 3/);
+
+      // timeout -> success -> timeout resets streak to 1 (no false cooldown), and dual review cooldown yields all_reviewers_frozen instead of self_review
+      const { store, engine } = boot({
+        codingExecutors: ['a', 'b'],
+        reviewExecutors: ['rev-1', 'rev-2'],
+        workflow: wf('dual'),
+        executors: {
+          a: spec('a', { family: 'fa', roles: ['impl'] }),
+          b: spec('b', { family: 'fb', roles: ['impl'] }),
+          'rev-1': spec('rev-1', { family: 'rc', roles: ['review'], max_concurrency: 1 }),
+          'rev-2': spec('rev-2', { family: 'rd', roles: ['review'] }),
+        },
+        families: { a: 'fa', b: 'fb', 'rev-1': 'rc', 'rev-2': 'rd' },
+      });
+      try {
+        const now = Date.now();
+        const mkDone = (id: string, ex: string, state: string, err: string | null, msAgo: number) => {
+          const ts = new Date(now - msAgo).toISOString();
+          store.insertDispatch({ dispatch_id: id, ticket_id: 'hist', revision: 1, role: 'impl', executor: ex, family: 'fa', host: 'local', state, remote_handle: null, exit_code: err ? 1 : 0, error_code: err, retry_after_at: null, receipt_path: `/tmp/${id}`, created_at: ts, finished_at: ts });
+        };
+        mkDone('h1', 'a', 'error', 'INFRA_TIMEOUT', 180_000);
+        mkDone('h2', 'a', 'done', null, 120_000);
+        mkDone('h3', 'a', 'error', 'INFRA_TIMEOUT', 60_000);
+        store.putTicket(ticket({ id: 'streak-ok', worktree: '/wt/s1' }));
+        const pickA = await engine.kick('streak-ok');
+        assert.equal(pickA.ok, true);
+        assert.equal(store.dispatch(pickA.dispatch_id!)?.executor, 'a');
+        store.finishDispatch(pickA.dispatch_id!, 'cancelled', null, 0, null);
+
+        // Concurrent out-of-order completion: oa1/oa2 start earlier (lower rowid) and timeout AFTER oa3 (higher rowid) finished ok -> cools down 'a'
+        mkDone('oa1', 'a', 'error', 'INFRA_TIMEOUT', 20_000);
+        mkDone('oa2', 'a', 'error', 'INFRA_TIMEOUT', 10_000);
+        mkDone('oa3', 'a', 'done', null, 50_000);
+        store.putTicket(ticket({ id: 'ooo-cool', worktree: '/wt/s2' }));
+        const pickB = await engine.kick('ooo-cool');
+        assert.equal(pickB.ok, true);
+        assert.equal(store.dispatch(pickB.dispatch_id!)?.executor, 'b');
+
+        // Dual review with rev-2 in 2x consecutive INFRA_TIMEOUT cooldown yields all_reviewers_frozen (not self_review waiting_human)
+        const ts1 = new Date(now - 50_000).toISOString(), ts2 = new Date(now - 20_000).toISOString();
+        store.insertDispatch({ dispatch_id: 'rc1', ticket_id: 'hist', revision: 1, role: 'review', executor: 'rev-2', family: 'rd', host: 'local', state: 'error', remote_handle: null, exit_code: 1, error_code: 'INFRA_TIMEOUT', retry_after_at: null, receipt_path: '/tmp/rc1', created_at: ts1, finished_at: ts1 });
+        store.insertDispatch({ dispatch_id: 'rc2', ticket_id: 'hist', revision: 1, role: 'review', executor: 'rev-2', family: 'rd', host: 'local', state: 'error', remote_handle: null, exit_code: 1, error_code: 'INFRA_TIMEOUT', retry_after_at: null, receipt_path: '/tmp/rc2', created_at: ts2, finished_at: ts2 });
+        store.putTicket(ticket({ id: 'dual-cool', worktree: '/wt/dc', author_family: 'fa' }));
+        assert.equal((await engine.beginReviews('dual-cool')).reason, 'all_reviewers_frozen');
+        assert.equal(store.getTicket('dual-cool')?.state, 'queued');
+        store.insertDispatch({ dispatch_id: 'rc3', ticket_id: 'hist', revision: 1, role: 'review', executor: 'rev-1', family: 'rc', host: 'local', state: 'error', remote_handle: null, exit_code: 1, error_code: 'INFRA_TIMEOUT', retry_after_at: null, receipt_path: '/tmp/rc3', created_at: ts1, finished_at: ts1 });
+        store.insertDispatch({ dispatch_id: 'rc4', ticket_id: 'hist', revision: 1, role: 'review', executor: 'rev-1', family: 'rc', host: 'local', state: 'error', remote_handle: null, exit_code: 1, error_code: 'INFRA_TIMEOUT', retry_after_at: null, receipt_path: '/tmp/rc4', created_at: ts2, finished_at: ts2 });
+        assert.equal((await engine.beginReviews('dual-cool')).reason, 'all_reviewers_frozen');
+        assert.equal(store.getTicket('dual-cool')?.state, 'queued');
+
+        // Pre-review gate stops spinning after 2 rework rounds (3 distinct failed hops -> waiting_human + gate_cap card)
+        store.putTicket(ticket({ id: 'gate-cap', worktree: wtPath, base_sha: baseSha, hops: 1, verify_commands: [[process.execPath, '-e', 'process.exit(1)']] }));
+        assert.equal((await engine.beginReviews('gate-cap')).reason, 'verify_failed');
+        assert.equal(store.getTicket('gate-cap')?.state, 'queued');
+        const g2 = store.getTicket('gate-cap')!; g2.hops = 2; store.saveTicket(g2);
+        assert.equal((await engine.beginReviews('gate-cap')).reason, 'verify_failed');
+        assert.equal(store.getTicket('gate-cap')?.state, 'queued');
+        const g3 = store.getTicket('gate-cap')!; g3.hops = 3; store.saveTicket(g3);
+        assert.equal((await engine.beginReviews('gate-cap')).reason, 'verify_failed');
+        assert.equal(store.getTicket('gate-cap')?.state, 'waiting_human');
+        assert.ok(store.listOpenCards().some((c) => c.id === 'card:gate-cap:gate_cap:1'));
+        const rmWt = await realAd.removeWorktreeSafe('local', wtPath, 'hufu/T-NM', baseSha);
+        assert.equal(rmWt.removed, true);
+        assert.equal(fs.existsSync(path.join(cwd, 'node_modules', 'pkg', 'index.js')), true);
+      } finally { store.db.close(); }
     } finally { fs.rmSync(cwd, { recursive: true, force: true }); }
   });
 });

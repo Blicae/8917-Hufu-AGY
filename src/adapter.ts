@@ -349,6 +349,14 @@ export class LocalRunnerAdapter implements RunnerAdapter {
       return asHealth(host, parseJson(run.stdout));
     } catch { return null; }
   }
+  private async linkSharedDeps(worktree: string): Promise<void> {
+    for (const name of ['node_modules', '.venv']) {
+      const src = path.join(this.repoDir, name), dst = path.join(worktree, name);
+      try { if (!fs.statSync(src).isDirectory() || fs.lstatSync(dst, { throwIfNoEntry: false })) continue; } catch { continue; }
+      const ig = await this.exec('git', ['-C', worktree, 'check-ignore', '-q', '--', `${name}/`], { env: this.wEnv(), timeoutMs: 5000 });
+      if (ig.code === 0) { try { fs.symlinkSync(src, dst, process.platform === 'win32' ? 'junction' : 'dir'); } catch { /* ignore fs restriction */ } }
+    }
+  }
   async ensureWorktree(host: string, worktree: string, branch: string, baseSha: string, syncFromSha?: string): Promise<{ ok: boolean; worktree: string; created?: boolean; branch_created?: boolean; synced?: boolean; error?: string }> {
     if (BAD_BRANCH.test(branch) || !SHA40_RE.test(baseSha)) return { ok: false, worktree, error: 'invalid branch or base_sha' };
     if (syncFromSha !== undefined && !SHA40_RE.test(syncFromSha)) return { ok: false, worktree, error: 'invalid sync_from_sha' };
@@ -401,8 +409,10 @@ export class LocalRunnerAdapter implements RunnerAdapter {
           if (ffRes.code !== 0) return { ok: false, worktree: resolved, error: 'ff_merge_failed' };
           const afterRes = await this.exec('git', ['-C', resolved, 'rev-parse', '--verify', 'HEAD'], { env: this.wEnv(), timeoutMs: this.timeoutMs });
           if (afterRes.code !== 0 || afterRes.stdout.trim() !== baseSha) return { ok: false, worktree: resolved, error: 'ff_merge_failed' };
+          await this.linkSharedDeps(resolved);
           return { ok: true, worktree: resolved, created: false, branch_created: false, synced: true };
         }
+        await this.linkSharedDeps(resolved);
         return { ok: true, worktree: resolved, created: false, branch_created: false };
       }
       return { ok: false, worktree, error: 'existing path conflict' };
@@ -417,7 +427,7 @@ export class LocalRunnerAdapter implements RunnerAdapter {
       : ['worktree', 'add', '-b', branch, resolved, baseSha];
     if (!addArgs) return { ok: false, worktree, error: `branch ${branch} already exists at different commit` };
     const add = await this.exec('git', ['-C', this.repoDir, ...addArgs], { env: this.wEnv(), timeoutMs: this.timeoutMs });
-    if (add.code === 0) return { ok: true, worktree: resolved, created: true, branch_created: !branchExists };
+    if (add.code === 0) { await this.linkSharedDeps(resolved); return { ok: true, worktree: resolved, created: true, branch_created: !branchExists }; }
     return { ok: false, worktree, error: (add.stderr || add.stdout || 'worktree add failed').trim().slice(0, 400) || 'worktree add failed' };
   }
   async probeTracker(project: string, iid: number): Promise<TrackerSnapshot> {

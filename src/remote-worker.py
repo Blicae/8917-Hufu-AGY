@@ -1103,6 +1103,18 @@ def _parse_worktrees(repo_dir: str):
             entries.append((res, i == 0, br_line))
     return entries
 
+def _link_shared_deps(main_dir: Path, wt_dir: Path) -> None:
+    for name in ("node_modules", ".venv"):
+        src, dst = main_dir / name, wt_dir / name
+        try:
+            if not src.is_dir() or dst.exists() or dst.is_symlink():
+                continue
+            ig = _git(["git", "-C", str(wt_dir), "check-ignore", "-q", "--", f"{name}/"], capture_output=True)
+            if ig.returncode == 0:
+                os.symlink(str(src), str(dst), target_is_directory=True)
+        except Exception:
+            pass
+
 def handle_ensure_worktree(payload: dict) -> dict:
     req = payload.get("req") or {}
     host_cfg = payload.get("host_cfg") or {}
@@ -1170,7 +1182,9 @@ def handle_ensure_worktree(payload: dict) -> dict:
                 after_r = _git(["git", "-C", str(wt_res), "rev-parse", "--verify", "HEAD"], capture_output=True, text=True)
                 if after_r.returncode != 0 or (after_r.stdout or "").strip() != base_sha:
                     return {"ok": False, "worktree": str(wt_res), "error": "ff_merge_failed"}
+                _link_shared_deps(main_res, wt_res)
                 return {"ok": True, "worktree": str(wt_res), "created": False, "branch_created": False, "synced": True}
+            _link_shared_deps(main_res, wt_res)
             return {"ok": True, "worktree": str(wt_res), "created": False, "branch_created": False}
         return {"ok": False, "worktree": str(wt_res), "error": "existing path conflict"}
     try:
@@ -1187,6 +1201,7 @@ def handle_ensure_worktree(payload: dict) -> dict:
     else:
         r = _git(["git", "-C", repo_dir, "worktree", "add", "-b", branch, str(wt_res), base_sha], capture_output=True, text=True)
     if r.returncode == 0:
+        _link_shared_deps(main_res, wt_res)
         return {"ok": True, "worktree": str(wt_res), "created": True, "branch_created": (not branch_exists)}
     err = (r.stderr or r.stdout or "worktree add failed").strip()[:400]
     return {"ok": False, "worktree": str(wt_res), "error": err or "worktree add failed"}

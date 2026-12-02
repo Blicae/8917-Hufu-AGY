@@ -86,7 +86,19 @@ export async function runVerifyCommand(cwd: string, argv: string[], timeoutMs = 
   }
 }
 
-const runOneVerify = (t: TicketRecord, argv: string[]) => runVerifyCommand(t.worktree, argv, 60_000);
+const ERR_LINE_RE = /^\s*(?:✖|FAIL\b|FAILED\b|ERROR\b|AssertionError\b|Error:|SyntaxError:|TypeError:|ReferenceError:|.*\berror TS\d+:)/i;
+
+/** 提取关键报错行与输出尾部，避免前排大量 `✔` 通过用例淹没真正的失败原因。 */
+export function summarizeVerifyFailure(output: string): string {
+  const safe = redactAuditText(output.slice(-64_000));
+  const lines = safe.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+  const hits = lines.filter((l) => ERR_LINE_RE.test(l)).slice(-8).join(' | ');
+  const tail = [...safe.replace(/\s+/g, ' ').trim()].slice(-500).join('');
+  const merged = hits && !tail.includes(hits) ? `${hits} || ${tail}` : tail;
+  return [...merged].slice(0, 850).join('');
+}
+
+const runOneVerify = (t: TicketRecord, argv: string[]) => runVerifyCommand(t.worktree, argv, 120_000);
 
 type GateHost = Pick<HufuEngine, 'store' | 'adapter' | 'project' | 'trackerKind' | 'allowedIgnored' | 'deadlineMs'>;
 
@@ -125,6 +137,28 @@ export class EngineGates {
     const outside = files.filter((f) => !fileMatchesAllowed(f, allowed)).map((f) => normalizeRepoPath(f) ?? f).sort();
     return outside.length ? { outside, allowed, base, head } : null;
   }
+  private gateFailedHopSet(id: string, rev: number): Set<number> {
+    const hops = new Set<number>();
+    const rows = this.store.db.prepare(`SELECT payload_json FROM audit_log WHERE ticket_id=? AND event_type IN ('scope_violation','verify_failed')`).all(id) as Array<{ payload_json: string }>;
+    for (const r of rows) {
+      try {
+        const p = JSON.parse(r.payload_json) as { revision?: unknown; hop?: unknown };
+        if (p.revision === rev && typeof p.hop === 'number' && p.hop >= 1) hops.add(p.hop);
+      } catch {}
+    }
+    return hops;
+  }
+  private parkOnGateCap(cur: TicketRecord, rev: number, title: string, detail: string): boolean {
+    const set = this.gateFailedHopSet(cur.id, rev);
+    if (cur.hops >= 1) set.add(cur.hops);
+    if (set.size < 3) return false;
+    cur.state = 'waiting_human';
+    this.store.saveTicket(cur);
+    const body = `${detail}\n\n本轮编码已连续 ${set.size} 次未通过进审门禁（最多允许 2 轮自动返修），已暂停自动重跑以防空转。\n可用动作：retry_impl 继续返修；stop 终止。`;
+    this.store.db.prepare(`INSERT OR IGNORE INTO cards(id,ticket_id,expected_revision,kind,title,body,options_json,decision,decided_at) VALUES(?,?,?,?,?,?,?,?,?)`)
+      .run(`card:${cur.id}:gate_cap:${rev}`, cur.id, rev, 'ask', title, body, JSON.stringify(['retry_impl', 'stop']), null, null);
+    return true;
+  }
   private noteScopeViolation(id: string, rev: number, hit: { outside: string[]; allowed: string[]; base: string; head: string }): void {
     const shown = hit.outside.slice(0, 20), more = hit.outside.length > shown.length ? ` 等 ${hit.outside.length} 个文件` : '';
     const line = redactAuditText(`scope_violation: 改动超出 allowed_files。越界: ${shown.join(', ')}${more}。允许: ${hit.allowed.join(', ')}。请把改动收回允许路径并重新提交后再进入审查。`);
@@ -132,8 +166,8 @@ export class EngineGates {
       const cur = this.store.getTicket(id);
       if (!cur || cur.revision !== rev || (cur.state !== 'queued' && cur.state !== 'launching' && cur.state !== 'running')) return;
       cur.pending_input_json = JSON.stringify([...pendingLines(cur.pending_input_json).filter((x) => !x.startsWith('scope_violation:')), line]);
-      cur.state = 'queued'; this.store.saveTicket(cur);
-      this.audit(id, 'scope_violation', String(hit.outside.length), null, { outside: hit.outside.slice(0, 100), allowed_files: hit.allowed, base_sha: hit.base, head_sha: hit.head });
+      this.audit(id, 'scope_violation', String(hit.outside.length), null, { outside: hit.outside.slice(0, 100), allowed_files: hit.allowed, base_sha: hit.base, head_sha: hit.head, revision: rev, hop: cur.hops });
+      if (!this.parkOnGateCap(cur, rev, '门禁越界已达返修上限', line)) { cur.state = 'queued'; this.store.saveTicket(cur); }
     });
   }
   private noteScopeUnread(id: string, rev: number, base: string, head: string): void {
@@ -182,7 +216,7 @@ export class EngineGates {
       const key = this.verifyLockKey(t.id);
       const existing = this.store.getMetaJson<{ owner?: unknown }>(key);
       if (this.store.isProcessLockLive(existing) && existing?.owner !== owner) return null;
-      this.store.setMetaJson(key, { owner, pid: process.pid, rev, expires_at: Date.now() + 90_000 });
+      this.store.setMetaJson(key, { owner, pid: process.pid, rev, expires_at: Date.now() + 150_000 });
       return cur;
     });
   }
@@ -206,7 +240,7 @@ export class EngineGates {
   }
   private noteVerifyFailed(t: TicketRecord, rev: number, argv: string[], output: string): boolean {
     const safeCmd = redactCommandArgv(argv);
-    const clipped = [...redactAuditText(output.slice(0, 32_000)).replace(/\s+/g, ' ').trim()].slice(0, 800).join('');
+    const clipped = summarizeVerifyFailure(output);
     const line = redactAuditText(`verify_failed: ${JSON.stringify(safeCmd)} :: ${clipped}`);
     return this.store.tx(() => {
       const cur = this.currentVerifyTicket(t, rev);
@@ -214,9 +248,8 @@ export class EngineGates {
       const arr = pendingLines(cur.pending_input_json).filter((x) => !x.startsWith('verify_failed:'));
       arr.push(line);
       cur.pending_input_json = JSON.stringify(arr);
-      cur.state = 'queued';
-      this.store.saveTicket(cur);
-      this.audit(t.id, 'verify_failed', safeCmd[0] ?? 'verify', null, pay({ command: safeCmd }, clipped));
+      this.audit(t.id, 'verify_failed', safeCmd[0] ?? 'verify', null, pay({ command: safeCmd, revision: rev, hop: cur.hops }, clipped));
+      if (!this.parkOnGateCap(cur, rev, '校验命令已达返修上限', line)) { cur.state = 'queued'; this.store.saveTicket(cur); }
       return true;
     });
   }
@@ -227,13 +260,13 @@ export class EngineGates {
     const owner = `${process.pid}:${BOOT_ID}:${crypto.randomBytes(4).toString('hex')}`;
     try {
       for (let i = 0; i < cmds.length; i++) {
-        const rem = this.engine.deadlineMs ? this.engine.deadlineMs - Date.now() : 60_000;
+        const rem = this.engine.deadlineMs ? this.engine.deadlineMs - Date.now() : 120_000;
         if (rem <= 0) return 'stale_or_busy';
         const live = this.claimVerifySlot(t, rev, owner);
         if (!live || !fs.existsSync(live.worktree)) return 'stale_or_busy';
         const argv = live.verify_commands?.[i] ?? cmds[i];
         if (!argv) continue;
-        const hit = await runVerifyCommand(live.worktree, argv, Math.min(60_000, rem));
+        const hit = await runVerifyCommand(live.worktree, argv, Math.min(120_000, rem));
         if (this.store.getMetaJson<{ owner?: string }>(this.verifyLockKey(t.id))?.owner !== owner) return 'stale_or_busy';
         if (hit.ok) continue;
         if (this.engine.deadlineMs && Date.now() >= this.engine.deadlineMs) return 'stale_or_busy';

@@ -64,10 +64,12 @@ function configuredExecIds(c: Ctx): Set<string> {
   for (const host of Object.values(c.cfg.runner.ssh_hosts ?? {})) for (const id of Object.keys(host.executors ?? {})) ids.add(id);
   return ids;
 }
-export function bulletinOf(c: Ctx, tickets: TicketRecord[]): BulletinEntry[] {
+export function bulletinOf(c: Ctx, tickets: TicketRecord[], implMap?: ReadonlyMap<string, { executor: string }>, knownExecSet?: ReadonlySet<string>): BulletinEntry[] {
   const byId = new Map(tickets.map((t) => [t.id, t]));
-  const knownExec = configuredExecIds(c);
-  const latestImpl = new Map((c.store.db.prepare(`SELECT ticket_id, executor FROM dispatches WHERE role='impl' AND rowid IN (SELECT MAX(rowid) FROM dispatches WHERE role='impl' GROUP BY ticket_id)`).all() as Array<{ ticket_id: string; executor: string }>).map((r) => [r.ticket_id, r.executor]));
+  const knownExec = knownExecSet ?? configuredExecIds(c);
+  const latestImpl = implMap
+    ? new Map([...implMap.entries()].map(([id, r]) => [id, r.executor]))
+    : new Map((c.store.db.prepare(`SELECT ticket_id, executor FROM dispatches WHERE role='impl' AND rowid IN (SELECT MAX(rowid) FROM dispatches WHERE role='impl' GROUP BY ticket_id)`).all() as Array<{ ticket_id: string; executor: string }>).map((r) => [r.ticket_id, r.executor]));
   const picked = c.store.recentAudit(200, NOISE_LIST);
   return picked.map((a) => {
     const t = byId.get(a.ticket_id), d = a.dispatch_id ? c.store.dispatch(a.dispatch_id) : undefined;

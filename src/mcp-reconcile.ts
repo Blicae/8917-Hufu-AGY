@@ -247,7 +247,11 @@ function quotaCanRetryNow(c: Ctx, t: TicketRecord, isReview: boolean): boolean {
   const payUntil = c.store.lastPayload(t.id, 'quota_freeze')?.until;
   const payMs = typeof payUntil === 'string' ? Date.parse(payUntil) : typeof payUntil === 'number' ? payUntil : NaN;
   if (Number.isFinite(payMs) && payMs > Date.now()) return false;
-  if (isReview ? (c.engine.workflow.review_mode === 'none' || c.engine.selectReviewers(t.author_family, false, t.host, ticketTags(t)).length > 0) : c.engine.codingPool.some((ex) => !executorFreezeActive(c, ex, t.host))) return true;
+  if (isReview ? (c.engine.workflow.review_mode === 'none' || c.engine.selectReviewers(t.author_family, false, t.host, ticketTags(t)).length > 0) : c.engine.codingPool.some((ex) => !executorFreezeActive(c, ex, t.host))) {
+    const isCooled = Boolean(payUntil && Number.isFinite(payMs));
+    if (!isReview && isCooled && Date.now() < payMs) return false;
+    return true;
+  }
   const row = c.store.db.prepare(`SELECT retry_after_at FROM dispatches WHERE ticket_id=? ORDER BY rowid DESC LIMIT 1`).get(t.id) as { retry_after_at: string | null } | undefined;
   const untilMs = row?.retry_after_at ? Date.parse(row.retry_after_at) : NaN;
   return !Number.isFinite(untilMs) || Date.now() >= untilMs;

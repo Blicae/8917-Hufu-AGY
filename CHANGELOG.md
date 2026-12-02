@@ -6,20 +6,30 @@
 
 ### 新增
 
-- **工作区自适应感知与远端 Origin 自动解析**。`hooks.ts` 将近期活跃工作区登记到 `recent-workspaces.json`，未绑定的看板在只有一个活跃工作区时自动打开只读预览。`parseOriginTracker` 从 HTTPS 或 SSH Origin 识别 GitHub、GitLab 的仓库路径。
-- **GitHub / GitLab 四层计划路线可选绑定**。`hufu_set_campaign` 检测到远端仓库且尚未指定绑定模式时，返回立项前向用户显式确认的提示。确认并请求同步后，`tracker-sync.ts` 幂等同步远端 Milestone 和 `stream:*` 标签。快照通过 `today_workload` 提供今日合入工单数、模型派发次数及输入和输出 Token 数。
+- **工作区自适应感知、多仓 Tracker 适配与四层计划路线绑定（[workspace.ts](./src/workspace.ts)、[config.ts](./src/config.ts)、[tracker-sync.ts](./src/tracker-sync.ts)、[mcp-reconcile.ts](./src/mcp-reconcile.ts)）**：
+  - `hooks.ts` 登记近期活跃工作区并在单活跃仓未绑定时自动打开只读预览；`parseOriginTracker` 自动识别 GitHub / GitLab Origin，用户级配置跨平台时自动回退 `auto`；
+  - `hufu_set_campaign` 支持立项确认后幂等同步远端 Milestone、`stream:*` 标签与工单 Issue（合入或关单时自动回写关闭远端 Issue），并在 `today_workload` 提供今日合入数、外模派发数与进出 Token 聚合。
+- **受控分支推送、自动建绑 MR/PR 与权限自检引导（[adapter.ts](./src/adapter.ts)、[mcp-reconcile.ts](./src/mcp-reconcile.ts)、[scripts/doctor.ts](./scripts/doctor.ts)、[skills/hufu-setup/SKILL.md](./skills/hufu-setup/SKILL.md)）**：
+  - 新增 `workflow.auto_publish_mr` 可信预授权链路（严格经 `GIT_TRACE2_EVENT` 校验 `pre-push` 钩子，精准区分 `hook_failed`、`push_auth` 与 `tracker_auth`，自动幂等复用已有 MR/PR 并在缺权限时单线暂挂给出 `doctor` / `hufu_bind_mr` 引导）。
+- **路由层降熵拆分与 3 梯队注水溢出 / 超时故障转移（[route-rank.ts](./src/route-rank.ts)、[review-prompt.ts](./src/review-prompt.ts)、[routing.ts](./src/routing.ts)、[config.ts](./src/config.ts)）**：
+  - 将纯排序与提示词组装拆入 `route-rank.ts`（`132` 行）与 `review-prompt.ts`（`102` 行），`routing.ts` 净降至 `646` 行；新增 `effectiveExecutors` 统一合并 `ssh_hosts.<host>.executors`（支持局部字段覆写与声明式 `coding_tiers` / `review_tiers` 回填）；
+  - 支持单执行器 `max_concurrency` 事务级原子限流、Tier 1 主力注水均衡 → Tier 2 溢位补位 → Tier 3 `escalation` 压轴救场、单票 `INFRA_TIMEOUT` 自动换人与主机近 1h 连续超时滑窗冷却（成功即清零连败计数）、票据标签 `thinking:*` 档位覆盖，以及仓内覆盖用户级 `coding_executors` 的透明告警。
 
-### 修复
+### 修复与编排提效
 
-- **看板工作区续绑**。MCP 服务重启后，已打开的看板用 `lastWorkspaceId` 恢复原工作区的轮询、工单详情与文档预览。对话未显式指定 `cwd` 时开放项目下拉切换。
-- **看板今日统计与全景沙盘**。`isArchivedRow` 将今日已合入工单保留在总览中，直到本地午夜。`Stream` 胶囊显示进度计数，选择已完结路线时自动展开其工单。战报徽标显示今日条数，避免把最多 200 条的历史采样当作今日统计。总览与战报展示今日工作量，窄栏沙盘可切换至加高画布。
+- **20 路高并发压测稳定性根治（[local-runner.ts](./src/local-runner.ts)、[ssh-runner.ts](./src/ssh-runner.ts)、[remote-worker.py](./src/remote-worker.py)、[verify-gate.ts](./src/verify-gate.ts)、[autopilot.ts](./src/autopilot.ts)、[mcp-cards.ts](./src/mcp-cards.ts)）**：
+  - 过滤 Grok 等流式 JSON 巨型 `signature` 帧，确保 `summary` 与 `review-summary.md` 提取脱敏助手正文；未知 SSH 主机 `status`/`cancel` 返回 `remote: 'unknown'` 不误判死亡；GC 白名单严格区分目录段与同名根普通文件（保护根文件 `dist` 不被误删）；
+  - 同波次零文件交集（`changedFilesOverlap === false`）合入免除伪 `merge_base` 拒绝；`autopilot` 在手工补绑 `hufu_bind_mr` 后自动解封历史 `not_ready`，远端合入跳过无效本地工作树校验；`review_cap` 新增 `retry_impl` 携带最新审查摘要原地退回编码。
+- **编排防空转与降本止损四项引擎修复（[adapter.ts](./src/adapter.ts)、[remote-worker.py](./src/remote-worker.py)、[verify-gate.ts](./src/verify-gate.ts)、[review-prompt.ts](./src/review-prompt.ts)）**：
+  - `ensureWorktree` 新建或同步工作树时自动为已声明忽略的 `node_modules` / `.venv` 建立目录 Junction/软链，彻底消除新工作树首轮因缺依赖报错 `Cannot find module '.../tsc'` 的整轮 Token 浪费；
+  - `summarizeVerifyFailure` 改为提取关键 `✖`/`Error` 报错行与输出尾部（替代原截头 800 字导致失败栈被前排 `✔` 淹没的缺陷），并将单轮进审门禁自动打回硬封顶在最多 2 轮返修（超限立停生成 `gate_cap` 卡防 8 跳空转）；
+  - 审查提示词强制禁用重型外部审查 Skill 与构建/测试命令，直接聚焦 `Inline Diff` 极速盲审。
+- **看板工作区续绑与执行器徽章统一聚合（[mcp-snapshot.ts](./src/mcp-snapshot.ts)、[mcp-bulletin.ts](./src/mcp-bulletin.ts)、[ui/views.ts](./src/ui/views.ts)、[ui/panel.ts](./src/ui/panel.ts)）**：
+  - 修复 `revision` 递增间隙 `lastImpl` 查空回退裸 `author_family` 把同一模型拆成两个标签的问题，任务行徽章与顶部汇总条（不限 3 项截断，含原地重试排队票）统一按规范执行器显示名聚合，同时恢复重启续绑、今日统计午夜保留与窄栏加高沙盘。
 
 ### 验证
 
-- `npm run build` 通过。`package.json`、`plugin.json`、MCP 服务和看板构建产物的版本均为 `0.2.13`。
-- `node --test tests/isolation-session.test.ts tests/tracker-sync.test.ts tests/panel-ux.test.ts tests/hygiene.test.ts` 通过（`22/22`，0 失败，0 跳过）。
-- `src/` 与 `scripts/` 类型检查通过。`npm run typecheck` 仍报基线已有的 `TS2322`，[看板测试夹具](./tests/panel-ux.test.ts#L52) 的 `tracker_binding.mode` 使用了类型定义不接受的 `remote`。
-- `node scripts/loc.ts` 实测 `src/` 下 30 个 TypeScript 文件合计 `11,880` 行，单文件最多 `785` 行。运行时 `dependencies` 为 `{}`。
+- `npm run loc`、`npm run typecheck`（`0` 错误）、`npm run build`、`npm run install:plugin`（`13/13` 字节对齐）与 `npm run doctor -- --offline --json`（`ok: true`）全部通过；全部 `src/**/*.ts` 单文件严格 `<= 800` 行，运行时 `dependencies` 为 `{}`。
 
 ## [0.2.12] - 2026-12-02
 

@@ -501,7 +501,7 @@ export function overviewHTML(s: Snap, rows: Row[], opts: OverviewOptions): strin
     const matrixHtml = matrixProgressHTML(visibleRows, showingArchive ? '全盘进度（含历史）' : '活跃与今日进度', finishedStream ? 0 : archivedN, showingArchive, lang);
 
     const cliCounts = new Map<string, number>();
-    for (const r of scopedRows.filter((x) => FLYING_EXEC.has(x.state))) {
+    for (const r of scopedRows.filter((x) => ACTIVE.has(x.state))) {
       const badge = canonExecBadge(r.executor);
       if (!badge) continue;
       cliCounts.set(badge, (cliCounts.get(badge) ?? 0) + 1);

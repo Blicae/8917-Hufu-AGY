@@ -533,7 +533,7 @@ export function snapshot(c: Ctx, workspaces: WorkspaceSummary[] = []) {
     const pool = mergedExecs[id]?.telemetry_pool;
     if (pool) executor_pools[id] = pool;
   }
-  const bulletins = bulletinOf(c, tickets);
+  const bulletins = bulletinOf(c, tickets, implByTicket, knownExecIds);
   const bulletinCounts = c.store.bulletinCounts(NOISE_LIST);
   const busyExecutors = Object.fromEntries(Object.entries(c.store.liveBusyByExecutor()).map(([k, v]) => [k, { ...v, activity: v.activity ? redactViewText(v.activity) : null }]));
   const scored = cachedScoreBundle(c, remoteScoreHosts(tickets, c.store.inflight().map((d) => d.host)));

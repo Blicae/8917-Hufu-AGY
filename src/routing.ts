@@ -73,15 +73,35 @@ export class EngineRouting {
   }
   ticketTags(t: TicketRecord): string[] { return skillList(t.tags_json); }
   private get prompts(): PromptHost { return { maxReview: this.engine.maxReview, workflow: this.engine.workflow, store: this.store }; }
+  private execMaxConc(ex: string, host?: string, pin?: string): number | null {
+    if (pin && ex === pin) return null;
+    const cap = effectiveExecutors(this.engine.executors, this.engine.sshHosts, host)[ex]?.max_concurrency;
+    return typeof cap === 'number' && Number.isInteger(cap) && cap >= 1 ? cap : null;
+  }
   private routeSignals(ticketId: string | undefined, role: 'impl' | 'review', host?: string): Pick<RankContext, 'inFlight' | 'ticketTimedOut' | 'hostTimeouts'> {
     const inFlight: Record<string, number> = {}, ticketTimedOut = new Set<string>();
     const hostTimeouts: Record<string, { n: number; lastTimeoutAt?: string | null; lastSuccessAt?: string | null }> = {};
     if (host) {
       const flights = this.store.db.prepare(`SELECT executor, COUNT(*) AS n FROM dispatches WHERE host=? AND finished_at IS NULL GROUP BY executor`).all(host) as Array<{ executor: string; n: number }>;
       for (const r of flights) inFlight[r.executor] = Number(r.n);
-      const since = new Date(Date.now() - 3_600_000).toISOString();
-      const rows = this.store.db.prepare(`SELECT executor, SUM(CASE WHEN error_code='INFRA_TIMEOUT' AND created_at>=? THEN 1 ELSE 0 END) AS n, MAX(CASE WHEN error_code='INFRA_TIMEOUT' AND created_at>=? THEN COALESCE(finished_at, created_at) END) AS last_to, MAX(CASE WHEN state IN ('done','pass') AND COALESCE(error_code,'')='' THEN finished_at END) AS last_ok FROM dispatches WHERE host=? GROUP BY executor`).all(since, since, host) as Array<{ executor: string; n: number | null; last_to: string | null; last_ok: string | null }>;
-      for (const r of rows) if (Number(r.n) > 0) hostTimeouts[r.executor] = { n: Number(r.n), lastTimeoutAt: r.last_to, lastSuccessAt: r.last_ok };
+      const sinceMs = Date.now() - 3_600_000;
+      const hist = this.store.db.prepare(`SELECT executor, state, error_code, created_at, finished_at FROM dispatches WHERE host=? AND finished_at IS NOT NULL ORDER BY finished_at DESC, rowid DESC LIMIT 400`).all(host) as Array<{ executor: string; state: string; error_code: string | null; created_at: string; finished_at: string }>;
+      const closed = new Set<string>();
+      for (const r of hist) {
+        if (closed.has(r.executor)) continue;
+        if ((r.state === 'done' || r.state === 'pass') && !r.error_code) {
+          if (hostTimeouts[r.executor]) hostTimeouts[r.executor]!.lastSuccessAt = r.finished_at;
+          closed.add(r.executor);
+          continue;
+        }
+        if (r.error_code === 'INFRA_TIMEOUT') {
+          const tsMs = Date.parse(r.finished_at || r.created_at);
+          if (!Number.isFinite(tsMs) || tsMs < sinceMs) { closed.add(r.executor); continue; }
+          const cur = hostTimeouts[r.executor] ?? { n: 0, lastTimeoutAt: r.finished_at || r.created_at, lastSuccessAt: null };
+          cur.n += 1;
+          hostTimeouts[r.executor] = cur;
+        }
+      }
     }
     if (ticketId) {
       const timed = this.store.db.prepare(`SELECT DISTINCT executor FROM dispatches WHERE ticket_id=? AND role=? AND error_code='INFRA_TIMEOUT'`).all(ticketId, role) as Array<{ executor: string }>;
@@ -117,6 +137,8 @@ export class EngineRouting {
     if (t.start_fails >= this.engine.maxStart) return this.engine.fail(t, 'start_fails');
     if (t.review_fails >= this.engine.maxReview) return this.engine.fail(t, 'review_fails');
     const tags = this.ticketTags(t), thinkingOverride = parseTicketThinkingTag(tags);
+    const pol = this.store.getMetaJson<SessionPolicy>(this.engine.policyKey);
+    const implPin = executor ? undefined : validPoolId(pol?.coding_pin);
     let chosen: string | undefined, routeReason = '';
     if (executor) {
       const ranked = this.rankCandidates('impl', [executor], { host: t.host, tags }, t);
@@ -124,8 +146,7 @@ export class EngineRouting {
       if (!chosen) return { ok: false, reason: ranked.concurrencyCapped.length ? 'max_concurrency_reached' : (ranked.skips[0] ?? `executor_rejected:${executor}`) };
       routeReason = `explicit:${chosen}`;
     } else {
-      const pol = this.store.getMetaJson<SessionPolicy>(this.engine.policyKey);
-      const pin = validPoolId(pol?.coding_pin);
+      const pin = implPin;
       let boost = validPoolId(pol?.coding_boost);
       const hasNudge = pendingLines(t.pending_input_json).some((x) => x.startsWith('clean_commit_nudge:'));
       if (!boost && hasNudge && t.author_family) {
@@ -142,7 +163,7 @@ export class EngineRouting {
         if (ranked.concurrencyCapped.length) return { ok: false, reason: 'max_concurrency_reached' };
         const cands = [...new Set([...(pin ? [pin] : []), ...this.engine.codingPool])];
         const untils = cands.map((ex) => this.isFrozen(ex, t.host)).filter((u): u is string => Boolean(u)).sort();
-        const until = untils[0] ?? new Date(Date.now() + 60_000).toISOString();
+        const until = untils[0] ?? ranked.cooldownUntil ?? new Date(Date.now() + 60_000).toISOString();
         this.store.tx(() => {
           const cur = this.store.getTicket(id);
           if (cur && cur.state === 'queued' && !this.quotaFreezeStillActive(id)) {
@@ -157,11 +178,16 @@ export class EngineRouting {
     if (!fam && this.engine.sshHosts?.[t.host]?.executors?.[chosen]) return { ok: false, reason: `unknown_family:${chosen}` };
     const d = this.engine.blank(t, 'impl', chosen, fam || chosen);
     if (thinkingOverride) d.thinking = thinkingOverride;
+    const maxExecInFlight = this.execMaxConc(chosen, t.host, implPin);
     const claim = this.store.tx(() => this.gates.verifyLockActive(id) ? 'verifying'
-      : this.store.claimWorktreeDispatch(id, d, fam || chosen, maxHostInFlight));
+      : this.store.claimWorktreeDispatch(id, d, fam || chosen, maxHostInFlight, maxExecInFlight));
     if (claim === 'verifying') return { ok: false, reason: 'worktree_busy' };
     if (!claim) {
-      return { ok: false, reason: this.engine.isStopIntentLive(id) ? 'stopping' : (maxHostInFlight != null && !this.store.isWorktreeProtected(t.worktree, t.host) ? 'max_concurrency_reached' : 'worktree_busy') };
+      if (this.engine.isStopIntentLive(id)) return { ok: false, reason: 'stopping' };
+      if (!this.store.isWorktreeProtected(t.worktree, t.host) && ((maxHostInFlight != null && this.store.hostActiveCount(t.host) >= maxHostInFlight) || (maxExecInFlight != null && this.store.executorActiveCount(chosen, t.host) >= maxExecInFlight))) {
+        return { ok: false, reason: 'max_concurrency_reached' };
+      }
+      return { ok: false, reason: 'worktree_busy' };
     }
     this.store.tx(() => this.audit(id, 'route', routeReason, d.dispatch_id, { role: 'impl', executor: chosen, family: fam }));
     this.engine.starting.add(d.dispatch_id);
@@ -200,18 +226,18 @@ export class EngineRouting {
     } finally { this.engine.starting.delete(d.dispatch_id); this.engine.unstarted.delete(d.dispatch_id); }
   }
   /** none → []；按家族去重并跳过冷却期与超红线执行器后，standard/matt/single 需 1 个、dual 需 2 个异族审查器。 */
-  selectReviewers(author: string | ReadonlySet<string> | null | undefined, includeFrozen = false, host?: string, tags?: string[], ignoreTelemetry = false, ticket?: TicketRecord): string[] {
-    return this.reviewSelection(author, includeFrozen, host, tags, ignoreTelemetry, ticket).executors;
+  selectReviewers(author: string | ReadonlySet<string> | null | undefined, includeFrozen = false, host?: string, tags?: string[], ignoreTelemetry = false, ticket?: TicketRecord, ignoreCooldown = false): string[] {
+    return this.reviewSelection(author, includeFrozen, host, tags, ignoreTelemetry, ticket, ignoreCooldown).executors;
   }
-  private reviewSelection(author: string | ReadonlySet<string> | null | undefined, includeFrozen = false, host?: string, tags?: string[], ignoreTelemetry = false, ticket?: TicketRecord) {
-    const empty = { executors: [] as string[], concurrencyCapped: [] as string[] };
+  private reviewSelection(author: string | ReadonlySet<string> | null | undefined, includeFrozen = false, host?: string, tags?: string[], ignoreTelemetry = false, ticket?: TicketRecord, ignoreCooldown = false) {
+    const empty = { executors: [] as string[], concurrencyCapped: [] as string[], cooldownUntil: null as string | null, pin: undefined as string | undefined };
     if (this.engine.workflow.review_mode === 'none') return empty;
     const pol = this.store.getMetaJson<SessionPolicy>(this.engine.policyKey);
     const pin = validPoolId(pol?.review_pin), boost = validPoolId(pol?.review_boost);
     const authorFams = new Set(author && typeof author !== 'string' ? author : [this.normAuthorFam(author, host)]);
     authorFams.delete('');
     if (!authorFams.size) return empty;
-    const ranked = this.rankCandidates('review', [...(pin ? [pin] : []), ...this.engine.reviewPool], { host, tags, pin, boost, authorFams, includeFrozen, ignoreTelemetry }, ticket);
+    const ranked = this.rankCandidates('review', [...(pin ? [pin] : []), ...this.engine.reviewPool], { host, tags, pin, boost, authorFams, includeFrozen, ignoreTelemetry, ignoreCooldown }, ticket);
     let cands = ranked.ordered;
     if (!cands.length && ranked.telCapped.length && this.engine.routing.on_all_capped === 'fallback_lowest') cands = [...ranked.telCapped].sort((a, b) => a.used - b.used).map((x) => x.ex);
     const seen = new Set<string>(), eligible: string[] = [];
@@ -221,7 +247,7 @@ export class EngineRouting {
       seen.add(fam); eligible.push(ex);
     }
     const need = this.engine.workflow.review_mode === 'dual' ? 2 : 1;
-    return { executors: eligible.length < need ? [] : eligible.slice(0, need), concurrencyCapped: ranked.concurrencyCapped };
+    return { executors: eligible.length < need ? [] : eligible.slice(0, need), concurrencyCapped: ranked.concurrencyCapped, cooldownUntil: ranked.cooldownUntil ?? null, pin };
   }
   takeoverCardBody(t: TicketRecord, lead: string, actions: string): string { return renderTakeoverCard(this.prompts, t, lead, actions); }
   /** 进审前验净树、工作树锁与 HEAD !== base_sha，然后派发异家族审查。siblings 只注入提示词。 */
@@ -323,10 +349,10 @@ export class EngineRouting {
     const executors = picked.executors;
     if (!executors.length && picked.concurrencyCapped.length) return { ok: false, reason: 'max_concurrency_reached' };
     if (!executors.length) {
-      const structural = this.selectReviewers(authorFams, true, t.host, tags, true);
+      const structural = this.selectReviewers(authorFams, true, t.host, tags, true, t, true);
       if (structural.length) {
         const untils = structural.map((ex) => this.isFrozen(ex, t.host)).filter((u): u is string => Boolean(u)).sort();
-        const until = untils[0] ?? new Date(Date.now() + 60_000).toISOString();
+        const until = untils[0] ?? picked.cooldownUntil ?? new Date(Date.now() + 60_000).toISOString();
         this.store.tx(() => {
           const cur = this.store.getTicket(id);
           if (cur && cur.revision === rev && cur.state === 'queued' && !this.quotaFreezeStillActive(id)) {
@@ -383,7 +409,12 @@ export class EngineRouting {
         txOutcome = 'self_review';
         return false;
       }
-      actualBatch = unFrozen.slice(0, batchLimit);
+      const openSlot = unFrozen.filter((ex) => {
+        const cap = this.execMaxConc(ex, cur.host, picked.pin);
+        return cap == null || this.store.executorActiveCount(ex, cur.host) < cap;
+      });
+      if (!openSlot.length) { txOutcome = 'max_concurrency_reached'; return false; }
+      actualBatch = openSlot.slice(0, batchLimit);
       if (maxHostInFlight != null) {
         const used = this.store.hostActiveCount(cur.host);
         const room = maxHostInFlight - used;
@@ -501,7 +532,13 @@ export class EngineRouting {
         txReason = 'self_review';
         return false;
       }
-      actualBatch = txReady.slice(0, Math.max(1, Math.floor(maxParallel)));
+      const revPin = validPoolId(this.store.getMetaJson<SessionPolicy>(this.engine.policyKey)?.review_pin);
+      const openReady = txReady.filter((ex) => {
+        const cap = this.execMaxConc(ex, cur.host, revPin);
+        return cap == null || this.store.executorActiveCount(ex, cur.host) < cap;
+      });
+      if (!openReady.length) { txReason = 'max_concurrency_reached'; return false; }
+      actualBatch = openReady.slice(0, Math.max(1, Math.floor(maxParallel)));
       if (maxHostInFlight != null) {
         const used = this.store.hostActiveCount(cur.host);
         const room = maxHostInFlight - used;

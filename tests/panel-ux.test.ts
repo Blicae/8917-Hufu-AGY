@@ -103,20 +103,20 @@ test('poll, ticket details and documents remember the workspace and tool input l
 });
 
 const BASE = 'a'.repeat(40);
-const EXEC = 'pi-minimax';
-const MODEL = 'MiniMax-M3.1-Flash-Preview';
+const EXEC = 'alpha-exec';
+const MODEL = 'alpha-v3-preview';
 
 function ticket(overrides: Partial<TicketRecord> = {}): TicketRecord {
   return {
     id: 'T-1', title: '测试票据', state: 'running', revision: 1, host: 'local', worktree: '/test/worktree',
     branch: 'test/domain', target_branch: 'main', base_sha: BASE, head_sha: null, reviewed_sha: null,
-    author_family: 'minimax', mr_iid: null, mr_url: null, start_fails: 0, review_fails: 0, hops: 0,
+    author_family: 'alpha', mr_iid: null, mr_url: null, start_fails: 0, review_fails: 0, hops: 0,
     pending_input_json: '[]', updated_at: '2026-12-02T03:00:00.000Z', ...overrides,
   };
 }
 function dispatch(overrides: Partial<DispatchRecord> = {}): DispatchRecord {
   return {
-    dispatch_id: 'D-1', ticket_id: 'T-1', revision: 1, role: 'impl', executor: EXEC, family: 'minimax', host: 'local',
+    dispatch_id: 'D-1', ticket_id: 'T-1', revision: 1, role: 'impl', executor: EXEC, family: 'alpha', host: 'local',
     state: 'done', remote_handle: null, exit_code: 0, error_code: null, retry_after_at: null,
     receipt_path: '/test/receipt.json', created_at: '2026-12-02T03:00:00.000Z', finished_at: '2026-12-02T03:05:00.000Z',
     model_version: MODEL, thinking: 'high', ...overrides,
@@ -150,14 +150,14 @@ test('revision gap keeps the latest impl executor instead of the bare author fam
   assert.equal(flying?.executor, EXEC);
   assert.equal(track?.executor, EXEC);
   assert.equal(bulletin?.executor, EXEC);
-  assert.notEqual(flying?.executor, 'minimax');
+  assert.notEqual(flying?.executor, 'alpha');
   assert.equal(flying?.model_version, MODEL);
   assert.equal(track?.model_version, MODEL);
 });
 
 test('a new ticket does not leak a bare author family into the executor field', (t) => {
   const c = isolate(t);
-  c.store.putTicket(ticket({ id: 'T-NEW', state: 'queued', branch: 'test/new', author_family: 'minimax' }));
+  c.store.putTicket(ticket({ id: 'T-NEW', state: 'queued', branch: 'test/new', author_family: 'alpha' }));
   c.store.putTicket(ticket({ id: 'T-KNOWN', state: 'queued', branch: 'test/known', author_family: 'codex' }));
   c.store.audit('T-NEW', 'retry_impl', 'fresh');
   const s = snapshot(c);
@@ -178,7 +178,7 @@ test('overview chips aggregate one canonical executor across coding and review r
   assert.match(html, new RegExp(`${EXEC} ×2`));
   assert.equal((html.match(/class="grp-cli"/g) ?? []).length, 1);
   assert.equal((html.match(new RegExp(`<span>${EXEC}</span>`, 'g')) ?? []).length, 2);
-  assert.doesNotMatch(html, /MiniMax-M3\.1-Flash-Preview/);
+  assert.doesNotMatch(html, /alpha-v3-preview/);
 });
 
 test('overview chips keep every concurrent executor past the old three-chip cap', () => {
@@ -216,4 +216,16 @@ test('ssh host executor telemetry pools reach the snapshot', (t) => {
   assert.equal(s.flying.find((row) => row.id === 'T-SSH')?.executor, EXEC);
   assert.equal(s.flying.find((row) => row.id === 'T-SSH')?.model_version, MODEL);
   assert.equal(s.flying.find((row) => row.id === 'T-SSH')?.thinking, 'high');
+});
+
+test('in-place retried queued ticket keeps prior impl badge in both row and top summary bar', () => {
+  const now = new Date().toISOString();
+  const snap: Snap = { flying: [
+    { id: 'T-RUN', title: '运行中', state: 'running', executor: EXEC, updated_at: now },
+    { id: 'T-QUEUED-RETRY', title: '原地重试排队', state: 'queued', executor: EXEC, updated_at: now },
+    { id: 'T-QUEUED-NEW', title: '新建未派发', state: 'queued', executor: null, updated_at: now },
+  ] };
+  const html = renderOverview(snap);
+  assert.match(html, new RegExp(`${EXEC} ×2`));
+  assert.equal((html.match(/class="cli-chip"/g) ?? []).length, 2);
 });

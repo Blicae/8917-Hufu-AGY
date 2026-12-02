@@ -157,11 +157,15 @@ CREATE TABLE IF NOT EXISTS audit_log (seq INTEGER PRIMARY KEY AUTOINCREMENT, tic
   worktreeBusy(worktree: string, host?: string, excludeTicketId?: string): string | undefined {
     return this.isWorktreeProtected(worktree, host, excludeTicketId);
   }
-  claimWorktreeDispatch(ticketId: string, d: DispatchRecord, authorFamily?: string, maxHostInFlight?: number | null): boolean {
+  executorActiveCount(executor: string, host: string): number {
+    return Number((this.db.prepare(`SELECT COUNT(*) c FROM dispatches WHERE host=? AND executor=? AND finished_at IS NULL`).get(host, executor) as { c: number | bigint }).c);
+  }
+  claimWorktreeDispatch(ticketId: string, d: DispatchRecord, authorFamily?: string, maxHostInFlight?: number | null, maxExecInFlight?: number | null): boolean {
     return this.tx(() => {
       const t = this.getTicket(ticketId);
       if (!t || this.isStopIntentLive(ticketId) || this.isWorktreeProtected(t.worktree, t.host) || t.state !== 'queued') return false;
       if (maxHostInFlight != null && this.hostActiveCount(t.host) >= maxHostInFlight) return false;
+      if (maxExecInFlight != null && this.executorActiveCount(d.executor, t.host) >= maxExecInFlight) return false;
       t.state = 'launching'; if (authorFamily) t.author_family = authorFamily;
       this.saveTicket(t); this.insertDispatch(d); this.audit(ticketId, 'claim_worktree', d.dispatch_id, d.dispatch_id);
       return true;

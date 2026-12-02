@@ -309,8 +309,11 @@ export function resolveExecutorFamily(
   const hostSpec = opts.host && opts.host !== 'local' ? opts.sshHosts?.[opts.host]?.executors?.[trimmed] : undefined;
   if (hostSpec) {
     if (hostSpec.family?.trim()) return normVal(hostSpec.family);
-    const cmdBase = path.basename(hostSpec.command).replace(/\.(?:exe|cmd|bat|mjs|cjs|js)$/i, '');
-    return normalizeFamilyName(cmdBase);
+    if (hostSpec.command?.trim()) {
+      const cmdBase = path.basename(hostSpec.command).replace(/\.(?:exe|cmd|bat|mjs|cjs|js)$/i, '');
+      const fromHostCmd = normalizeFamilyName(cmdBase);
+      if (fromHostCmd) return fromHostCmd;
+    }
   }
   const famHit = opts.families?.[trimmed] ?? opts.families?.[trimmed.toLowerCase()];
   if (typeof famHit === 'string' && famHit.trim()) return normVal(famHit);
@@ -324,14 +327,20 @@ export function resolveExecutorFamily(
   return normalizeFamilyName(trimmed);
 }
 
-/** 同名浅合并：主机覆写盖过全局。`local` 或该主机无 executors 时只返回全局副本。 */
+/** 同名浅合并：主机覆写盖过全局，空命令继承全局或内置同名命令。 */
 export function effectiveExecutors(executors?: Record<string, ExecutorSpec>, sshHosts?: Record<string, SshHostSpec>, host?: string): Record<string, ExecutorSpec> {
   const base = { ...(executors ?? {}) };
   if (!host || host === 'local') return base;
   const over = sshHosts?.[host]?.executors;
   if (!over) return base;
   const out: Record<string, ExecutorSpec> = { ...base };
-  for (const [name, spec] of Object.entries(over)) out[name] = { ...(base[name] ?? {}), ...spec };
+  for (const [name, spec] of Object.entries(over)) {
+    const prev = base[name];
+    const merged: ExecutorSpec = { ...(prev ?? {}), ...spec, command: spec.command?.trim() || prev?.command || name };
+    if (spec.coding_tier === undefined && prev?.coding_tier !== undefined) merged.coding_tier = prev.coding_tier;
+    if (spec.review_tier === undefined && prev?.review_tier !== undefined) merged.review_tier = prev.review_tier;
+    out[name] = merged;
+  }
   return out;
 }
 
