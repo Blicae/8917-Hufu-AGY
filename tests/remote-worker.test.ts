@@ -16,6 +16,7 @@ import {
   runSshOp,
 } from '../src/ssh-runner.ts';
 import { extractCliUsage } from '../src/token-ledger.ts';
+import { isTestCommand, parseTestAssertionInvariant } from '../src/verify-gate.ts';
 
 const root = process.cwd();
 const srcPy = path.join(root, 'src', 'remote-worker.py');
@@ -651,6 +652,257 @@ print(json.dumps(ns['read_json'](rdir / 'state.json')['launch']['argv']))
     assert.equal((renRemote.out as { ok: boolean; error?: string }).error, 'worktree_ignored_conflict');
     assert.equal(fs.readFileSync(path.join(wtSync, 'ren-ignored.txt'), 'utf8'), 'preserve-ren\n');
   } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+function jsonType(line: string): string | null {
+  try { const value = JSON.parse(line) as unknown; return value && typeof value === 'object' && !Array.isArray(value) && typeof (value as { type?: unknown }).type === 'string' ? (value as { type: string }).type : null; } catch { return null; }
+}
+const END_TYPES = ['exec.result', 'result', 'turn.completed', 'end'];
+
+test('remote worker mirrors the TS assertion invariant, zombie state, and generic end frames', () => {
+  const py = findPython();
+  const NODE_SKIP_SAMPLE = ['✔ passing (0.6602ms)', '﹣ conditional (0.1078ms) # posix only', 'ℹ tests 2', 'ℹ suites 0', 'ℹ pass 1', 'ℹ fail 0', 'ℹ cancelled 0', 'ℹ skipped 1', 'ℹ todo 0', 'ℹ duration_ms 182.2451', ''].join('\n');
+  const cases = [
+    { argv: ['node', '--test', 'tests/'], output: 'ℹ tests 0\nℹ pass 0\nℹ fail 0\nℹ skipped 0\nℹ todo 0\n' },
+    { argv: ['node', '--test', 'tests/skip.test.ts'], output: NODE_SKIP_SAMPLE },
+    { argv: ['node', '--test', 'tests/'], output: 'ℹ tests 12\nℹ pass 12\nℹ fail 0\nℹ skipped 0\nℹ todo 0\n' },
+    { argv: ['node', '--test', 'tests/'], output: 'build finished\n' },
+    { argv: ['node', '--test-only'], output: '' },
+    { argv: ['pytest', '-q'], output: '========== no tests ran in 0.01s ==========\n' },
+    { argv: ['python3.12', '-m', 'pytest', '-q'], output: '=================== 3 passed, 1 skipped in 0.02s ===================\n' },
+    { argv: ['vitest', 'run'], output: '      Tests  10 passed (10)\n' },
+    { argv: ['jest', '--ci'], output: 'Tests: 1 skipped, 4 passed, 5 total\n' },
+    { argv: ['C:\\tools\\node.exe', '--test', 'a.test.ts'], output: '1..2\n# tests 2\n# pass 2\n# fail 0\n# skipped 0\n# todo 0\n' },
+    { argv: ['npm', 'test'], output: 'ℹ tests 0\nℹ pass 0\n' },
+    { argv: ['tsc', '--noEmit'], output: '' },
+    { argv: ['npm', 'run', 'build'], output: '' },
+    { argv: ['node', 'scripts/loc.ts'], output: ' TOTAL 12900' },
+    { argv: ['node', 'dist/cli.js', '--test-mode'], output: '' },
+  ];
+  const lines = [
+    '{"type":"exec.result","usage":{"input_tokens":7}}', '{"type":"result","is_error":true}', '{"type":"turn.completed"}', '{"type":"end"}',
+    'VERDICT: PASS', '{"type":"item.completed"}', '{broken', 'not json', '[1,2]', '{"type":"error"}', '{"type":"result","subtype":"error"}', '',
+  ];
+  const stats = ['4242 (code (worker) x) Z 1 4241 4241', '7 (a (b) c) R 1 0 0', '77 (node) X 0 0', 'no parens here', ''];
+  const probe = `
+import json, os, subprocess, sys, time
+from pathlib import Path
+ns = {'__name__': 'rw_mod'}
+exec(Path(${JSON.stringify(srcPy)}).read_text(encoding='utf-8'), ns)
+inp = json.loads(sys.stdin.read())
+real = None
+if sys.platform.startswith('linux'):
+    child = subprocess.Popen(['sleep', '0'])
+    time.sleep(0.3)
+    try:
+        os.kill(child.pid, 0)
+        visible = True
+    except OSError:
+        visible = False
+    real = {'kill_visible': visible, 'alive': ns['is_alive'](child.pid)}
+    child.wait()
+print(json.dumps({
+    'invariant': [ns['_assertion_invariant'](case['argv'], case['output']) for case in inp['cases']],
+    'test_command': [ns['_test_command'](case['argv']) for case in inp['cases']],
+    'zombie': [ns['_zombie_state'](text) for text in inp['stats']],
+    'state': [ns['_stat_state'](text) for text in inp['stats']],
+    'end': [[ns['sees_end_marker'](line, 'review'), ns['sees_end_marker'](line, 'impl')] for line in inp['lines']],
+    'proto': [ns['sees_protocol_error'](line) for line in inp['lines']],
+    'alive': [ns['is_alive'](0), ns['is_alive'](-5), ns['is_alive']('7'), ns['is_alive'](None)],
+    'real': real,
+}))
+`;
+  const out = JSON.parse(execFileSync(py, ['-c', probe], { input: JSON.stringify({ cases, stats, lines }), encoding: 'utf8', shell: false, windowsHide: true, env: { ...process.env, PYTHONIOENCODING: 'utf-8' } })) as Record<string, any>;
+  // P-01 断言计数不变量：Python 远端与 TS 本地逐例同判（None ↔ null）。
+  assert.deepEqual(out.invariant, cases.map((case_) => parseTestAssertionInvariant(case_.argv, case_.output)));
+  assert.deepEqual(out.test_command, cases.map((case_) => isTestCommand(case_.argv)));
+  assert.deepEqual(out.zombie, [true, false, true, false, false]);
+  assert.deepEqual(out.state, ['Z', 'R', 'X', '', '']);
+  assert.deepEqual(out.end, lines.map((line) => [END_TYPES.includes(jsonType(line) ?? '') || /^VERDICT:\s*(?:PASS|FAIL|ASK)\b/i.test(line), END_TYPES.includes(jsonType(line) ?? '')]));
+  assert.deepEqual(out.proto, lines.map((line) => ['{"type":"result","is_error":true}', '{"type":"error"}', '{"type":"result","subtype":"error"}'].includes(line)));
+  assert.deepEqual(out.alive, [false, false, false, false]);
+  // Linux 真僵尸：kill(pid, 0) 仍可见，但 /proc 状态位为 Z，必须判死。
+  if (out.real) {
+    assert.equal(out.real.kill_visible, true);
+    assert.equal(out.real.alive, false);
+  }
+});
+
+function runWorkerFile(py: string, stateFile: string, env: NodeJS.ProcessEnv): Promise<{ code: number | null; stdout: string; stderr: string }> {
+  return new Promise((resolve) => {
+    const child = spawn(py, [srcPy, '--worker', stateFile], { shell: false, windowsHide: true, env, stdio: ['ignore', 'pipe', 'pipe'] });
+    let stdout = '', stderr = '';
+    child.stdout?.on('data', (c) => { stdout += c; });
+    child.stderr?.on('data', (c) => { stderr += c; });
+    child.on('error', (err) => resolve({ code: null, stdout, stderr: stderr + err.message }));
+    child.on('close', (code) => resolve({ code, stdout, stderr }));
+  });
+}
+
+function initRepo(dir: string): string {
+  fs.mkdirSync(dir, { recursive: true });
+  git(dir, ['init', '-b', 'main']);
+  git(dir, ['config', 'user.email', 'runner@example.com']);
+  git(dir, ['config', 'user.name', 'runner']);
+  fs.writeFileSync(path.join(dir, 'a.txt'), 'a\n');
+  git(dir, ['add', 'a.txt']);
+  git(dir, ['commit', '-m', 'init']);
+  return git(dir, ['rev-parse', 'HEAD']);
+}
+
+async function workerCase(py: string, tmp: string, name: string, repo: string, script: string, req: Record<string, unknown>): Promise<any> {
+  const rdir = path.join(tmp, name);
+  fs.mkdirSync(rdir, { recursive: true });
+  const stateFile = path.join(rdir, 'state.json');
+  fs.writeFileSync(stateFile, JSON.stringify({ req: { dispatch_id: `hb-${name}`, worktree: repo, executor: 'x', role: 'impl', ...req }, spec: {}, launch: { argv: [process.execPath, script], prompt_mode: 'file' }, host_cfg: {} }));
+  const env = { ...process.env };
+  delete env.NODE_TEST_CONTEXT;
+  const ran = await runWorkerFile(py, stateFile, env);
+  assert.equal(ran.code, 0, ran.stderr);
+  const resultFile = path.join(rdir, 'result.json');
+  assert.equal(fs.existsSync(resultFile), true, ran.stderr || ran.stdout);
+  return JSON.parse(fs.readFileSync(resultFile, 'utf8'));
+}
+
+test('remote worker heartbeat counts a late commit, keeps the sliding grace, bounds chatter, and settles on exec.result', async () => {
+  const py = findPython();
+  const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'hufu-rw-hb-')));
+  const write = (name: string, lines: string[]) => { const file = path.join(tmp, name); fs.writeFileSync(file, `${lines.join('\n')}\n`); return file; };
+  try {
+    // 1. 临门新提交：timeout_ms 内此后再无输出，但 3000ms 时落了新 commit → HEAD 变化算心跳，滑动宽限续命，不判超时。
+    const late = path.join(tmp, 'late');
+    const before = initRepo(late);
+    const lateScript = write('late.js', [
+      "const fs = require('node:fs');",
+      "const { execFileSync } = require('node:child_process');",
+      "setTimeout(() => process.stdout.write('working\\n'), 1000);",
+      "setTimeout(() => { fs.writeFileSync('a.txt', 'late\\n'); execFileSync('git', ['add', 'a.txt']); execFileSync('git', ['commit', '-m', 'late'], { stdio: 'ignore' }); }, 3000);",
+      'setTimeout(() => process.exit(0), 4500);',
+    ]);
+    const lateRes = await workerCase(py, tmp, 'late', late, lateScript, { timeout_ms: 4000 });
+    assert.equal(lateRes.timed_out, false, `late: timed out after ${lateRes.worker_duration_ms}ms`);
+    assert.equal(lateRes.exit_code, 0);
+    assert.notEqual(lateRes.head_sha, before);
+    assert.equal(git(late, ['rev-parse', 'HEAD']), lateRes.head_sha);
+    assert.ok(lateRes.worker_duration_ms < 10_000, `late case took ${lateRes.worker_duration_ms}ms`);
+    assert.equal(finalizeRawResult(lateRes).kind, 'done');
+
+    // 2. 短促输出后正常退出：滑动宽限内持续有心跳，不误判超时（原有行为不回归）。
+    const brief = path.join(tmp, 'brief');
+    initRepo(brief);
+    const briefScript = write('brief.js', [
+      "process.stdout.write('start\\n');",
+      "setTimeout(() => process.stdout.write('tick\\n'), 500);",
+      "setTimeout(() => process.stdout.write('tock\\n'), 1000);",
+      'setTimeout(() => process.exit(0), 1150);',
+    ]);
+    const briefRes = await workerCase(py, tmp, 'brief', brief, briefScript, { timeout_ms: 1000 });
+    assert.equal(briefRes.timed_out, false, `brief: timed out after ${briefRes.worker_duration_ms}ms`);
+    assert.equal(briefRes.exit_code, 0);
+
+    // 3. 持续输出但永不结束：滑动宽限不能无限续命，hard_max 封顶后判 INFRA_TIMEOUT。
+    const endless = path.join(tmp, 'endless');
+    initRepo(endless);
+    const endlessScript = write('endless.js', ["setInterval(() => process.stdout.write('tick\\n'), 100);"]);
+    const endlessRes = await workerCase(py, tmp, 'endless', endless, endlessScript, { timeout_ms: 600 });
+    assert.equal(endlessRes.timed_out, true);
+    assert.ok(endlessRes.worker_duration_ms < 10_000, `endless case took ${endlessRes.worker_duration_ms}ms`);
+    const endlessObs = finalizeRawResult(endlessRes);
+    assert.equal(endlessObs.kind, 'error');
+    assert.equal(endlessObs.error_code, 'INFRA_TIMEOUT');
+
+    // 4. 通用结束帧 exec.result：输出后进程挂住，tail_grace 到期即收尾并按正常完成处理。
+    const frame = path.join(tmp, 'frame');
+    initRepo(frame);
+    const frameScript = write('frame.js', ['setTimeout(() => process.stdout.write(\'{"type":"exec.result"}\\n\'), 100);']);
+    const frameRes = await workerCase(py, tmp, 'frame', frame, frameScript, { timeout_ms: 60_000, tail_grace_ms: 400 });
+    assert.equal(frameRes.timed_out, false);
+    assert.equal(frameRes.exit_code, 0);
+    assert.ok(frameRes.worker_duration_ms < 10_000, `frame case took ${frameRes.worker_duration_ms}ms`);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('verify-patch op replays the allowed patch in a detached verifier worktree, enforces scope and the assertion invariant, and cleans up', async () => {
+  const py = findPython();
+  const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'hufu-rw-vp-')));
+  const repo = path.join(tmp, 'repo');
+  const runs = path.join(tmp, 'runs');
+  const wtRoot = path.join(tmp, 'wt');
+  // 子进程里的真实 `node --test` 需要脱离外层 node:test 上下文，才会打印断言汇总行。
+  const savedCtx = process.env.NODE_TEST_CONTEXT;
+  delete process.env.NODE_TEST_CONTEXT;
+  try {
+    initRepo(repo);
+    fs.mkdirSync(path.join(repo, 'src'));
+    fs.mkdirSync(path.join(repo, 'tests'));
+    fs.writeFileSync(path.join(repo, 'src', 'ok.ts'), 'export const ok = 1;\n');
+    fs.writeFileSync(path.join(repo, 'tests', 'skip.test.ts'), "const test = require('node:test');\ntest('runs', () => {});\ntest('posix only', { skip: true }, () => {});\n");
+    git(repo, ['add', '.']);
+    git(repo, ['commit', '-m', 'base']);
+    const base = git(repo, ['rev-parse', 'HEAD']);
+    fs.writeFileSync(path.join(repo, 'src', 'ok.ts'), 'export const ok = 2;\n');
+    git(repo, ['add', '.']);
+    git(repo, ['commit', '-m', 'head']);
+    const head = git(repo, ['rev-parse', 'HEAD']);
+    let sshTimeoutMs = 0;
+    const localPyExec = async (_bin: string, args: string[], opts: { stdinText?: string; timeoutMs?: number }) => {
+      const remoteCmd = args.at(-1) ?? '';
+      const matched = remoteCmd.match(/-c\s+"([^"]+)"/);
+      assert.ok(matched?.[1], 'expected inline -c bootstrap');
+      sshTimeoutMs = opts.timeoutMs ?? 0;
+      return defaultSshExec(py, ['-u', '-c', matched[1]], opts);
+    };
+    const envCfg = {
+      sshHosts: { 'gpu-box': { ssh_host: 'compute.example.test', runs_dir: runs, repo_dir: repo, worktrees_root: wtRoot } },
+    };
+    const verify = (req: Record<string, unknown>) => runSshOp('verify-patch', { host: 'gpu-box', worktree: repo, base_sha: base, head_sha: head, ...req }, envCfg, localPyExec);
+    const strays = () => (fs.existsSync(wtRoot) ? fs.readdirSync(wtRoot).filter((name) => name.startsWith('hufu-verify-')) : []);
+    const worktrees = () => git(repo, ['worktree', 'list', '--porcelain']).split('\n\n').filter(Boolean).length;
+    const exitWith = (code: number) => [process.execPath, '-e', `process.exit(${code})`];
+
+    const ok = await verify({ allowed_files: ['src/ok.ts'], verify_commands: [exitWith(0)] });
+    assert.deepEqual(ok, { code: 0, out: { ok: true, exit_code: 0, summary: 'verify_patch: ok', verifier_cleaned: true } });
+    assert.ok(sshTimeoutMs > 1_000_000, `verify-patch ssh timeout ${sshTimeoutMs}ms`);
+    assert.equal(worktrees(), 1);
+    assert.deepEqual(strays(), []);
+
+    // 真实零测试假绿：glob 匹配不到任何文件、exit 0 且无汇总断言 → 拦截。
+    const zeroCmd = [process.execPath, '--test', 'none*.test.ts'];
+    const zero = await verify({ allowed_files: ['src/ok.ts'], verify_commands: [zeroCmd] });
+    assert.deepEqual(zero.out, { ok: false, exit_code: 0, summary: 'assertion_invariant: test command executed 0 tests (exit 0 fake green)', assertions_run: 0, assertions_skipped: 0, command: zeroCmd, verifier_cleaned: true });
+    assert.equal(worktrees(), 1);
+    // 真实跳过：有 skip 即判失败（每个用例都必须执行）。
+    const skippedCmd = [process.execPath, '--test', 'tests/skip.test.ts'];
+    const skipped = await verify({ allowed_files: ['src/ok.ts'], verify_commands: [skippedCmd] });
+    assert.deepEqual(skipped.out, { ok: false, exit_code: 0, summary: 'assertion_invariant: 1 test(s) skipped; every test must execute', assertions_run: 1, assertions_skipped: 1, command: skippedCmd, verifier_cleaned: true });
+    assert.equal(worktrees(), 1);
+
+    const failing = await verify({ allowed_files: ['src/ok.ts'], verify_commands: [exitWith(2)] });
+    assert.equal((failing.out as { ok: boolean }).ok, false);
+    assert.equal((failing.out as { exit_code: number }).exit_code, 2);
+    assert.equal((failing.out as { verifier_cleaned: boolean }).verifier_cleaned, true);
+    assert.equal(worktrees(), 1);
+
+    fs.writeFileSync(path.join(repo, 'src', 'other.ts'), 'export const other = 1;\n');
+    git(repo, ['add', '.']);
+    git(repo, ['commit', '-m', 'outside']);
+    const wide = git(repo, ['rev-parse', 'HEAD']);
+    const scoped = await verify({ head_sha: wide, allowed_files: ['src/ok.ts'], verify_commands: [exitWith(0)] });
+    assert.deepEqual(scoped, { code: 0, out: { ok: false, exit_code: 1, summary: 'scope_violation: src/other.ts', code: 'scope_violation', outside: ['src/other.ts'], allowed_files: ['src/ok.ts'], verifier_cleaned: true } });
+    assert.equal(worktrees(), 1);
+    // allowed_files 为空 = 不限制范围。
+    const unrestricted = await verify({ head_sha: wide, allowed_files: [], verify_commands: [exitWith(0)] });
+    assert.equal((unrestricted.out as { ok: boolean }).ok, true);
+    assert.equal(worktrees(), 1);
+
+    const invalid = await verify({ base_sha: 'deadbeef', allowed_files: ['src/ok.ts'], verify_commands: [] });
+    assert.deepEqual(invalid.out, { ok: false, exit_code: 1, summary: 'verify_patch: invalid worktree, base_sha or head_sha', verifier_cleaned: true });
+  } finally {
+    if (savedCtx !== undefined) process.env.NODE_TEST_CONTEXT = savedCtx;
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });

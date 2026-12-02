@@ -20,7 +20,8 @@ const jsonl = (frames: object[]) => frames.map((frame) => JSON.stringify(frame))
 const stream = jsonl([reviewStart, reviewEnd, usageFrame, endFrame]);
 
 function tmp(t: TestContext): string {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hufu-runner-gc-'));
+  // macOS 的 os.tmpdir() 是 /var/... 软链，而 git 回报 /private/var/...：取 realpath 保证两边路径一致。
+  const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'hufu-runner-gc-')));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   return dir;
 }
@@ -245,17 +246,21 @@ test('GC accepts cache files and directories while preserving same-named regular
   assert.deepEqual(noAllowlist.extra_ignored.sort(), ['.coverage', '.eslintcache', 'dist', 'nested/dist', 'ordinary/dist', 'tsconfig.tsbuildinfo', 'unknown.keep']);
 });
 
-const pythonSsh: RunnerExec = async (bin, args, opts) => {
-  if (!args[0]?.endsWith('ssh-runner.ts') && !args[0]?.endsWith('ssh-runner.mjs')) return defaultExec(bin, args, opts);
-  const req = JSON.parse(fs.readFileSync(args.at(-1)!, 'utf8'));
-  const out = await runSshOp(args[1]!, req, { sshHosts: { remote: {} } }, async (_bin, _args, { stdinText }) => {
-    const py = process.platform === 'win32' ? 'python' : 'python3';
-    const source = path.resolve('src/remote-worker.py');
-    const res = spawnSync(py, [source], { input: stdinText, encoding: 'utf8', shell: false, windowsHide: true });
-    return { code: res.status, stdout: res.stdout ?? '', stderr: res.stderr || res.error?.message || '' };
-  });
-  return { code: out.code, stdout: JSON.stringify(out.out), stderr: '' };
-};
+/** 把 ssh-runner op 交给本机 Python 跑 remote-worker.py，模拟一台远端执行机；`host` 为该主机的 ssh_hosts 配置。 */
+function pythonSshWith(host: Record<string, unknown> = {}): RunnerExec {
+  return async (bin, args, opts) => {
+    if (!args[0]?.endsWith('ssh-runner.ts') && !args[0]?.endsWith('ssh-runner.mjs')) return defaultExec(bin, args, opts);
+    const req = JSON.parse(fs.readFileSync(args.at(-1)!, 'utf8'));
+    const out = await runSshOp(args[1]!, req, { sshHosts: { remote: host } }, async (_bin, _args, { stdinText }) => {
+      const py = process.platform === 'win32' ? 'python' : 'python3';
+      const source = path.resolve('src/remote-worker.py');
+      const res = spawnSync(py, [source], { input: stdinText, encoding: 'utf8', shell: false, windowsHide: true });
+      return { code: res.status, stdout: res.stdout ?? '', stderr: res.stderr || res.error?.message || '' };
+    });
+    return { code: out.code, stdout: JSON.stringify(out.out), stderr: '' };
+  };
+}
+const pythonSsh: RunnerExec = pythonSshWith();
 
 test('same-wave overlap uses exact paths and returns unknown for a failed diff', async (t) => {
   const { dir, base, git, commit } = repo(t);
@@ -387,4 +392,45 @@ test('controlled publish reports hook, push and tracker auth errors and recovers
   existing = false;
   create = ok(JSON.stringify({ number: 7, html_url: url, head: { sha: base } }));
   assert.equal((await publish()).code, 'head_mismatch');
+});
+
+test('linking shared deps adds /<name> to info/exclude when .gitignore only has the directory rule, idempotently on both runners', async (t) => {
+  const { dir, git, commit } = repo(t);
+  // 仅目录规则：POSIX 上 node_modules 软链不是目录，`node_modules/` 不匹配，建链后工作树变脏（脏树死锁）。
+  const ignore = '.coverage\n.eslintcache\ndist\n*.tsbuildinfo\n*.keep\nnode_modules/\n.venv/\n';
+  fs.writeFileSync(path.join(dir, '.gitignore'), ignore);
+  const base = commit('ignore deps as directories');
+  for (const name of ['node_modules', '.venv']) fs.mkdirSync(path.join(dir, name, 'pkg'), { recursive: true });
+  fs.writeFileSync(path.join(dir, 'node_modules', 'pkg', 'index.js'), 'export default 1;\n');
+  const exclude = path.join(dir, '.git', 'info', 'exclude');
+  fs.writeFileSync(exclude, 'local-only.txt'); // 既有内容无结尾换行
+  const root = path.join(dir, '.git', 'hufu', 'worktrees');
+  const unlink = (wt: string, name: string) => { try { fs.unlinkSync(path.join(wt, name)); } catch { fs.rmdirSync(path.join(wt, name)); } };
+  const expected = 'local-only.txt\n/node_modules\n/.venv\n';
+
+  const local = makeAdapter(dir);
+  const wt = path.join(root, 'T-LINK');
+  assert.equal((await local.ensureWorktree!('local', wt, 'hufu/T-LINK', base)).ok, true);
+  assert.equal(fs.readFileSync(path.join(wt, 'node_modules', 'pkg', 'index.js'), 'utf8'), 'export default 1;\n');
+  // 既有条目保留并补上换行；根级条目各追加一次；受跟踪的 .gitignore 绝不改动。
+  assert.equal(fs.readFileSync(exclude, 'utf8'), expected);
+  assert.equal(fs.readFileSync(path.join(dir, '.gitignore'), 'utf8'), ignore);
+  assert.equal(git('status', '--porcelain'), '');
+  assert.equal((await local.inspectWorktree('local', wt)).clean, true);
+  assert.equal((await local.ensureWorktree!('local', wt, 'hufu/T-LINK', base)).ok, true);
+  assert.equal(fs.readFileSync(exclude, 'utf8'), expected, 'repeat ensure keeps a single entry');
+  unlink(wt, 'node_modules');
+  unlink(wt, '.venv');
+  await local.ensureWorktree!('local', wt, 'hufu/T-LINK', base);
+  assert.equal(fs.readFileSync(exclude, 'utf8'), expected, 'relinking after a dropped link dedupes against existing entries');
+  assert.equal((await local.inspectWorktree('local', wt)).clean, true);
+  assert.equal(fs.readFileSync(path.join(dir, 'node_modules', 'pkg', 'index.js'), 'utf8'), 'export default 1;\n', 'the shared dependency tree is never touched');
+
+  // 远端执行机（remote-worker.py）同构：同一条 info/exclude 幂等去重，建链后工作树干净。
+  const remote = makeAdapter(dir, pythonSshWith({ repo_dir: dir, worktrees_root: root }));
+  const wt2 = path.join(root, 'T-LINK-R');
+  assert.equal((await remote.ensureWorktree!('remote', wt2, 'hufu/T-LINK-R', base)).ok, true);
+  assert.equal(fs.readFileSync(exclude, 'utf8'), expected);
+  assert.equal((await remote.inspectWorktree('remote', wt2)).clean, true);
+  if (process.platform !== 'win32') assert.equal(fs.existsSync(path.join(wt2, 'node_modules', 'pkg', 'index.js')), true);
 });

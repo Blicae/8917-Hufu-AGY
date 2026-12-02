@@ -9,6 +9,7 @@ import { HufuEngine, extractReviewSeverity } from '../src/engine.ts';
 import { redactCommandArgv, redactTicketForView } from '../src/env.ts';
 import { decideCardAction } from '../src/mcp-cards.ts';
 import { HufuStore } from '../src/store.ts';
+import type { VerifyPatchDetail } from '../src/verify-gate.ts';
 import { fileMatchesAllowed, normalizeRepoPath, normalizeTicketSpec, type DispatchRecord, type RunnerAdapter, type TicketRecord, type WorkflowConfig } from '../src/types.ts';
 
 const BASE = 'a'.repeat(40);
@@ -215,7 +216,7 @@ test('impl_done scope guard blocks out-of-scope files and keeps review_fails', a
   } finally { close(store, dir); }
 });
 
-test('in-scope diff, missing worktree, non-git dir, and remote host do not block review', async () => {
+test('in-scope diff, missing worktree, and non-git dir do not block review; remote verifyPatch gates scope and assertions while old stubs degrade', async () => {
   const dir = tmp();
   const repo = makeRepo(dir);
   const { store, engine, ad } = boot(dir, () => repo.head);
@@ -243,14 +244,65 @@ test('in-scope diff, missing worktree, non-git dir, and remote host do not block
     store.putTicket(ticket({ id: 'plain', worktree: plain, allowed_files: ['src'] }));
     assert.equal((await engine.beginReviews('plain')).ok, true);
 
+    // 远端票：旧桩适配器没有 verifyPatch → 平滑降级直接放行，不误拦也不误判。
+    const farCmd = [[process.execPath, '-e', 'process.exit(1)']];
     store.putTicket(ticket({
       id: 'far', host: 'remote-box', worktree: repo.wt, base_sha: repo.base, branch: 'feat/far',
-      allowed_files: ['src/ok.ts'], verify_commands: [[process.execPath, '-e', 'process.exit(1)']],
+      allowed_files: ['src/ok.ts'], verify_commands: farCmd,
     }));
     const far = await engine.beginReviews('far');
     assert.equal(far.ok, true);
     assert.equal(store.getTicket('far')!.state, 'reviewing');
     assert.equal(store.why('far').some((e) => e.event_type === 'scope_violation' || e.event_type === 'verify_failed'), false);
+
+    // 适配器提供 verifyPatch：远端不再短路，改走净室重放裁判（每票独立 host 键，避免上一票在审派发占住工作树）。
+    const seen: Parameters<NonNullable<RunnerAdapter['verifyPatch']>>[] = [];
+    let verdict: VerifyPatchDetail | null = null;
+    ad.verifyPatch = async (...args) => { seen.push(args); return verdict; };
+    const remoteTicket = (id: string, verify_commands: string[][]) => store.putTicket(ticket({
+      id, host: `remote-${id}`, worktree: repo.wt, base_sha: repo.base, branch: `feat/${id}`, allowed_files: ['src/ok.ts'], verify_commands,
+    }));
+    const gateEvents = (id: string, eventType: string) => store.why(id).filter((e) => e.event_type === eventType);
+    const startsBefore = ad.starts;
+
+    verdict = { ok: false, exit_code: 1, summary: 'scope_violation: src/other.ts', code: 'scope_violation', outside: ['src/other.ts'] };
+    remoteTicket('far-scope', farCmd);
+    assert.deepEqual(await engine.beginReviews('far-scope'), { ok: false, reason: 'scope_violation' });
+    assert.deepEqual(seen.at(-1), ['remote-far-scope', repo.wt, repo.base, repo.head, ['src/ok.ts'], farCmd]);
+    assert.equal(store.getTicket('far-scope')!.state, 'queued');
+    assert.deepEqual((JSON.parse(gateEvents('far-scope', 'scope_violation')[0]!.payload_json) as { outside: string[] }).outside, ['src/other.ts']);
+    assert.equal(JSON.parse(store.getTicket('far-scope')!.pending_input_json).filter((x: string) => x.startsWith('scope_violation:')).length, 1);
+
+    const zeroCmd = [process.execPath, '--test', 'none*.test.ts'];
+    verdict = { ok: false, exit_code: 0, summary: 'assertion_invariant: test command executed 0 tests (exit 0 fake green)', assertions_run: 0, assertions_skipped: 0, command: zeroCmd };
+    remoteTicket('far-zero', [zeroCmd]);
+    assert.deepEqual(await engine.beginReviews('far-zero'), { ok: false, reason: 'verify_failed' });
+    assert.equal(store.getTicket('far-zero')!.state, 'queued');
+    const zeroAudit = JSON.parse(gateEvents('far-zero', 'verify_failed')[0]!.payload_json) as { assertions_run: number; assertions_skipped: number };
+    assert.deepEqual([zeroAudit.assertions_run, zeroAudit.assertions_skipped], [0, 0]);
+    const zeroLines = JSON.parse(store.getTicket('far-zero')!.pending_input_json) as string[];
+    assert.equal(zeroLines.length, 1);
+    assert.ok(zeroLines[0]!.startsWith(`verify_failed: ${JSON.stringify(redactCommandArgv(zeroCmd))} :: assertion_invariant: test command executed 0 tests`), zeroLines[0]);
+
+    verdict = { ok: false, exit_code: 2, summary: 'Error: boom', command: farCmd[0]! };
+    remoteTicket('far-fail', farCmd);
+    assert.deepEqual(await engine.beginReviews('far-fail'), { ok: false, reason: 'verify_failed' });
+    assert.equal(gateEvents('far-fail', 'scope_violation').length, 0);
+
+    // 远端返回 null：无法证明通过 → 按失败处理，绝不放行。
+    verdict = null;
+    remoteTicket('far-null', farCmd);
+    assert.deepEqual(await engine.beginReviews('far-null'), { ok: false, reason: 'verify_failed' });
+    assert.match(store.getTicket('far-null')!.pending_input_json, /remote runner returned no result/);
+    assert.equal(ad.starts, startsBefore);
+
+    verdict = { ok: true, exit_code: 0, summary: 'verify_patch: ok', verifier_cleaned: true };
+    remoteTicket('far-ok', farCmd);
+    assert.deepEqual(await engine.beginReviews('far-ok'), { ok: true, executors: ['codex'] });
+    assert.equal(store.getTicket('far-ok')!.state, 'reviewing');
+    assert.equal(ad.starts, startsBefore + 1);
+    assert.equal(seen.length, 5);
+    assert.equal(gateEvents('far-ok', 'scope_violation').length + gateEvents('far-ok', 'verify_failed').length, 0);
   } finally { close(store, dir); }
 });
 

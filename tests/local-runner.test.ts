@@ -2072,3 +2072,93 @@ test('local-runner cancel ignores recycled worker PID without killing unrelated 
     try { fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); } catch {}
   }
 });
+
+test('a late HEAD commit renews the heartbeat grace, exec.result is a generic end frame, and the hard cap still bounds renewal', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'hufu-lr-head-'));
+  const prevUserCfg = process.env.HUFU_USER_CONFIG;
+  try {
+    const { repo, wt, baseSha } = setupRepo(root);
+    // 临门提交：3.5s 后停止输出，4.8s 才提交，6.3s 后才收尾。timeout_ms=4000 的滑动宽限在 6.0s 的判定点已耗尽（输出静默 2.5s），
+    // 只有把 HEAD 变化计入心跳才能续命；工作树里的改动在派发前就已就位，子进程只执行 git，不产生任何非 .git 文件事件。
+    const lateCommitBin = path.join(root, 'late-commit.mjs');
+    const execResultBin = path.join(root, 'exec-result.mjs');
+    const chatterBin = path.join(root, 'chatter.mjs');
+    fs.writeFileSync(lateCommitBin, `
+import fs from 'node:fs'; import { spawnSync } from 'node:child_process';
+fs.readFileSync(0);
+setTimeout(() => console.log('preparing the fix'), 3500);
+setTimeout(() => {
+  const git = (...args) => spawnSync('git', args, { encoding: 'utf8', shell: false, windowsHide: true });
+  git('add', '-A'); git('commit', '-m', 'late commit');
+  setTimeout(() => { console.log('finished after commit'); process.exit(0); }, 1500);
+}, 4800);
+`);
+    fs.writeFileSync(execResultBin, `
+import fs from 'node:fs'; fs.readFileSync(0);
+console.log(JSON.stringify({ type: 'exec.result', usage: { input_tokens: 7, output_tokens: 3, cached_input_tokens: 2 } }));
+setInterval(() => {}, 1000);
+`);
+    fs.writeFileSync(chatterBin, `
+import fs from 'node:fs'; fs.readFileSync(0);
+setInterval(() => console.log('still talking'), 150);
+`);
+    fs.writeFileSync(path.join(wt, 'late.txt'), 'late\n');
+    const userCfg = path.join(root, 'user.json');
+    fs.writeFileSync(userCfg, JSON.stringify({
+      schema_version: 1,
+      runner: {
+        command: 'builtin',
+        executors: {
+          'code-late-commit': { command: lateCommitBin, args: [], family: 'claude', prompt_mode: 'stdin', timeout_ms: 4000, hard_timeout_ms: 30000 },
+          'code-exec-result': { command: execResultBin, args: [], family: 'openai', prompt_mode: 'stdin', tail_grace_ms: 400 },
+          'code-chatter': { command: chatterBin, args: [], family: 'claude', prompt_mode: 'stdin', timeout_ms: 600, hard_timeout_ms: 1200 },
+        },
+      },
+    }));
+    process.env.HUFU_USER_CONFIG = userCfg;
+    fs.mkdirSync(path.join(repo, '.hufu'), { recursive: true });
+    fs.writeFileSync(path.join(repo, '.hufu', 'config.json'), JSON.stringify({ schema_version: 1, tracker: { kind: 'local', target_branch: 'main' } }));
+    const adapter = createAdapter(loadConfig(repo), { repoDir: repo });
+    const promptPath = path.join(root, 'prompt.md');
+    fs.writeFileSync(promptPath, 'verify');
+    const run = (id: string, executor: string) => adapter.start({
+      schema_version: 1, ticket_id: 'T-HEAD', dispatch_id: id, revision: 1, host: 'local', worktree: wt, branch: 'feat/local',
+      prompt_path: promptPath, receipt_path: path.join(root, id, 'receipt.json'), executor, role: 'impl',
+    } as DispatchRequest);
+    const waitDead = async (id: string, rPath: string) => {
+      let obs: DispatchObservation = { schema_version: 1, dispatch_id: id, remote: 'alive' };
+      await waitUntil(async () => { obs = await adapter.status(id, 'local', rPath); return obs.remote === 'dead'; }, 40000);
+      return obs;
+    };
+
+    // 1. 临门提交续上心跳：不被 INFRA_TIMEOUT 误杀，提交落地后正常收尾。
+    const rLate = path.join(root, 'd-late', 'receipt.json');
+    await run('d-late', 'code-late-commit');
+    const obsLate = await waitDead('d-late', rLate);
+    assert.equal(obsLate.kind, 'done', JSON.stringify(obsLate));
+    assert.equal(obsLate.error_code, undefined);
+    assert.match(obsLate.summary ?? '', /finished after commit/);
+    assert.notEqual(git(wt, ['rev-parse', 'HEAD']), baseSha, 'the late commit must have landed');
+    assert.equal(git(wt, ['status', '--porcelain']), '', 'the worker exits on its own after committing');
+
+    // 2. 通用结束帧 exec.result：进程赖着不退出，尾部宽限到期后按正常完成收尾。
+    const rExec = path.join(root, 'd-exec', 'receipt.json');
+    const execStarted = Date.now();
+    await run('d-exec', 'code-exec-result');
+    const obsExec = await waitDead('d-exec', rExec);
+    assert.equal(obsExec.kind, 'done', JSON.stringify(obsExec));
+    assert.equal(obsExec.error_code, undefined);
+    assert.ok(Date.now() - execStarted < 10_000, `exec.result must settle via tail grace, not the safety cap (${Date.now() - execStarted}ms)`);
+
+    // 3. 持续输出可以滑动续期，但续不过 hard_timeout_ms 的有界总上限。
+    const rChatter = path.join(root, 'd-chatter', 'receipt.json');
+    await run('d-chatter', 'code-chatter');
+    const obsChatter = await waitDead('d-chatter', rChatter);
+    assert.equal(obsChatter.remote, 'dead');
+    assert.equal(obsChatter.error_code, 'INFRA_TIMEOUT');
+    assert.match(obsChatter.summary ?? '', /worker timeout after 1200ms/);
+  } finally {
+    if (prevUserCfg === undefined) delete process.env.HUFU_USER_CONFIG; else process.env.HUFU_USER_CONFIG = prevUserCfg;
+    try { fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); } catch {}
+  }
+});

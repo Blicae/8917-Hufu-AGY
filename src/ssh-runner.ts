@@ -18,8 +18,10 @@ export interface RemoteRawResult {
   want_head?: string; executor?: string; run_dir?: string; command?: string;
 }
 
-const VALID_OPS = new Set(['start', 'status', 'cancel', 'inspect', 'merge-base', 'is-ancestor', 'merge-local', 'gc', 'host-probe', 'resolve-ref', 'ensure-worktree', 'diff-overlap', 'publish-branch']);
+const VALID_OPS = new Set(['start', 'status', 'cancel', 'inspect', 'merge-base', 'is-ancestor', 'merge-local', 'gc', 'host-probe', 'resolve-ref', 'ensure-worktree', 'diff-overlap', 'publish-branch', 'verify-patch']);
 const INLINE_DIFF_SSH_TIMEOUT_MS = 26_000;
+// 净室校验：8 条命令 × 120s 加 git 准备/清理余量；须小于 adapter 侧的 op 上限，让远端先收敛。
+const VERIFY_PATCH_SSH_TIMEOUT_MS = 1_080_000;
 const REMOTE_BOOT = `python3 -u -c "import json,sys;getattr(sys.stdout,'reconfigure',lambda **k:None)(encoding='utf-8');p=json.loads(sys.stdin.buffer.read().decode('utf-8'));exec(p['script'],{'__name__':'__main__','_P':p})"`;
 let workerSource: string | undefined, finalizeSource: string | undefined;
 const readFirst = (paths: string[]): string | undefined => { for (const f of paths) if (fs.existsSync(f)) return fs.readFileSync(f, 'utf8'); return undefined; };
@@ -178,7 +180,7 @@ export async function runSshOp(op: string, req: Record<string, any>, runnerEnv: 
     ...(hostCfg.runs_dir ? { runs_dir: hostCfg.runs_dir } : {}),
     ...(hostCfg.repo_dir ? { repo_dir: hostCfg.repo_dir } : {}),
     ...(typeof hostCfg.timeout_ms === 'number' ? { timeout_ms: hostCfg.timeout_ms } : {}),
-    ...(op === 'ensure-worktree' && hostCfg.worktrees_root ? { worktrees_root: hostCfg.worktrees_root } : {}),
+    ...((op === 'ensure-worktree' || op === 'verify-patch') && hostCfg.worktrees_root ? { worktrees_root: hostCfg.worktrees_root } : {}),
   };
   const call = (payload: Record<string, unknown>, timeoutMs: number) => execFn('ssh', sshArgsFor(hostCfg, sshTarget), { stdinText: JSON.stringify(payload), timeoutMs });
   let startExecutors: Record<string, ExecutorSpec> | undefined, startFamilies: Record<string, string> | undefined, launch: Record<string, unknown> | undefined, inlineReady = false;
@@ -208,7 +210,7 @@ export async function runSshOp(op: string, req: Record<string, any>, runnerEnv: 
     script, op, req, host_cfg: minHostCfg,
     ...(op === 'start' ? { executors: startExecutors ?? {}, families: startFamilies ?? {}, prompt_text: promptText, finalize_js: finalizeJs, ...(launch ? { launch } : {}), ...(inlineReady ? { inline_ready: true } : {}), ...(String(req.context_path ?? '') ? { context_text: contextText } : {}) } : {}),
   };
-  const res = await call(payload, op === 'publish-branch' ? 130_000 : op === 'start' ? 40_000 : 20_000);
+  const res = await call(payload, op === 'verify-patch' ? VERIFY_PATCH_SSH_TIMEOUT_MS : op === 'publish-branch' ? 130_000 : op === 'start' ? 40_000 : 20_000);
   if (res.timedOut || res.code === null || res.code !== 0) {
     const msg = (res.stderr || res.stdout || (res.timedOut ? `ssh ${op} timeout` : `ssh ${op} failed (${res.errCode ?? res.code})`)).trim().slice(0, 500);
     if (op === 'start' || op === 'status') {
