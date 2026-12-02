@@ -419,6 +419,18 @@ test('classifyFailureKind separates scope, verification, review, and infrastruct
   assert.equal(classifyFailureKind([], 'done', null), null);
 });
 
+test('classifyFailureKind keeps the current dispatch scope and does not reuse earlier failures', () => {
+  const earlierScope = audit('scope_violation', '2026-04-02T00:00:00.000Z');
+  const currentDone = audit('impl_done', '2026-04-02T00:10:00.000Z');
+  assert.equal(classifyFailureKind([earlierScope, currentDone], 'done', null), null);
+
+  const currentScope = audit('scope_violation', '2026-04-02T00:10:01.000Z');
+  assert.equal(classifyFailureKind([earlierScope, currentDone, currentScope], 'done', null), 'scope_violation');
+
+  const currentStartFail = audit('start_fail', '2026-04-02T00:20:00.000Z');
+  assert.equal(classifyFailureKind([earlierScope, currentDone, currentStartFail], 'error', null), 'infra');
+});
+
 const summaryTicket = (state: TicketRecord['state'] = 'merged'): TicketRecord => ({
   id: 'T-SUM', title: 'ledger summary', state, revision: 2, host: 'local', worktree: '/tmp/wt', branch: 'feat/summary',
   target_branch: 'main', base_sha: 'a'.repeat(40), head_sha: 'b'.repeat(40), reviewed_sha: 'b'.repeat(40), author_family: 'openai',
@@ -439,10 +451,10 @@ test('buildTicketSummaryLedger computes stages, diff size, executors, and rework
     summaryDispatch('r2', 'review', 'claude', 'pass', '00:32:00', '00:35:00', 180_000),
   ];
   const events = [
-    audit('impl_done', '2026-04-02T00:10:00.000Z'), audit('review_bound', '2026-04-02T00:12:00.000Z'),
+    audit('impl_done', '2026-04-02T00:10:00.000Z'), audit('verify_started', '2026-04-02T00:10:00.000Z'), audit('review_bound', '2026-04-02T00:12:00.000Z'),
     audit('review_verdict', '2026-04-02T00:15:00.000Z', 'claude:fail'), audit('impl_done', '2026-04-02T00:30:00.000Z'),
-    audit('review_bound', '2026-04-02T00:32:00.000Z'), audit('review_verdict', '2026-04-02T00:35:00.000Z', 'claude:pass'),
-    audit('merged', '2026-04-02T00:40:00.000Z'),
+    audit('verify_started', '2026-04-02T00:30:00.000Z'), audit('review_bound', '2026-04-02T00:32:00.000Z'),
+    audit('review_verdict', '2026-04-02T00:35:00.000Z', 'claude:pass'), audit('merged', '2026-04-02T00:40:00.000Z'),
   ];
   const got = buildTicketSummaryLedger(summaryTicket(), dispatches, events, { diff_files: 2, diff_ins: 30, diff_del: 4 }, 'acme/widgets');
   assert.equal(got.entry_kind, 'ticket_summary');
@@ -456,6 +468,49 @@ test('buildTicketSummaryLedger computes stages, diff size, executors, and rework
   assert.equal(got.coding_executor, 'kimi');
   assert.equal(got.review_executor, 'claude');
   assert.equal(got.reasoning_tokens, null);
+});
+
+test('buildTicketSummaryLedger sums failed verification rounds and excludes review-group queueing', () => {
+  const dispatches = [
+    summaryDispatch('i1', 'impl', 'codex', 'done', '00:00:00', '00:10:00', 600_000),
+    summaryDispatch('i2', 'impl', 'codex', 'done', '00:20:00', '00:30:00', 600_000),
+    summaryDispatch('r1', 'review', 'claude', 'pass', '00:42:00', '00:45:00', 180_000),
+  ];
+  const events = [
+    audit('impl_done', '2026-04-02T00:10:00.000Z'),
+    audit('verify_started', '2026-04-02T00:11:00.000Z'),
+    audit('verify_failed', '2026-04-02T00:13:00.000Z', 'tsc'),
+    audit('impl_done', '2026-04-02T00:30:00.000Z'),
+    audit('review_group_wait', '2026-04-02T00:31:00.000Z', 'api'),
+    audit('review_group_chain_wait', '2026-04-02T00:32:00.000Z', 'api'),
+    audit('verify_started', '2026-04-02T00:40:00.000Z'),
+    audit('review_bound', '2026-04-02T00:42:00.000Z'),
+    audit('review_verdict', '2026-04-02T00:45:00.000Z', 'claude:pass'),
+    audit('merged', '2026-04-02T00:50:00.000Z'),
+  ];
+  const got = buildTicketSummaryLedger(summaryTicket(), dispatches, events, null, 'acme/widgets');
+  assert.equal(got.verify_ms, 240_000);
+  assert.equal(got.merge_outcome, 'rework_pass');
+});
+
+test('buildTicketSummaryLedger treats quota replacement as a clean first pass', () => {
+  const dispatches = [
+    summaryDispatch('i0', 'impl', 'codex', 'quota', '00:00:00', '00:02:00', 120_000),
+    summaryDispatch('i1', 'impl', 'codex', 'done', '00:05:00', '00:10:00', 300_000),
+    summaryDispatch('r1', 'review', 'claude', 'pass', '00:12:00', '00:15:00', 180_000),
+  ];
+  const events = [
+    audit('quota_freeze', '2026-04-02T00:02:00.000Z'),
+    audit('impl_done', '2026-04-02T00:10:00.000Z'),
+    audit('verify_started', '2026-04-02T00:10:00.000Z'),
+    audit('review_bound', '2026-04-02T00:12:00.000Z'),
+    audit('review_verdict', '2026-04-02T00:15:00.000Z', 'claude:pass'),
+    audit('merged', '2026-04-02T00:20:00.000Z'),
+  ];
+  const got = buildTicketSummaryLedger(summaryTicket(), dispatches, events, null, 'acme/widgets');
+  assert.equal(got.rework_rounds, 0);
+  assert.equal(got.merge_outcome, 'clean_pass');
+  assert.equal(got.verify_ms, 120_000);
 });
 
 test('buildTicketSummaryLedger distinguishes clean pass, human override, and human wait', () => {

@@ -126,6 +126,8 @@ export function classifyFailureKind(auditEvents: readonly AuditRecord[], dispatc
       return 'verify_fail';
     }
     if (e.event_type === 'review_error' || (e.event_type === 'review_verdict' && /:fail\b/.test(e.summary))) return 'review_blocker';
+    if ((dispatchState === 'done' && e.event_type === 'impl_done') || (dispatchState === 'error' && e.event_type === 'start_fail')) break;
+    if ((dispatchState === 'pass' || dispatchState === 'fail') && e.event_type === 'review_verdict') break;
   }
   if (dispatchState === 'fail' || dispatchState === 'review_error') return 'review_blocker';
   if (dispatchState && /^(?:error|failed|quota|cancelled|unknown)$/.test(dispatchState)) return 'infra';
@@ -148,13 +150,15 @@ export function buildTicketSummaryLedger(ticket: TicketRecord, dispatches: reado
   let verifyMs = 0, verifyStart: number | null = null, humanWaitMs = 0, humanStart: number | null = null;
   for (const e of events) {
     const at = ms(e.created_at);
-    if (e.event_type === 'impl_done') verifyStart = at;
-    else if (e.event_type === 'review_bound' && verifyStart !== null && at !== null) { verifyMs += Math.max(0, at - verifyStart); verifyStart = null; }
+    if (e.event_type === 'verify_started') verifyStart = at;
+    else if (['verify_failed', 'scope_violation', 'review_bound'].includes(e.event_type) && verifyStart !== null && at !== null) {
+      verifyMs += Math.max(0, at - verifyStart); verifyStart = null;
+    }
     const humanBegin = e.event_type === 'ask' || e.event_type === 'merge_conflict' || (e.event_type === 'review_verdict' && /:(?:ask|fail)\b/.test(e.summary));
     if (humanBegin) humanStart = at;
     else if (e.event_type === 'decide_card' && humanStart !== null && at !== null) { humanWaitMs += Math.max(0, at - humanStart); humanStart = null; }
   }
-  const reworkRounds = Math.max(0, impls.filter((d) => d.state !== 'cancelled').length - 1);
+  const reworkRounds = Math.max(0, impls.filter((d) => d.state === 'done').length - 1);
   const humanOverride = events.some((e) => e.event_type === 'decide_card' && eventText(e).includes('approve_override'));
   const hadRework = reworkRounds > 0 || events.some((e) => e.event_type === 'scope_violation' || e.event_type === 'verify_failed' || (e.event_type === 'review_verdict' && /:fail\b/.test(e.summary)));
   const mergeOutcome: LedgerEntry['merge_outcome'] = ticket.state === 'stopped' ? 'stopped' : ticket.state === 'failed' ? 'failed' : humanOverride ? 'human_override' : hadRework ? 'rework_pass' : 'clean_pass';

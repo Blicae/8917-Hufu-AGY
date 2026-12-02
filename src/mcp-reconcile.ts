@@ -391,7 +391,6 @@ async function ingestTerminal(c: Ctx, obs: DispatchObservation): Promise<void> {
         if (c.store.db.prepare('INSERT OR IGNORE INTO meta(key,value) VALUES (?,?)').run(key, JSON.stringify(row.finished_at)).changes) {
           try {
             const ticket = c.store.getTicket(row.ticket_id), extras = receiptExtras(row, obs);
-            const failed = row.state !== 'done' && row.state !== 'pass';
             appendLedgerEntry(file, {
               ts: row.finished_at, repo: c.project || path.basename(c.cwd), host: row.host,
               ticket_id: row.ticket_id, dispatch_id: row.dispatch_id, role: row.role,
@@ -401,7 +400,7 @@ async function ingestTerminal(c: Ctx, obs: DispatchObservation): Promise<void> {
               output_tokens: row.output_tokens ?? null, cache_read_tokens: row.cache_read_tokens ?? null,
               stream_id: ticket?.stream_id ?? null, allowed_files_count: ticket?.allowed_files?.length ?? null,
               reasoning_tokens: extras.reasoning_tokens, post_commit_linger_ms: extras.post_commit_linger_ms,
-              failure_kind: classifyFailureKind(failed ? c.store.why(row.ticket_id) : [], row.state, row.error_code),
+              failure_kind: classifyFailureKind(c.store.why(row.ticket_id), row.state, row.error_code),
             });
           } catch { c.store.db.prepare('DELETE FROM meta WHERE key=?').run(key); }
         }
@@ -522,6 +521,9 @@ export async function syncInflight(c: Ctx, driver: 'mcp' | 'autopilot' = 'mcp'):
           continue;
         }
         const siblings = t.review_group ? reviewSiblingHints(c, t) : undefined;
+        if (t.verify_commands?.length || (t.host !== 'local' && t.allowed_files?.length)) {
+          c.store.audit(t.id, 'verify_started', String(t.hops), null, { revision: t.revision, hop: t.hops });
+        }
         const br = await c.engine.beginReviews(t.id, Math.min(needRev, left), reviewMax, siblings);
         if (br.ok && br.executors?.length) markStartedHost(t.host, br.executors.length);
         if (br.reason === 'clean_commit_nudge') { changed = true; c.syncQueued = true; }
@@ -569,6 +571,7 @@ export async function syncInflight(c: Ctx, driver: 'mcp' | 'autopilot' = 'mcp'):
         if ((await reconcileTicketMerge(c, row, { mode: 'sync_branch' })) === 'merged') changed = true;
       }
     }
+    if (!expired()) appendMergedTicketSummaries(c);
     for (const g of c.store.listGc()) {
       if (expired()) break;
       if (!inScope(g.ticket_id)) continue;
