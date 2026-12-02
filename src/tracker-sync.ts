@@ -14,7 +14,7 @@ const runOptions: Omit<Parameters<ExecSync>[2], 'timeout'> = { encoding: 'utf8',
 const cliReadiness = new WeakMap<ExecSync, Map<string, boolean>>();
 const origins = new WeakMap<DetectedTracker, { cwd: string; host?: string }>();
 
-function readOrigin(cwd: string, run: ExecSync): { host: string; project: string } {
+export function readOrigin(cwd: string, run: ExecSync): { host: string; project: string } {
   try {
     const origin = run('git', ['-C', cwd, 'remote', 'get-url', 'origin'], { ...runOptions, timeout: 4000 }).toString().trim();
     if (/^(?:https?|ssh|git):\/\/|^(?:[^@/\s]+@)?[\w.-]+:/i.test(origin) && !/^[a-z]:[\\/]/i.test(origin)) {
@@ -231,4 +231,18 @@ export function syncBoundTrackerIssuesBestEffort(store: HufuStore, cwd: string, 
 export function scopedTickets(c: Ctx): TicketRecord[] {
   const all = c.store.listTickets();
   return c.autopilotScope ? all.filter((t) => c.autopilotScope!.has(t.id)) : all;
+}
+
+export type CatchUpTarget = { url?: string | null; forked?: boolean | null; source_branch?: string | null };
+const siteHost = (host: string) => host.toLowerCase().replace(/^(?:www|ssh)\./, '');
+/** 落后 MR 补推的目标核对：推送固定写入工作树的 `origin`，绑定 MR 必须确实以该仓库（同主机、同项目）为家，且不来自 fork。
+ *  任何一项未知都不推——`forked` 未回报、MR 地址不可解析、origin 不是远端仓库时一律拒绝，宁可留待人工处理。 */
+export function catchUpTargetError(tr: CatchUpTarget, origin: { host: string; project: string }, project: string): string {
+  if (tr.forked !== false) return tr.forked === true ? 'fork_source' : 'fork_source_unknown';
+  if (!origin.host || !origin.project || origin.project.toLowerCase() !== project.toLowerCase()) return `origin_project_mismatch: ${origin.project || 'unknown'}`;
+  let url: URL;
+  try { url = new URL(String(tr.url ?? '')); } catch { return 'mr_url_unknown'; }
+  if (!/^https?:$/.test(url.protocol) || siteHost(url.hostname) !== siteHost(origin.host)) return `mr_host_mismatch: ${url.hostname || 'unknown'}`;
+  const mrProject = url.pathname.replace(/^\/+/, '').split('/').slice(0, -2).join('/').replace(/\/-$|\.git$/i, '');
+  return mrProject.toLowerCase() === project.toLowerCase() ? '' : `mr_project_mismatch: ${mrProject || 'unknown'}`;
 }

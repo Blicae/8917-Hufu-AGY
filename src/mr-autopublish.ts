@@ -1,8 +1,9 @@
+import { execFileSync } from 'node:child_process';
 import { oneLine, redactViewText } from './mcp-bulletin.ts';
 import { autoMergeEvidenceOk, liveAuthorizedConfig, probeIdentityOf, repoOriginHost, sameTarget, type Ctx } from './mcp-snapshot.ts';
 import type { HufuStore } from './store.ts';
-import { scopedTickets, ticketText, trackerProjectForAdapter } from './tracker-sync.ts';
-import { TrackerOps, type PushBranchResult, type TrackerProbe } from './adapter-tracker.ts';
+import { catchUpTargetError, readOrigin, scopedTickets, ticketText, trackerProjectForAdapter } from './tracker-sync.ts';
+import { TrackerOps, type PushBranchResult } from './adapter-tracker.ts';
 import { isSha40, type HufuConfig, type PublishMrResult, type TicketRecord } from './types.ts';
 
 /** MR 协作段单一出处：绑定、缺 MR 自动发布、落后 MR 补推、就绪票自动合入。推送权只认 `workflow.auto_publish_mr`，`auto_merge` 单开不授予。 */
@@ -124,7 +125,8 @@ export async function reconcileReadyTicketMrs(c: Ctx, { bindMr, skipAuditDedup, 
 
 const catchupProbeAt = new WeakMap<Ctx, Map<string, { mark: string; at: number }>>();
 /** 落后 MR 补推：已绑定 MR 的 source_sha 落后于 reviewed_sha 时，重核 `auto_publish_mr` 授权后做一次标准快进推送。
- *  工作树必须干净且 HEAD === reviewed_sha（由 pushMrBranch 核验）；远端已一致不推，分叉不强推，补推后以 MR 源提交对齐确认为准。 */
+ *  工作树必须干净且 HEAD === reviewed_sha（由 pushMrBranch 核验）；远端已一致不推，分叉不强推，补推后以 MR 源提交对齐确认为准。
+ *  推送只会写入工作树的 `origin`：动手前先核对绑定 MR 就属于这个仓库（见 catchUpTargetError），远端主机上的 origin 本机看不到，同样不推。 */
 async function catchUpBehindMr(c: Ctx, hooks: Pick<MrHooks, 'skipAuditDedup' | 'expired'>, row: TicketRecord, identity: string, project: string): Promise<boolean> {
   const adapter = c.adapter, sha = row.reviewed_sha, iid = row.mr_iid;
   if (row.state !== 'ready_to_merge' || iid == null || !isSha40(sha) || !(adapter instanceof TrackerOps)) return false;
@@ -142,10 +144,13 @@ async function catchUpBehindMr(c: Ctx, hooks: Pick<MrHooks, 'skipAuditDedup' | '
   marks.set(row.id, { mark, at: Date.now() });
   const tr = await adapter.probeTracker(project, iid).catch(() => null);
   if (!current() || tr?.state !== 'opened' || (tr.target_branch && tr.target_branch !== row.target_branch) || !isSha40(tr.source_sha) || tr.source_sha === sha) return false;
-  const probe = tr as TrackerProbe;
   // 推送只会更新 origin 上的票据分支：绑定 MR 必须确实以它为源，且不来自 fork，否则补推成了而 MR 仍落后。
-  const sourceErr = tr.source_branch == null ? 'source_branch_unknown' : tr.source_branch !== row.branch ? `source_branch_mismatch: ${tr.source_branch}` : probe.forked ? 'fork_source' : '';
-  if (sourceErr) return hooks.skipAuditDedup(c, row.id, row.revision, 'auto_publish_skip', `behind_mr: ${sourceErr}`);
+  const sourceErr = tr.source_branch == null ? 'source_branch_unknown' : tr.source_branch !== row.branch ? `source_branch_mismatch: ${tr.source_branch}` : '';
+  // 目标核对只读本机工作树的 origin：`tracker.project` 指向上游而 origin 是 fork 时，推成了 MR 也不会动。
+  // 票据工作树与仓库根共用同一份 remote 配置；工作树尚不存在时退回仓库根。
+  const origin = row.host === 'local' ? (readOrigin(row.worktree, execFileSync).project ? readOrigin(row.worktree, execFileSync) : readOrigin(c.cwd, execFileSync)) : { host: '', project: '' };
+  const targetErr = sourceErr || (row.host === 'local' ? '' : 'push_target_unverified') || catchUpTargetError(tr, origin, project);
+  if (targetErr) return hooks.skipAuditDedup(c, row.id, row.revision, 'auto_publish_skip', `behind_mr: ${targetErr}`);
   const cfg = c.cfg, guard = pushAuthorized(c, cfg, current), key = `auto_catchup_mr_attempt:${JSON.stringify([row.id, row.revision, sha, tr.source_sha])}`;
   if (isClaimed(c.store, key)) return false;
   if (!guard()) return hooks.skipAuditDedup(c, row.id, row.revision, 'auto_publish_skip', 'behind_mr: auto_publish_mr is not authorized');

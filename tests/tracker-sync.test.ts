@@ -467,10 +467,10 @@ function auditingHooks(c: ReturnType<typeof openCtx>) {
     },
   };
 }
-async function catchUpFixture(t: TestContext, workflow: Record<string, unknown>, run: (f: { c: ReturnType<typeof openCtx>; pushes: string[]; hooks: ReturnType<typeof auditingHooks>; setOutcome: (next: { ok: true; sync: 'fast_forward' } | { ok: false; code: string; error?: string }) => void; remoteHeads: Map<number, string>; sourceOf: Map<number, Partial<TrackerProbe>>; pushed: Set<string> }) => Promise<void>) {
+async function catchUpFixture(t: TestContext, workflow: Record<string, unknown>, run: (f: { c: ReturnType<typeof openCtx>; pushes: string[]; hooks: ReturnType<typeof auditingHooks>; setOutcome: (next: { ok: true; sync: 'fast_forward' } | { ok: false; code: string; error?: string }) => void; remoteHeads: Map<number, string>; sourceOf: Map<number, Partial<TrackerProbe>>; pushed: Set<string> }) => Promise<void>, config: object = {}) {
   const { dir, git, write } = trackerRepo(t);
   git('remote', 'add', 'origin', 'https://github.com/example/Hufu.git');
-  write('user.json', { workflow });
+  write('user.json', { workflow, ...config });
   const c = openCtx(dir, 'test');
   try {
     const pushes: string[] = [];
@@ -481,7 +481,7 @@ async function catchUpFixture(t: TestContext, workflow: Record<string, unknown>,
     const sourceOf = new Map<number, Partial<TrackerProbe>>([7, 8, 9].map((iid) => { const name = { 7: 'behind', 8: 'aligned', 9: 'diverged' }[iid]!; return [iid, { source_branch: `hufu/T-${name}` }]; }));
     const pushed = new Set<string>();
     c.adapter.probeTracker = async (_project: string, iid: number) => ({
-      schema_version: 1, project: github.project, kind: 'github', iid, url: `https://github.com/example/Hufu/pull/${iid}`,
+      schema_version: 1, project: github.project, kind: 'github', iid, url: `https://github.com/${github.project}/pull/${iid}`, forked: false,
       state: 'opened', source_sha: [...pushed].includes(sourceOf.get(iid)?.source_branch ?? '') ? reviewedSha : (remoteHeads.get(iid) ?? behindSha), result_sha: null, target_tip: null, ci_state: 'unknown', ci_head_sha: null,
       target_branch: 'main', ...sourceOf.get(iid),
     });
@@ -551,7 +551,7 @@ test('a push that leaves the bound MR behind is never recorded as a catch-up and
   await catchUpFixture(t, { auto_publish_mr: true }, async ({ c, pushes, hooks, pushed }) => {
     c.store.putTicket(boundTicket('T-lag', 7));
     // git push 回执成功，但 tracker 侧 MR 源提交没有跟上。
-    t.mock.method(c.adapter, 'probeTracker', async (_project: string, iid: number) => ({ schema_version: 1, project: github.project, kind: 'github', iid, url: '', state: 'opened', source_sha: behindSha, result_sha: null, target_tip: null, ci_state: 'unknown', ci_head_sha: null, source_branch: 'hufu/T-lag', target_branch: 'main' }));
+    t.mock.method(c.adapter, 'probeTracker', async (_project: string, iid: number) => ({ schema_version: 1, project: github.project, kind: 'github', iid, url: `https://github.com/${github.project}/pull/${iid}`, forked: false, state: 'opened', source_sha: behindSha, result_sha: null, target_tip: null, ci_state: 'unknown', ci_head_sha: null, source_branch: 'hufu/T-lag', target_branch: 'main' }));
     assert.equal(await mrAutopublish.reconcileReadyTicketMrs(c, hooks), true);
     assert.equal(pushes.length, 1);
     assert.equal(c.store.why('T-lag').some((e) => e.event_type === 'auto_publish_mr'), false);
@@ -578,6 +578,54 @@ test('a lagging MR is pushed only when it really sources from the ticket branch 
       assert.equal(c.store.getTicket(id)!.state, 'ready_to_merge');
     }
   });
+});
+
+test('a lagging MR is pushed only when the worktree origin really is the repository the MR lives in', async (t) => {
+  // 票据项目指向上游而 origin 是个人 fork：同名分支的上游 MR 落后，推 fork 不会让 MR 前进，所以一下都不能推。
+  const upstream = { tracker: { kind: 'github', project: 'upstream/Hufu' } };
+  let sourceSha = behindSha;
+  const probe = async (_project: string, iid: number) => ({ schema_version: 1, project: 'upstream/Hufu', kind: 'github', iid, url: `https://github.com/upstream/Hufu/pull/${iid}`, forked: false, source_branch: 'hufu/T-upstream', state: 'opened', source_sha: sourceSha, result_sha: null, target_tip: null, ci_state: 'unknown', ci_head_sha: null, target_branch: 'main' });
+  await catchUpFixture(t, { auto_publish_mr: true }, async ({ c, pushes, hooks }) => {
+    t.mock.method(c.adapter, 'probeTracker', probe);
+    c.store.putTicket(boundTicket('T-upstream', 14));
+    assert.equal(await mrAutopublish.reconcileReadyTicketMrs(c, hooks), true);
+    assert.deepEqual(pushes, [], 'no push may update the personal fork for an MR that lives upstream');
+    assert.ok(c.store.why('T-upstream').some((e) => e.event_type === 'auto_publish_skip' && e.summary === 'behind_mr: origin_project_mismatch: example/Hufu'));
+    assert.equal(c.store.getTicket('T-upstream')?.state, 'ready_to_merge');
+  }, upstream);
+  // origin 就是 MR 所在仓库（scp 写法、主机名前缀不同）时放行补推。
+  await catchUpFixture(t, { auto_publish_mr: true }, async ({ c, pushes, hooks }) => {
+    execFileSync('git', ['-C', c.cwd, 'remote', 'set-url', 'origin', 'git@www.github.com:upstream/Hufu.git'], { shell: false, windowsHide: true, stdio: 'ignore' });
+    t.mock.method(c.adapter, 'probeTracker', probe);
+    Object.assign(c.adapter, { pushMrBranch: async (_h: string, _w: string, branch: string, sha: string, guard?: () => boolean) => { pushes.push(`${branch}@${sha.slice(0, 8)}:${guard?.()}`); sourceSha = sha; return { ok: true, sync: 'fast_forward' }; } });
+    c.store.putTicket(boundTicket('T-upstream', 14));
+    assert.equal(await mrAutopublish.reconcileReadyTicketMrs(c, hooks), true);
+    assert.deepEqual(pushes, ['hufu/T-upstream@aaaaaaaa:true']);
+    assert.ok(c.store.why('T-upstream').some((e) => e.event_type === 'auto_publish_mr' && e.summary === 'catch-up #14 fast_forward cccccccc->aaaaaaaa'));
+  }, upstream);
+});
+
+test('a lagging MR on a remote-host worktree is not pushed: its origin cannot be verified from here', async (t) => {
+  await catchUpFixture(t, { auto_publish_mr: true }, async ({ c, pushes, hooks, sourceOf }) => {
+    sourceOf.set(14, { source_branch: 'hufu/T-remote' });
+    c.store.putTicket({ ...boundTicket('T-remote', 14), host: 'ssh-box', worktree: '/srv/wt/T-remote' });
+    assert.equal(await mrAutopublish.reconcileReadyTicketMrs(c, hooks), true);
+    assert.deepEqual(pushes, []);
+    assert.ok(c.store.why('T-remote').some((e) => e.event_type === 'auto_publish_skip' && e.summary === 'behind_mr: push_target_unverified'));
+  });
+});
+
+test('catch-up target check fails closed on unknown fork state, unparseable MR url, host and project mismatch', () => {
+  const origin = { host: 'gitlab.example.com', project: 'grp/proj' }, ok = { url: 'https://gitlab.example.com/grp/proj/-/merge_requests/7', forked: false };
+  assert.equal(trackerSync.catchUpTargetError(ok, origin, 'grp/proj'), '');
+  assert.equal(trackerSync.catchUpTargetError({ ...ok, url: 'https://www.gitlab.example.com/grp/proj/-/merge_requests/7' }, origin, 'grp/proj'), '');
+  assert.equal(trackerSync.catchUpTargetError({ ...ok, forked: undefined }, origin, 'grp/proj'), 'fork_source_unknown');
+  assert.equal(trackerSync.catchUpTargetError({ ...ok, forked: true }, origin, 'grp/proj'), 'fork_source');
+  assert.equal(trackerSync.catchUpTargetError({ ...ok, url: '' }, origin, 'grp/proj'), 'mr_url_unknown');
+  assert.equal(trackerSync.catchUpTargetError({ ...ok, url: 'https://gitlab.example.com/grp/fork/-/merge_requests/7' }, origin, 'grp/proj'), 'mr_project_mismatch: grp/fork');
+  assert.equal(trackerSync.catchUpTargetError(ok, origin, 'other/proj'), 'origin_project_mismatch: grp/proj');
+  assert.equal(trackerSync.catchUpTargetError({ ...ok, url: 'https://gitlab.example.cn/grp/proj/-/merge_requests/7' }, origin, 'grp/proj'), 'mr_host_mismatch: gitlab.example.cn');
+  assert.equal(trackerSync.catchUpTargetError(ok, { host: '', project: '' }, 'grp/proj'), 'origin_project_mismatch: unknown');
 });
 
 test('builtin Orca telemetry starts only on an explicit telemetry.command === "builtin"', async (t) => {
