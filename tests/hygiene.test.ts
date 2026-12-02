@@ -11,7 +11,7 @@ const DASH_TOKEN_RE = /(?<![A-Za-z0-9_-])(?:glpat-[A-Za-z0-9\-_]{16,}|gldt-[A-Za
 const HOST_RE = /(?:^|[^A-Za-z0-9@.-])(?:[a-z0-9-]+\.)+(?:internal|corp|intra|lan)(?![A-Za-z0-9-])/i;
 const RFC1918_RE = /\b(?:10\.\d{1,3}\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3})\b/;
 const HOME_RE = /(?:[A-Za-z]:\\Users\\[^\\\s'"]+|\/Users\/[^/\s'"]+|\/home\/[^/\s'"]+)/;
-const BANNED = ['quota_' + 'gate', 'pi-' + 'minimax', 'pi-' + 'glm', 'z' + 'code', 'tenant_' + 'slots_full', 'codex-' + 'sol', 'grok-4' + '.7', 'DOCS-' + '663', 'grok-' + 'cli'];
+const BANNED = ['quota_' + 'gate', 'pi-' + 'minimax', 'pi-' + 'glm', 'tenant_' + 'slots_full', 'codex-' + 'sol', 'grok-4' + '.7', 'DOCS-' + '663', 'grok-' + 'cli'];
 
 function walkTs(dir: string): string[] {
   const out: string[] = [];

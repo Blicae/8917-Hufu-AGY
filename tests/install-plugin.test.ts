@@ -11,21 +11,37 @@ function sha256(filePath: string): string {
   return crypto.createHash('sha256').update(fs.readFileSync(filePath)).digest('hex');
 }
 
+const EXPECTED_PLUGIN_FILES = [
+  'plugin.json',
+  'hooks.json',
+  'mcp_config.json',
+  'assets/logo.png',
+  'rules/AGENTS.md',
+  'skills/hufu-setup/SKILL.md',
+  'skills/hufu-handoff/SKILL.md',
+  'dist/mcp-server.mjs',
+  'dist/hooks.mjs',
+  'dist/local-runner.mjs',
+  'dist/ssh-runner.mjs',
+  'dist/remote-worker.py',
+  'dist/app.html',
+] as const;
+
 test('install-plugin copies all verified files, supports --check, and blocks self-overwrite', () => {
   const root = process.cwd();
   const script = path.join(root, 'scripts', 'install-plugin.ts');
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hufu-install-test-'));
 
   try {
+    assert.deepEqual([...PLUGIN_FILES], [...EXPECTED_PLUGIN_FILES]);
     const installOut = execFileSync(process.execPath, [script, '--dest', tmpDir], {
       cwd: root,
       encoding: 'utf8',
       windowsHide: true,
     });
-    const n = String(PLUGIN_FILES.length);
-    assert.match(installOut, new RegExp(`${n}/${n} files verified`));
+    assert.match(installOut, /13\/13 files verified/);
 
-    for (const rel of PLUGIN_FILES) {
+    for (const rel of EXPECTED_PLUGIN_FILES) {
       const src = path.join(root, rel);
       const dst = path.join(tmpDir, rel);
       assert.equal(fs.existsSync(dst), true, `missing installed file ${rel}`);
@@ -37,11 +53,30 @@ test('install-plugin copies all verified files, supports --check, and blocks sel
       encoding: 'utf8',
       windowsHide: true,
     });
-    assert.match(checkOut, new RegExp(`check .*\\(${n}/${n} files verified\\)`));
+    assert.match(checkOut, /check .*\(13\/13 files verified\)/);
 
     assert.throws(
       () => execFileSync(process.execPath, [script, '--dest', root], { cwd: root, encoding: 'utf8', windowsHide: true, stdio: 'pipe' }),
       /Refusing to overwrite source repository/,
+    );
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('loc gate exits 0 at 800 lines and fails non-zero at 801 lines', () => {
+  const locScript = path.join(process.cwd(), 'scripts', 'loc.ts');
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hufu-loc-test-'));
+  try {
+    fs.mkdirSync(path.join(tmpDir, 'src'), { recursive: true });
+    fs.writeFileSync(path.join(tmpDir, 'src', 'ok.ts'), `${'const x = 1;\n'.repeat(799)}const y = 2;`, 'utf8');
+    const okOut = execFileSync(process.execPath, [locScript], { cwd: tmpDir, encoding: 'utf8', windowsHide: true });
+    assert.match(okOut, /^800\t/m);
+
+    fs.writeFileSync(path.join(tmpDir, 'src', 'over.ts'), `${'const x = 1;\n'.repeat(800)}const y = 2;`, 'utf8');
+    assert.throws(
+      () => execFileSync(process.execPath, [locScript], { cwd: tmpDir, encoding: 'utf8', windowsHide: true, stdio: 'pipe' }),
+      /has 801 lines \(max 800\)/,
     );
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });

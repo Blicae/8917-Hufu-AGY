@@ -2,7 +2,7 @@ import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { DEFAULT_ALLOWED_IGNORED_DIRS, isValidTrackerProject, normalizeVerifyCommands, type AdmissionConfig, type CodingTierMap, type ExecutorSpec, type HandoffConfig, type HufuConfig, type ReviewMode, type ReviewTierMap, type SshHostSpec, type TelemetryConfig, type TrackerKind } from './types.ts';
+import { DEFAULT_ALLOWED_IGNORED_DIRS, isValidTrackerProject, normalizeFamilyName, normalizeVerifyCommands, type AdmissionConfig, type CodingTierMap, type ExecutorSpec, type HandoffConfig, type HufuConfig, type NotifyMode, type ReviewMode, type ReviewTierMap, type SshHostSpec, type TelemetryConfig, type TrackerKind } from './types.ts';
 import { normFsPath, remoteHost, resolveWorkspace } from './workspace.ts';
 
 export const DEFAULT_HANDOFF: HandoffConfig = {
@@ -22,6 +22,7 @@ const DEF_CODE = ['claude', 'codex'], DEF_REV = ['codex', 'claude', 'gemini'];
 const TRACKERS = new Set<TrackerKind>(['auto', 'gitlab', 'github', 'local']);
 const MODES = new Set<ReviewMode>(['standard', 'matt', 'single', 'dual', 'none']);
 const TEL_MODES = new Set(['off', 'display', 'gate']);
+const NOTIFY_MODES = new Set<NotifyMode>(['quiet', 'milestone', 'verbose']);
 const isObj = (v: unknown): v is Record<string, any> => Boolean(v && typeof v === 'object' && !Array.isArray(v));
 const strArr = (v: unknown): string[] | undefined => Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string' && x.trim() !== '').map((x) => x.trim()) : undefined;
 const strRec = (v: unknown): Record<string, string> | undefined => {
@@ -142,10 +143,12 @@ function parseAdmission(v: unknown): AdmissionConfig | undefined {
 const sshHostsMap = (v: unknown): Record<string, SshHostSpec> | undefined => {
   if (!isObj(v)) return undefined;
   const out: Record<string, SshHostSpec> = {};
+  const safeStr = (x: unknown): string | undefined => typeof x === 'string' && x.trim() && !/[\0\r\n]/.test(x) ? x.trim() : undefined;
   for (const [k, val] of Object.entries(v)) {
     const key = k.trim();
     if (!key || !isObj(val)) continue;
     const ex = execMap(val.executors, true), args = strArr(val.ssh_args), pass = strArr(val.env_passthrough), env = strRec(val.env), wtRoot = absDir(val.worktrees_root), admission = parseAdmission(val.admission);
+    const orcaCmd = safeStr(val.orca_command), quotaSnap = safeStr(val.quota_snapshot_path);
     out[key] = {
       ...(typeof val.ssh_host === 'string' && val.ssh_host.trim() ? { ssh_host: val.ssh_host.trim() } : {}), ...(args?.length ? { ssh_args: args } : {}),
       ...(typeof val.repo_dir === 'string' && val.repo_dir.trim() ? { repo_dir: val.repo_dir.trim() } : {}), ...(typeof val.runs_dir === 'string' && val.runs_dir.trim() ? { runs_dir: val.runs_dir.trim() } : {}),
@@ -155,6 +158,7 @@ const sshHostsMap = (v: unknown): Record<string, SshHostSpec> | undefined => {
       ...(typeof val.silence_ms === 'number' && Number.isFinite(val.silence_ms) && val.silence_ms >= 200 ? { silence_ms: Math.min(86_400_000, Math.floor(val.silence_ms)) } : {}),
       ...(typeof val.tail_grace_ms === 'number' && Number.isFinite(val.tail_grace_ms) && val.tail_grace_ms >= 200 ? { tail_grace_ms: Math.min(120_000, Math.floor(val.tail_grace_ms)) } : {}),
       ...(pass?.length ? { env_passthrough: pass } : {}), ...(env ? { env } : {}), ...(wtRoot ? { worktrees_root: wtRoot } : {}), ...(admission ? { admission } : {}),
+      ...(orcaCmd ? { orca_command: orcaCmd } : {}), ...(quotaSnap ? { quota_snapshot_path: quotaSnap } : {}),
     };
   }
   return Object.keys(out).length ? out : undefined;
@@ -353,11 +357,13 @@ function stripUntrusted(src: Record<string, any>, allowAuto: boolean, ignored: s
 
 function layerPaths(cwd: string) {
   const ws = resolveWorkspace(cwd), root = ws.worktreeRoot;
+  const mainRoot = ws.gitMainRoot && normFsPath(ws.gitMainRoot) !== normFsPath(root) ? ws.gitMainRoot : '';
   return {
-    ws, root,
+    ws, root, mainRoot,
     userFile: process.env.HUFU_USER_CONFIG || path.join(os.homedir(), '.hufu', 'config.json'),
     repoFile: path.join(root, '.hufu', 'config.json'),
     localFile: path.join(root, '.hufu', 'config.local.json'),
+    mainLocalFile: mainRoot ? path.join(mainRoot, '.hufu', 'config.local.json') : '',
     opFile: process.env.HUFU_CONFIG || '',
   };
 }
@@ -370,11 +376,14 @@ function fileSigPart(f: string): string {
 function buildConfigSignature(cwd: string, knownLocal?: 'tracked' | 'untracked' | 'unknown'): string {
   const p = layerPaths(cwd);
   const remote = p.ws.isGit ? originRemoteUrl(p.ws.gitCommonDir) : '';
-  const parts = [p.root, remote, process.env.HUFU_PROFILE ?? '', process.env.HUFU_RUNNER_CMD ?? '', process.env.HUFU_TARGET_HOST ?? '', process.env.HUFU_TARGET_BRANCH ?? '', process.env.HUFU_TRACKER_PROJECT ?? ''];
-  for (const f of [p.userFile, p.repoFile, p.localFile, p.opFile].filter(Boolean)) parts.push(fileSigPart(f));
+  const parts = [p.root, p.mainRoot, remote, process.env.HUFU_PROFILE ?? '', process.env.HUFU_RUNNER_CMD ?? '', process.env.HUFU_TARGET_HOST ?? '', process.env.HUFU_TARGET_BRANCH ?? '', process.env.HUFU_TRACKER_PROJECT ?? ''];
+  for (const f of [p.userFile, p.repoFile, p.localFile, p.mainLocalFile, p.opFile].filter(Boolean)) parts.push(fileSigPart(f));
   if (fs.existsSync(p.localFile)) {
     const state = knownLocal ?? isTrackedLocal(p.root, '.hufu/config.local.json', p.ws.isGit);
     parts.push(`local_tracked=${state}`);
+  } else if (p.mainLocalFile && fs.existsSync(p.mainLocalFile)) {
+    const state = knownLocal ?? isTrackedLocal(p.mainRoot, '.hufu/config.local.json', p.ws.isGit);
+    parts.push(`main_local_tracked=${state}`);
   }
   return parts.join('\0');
 }
@@ -384,27 +393,38 @@ export function configSignature(cwd = process.cwd()): string {
 }
 
 function readConfig(cwd: string) {
-  const { ws, root, userFile, repoFile, localFile, opFile } = layerPaths(cwd);
+  const { ws, root, mainRoot, userFile, repoFile, localFile, mainLocalFile, opFile } = layerPaths(cwd);
   const warnings: string[] = [], ignored: string[] = [], sources: string[] = [];
   const userLayer = readJsonLayer(userFile, warnings);
   const repoDoc = path.resolve(repoFile) !== path.resolve(userFile) ? readJsonLayer(repoFile, warnings) : null;
-  const localExists = fs.existsSync(localFile);
-  const localState = localExists ? isTrackedLocal(root, '.hufu/config.local.json', ws.isGit) : 'untracked';
+  const ownLocalExists = fs.existsSync(localFile);
+  const useMainLocal = !ownLocalExists && Boolean(mainLocalFile && fs.existsSync(mainLocalFile));
+  const activeLocalFile = useMainLocal ? mainLocalFile : localFile;
+  const activeLocalRoot = useMainLocal ? mainRoot : root;
+  const localExists = ownLocalExists || useMainLocal;
+  const localState = localExists ? isTrackedLocal(activeLocalRoot, '.hufu/config.local.json', ws.isGit) : 'untracked';
   const localDoc = localState === 'untracked'
-    ? readJsonLayer(localFile, warnings)
+    ? readJsonLayer(activeLocalFile, warnings)
     : (warnings.push(localState === 'tracked' ? 'ignored_tracked_config_local' : 'ignored_unverified_config_local'), null);
   const opLayer = opFile ? readJsonLayer(opFile, warnings) : null;
 
   const uDoc = userLayer ?? {};
   if (userLayer) sources.push(`user:${userFile}`);
   const trustedSet = new Set(Array.isArray(uDoc.trusted_workspaces) ? uDoc.trusted_workspaces.filter((x: unknown): x is string => typeof x === 'string' && x.trim() !== '').map(normFsPath) : []);
-  const repoTrusted = trustedSet.has(normFsPath(root));
+  const rootNorm = normFsPath(root);
+  const mainNorm = mainRoot ? normFsPath(mainRoot) : '';
+  const directTrusted = trustedSet.has(rootNorm);
+  const mainTrusted = Boolean(mainNorm && trustedSet.has(mainNorm));
+  const repoTrusted = directTrusted || mainTrusted;
+  // Linked worktree 仅在主仓受信任时继承主仓的未跟踪 config.local.json，不放宽子工作树自写配置权限。
+  const localTrusted = directTrusted || (mainTrusted && useMainLocal);
   const remoteUrl = originRemoteUrl(ws.gitCommonDir);
   let bindProf: string | undefined;
+  const matchRoots = mainNorm ? [rootNorm, mainNorm] : [rootNorm];
   if (Array.isArray(uDoc.workspace_bindings)) {
     for (const b of uDoc.workspace_bindings) {
       if (!isObj(b) || typeof b.profile !== 'string' || !b.profile.trim()) continue;
-      if (typeof b.match_path === 'string' && b.match_path.trim() && matchPathPrefix(normFsPath(root), b.match_path)) { bindProf = b.profile.trim(); break; }
+      if (typeof b.match_path === 'string' && b.match_path.trim() && matchRoots.some((r) => matchPathPrefix(r, b.match_path))) { bindProf = b.profile.trim(); break; }
       if (typeof b.match_remote === 'string' && b.match_remote.trim() && remoteUrl) {
         try { if (new RegExp(b.match_remote, 'i').test(remoteUrl)) { bindProf = b.profile.trim(); break; } } catch { warnings.push(`bad_binding_regex:${b.match_remote}`); }
       }
@@ -427,7 +447,7 @@ function readConfig(cwd: string) {
   const repoLayer = repoDoc ? (repoTrusted ? repoDoc : stripUntrusted(repoDoc, false, ignored, remoteUrl, baseTrackerKind)) : null;
   let localLayer: Record<string, any> | null = null;
   if (localDoc) {
-    localLayer = repoTrusted ? { ...localDoc } : stripUntrusted(localDoc, true, ignored, remoteUrl, baseTrackerKind);
+    localLayer = localTrusted ? { ...localDoc } : stripUntrusted(localDoc, true, ignored, remoteUrl, baseTrackerKind);
     delete localLayer.profile;
   }
   if (repoLayer) {
@@ -435,7 +455,7 @@ function readConfig(cwd: string) {
     merged = deepMerge(merged, repoLayer);
   }
   if (localLayer) {
-    sources.push(`local:${localFile}`);
+    sources.push(`local:${activeLocalFile}`);
     merged = deepMerge(merged, localLayer);
   }
   if (opLayer) {
@@ -452,12 +472,15 @@ function readConfig(cwd: string) {
   const rMode = MODES.has(merged.workflow?.review_mode) ? merged.workflow.review_mode : 'single';
   const telCmd = typeof merged.telemetry?.command === 'string' ? merged.telemetry.command.trim() : '';
   const telMode = TEL_MODES.has(merged.telemetry?.mode) ? merged.telemetry.mode : (telCmd ? 'gate' : 'off');
+  const telExplicitOff = merged.telemetry?.mode === 'off';
   const telemetry: TelemetryConfig | undefined = telCmd ? {
     command: telCmd,
     args: Array.isArray(merged.telemetry?.args) ? merged.telemetry.args.filter((a: unknown): a is string => typeof a === 'string') : [],
     ttl_ms: Math.max(5000, Number(merged.telemetry?.ttl_ms) || 60000),
     mode: telMode,
-  } : undefined;
+  } : (telExplicitOff ? {
+    command: '', args: [], ttl_ms: Math.max(5000, Number(merged.telemetry?.ttl_ms) || 60000), mode: 'off',
+  } : undefined);
 
   const codingTiers = tierMap(merged.runner?.coding_tiers, ['tier1', 'tier2', 'escalation']) as CodingTierMap | undefined;
   const reviewTiers = tierMap(merged.runner?.review_tiers, ['tier1', 'tier2']) as ReviewTierMap | undefined;
@@ -476,7 +499,10 @@ function readConfig(cwd: string) {
     for (const [k, spec] of Object.entries(executors)) {
       const cmdBase = path.basename(spec.command).replace(/\.(?:exe|cmd|bat|mjs|cjs|js)$/i, '');
       if (spec.family) autoFams[k] = spec.family;
-      else if (['claude', 'codex', 'gemini', 'grok', 'pi'].includes(cmdBase.toLowerCase())) autoFams[k] = cmdBase.toLowerCase();
+      else {
+        const inferred = normalizeFamilyName(cmdBase);
+        if (inferred) autoFams[k] = inferred;
+      }
     }
   }
   const famMerged = { ...autoFams, ...(rawFams ?? {}) };
@@ -521,6 +547,7 @@ function readConfig(cwd: string) {
         urgent_weight_exp: Math.min(3, Math.max(0.5, Number(rtRaw.urgent_weight_exp) || 1.25)),
         on_all_capped: rtRaw.on_all_capped === 'fallback_lowest' ? 'fallback_lowest' : 'freeze',
         stale_policy: rtRaw.stale_policy === 'strict' ? 'strict' : 'ignore',
+        ...(typeof rtRaw.epsilon === 'number' && Number.isFinite(rtRaw.epsilon) && rtRaw.epsilon >= 0 && rtRaw.epsilon <= 0.5 ? { epsilon: rtRaw.epsilon } : {}),
       },
       ...(telemetry ? { telemetry } : {}),
       budgets: {
@@ -532,6 +559,7 @@ function readConfig(cwd: string) {
         state_md_max_bytes: Math.max(512, Number(merged.hooks?.state_md_max_bytes) || 2048),
         transcript_warn_bytes: Math.max(65536, Number(merged.hooks?.transcript_warn_bytes) || 2097152),
         compaction_warn_count: Math.max(1, Number(merged.hooks?.compaction_warn_count) || 4),
+        notify_mode: NOTIFY_MODES.has(merged.hooks?.notify_mode) ? merged.hooks.notify_mode : 'milestone',
         handoff: {
           enabled: merged.hooks?.handoff?.enabled !== false, auto_init: merged.hooks?.handoff?.auto_init === true, allow_worktree: merged.hooks?.handoff?.allow_worktree === true,
           max_bytes: Math.min(8192, Math.max(512, Number(merged.hooks?.handoff?.max_bytes) || DEFAULT_HANDOFF.max_bytes)),

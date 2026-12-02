@@ -6,7 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
-import { configSignature, DEFAULT_ALLOWED_IGNORED_DIRS, loadConfig, loadConfigWithSig, type CardRecord, type DispatchObservation, type DispatchRecord, type HufuConfig, type RunnerAdapter, type TicketRecord, type WorkflowConfig, type WorktreeInspection } from '../src/types.ts';
+import { configSignature, DEFAULT_ALLOWED_IGNORED_DIRS, loadConfig, loadConfigWithSig, normalizeFamilyName, normalizeTimeoutSeconds, type CardRecord, type DispatchObservation, type DispatchRecord, type HufuConfig, type RunnerAdapter, type TicketRecord, type WorkflowConfig, type WorktreeInspection } from '../src/types.ts';
 import { HufuEngine, executorFreezeKey, familyOf, reviewExecutors } from '../src/engine.ts';
 import { HufuStore, resolveDbPath } from '../src/store.ts';
 import { buildWorkerEnv, codexReviewArgs, commandMarksFor, dispatchCommandMark, judgeMarkedLiveness, LocalRunnerAdapter, toObs, withDefaultCodexReview, CODEX_REVIEW_ARGS_POSIX, CODEX_REVIEW_ARGS_WINDOWS, type RunnerExec } from '../src/adapter.ts';
@@ -1153,7 +1153,7 @@ test('v0.2.1 dispatch ledger, liveBusyByExecutor, and windowsHide guard on all c
     }
   }
   // Ensure open-source hygiene across the full repository (skipping runtime/build artifacts only).
-  const banned = new RegExp(['quota_' + 'gate', 'pi-' + 'minimax', 'pi-' + 'glm', 'z' + 'code', 'tenant_' + 'slots_full', 'codex-' + 'sol', 'grok-4' + '\\.7', 'DOCS-' + '663', 'grok-' + 'cli'].join('|'));
+  const banned = new RegExp(['quota_' + 'gate', 'pi-' + 'minimax', 'pi-' + 'glm', 'tenant_' + 'slots_full', 'codex-' + 'sol', 'grok-4' + '\\.7', 'DOCS-' + '663', 'grok-' + 'cli'].join('|'));
   const skipDir = new Set(['node_modules', 'dist', 'coverage']);
   const walk = (dir: string) => {
     for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
@@ -2815,5 +2815,73 @@ test('reconcileOnBoot keeps dispatch inflight when worker PID is recycled while 
     store.db.close();
   } finally {
     try { fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); } catch {}
+  }
+});
+
+test('0.2.14 W0 contracts: family aliases, notify_mode, SSH quota fields, explicit telemetry off, and linked worktree trust inheritance', () => {
+  assert.equal(normalizeFamilyName('mcode'), 'minimax');
+  assert.equal(normalizeFamilyName('mmx-fast'), 'minimax');
+  assert.equal(normalizeFamilyName('zcode'), 'zhipu');
+  assert.equal(normalizeFamilyName('zcode-local'), 'zhipu');
+  assert.equal(normalizeTimeoutSeconds(120), 120);
+  assert.equal(normalizeTimeoutSeconds(10), null);
+  assert.equal(normalizeTimeoutSeconds(99999), 21600);
+
+  const root = tmp();
+  const prevUser = process.env.HUFU_USER_CONFIG;
+  try {
+    const mainRepo = path.join(root, 'main-repo');
+    const wtDir = path.join(root, 'linked-wt');
+    fs.mkdirSync(mainRepo, { recursive: true });
+    execFileSync('git', ['init', '-b', 'main', mainRepo], { shell: false, windowsHide: true, stdio: 'ignore' });
+    execFileSync('git', ['-C', mainRepo, 'config', 'user.email', 'test@example.com'], { shell: false, windowsHide: true, stdio: 'ignore' });
+    execFileSync('git', ['-C', mainRepo, 'config', 'user.name', 'Test'], { shell: false, windowsHide: true, stdio: 'ignore' });
+    fs.writeFileSync(path.join(mainRepo, 'README.md'), 'init\n');
+    execFileSync('git', ['-C', mainRepo, 'add', '.'], { shell: false, windowsHide: true, stdio: 'ignore' });
+    execFileSync('git', ['-C', mainRepo, 'commit', '-m', 'init'], { shell: false, windowsHide: true, stdio: 'ignore' });
+    execFileSync('git', ['-C', mainRepo, 'worktree', 'add', '-b', 'feat/wt', wtDir], { shell: false, windowsHide: true, stdio: 'ignore' });
+
+    fs.mkdirSync(path.join(mainRepo, '.hufu'), { recursive: true });
+    fs.writeFileSync(path.join(mainRepo, '.hufu', 'config.local.json'), JSON.stringify({
+      workflow: { auto_merge: true },
+      gc: { auto_delete: true },
+    }));
+    const userCfg = path.join(root, 'user.json');
+    fs.writeFileSync(userCfg, JSON.stringify({
+      schema_version: 1,
+      trusted_workspaces: [mainRepo],
+      workspace_bindings: [{ match_path: mainRepo, profile: 'team-p' }],
+      hooks: { notify_mode: 'quiet' },
+      telemetry: { mode: 'off' },
+      profiles: {
+        'team-p': {
+          runner: {
+            ssh_hosts: {
+              'box-1': { ssh_host: 'box-1', orca_command: 'orca account list --json', quota_snapshot_path: '/tmp/quota.json' },
+            },
+          },
+        },
+      },
+    }));
+    process.env.HUFU_USER_CONFIG = userCfg;
+
+    const wtCfg = loadConfig(wtDir);
+    assert.equal(wtCfg.config_meta?.repo_trusted, true);
+    assert.equal(wtCfg.config_meta?.active_profile, 'team-p');
+    assert.equal(wtCfg.workflow?.auto_merge, true);
+    assert.equal(wtCfg.gc.auto_delete, true);
+    assert.equal(wtCfg.hooks.notify_mode, 'quiet');
+    assert.equal(wtCfg.telemetry?.mode, 'off');
+    assert.equal(wtCfg.runner.ssh_hosts?.['box-1']?.orca_command, 'orca account list --json');
+    assert.equal(wtCfg.runner.ssh_hosts?.['box-1']?.quota_snapshot_path, '/tmp/quota.json');
+
+    const sig1 = configSignature(wtDir);
+    fs.writeFileSync(path.join(mainRepo, '.hufu', 'config.local.json'), JSON.stringify({ workflow: { auto_merge: false } }));
+    const sig2 = configSignature(wtDir);
+    assert.notEqual(sig1, sig2);
+  } finally {
+    if (prevUser === undefined) delete process.env.HUFU_USER_CONFIG;
+    else process.env.HUFU_USER_CONFIG = prevUser;
+    try { fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); } catch {}
   }
 });

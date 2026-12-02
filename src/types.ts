@@ -46,7 +46,25 @@ export interface AutopilotState {
   parked_count: number; chain_waiting: number; summary?: string; report_path?: string;
 }
 export interface AutopilotView extends Omit<AutopilotState, 'owner' | 'expires_at'> { active: boolean; }
-export interface WaveSlotSpec { label?: string; summary?: string; rules?: string[]; }
+export type NotifyMode = 'quiet' | 'milestone' | 'verbose';
+export type SnapshotMode = 'git' | 'folder';
+export interface SnapshotDigest { mode: SnapshotMode; digest: Sha40; file_count: number; read_only?: boolean; }
+export interface OrchestrationSlotSpec {
+  id: string; label: string; summary: string; review_mode: ReviewMode;
+  max_parallel?: number; port_base?: number; port_stride?: number;
+  overflow_to_ssh?: boolean; rules?: string[];
+}
+export interface SlotSummary { id: string; label: string; summary: string; review_mode: ReviewMode; max_parallel?: number; }
+export interface CapsuleSummary {
+  capsule_id: string; stack_bucket: string; summary: string;
+  tier?: string; confidence?: number; stale?: boolean; verified_saves?: number;
+}
+export interface VerifyPatchResult {
+  ok: boolean; exit_code: number; summary: string;
+  assertions_run?: number | null; assertions_skipped?: number | null;
+  verifier_cleaned?: boolean;
+}
+export interface WaveSlotSpec { label?: string; summary?: string; rules?: string[]; slot_id?: string; }
 export interface StreamSpec { id: string; label: string; summary?: string; }
 export interface StreamSummary extends StreamSpec { total: number; merged: number; ready: number; active: number; attention: number; failed: number; stopped?: number; }
 export interface CampaignPlan { campaign_id?: string; goal: string; doc?: string; milestone?: string; policy?: string; tips?: string; ticket_ids?: string[]; wave_slots?: Record<string, string | WaveSlotSpec>; streams?: StreamSpec[]; updated_at?: string; tracker_binding?: TrackerBinding | null; }
@@ -110,6 +128,7 @@ export interface ModelScoreItem {
   host?: string;
   executor?: string; legacy?: boolean; intercepts?: number; passes?: number;
   model_version?: string | null; thinking?: string | null; first_pass_rate?: number; final_pass_rate?: number;
+  bayes_score?: number; pass_k3?: number; net_intercept_rate?: number; avg_cost_usd?: number | null;
   infra_fails?: number; infra_rate?: number; infra_breakdown?: { timeout: number; slots: number; turns: number; quota: number; spawn?: number };
 }
 export interface ModelScoreDay { key: string; label: string; live: boolean; avg: number; runs: number; first_pass: number; models: ModelScoreItem[]; }
@@ -168,6 +187,7 @@ export interface RunnerAdapter {
   findMrByBranch?(project: string, sourceBranch: string, targetBranch: string): Promise<{ iid: number; url: string; source_sha?: Sha40 | null; target_branch?: string | null } | null>;
   publishMr?(host: string, worktree: string, project: string, branch: string, targetBranch: string, expectedSha: Sha40, title: string, body: string, guard?: () => boolean): Promise<PublishMrResult>;
   fetchMrDetail?(project: string, iid: number): Promise<MrDetail | null>;
+  verifyPatch?(host: string, worktree: string, baseSha: Sha40, headSha: Sha40, allowedFiles: string[], verifyCommands: string[][]): Promise<VerifyPatchResult | null>;
 }
 export type TicketState = 'queued' | 'launching' | 'running' | 'reviewing' | 'ready_to_merge' | 'merging' | 'merged' | 'waiting_human' | 'stopped' | 'cancel_uncertain' | 'failed';
 /** 建票入参。规格字段均可省略，旧调用方不用带。 */
@@ -175,7 +195,7 @@ export interface TicketInput {
   id?: string; title?: string; prompt?: string; worktree?: string; branch?: string; target_branch?: string;
   base_sha?: string; host?: string; author_family?: string | null; wave?: number;
   depends_on?: string[]; skills?: string[]; tags?: string[]; tips?: string | null; stream_id?: string | null;
-  allowed_files?: string[]; verify_commands?: string[][]; review_group?: string | null;
+  allowed_files?: string[]; verify_commands?: string[][]; review_group?: string | null; timeout_seconds?: number | null;
 }
 export interface TicketRecord {
   id: string; title: string; state: TicketState; revision: number; host: string; worktree: string;
@@ -189,10 +209,12 @@ export interface TicketRecord {
   verify_commands?: string[][];
   /** 同一领域的分组标签，供接管卡与审查提示引用。 */
   review_group?: string | null;
+  /** 单票超时秒数覆盖（优先于执行器/主机默认超时）。 */
+  timeout_seconds?: number | null;
 }
 export type ReviewSeverity = 'P0' | 'BLOCK' | 'P1' | 'P2' | 'SUGGEST' | 'none';
 export interface ReviewSeverityInfo { max_severity: ReviewSeverity; has_blocker: boolean; }
-export interface TicketSpec { allowed_files: string[]; verify_commands: string[][]; review_group: string | null; }
+export interface TicketSpec { allowed_files: string[]; verify_commands: string[][]; review_group: string | null; timeout_seconds?: number | null; }
 export interface DispatchRecord {
   dispatch_id: string; ticket_id: string; revision: number; role: 'impl' | 'review'; executor: string;
   family: string; host: string; state: string; remote_handle: string | null; exit_code: number | null;
@@ -237,8 +259,9 @@ export interface SshHostSpec {
   ssh_host?: string; ssh_args?: string[]; repo_dir?: string; runs_dir?: string; executors?: Record<string, ExecutorSpec>;
   thinking?: string; timeout_ms?: number; env_passthrough?: string[]; env?: Record<string, string>;
   worktrees_root?: string; admission?: AdmissionConfig;
+  orca_command?: string; quota_snapshot_path?: string;
 }
-export interface RoutingConfig { strategy: 'static' | 'telemetry_aware'; soft_cap_pct: number; urgent_weight_exp: number; on_all_capped: 'freeze' | 'fallback_lowest'; stale_policy: 'ignore' | 'strict' }
+export interface RoutingConfig { strategy: 'static' | 'telemetry_aware'; soft_cap_pct: number; urgent_weight_exp: number; on_all_capped: 'freeze' | 'fallback_lowest'; stale_policy: 'ignore' | 'strict'; epsilon?: number }
 export interface ConfigMeta {
   sources: string[]; active_profile?: string | null; repo_trusted?: boolean;
   handoff_context_threshold_explicit?: boolean; ignored_untrusted: string[]; warnings: string[];
@@ -250,7 +273,7 @@ export interface HufuConfig {
   runner: { command: string; args: string[]; target_host: string; hosts?: string[]; local_fallback?: boolean; worktrees_root?: string; coding_executors: string[]; review_executors: string[]; executors?: Record<string, ExecutorSpec>; ssh_hosts?: Record<string, SshHostSpec>; families?: Record<string, string>; admission?: AdmissionConfig; coding_tiers?: CodingTierMap; review_tiers?: ReviewTierMap };
   workflow?: WorkflowConfig; routing?: RoutingConfig; telemetry?: TelemetryConfig;
   budgets: { max_start_fails: number; max_review_fails: number; max_hops: number };
-  hooks: { state_md_max_bytes: number; transcript_warn_bytes: number; compaction_warn_count?: number; handoff?: HandoffConfig };
+  hooks: { state_md_max_bytes: number; transcript_warn_bytes: number; compaction_warn_count?: number; notify_mode?: NotifyMode; handoff?: HandoffConfig };
   gc: GcConfig; config_meta?: ConfigMeta;
 }
 
@@ -273,8 +296,8 @@ export function normalizeFamilyName(raw?: string | null): string {
   if (e.startsWith('cursor-grok') || e.startsWith('grok') || e.startsWith('xai')) return 'grok';
   if (e.startsWith('codex') || e.startsWith('gpt') || e.startsWith('openai')) return 'openai';
   if (e.startsWith('kimi')) return 'kimi';
-  if (e.includes('minimax')) return 'minimax';
-  if (e.startsWith('glm') || e.includes('-glm') || e.startsWith('zhipu')) return 'zhipu';
+  if (e.includes('minimax') || e === 'mcode' || e.startsWith('mcode-') || e.startsWith('mcode_') || e === 'mmx' || e.startsWith('mmx-') || e.startsWith('mmx_')) return 'minimax';
+  if (e.startsWith('glm') || e.includes('-glm') || e.startsWith('zhipu') || e === 'zcode' || e.startsWith('zcode-') || e.startsWith('zcode_')) return 'zhipu';
   if (e === 'pi' || e.startsWith('pi-') || e.startsWith('pi_')) return 'pi';
   return '';
 }
@@ -422,11 +445,19 @@ export function normalizeReviewGroup(v: unknown): string | null {
   if (!t || t.length > 80 || /[\0\r\n]/.test(t)) return null;
   return t;
 }
-export function normalizeTicketSpec(input: { allowed_files?: unknown; verify_commands?: unknown; review_group?: unknown } | null | undefined): TicketSpec {
+export function normalizeTimeoutSeconds(v: unknown): number | null {
+  if (v === null || v === undefined || v === '') return null;
+  const n = typeof v === 'number' ? v : typeof v === 'string' && v.trim() ? Number(v) : Number.NaN;
+  if (!Number.isFinite(n) || n < 30) return null;
+  return Math.min(21600, Math.floor(n));
+}
+export function normalizeTicketSpec(input: { allowed_files?: unknown; verify_commands?: unknown; review_group?: unknown; timeout_seconds?: unknown } | null | undefined): TicketSpec {
+  const timeout_seconds = normalizeTimeoutSeconds(input?.timeout_seconds);
   return {
     allowed_files: normalizeAllowedFiles(input?.allowed_files),
     verify_commands: normalizeVerifyCommands(input?.verify_commands),
     review_group: normalizeReviewGroup(input?.review_group),
+    ...(timeout_seconds !== null ? { timeout_seconds } : {}),
   };
 }
 
