@@ -74,6 +74,23 @@ test('SSH finalization surfaces stderr when a failed stream has no assistant tex
   assert.equal(obs.summary, stderr);
 });
 
+test('SSH worker retains the review before a long stream of signed frames', (t) => {
+  const { dir, base } = repo(t);
+  const runDir = tmp(t), state = path.join(runDir, 'state.json'), replay = path.join(runDir, 'replay.jsonl');
+  fs.writeFileSync(replay, jsonl([reviewStart, reviewEnd, ...Array(50).fill(usageFrame), endFrame]));
+  fs.writeFileSync(state, JSON.stringify({
+    req: { dispatch_id: 'd-long', worktree: dir, head_sha: base, executor: 'grok', role: 'review' },
+    launch: { argv: [process.execPath, '-e', 'require("node:fs").createReadStream(process.argv[1]).pipe(process.stdout)', replay], prompt_mode: 'file' },
+  }));
+  const py = process.platform === 'win32' ? 'python' : 'python3';
+  run(py, [path.resolve('src/remote-worker.py'), '--worker', state], dir);
+  const obs = finalizeRawResult(JSON.parse(fs.readFileSync(path.join(runDir, 'result.json'), 'utf8')));
+  assert.equal(obs.summary, reviewText);
+  assert.equal(obs.review?.verdict, 'pass');
+  assert.equal(obs.usage?.input_tokens, 200);
+  assert.equal(fs.readFileSync(path.join(runDir, 'review-summary.md'), 'utf8'), reviewText);
+});
+
 test('local runner preserves the whole review when signature frames exceed the raw tail', async (t) => {
   const { dir, base } = repo(t);
   const runDir = tmp(t), cli = path.join(runDir, 'replay.mjs'), receipt = path.join(runDir, 'receipt.json');
@@ -119,6 +136,23 @@ test('SSH operations preserve liveness when host configuration is unavailable', 
     assert.equal((res.out as { error_code: string }).error_code, host && host !== 'local' ? 'SPAWN_FAIL' : 'UNSUPPORTED');
   }
   assert.equal(fs.existsSync(receipt), false);
+});
+
+test('a reachable SSH host with no record of the dispatch cannot declare it dead', async (t) => {
+  const root = tmp(t), receipt = path.join(root, 'receipt.json');
+  const req = { host: 'remote', dispatch_id: 'unseen', receipt_path: receipt };
+  const env = { sshHosts: { remote: { runs_dir: root } } };
+  const exec = async (_bin: string, _args: string[], { stdinText }: { stdinText?: string }) => {
+    const py = process.platform === 'win32' ? 'python' : 'python3';
+    return ok(run(py, [path.resolve('src/remote-worker.py')], root, stdinText));
+  };
+  for (const op of ['status', 'cancel']) {
+    const res = await runSshOp(op, req, env, exec);
+    assert.equal(res.code, 0);
+    assert.equal((res.out as { remote: string }).remote, 'unknown');
+  }
+  assert.equal(JSON.parse(fs.readFileSync(receipt, 'utf8')).remote, 'unknown');
+  assert.equal(fs.existsSync(path.join(root, 'unseen', 'receipt.json')), false);
 });
 
 test('local status and cancel leave a remote dispatch untouched', async (t) => {

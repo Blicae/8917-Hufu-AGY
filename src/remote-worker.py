@@ -1,4 +1,4 @@
-import hashlib, json, os, re, shutil, signal, subprocess, sys, threading, time
+import codecs, hashlib, json, os, re, shutil, signal, subprocess, sys, threading, time
 from pathlib import Path
 
 DISPATCH_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,255}$")
@@ -333,7 +333,7 @@ def run_worker(state_file: Path) -> int:
         return 0
     cpid_file.write_text(str(proc.pid), encoding="utf-8")
     start_t = time.monotonic()
-    out_chunks, err_chunks = [], []
+    out_chunks, err_chunks, full_stdout = [], [], []
     lock = threading.Lock()
     last_out = [start_t]
     last_live = [0.0, ""]
@@ -349,15 +349,24 @@ def run_worker(state_file: Path) -> int:
                     proc.stdin.close()
                 except Exception:
                     pass
-    def drain(stream, bucket):
+    def drain(stream, bucket, full=None):
         try:
             fd = stream.fileno()
+            decode = codecs.getincrementaldecoder("utf-8")(errors="replace").decode
+            full_size = 0
             while True:
                 buf = os.read(fd, 4096)
-                if not buf:
+                txt = decode(buf, final=not buf)
+                if not txt and not buf:
                     break
-                txt = buf.decode("utf-8", "replace")
                 with lock:
+                    if full is not None:
+                        full_size += len(txt)
+                        if full_size <= 4 * 1024 * 1024:
+                            full.append(txt)
+                        else:
+                            full.clear()
+                            full = None
                     bucket.append(txt)
                     if sum(len(x) for x in bucket) > 524288:
                         joined = "".join(bucket)[-262144:]
@@ -372,10 +381,12 @@ def run_worker(state_file: Path) -> int:
                             atomic_write(live_file, {"activity": act, "updated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())})
                         except Exception:
                             pass
+                if not buf:
+                    break
         except Exception:
             pass
     t_in = threading.Thread(target=feed_stdin, daemon=True)
-    t_out = threading.Thread(target=drain, args=(proc.stdout, out_chunks), daemon=True)
+    t_out = threading.Thread(target=drain, args=(proc.stdout, out_chunks, full_stdout), daemon=True)
     t_err = threading.Thread(target=drain, args=(proc.stderr, err_chunks), daemon=True)
     t_in.start()
     t_out.start()
@@ -420,6 +431,7 @@ def run_worker(state_file: Path) -> int:
     except Exception:
         pass
     out_txt = "".join(out_chunks)
+    full_out_txt = "".join(full_stdout) if not t_out.is_alive() else ""
     err_txt = "".join(err_chunks)
     combined = "\n".join(x for x in (out_txt, err_txt) if x)[-2097152:]
     log_path = rdir / "output.log"
@@ -441,6 +453,7 @@ def run_worker(state_file: Path) -> int:
         "schema_version": 1,
         "dispatch_id": did,
         "stdout": out_txt,
+        **({"stdout_full": full_out_txt} if len(full_out_txt) > len(out_txt) else {}),
         "stderr": err_txt,
         "combined": combined,
         "head_sha": after_head,
@@ -568,9 +581,10 @@ def handle_status(payload: dict) -> dict:
     raw = read_json(rdir / "result.json")
     if isinstance(raw, dict) and raw.get("hufu_raw_result") is True:
         return raw
+    if not (rdir / "state.json").is_file():
+        return {"schema_version": 1, "dispatch_id": did, "remote": "unknown", "summary": "dispatch state not found on ssh host"}
     dead = {"schema_version": 1, "dispatch_id": did, "remote": "dead", "kind": "error", "summary": "remote worker exited without receipt"}
-    if (rdir / "state.json").is_file():
-        atomic_write(r_path, dead)
+    atomic_write(r_path, dead)
     return dead
 
 def handle_commit(payload: dict) -> dict:

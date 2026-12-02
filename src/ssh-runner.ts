@@ -12,7 +12,7 @@ export { quotaFromStderrTail } from './runner-shared.ts';
 export type SshExecFn = (bin: string, args: string[], opts: { stdinText?: string; timeoutMs?: number }) => Promise<{ code: number | null; stdout: string; stderr: string; timedOut?: boolean; errCode?: string }>;
 export interface SshRunnerEnv { executors?: Record<string, ExecutorSpec>; families?: Record<string, string>; sshHosts?: Record<string, SshHostSpec> }
 export interface RemoteRawResult {
-  hufu_raw_result?: boolean; dispatch_id?: string; stdout?: string; stderr?: string; combined?: string; head_sha?: string | null;
+  hufu_raw_result?: boolean; dispatch_id?: string; stdout?: string; stdout_full?: string; stderr?: string; combined?: string; head_sha?: string | null;
   cancelled?: boolean; timed_out?: boolean; still_alive?: boolean; spawn_error?: string | null; exit_code?: number | null;
   worker_duration_ms?: number; timeout_s?: number; model_version?: string; thinking?: string; family?: string; role?: string;
   want_head?: string; executor?: string; run_dir?: string; command?: string;
@@ -79,7 +79,7 @@ export function finalizeRawResult(raw: RemoteRawResult, writeReviewSummary = (fi
   const did = String(raw.dispatch_id ?? '');
   const output = raw.combined || raw.stderr || raw.stdout || '';
   const hint = { cli: textField(raw.executor), family: textField(raw.family) };
-  const extracted = extractCliUsage(raw.stdout?.trim() ? raw.stdout : raw.combined || '', hint);
+  const extracted = extractCliUsage(raw.stdout_full || (raw.stdout?.trim() ? raw.stdout : raw.combined || ''), hint);
   const assistantText = extracted.assistant_text?.trim();
   const cleanText = assistantText ? redactRunnerText(assistantText) : '';
   const summary = runnerResultSummary(cleanText, output, raw.stderr || '', raw.exit_code);
