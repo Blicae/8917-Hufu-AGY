@@ -315,9 +315,11 @@ else if (mode === 'argv') { console.log(JSON.stringify({ argv: process.argv.slic
     // Missing binary -> SPAWN_FAIL, 429 -> QUOTA_FREEZE
     const obsMiss = await pollReceipt('d-miss', rMiss);
     assert.equal(obsMiss.error_code, 'SPAWN_FAIL', JSON.stringify(obsMiss));
+    assert.equal(fs.existsSync(path.join(path.dirname(rMiss), 'worker.pid')), false);
 
     const obsQuota = await pollReceipt('d-quota', rQuota);
     assert.equal(obsQuota.error_code, 'QUOTA_FREEZE');
+    assert.equal(fs.existsSync(path.join(path.dirname(rQuota), 'worker.pid')), false);
 
     // 以下五段互不依赖，并发执行：Windows 上存活态询问与取消都要等 PowerShell 读进程命令行（单次约 3s），串行会把本用例拖到 20s 以上。
     await Promise.all([

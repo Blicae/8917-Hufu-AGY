@@ -530,15 +530,24 @@ test('resolveVerifyBin maps .cmd/.bat shims to their JS entry run by process.exe
   fs.writeFileSync(cli, 'process.stdout.write(JSON.stringify({ argv: process.argv.slice(2), node: process.execPath }));');
   const shim = path.join(dir, 'hufu-fake-tool.cmd');
   fs.writeFileSync(shim, '@ECHO off\r\nSET dp0=%~dp0\r\n"%~dp0\\node.exe" "%~dp0\\cli.js" %*\r\n');
-  const resolved = resolveVerifyBin(shim, ['run', 'loc']);
+  const resolved = resolveVerifyBin(shim, ['run', 'loc'], dir);
   assert.equal(resolved.bin, process.execPath);
   assert.deepEqual(resolved.args, [cli, 'run', 'loc']);
+  const localEntry = path.join(dir, 'node_modules', 'typescript', 'lib', 'tsc.js');
+  fs.mkdirSync(path.dirname(localEntry), { recursive: true });
+  fs.writeFileSync(localEntry, 'process.exit(0);');
+  const localShim = path.join(dir, 'node_modules', '.bin', 'tsc.cmd');
+  fs.mkdirSync(path.dirname(localShim), { recursive: true });
+  fs.writeFileSync(localShim, '@ECHO off\r\n"%~dp0\\..\\typescript\\lib\\tsc.js" %*\r\n');
+  assert.deepEqual(resolveVerifyBin('./node_modules/.bin/tsc', ['--noEmit'], dir), { bin: process.execPath, args: [localEntry, '--noEmit'] });
+  assert.deepEqual(resolveVerifyBin('node_modules/.bin/tsc', ['--noEmit'], dir), { bin: process.execPath, args: [localEntry, '--noEmit'] });
+
   const run = await runVerifyCommand(dir, [shim, 'a', 'b c'], 10_000);
   assert.equal(run.ok, true);
   assert.equal(typeof run.output === 'string' && run.output.length > 0, true);
   if (run.ok) assert.deepEqual(JSON.parse(run.output).argv, ['a', 'b c']);
   // npm.cmd（npm 11：SET "NPM_CLI_JS=%~dp0\..." 变量 + "%NODE_EXE%" "%NPM_CLI_JS%" %* 调用行）：[npm, run, loc] 不再 spawn npm ENOENT
-  const npm = resolveVerifyBin('npm', ['run', 'loc']);
+  const npm = resolveVerifyBin('npm', ['run', 'loc'], dir);
   assert.equal(npm.bin, process.execPath);
   assert.equal(fs.existsSync(npm.args[0]!), true);
   assert.match(npm.args[0]!, /[\\/]npm[\\/]bin[\\/]npm-cli\.(?:js|cjs|mjs)$/);
@@ -549,8 +558,8 @@ test('resolveVerifyBin maps .cmd/.bat shims to their JS entry run by process.exe
   const loc = await runVerifyCommand(process.cwd(), ['npm', 'run', 'loc'], 120_000);
   assert.equal(loc.ok, true, loc.ok ? '' : loc.output);
   // .exe 直连；不存在的命令原样返回（交给 spawn 报 ENOENT）
-  assert.equal(resolveVerifyBin(process.execPath, ['--version']).bin, process.execPath);
-  assert.deepEqual(resolveVerifyBin('hufu-no-such-bin-xyz', ['a']), { bin: 'hufu-no-such-bin-xyz', args: ['a'] });
+  assert.equal(resolveVerifyBin(process.execPath, ['--version'], dir).bin, process.execPath);
+  assert.deepEqual(resolveVerifyBin('hufu-no-such-bin-xyz', ['a'], dir), { bin: 'hufu-no-such-bin-xyz', args: ['a'] });
 });
 
 const slowAddPort = (calls: string[], add: () => Promise<{ code: number | null; stdout: string; stderr: string }>): VerifyGitPort => ({

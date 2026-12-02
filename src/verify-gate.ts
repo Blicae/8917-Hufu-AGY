@@ -10,6 +10,8 @@ import { distillGateIncident } from './capsules.ts';
 import { fileMatchesAllowed, isSha40, normalizeRepoPath, type GcRecord, type RemoveWorktreeResult, type Sha40, type TicketRecord, type TrackerSnapshot, type VerifyPatchResult, type WorktreeInspection } from './types.ts';
 import { normWtKey } from './workspace.ts';
 import { parseWtEntry } from './adapter-tracker.ts';
+import { parseTestAssertionInvariant } from './verify-counts.ts';
+export { isTestCommand, parseTestAssertionInvariant, parseTestRunnerCounts } from './verify-counts.ts';
 
 export type EngineAudit = (ticketId: string, event: string, summary: string, dispatchId?: string | null, payload?: unknown) => void;
 export const BOOT_ID = crypto.randomBytes(8).toString('hex');
@@ -23,16 +25,16 @@ export function pendingLines(raw: string | null | undefined): string[] {
 }
 
 const gitReadEnv = (): NodeJS.ProcessEnv => ({ ...buildWorkerEnv(), GIT_TERMINAL_PROMPT: '0' });
-const verifyRunEnv = (): NodeJS.ProcessEnv => { const env = gitReadEnv(); delete env.HUFU_WORKER; delete env.HUFU_DISABLE_HOOKS; return env; };
+const verifyRunEnv = (): NodeJS.ProcessEnv => { const env = gitReadEnv(); delete env.HUFU_WORKER; delete env.HUFU_DISABLE_HOOKS; delete env.FORCE_COLOR; delete env.CLICOLOR_FORCE; env.NO_COLOR = '1'; return env; };
 
 export type VerifyResult = { ok: true; output: string } | { ok: false; argv: string[]; output: string; code: number | null; timedOut?: boolean };
 
 const SHIM_RE = /\.(?:cmd|bat)$/i;
 /** Windows 下 shell:false 无法执行 .cmd/.bat shim（如 `npm run loc` 报 spawn npm ENOENT）：解析 shim 内 `%~dp0` / `%dp0%` 指向的 .js/.cjs/.mjs 入口，
  * 改由 process.execPath 直接执行；.exe/.com 直连；全程 shell:false，严禁拉起 cmd.exe。纯函数，找不到入口时原样返回。 */
-export function resolveVerifyBin(bin: string, args: readonly string[]): { bin: string; args: string[] } {
+export function resolveVerifyBin(bin: string, args: readonly string[], cwd: string): { bin: string; args: string[] } {
   if (process.platform !== 'win32') return { bin, args: [...args] };
-  const bases = path.isAbsolute(bin) ? [bin] : (process.env.Path ?? process.env.PATH ?? '').split(path.delimiter).filter(Boolean).map((d) => path.join(d, bin));
+  const bases = path.isAbsolute(bin) ? [bin] : /[\\/]/.test(bin) ? [path.resolve(cwd, bin)] : (process.env.Path ?? process.env.PATH ?? '').split(path.delimiter).filter(Boolean).map((d) => path.join(d, bin));
   // 无扩展名时先试 PATHEXT（node 目录里混有给 Git Bash 用的同名脚本，裸文件排最后）。
   const file = bases.flatMap((b) => path.extname(b) ? [b] : [...(process.env.PATHEXT || '.COM;.EXE;.BAT;.CMD').split(';').filter(Boolean).map((x) => b + x), b]).find((c) => { try { return fs.statSync(c).isFile(); } catch { return false; } });
   const passthrough = (b: string): { bin: string; args: string[] } => ({ bin: b, args: [...args] });
@@ -55,7 +57,7 @@ export async function runVerifyCommand(cwd: string, argv: string[], timeoutMs = 
   const bin = argv[0];
   if (!bin) return { ok: false, argv, output: 'empty argv', code: null };
   try {
-    const target = resolveVerifyBin(bin, argv.slice(1));
+    const target = resolveVerifyBin(bin, argv.slice(1), cwd);
     return await new Promise<VerifyResult>((resolve) => {
       const child = spawn(target.bin, target.args, {
         cwd, shell: false, windowsHide: true, env: verifyRunEnv(), stdio: ['ignore', 'pipe', 'pipe'],
@@ -229,87 +231,6 @@ export async function replayVerifyPatch(port: VerifyGitPort, worktree: string, b
     result = { ...result, verifier_cleaned: settled !== 'pending' && !fs.existsSync(verifier) && (!created || (list?.code === 0 && !parseWtEntry(list.stdout, verifier).registered)) };
   }
   return result;
-}
-
-const NODE_SUMMARY_RE = /(?:^|\n)\s*(?:ℹ|#)\s*(tests|pass|fail|cancelled|skipped|todo)\s+(\d+)/g;
-// pytest 终局行：默认带等号边框，`-q` 下没有边框（`3 passed in 0.13s`）；正文须是逗号分隔的状态计数，普通日志 `Compiled in 1.5s` 不算。
-// 无 passed 时 xfailed 不计入执行数：全 `xfail(run=False)` 的套件零断言执行，不得放行。
-const PYTEST_STATUS = String.raw`\d+ (?:passed|failed|skipped|xfailed|xpassed|errors?|warnings?|deselected|rerun)`;
-const PYTEST_SUMMARY_RE = new RegExp(String.raw`^(?:=+ )?(?=\S)((?:${PYTEST_STATUS})(?:, ${PYTEST_STATUS})*|no tests ran) in [\d.]+s(?: \([^)]*\))?(?: =+)?[ \t]*$`, 'm');
-const VITEST_SUMMARY_RE = /^\s*Tests\s+([^\n]+)$/m, JEST_SUMMARY_RE = /^\s*Tests:\s+([^\n]+)$/m;
-// 逐行汇总：mocha（`2 passing` / `1 pending` / `1 failing`）、playwright（`11 passed (2.0m)` / `1 skipped` / `2 flaky`）、ava（`12 tests passed`）。
-const LINE_SUMMARY_RE = /^\s*(\d+) (passing|pending|failing|passed|failed|skipped|flaky|todo|did not run|interrupted|tests? (?:passed|failed|skipped|todo))(?: \([^)]*\))?[ \t]*$/gm;
-const UNITTEST_SUMMARY_RE = /^Ran (\d+) tests? in [\d.]+s\s*$/m, UNITTEST_STATUS_RE = /^(OK|FAILED|NO TESTS RAN)(?: \(([^)]*)\))?\s*$/m;
-const COUNT_RE = /(\d+)\s+(passed|failed|skipped|todo|xfailed|xpassed|errors?|deselected)/g;
-const countPairs = (text: string): Record<string, number> => Object.fromEntries([...text.matchAll(COUNT_RE)].map((m) => [m[2]!.replace(/s$/, ''), Number(m[1])]));
-const counted = (pairs: Record<string, number>, kinds: readonly string[]) => kinds.reduce((sum, kind) => sum + (pairs[kind] ?? 0), 0);
-const LINE_LABELS: Record<string, string> = { passing: 'passed', pending: 'skipped', failing: 'failed' };
-const lineLabel = (label: string): string => LINE_LABELS[label] ?? label.replace(/^tests? /, '');
-
-/** 常见测试运行器（Node --test / pytest / unittest / vitest / jest / mocha / playwright / ava）的用例计数：`run` 只数真正执行并有裁决的用例（pass + fail），skip / todo 不在内；无法识别返回 null。 */
-export function parseTestRunnerCounts(output: string): { run: number; skipped: number } | null {
-  const node = Object.fromEntries([...output.matchAll(NODE_SUMMARY_RE)].map((m) => [m[1]!, Number(m[2])]));
-  if (node.tests !== undefined) {
-    // 仅含 todo 的套件无论成败退出码恒为 0：实际执行数取 pass + fail，缺这两项时才退回 tests − skipped − todo。
-    const judged = node.pass !== undefined || node.fail !== undefined;
-    return { run: judged ? (node.pass ?? 0) + (node.fail ?? 0) : Math.max(0, node.tests - (node.skipped ?? 0) - (node.todo ?? 0)), skipped: node.skipped ?? 0 };
-  }
-  const pytest = PYTEST_SUMMARY_RE.exec(output)?.[1];
-  if (pytest !== undefined) { const pairs = countPairs(pytest); return { run: counted(pairs, ['passed', 'failed', 'xpassed', 'error']) + (pairs.passed ? pairs.xfailed ?? 0 : 0), skipped: pairs.skipped ?? 0 }; }
-  const summary = VITEST_SUMMARY_RE.exec(output)?.[1] ?? JEST_SUMMARY_RE.exec(output)?.[1];
-  if (summary !== undefined) { const pairs = countPairs(summary); return { run: counted(pairs, ['passed', 'failed']), skipped: pairs.skipped ?? 0 }; }
-  const ran = UNITTEST_SUMMARY_RE.exec(output), status = UNITTEST_STATUS_RE.exec(output);
-  if (ran && status) {
-    // unittest 的 `Ran N tests` 把 skip 也算在内：减掉 skipped 才是实际执行数。
-    const skipped = Number(status[2]?.match(/skipped=(\d+)/)?.[1] ?? 0);
-    return { run: status[1] === 'NO TESTS RAN' ? 0 : Math.max(0, Number(ran[1]) - skipped), skipped };
-  }
-  const lines = Object.fromEntries([...output.matchAll(LINE_SUMMARY_RE)].map((m) => [lineLabel(m[2]!), Number(m[1])]));
-  return Object.keys(lines).length ? { run: (lines.passed ?? 0) + (lines.failed ?? 0), skipped: lines.skipped ?? 0 } : null;
-}
-
-const TEST_EXACT_RE = /^--test$/, SCRIPT_LIKE_RE = /[\\/]|\.[cm]?js$|\.ts$/i;
-/** node 自身选项里的 `--test` 才算数：脚本路径之后的参数属于脚本（`node scripts/smoke.js --test` 不是测试命令）；选项值（`--require tsx`）不是脚本。 */
-const nodeRunsTests = (args: readonly string[]): boolean => {
-  for (const a of args) { if (TEST_EXACT_RE.test(a)) return true; if (!a.startsWith('-') && SCRIPT_LIKE_RE.test(a)) return false; }
-  return false;
-};
-const PM_RE = /^(?:npm|pnpm|yarn)(?:\.cmd|\.exe)?$/, NPX_RE = /^npx(?:\.cmd|\.exe)?$/, TEST_SCRIPT_RE = /^(?:t|test)(?::[A-Za-z0-9_.-]+)?$/;
-const RUNNER_RE = /^(?:vitest|jest|mocha|ava)(?:\.mjs|\.cjs|\.js|\.ts)?$/, PLAYWRIGHT_RE = /^playwright(?:\.mjs|\.cjs|\.js|\.ts)?$/;
-const PM_VALUE_FLAGS_RE = /^(?:-C|-p|-w|--prefix|--package|--workspace|--loglevel|--registry|--cache|--userconfig|--dir|--cwd)$/;
-/** 包管理器命令里的位置参数：跳过 `run` / `exec` / `dlx` 引导词、带值选项（`--prefix <dir>` 等）与主体之后的 `--` 透传段。 */
-const pmPositionals = (args: readonly string[]): string[] => {
-  const out: string[] = [];
-  let skipValue = false;
-  for (const a of args) {
-    if (skipValue) { skipValue = false; continue; }
-    if (a === '--' && out.length) break;
-    if (a.startsWith('-')) { skipValue = PM_VALUE_FLAGS_RE.test(a); continue; }
-    if (!out.length && (a === 'run' || a === 'exec' || a === 'dlx')) continue;
-    out.push(a.toLowerCase());
-  }
-  return out;
-};
-/** “明显是测试命令”的判定：node --test、pytest、unittest、vitest、jest、mocha、playwright test、ava，以及 npm / pnpm / yarn / npx 的测试脚本与透传入口（`npm test`、`yarn run test:unit`、`npx jest`）；tsc / build / loc / 装包等不在其列。 */
-export const isTestCommand = (argv: readonly string[]): boolean => {
-  const head = (argv[0] ?? '').replace(/\\/g, '/').split('/').pop()!.toLowerCase(), rest = argv.slice(1);
-  if (PM_RE.test(head) || NPX_RE.test(head)) {
-    const [subject, next] = pmPositionals(rest);
-    return TEST_SCRIPT_RE.test(subject ?? '') || RUNNER_RE.test(subject ?? '') || (subject === 'playwright' && next === 'test');
-  }
-  return /^(?:pytest|py\.test)\d*(?:\.\d+)*(?:\.exe)?$/.test(head) || RUNNER_RE.test(head) || (PLAYWRIGHT_RE.test(head) && pmPositionals(rest)[0] === 'test')
-    || (/^node(?:\.exe)?$/.test(head) && nodeRunsTests(rest))
-    || (/^python\d*(?:\.\d+)?(?:\.exe)?$/.test(head) && rest[0] === '-m' && /^(?:pytest|py\.test|unittest)$/.test(rest[1] ?? ''));
-};
-
-export interface TestAssertionInvariant { run: number; skipped: number; fail: string | null }
-/** P-01 断言执行计数不变量：明显的测试命令必须留下可识别的运行器汇总且确有用例执行，skip 视作未执行证据；返回 null 表示无从判定（非测试命令）。 */
-export function parseTestAssertionInvariant(argv: readonly string[], output: string): TestAssertionInvariant | null {
-  const counts = parseTestRunnerCounts(output);
-  if (!counts) return isTestCommand(argv) ? { run: 0, skipped: 0, fail: 'assertion_invariant: test command exited 0 without any test summary (0 tests ran)' } : null;
-  if (counts.run === 0) return { ...counts, fail: 'assertion_invariant: test command executed 0 tests (exit 0 fake green)' };
-  if (counts.skipped > 0) return { ...counts, fail: `assertion_invariant: ${counts.skipped} test(s) skipped; every test must execute` };
-  return { ...counts, fail: null };
 }
 
 type GateHost = Pick<HufuEngine, 'store' | 'adapter' | 'project' | 'trackerKind' | 'allowedIgnored' | 'deadlineMs'>;

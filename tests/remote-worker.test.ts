@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { redactInlineDiff, redactSecrets } from '../src/env.ts';
-import { parseVerdict } from '../src/runner-io.ts';
+import { parseVerdict } from '../src/runner-shared.ts';
 import {
   buildInlinePrompt,
   buildLaunch,
@@ -102,6 +102,14 @@ test('start sends the dumb worker and keeps the BatchMode spawn contract', async
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
+});
+
+test('defaultSshExec survives an early peer exit while writing a large stdin payload', async () => {
+  const res = await defaultSshExec(process.execPath, ['-e', "process.stderr.write('Host key verification failed'); process.exit(1)"], {
+    stdinText: 'x'.repeat(16 * 1024 * 1024), timeoutMs: 5000,
+  });
+  assert.equal(res.code, 1);
+  assert.match(res.stderr, /Host key verification failed/);
 });
 
 test('TS single source redacts, classifies 429, parses verdicts, and extracts tokens', () => {
@@ -715,6 +723,13 @@ test('remote worker mirrors the TS assertion invariant, zombie state, and generi
     { argv: ['python', '-m', 'unittest'], output: 'Ran 0 tests in 0.000s\n\nNO TESTS RAN\n' },
     { argv: ['python', '-m', 'pip', 'install', 'pytest'], output: 'Ran 2 tests in 0.000s\n\nOK\n' },
     { argv: ['mocha', 'spec/'], output: '' },
+    { argv: ['npm', 'test'], output: 'Tests for auth\n' },
+    { argv: ['vitest', 'run'], output: '\x1b[32mTests  2 passed (2)\x1b[0m\n' },
+    { argv: ['node', '--test'], output: 'ℹ tests 2\nℹ pass 2\nℹ fail 0\nℹ skipped 0\nℹ todo 0\nℹ tests 0\nℹ pass 0\nℹ fail 0\nℹ skipped 0\nℹ todo 0\n' },
+    { argv: ['pytest'], output: '2 passed in 0.01s\nno tests ran in 0.00s\n' },
+    { argv: ['vitest', 'run'], output: 'Tests  2 passed (2)\nTests  3 passed | 1 skipped (4)\n' },
+    { argv: ['jest'], output: 'Tests: 2 passed, 2 total\nTests: 1 failed, 3 passed, 4 total\n' },
+    { argv: ['vitest', 'run'], output: 'Tests  2 passed (2)\nTests  0 passed (0)\n' },
   ];
   const lines = [
     '{"type":"exec.result","usage":{"input_tokens":7}}', '{"type":"result","is_error":true}', '{"type":"turn.completed"}', '{"type":"end"}',
@@ -912,7 +927,7 @@ test('verify-patch op replays the allowed patch in a detached verifier worktree,
       return defaultSshExec(py, ['-u', '-c', matched[1]], opts);
     };
     const envCfg = {
-      sshHosts: { 'gpu-box': { ssh_host: 'compute.example.test', runs_dir: runs, repo_dir: repo, worktrees_root: wtRoot } },
+      sshHosts: { 'gpu-box': { ssh_host: 'compute.example.test', runs_dir: runs, repo_dir: repo, worktrees_root: wtRoot, env: { HUFU_VERIFY_HOST: 'from-host', FORCE_COLOR: '1', CLICOLOR_FORCE: '1', GITLAB_TOKEN: 'blocked' } } },
     };
     const verify = (req: Record<string, unknown>) => runSshOp('verify-patch', { host: 'gpu-box', worktree: repo, base_sha: base, head_sha: head, ...req }, envCfg, localPyExec);
     const strays = () => (fs.existsSync(wtRoot) ? fs.readdirSync(wtRoot).filter((name) => name.startsWith('hufu-verify-')) : []);
@@ -924,6 +939,13 @@ test('verify-patch op replays the allowed patch in a detached verifier worktree,
     assert.ok(sshTimeoutMs > 1_000_000, `verify-patch ssh timeout ${sshTimeoutMs}ms`);
     assert.equal(worktrees(), 1);
     assert.deepEqual(strays(), []);
+
+    const envProbe = [process.execPath, '-e', "if (process.env.HUFU_VERIFY_HOST !== 'from-host' || !process.env.PATH || process.env.NO_COLOR !== '1' || process.env.FORCE_COLOR || process.env.CLICOLOR_FORCE || process.env.GITLAB_TOKEN || process.env.GCM_INTERACTIVE !== 'never') process.exit(9)"];
+    const hostEnv = await verify({ allowed_files: ['src/ok.ts'], verify_commands: [envProbe] });
+    assert.equal((hostEnv.out as { ok: boolean }).ok, true, JSON.stringify(hostEnv.out));
+    const noisy = await verify({ allowed_files: ['src/ok.ts'], verify_commands: [[process.execPath, '-e', "process.stdout.write('x'.repeat(2 * 1024 * 1024))"]] });
+    assert.equal((noisy.out as { ok: boolean }).ok, false);
+    assert.match((noisy.out as { summary: string }).summary, /output exceeded/);
 
     // 真实零测试假绿：glob 匹配不到任何文件、exit 0 且无汇总断言 → 拦截。
     const zeroCmd = [process.execPath, '--test', 'none*.test.ts'];
