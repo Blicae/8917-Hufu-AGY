@@ -541,6 +541,7 @@ export class HufuEngine {
       if (scope && !scope.has(r.id)) continue;
       const t = this.store.getTicket(r.id); if (!t) continue;
       if (mergeLockLive(this.store, t)) continue;
+      const observedLock = JSON.stringify(this.store.getMetaJson(`merge_lock:${t.target_branch}`));
       let isMerged = false;
       if (await this.gates.isLocalMode(t)) {
         isMerged = isSha40(t.reviewed_sha) && Boolean(this.adapter.isAncestor && await this.adapter.isAncestor(t.host, t.worktree, t.reviewed_sha, t.target_branch).catch(() => false));
@@ -550,6 +551,7 @@ export class HufuEngine {
       }
       this.store.tx(() => {
         const cur = this.store.getTicket(r.id); if (!cur || cur.state !== 'merging') return;
+        if (JSON.stringify(this.store.getMetaJson(`merge_lock:${cur.target_branch}`)) !== observedLock || mergeLockLive(this.store, cur)) return;
         cur.state = isMerged ? 'merged' : 'ready_to_merge'; this.store.saveTicket(cur); this.audit(r.id, 'reconcile_merge', cur.state);
         this.store.releaseBranchMerge(r.id, cur.target_branch);
         if (isMerged) this.store.putGc({ ticket_id: r.id, host: cur.host, worktree: cur.worktree, branch: cur.branch, state: 'ready', reason: null, attempts: 0, updated_at: this.store.now() });

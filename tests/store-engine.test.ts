@@ -255,6 +255,24 @@ test('reconcileOnBoot preserves a fresh live branch merge lock and recovers dead
   } finally { store.db.close(); }
 });
 
+test('reconcileOnBoot does not overwrite or release a merge lock reacquired during its probe', async () => {
+  const { store, engine } = boot();
+  try {
+    store.putTicket(ticket({ state: 'merging', reviewed_sha: HEAD, head_sha: HEAD }));
+    const key = 'merge_lock:main';
+    store.setMetaJson(key, { pid: 99999999, ticket_id: 't1', ts: Date.now() });
+    engine.adapter.probeTracker = async () => {
+      const current = store.getTicket('t1')!;
+      current.state = 'ready_to_merge'; store.saveTicket(current);
+      assert.equal(store.claimBranchMerge('t1', 1, HEAD), true);
+      return { schema_version: 1, project: 'p', iid: 7, url: 'u', state: 'opened', source_sha: HEAD, result_sha: null, target_tip: null, ci_state: 'unknown', ci_head_sha: null };
+    };
+    await engine.reconcileOnBoot();
+    assert.equal(store.getTicket('t1')?.state, 'merging');
+    assert.equal(store.getMetaJson<{ pid: number }>(key)?.pid, process.pid);
+  } finally { store.db.close(); }
+});
+
 test('worker terminal receipts accept zombie and command-mark liveness evidence', () => {
   const dir = tmp(), receipt = path.join(dir, 'receipt.json');
   try {

@@ -162,7 +162,15 @@ CREATE TABLE IF NOT EXISTS audit_log (seq INTEGER PRIMARY KEY AUTOINCREMENT, tic
     const d = this.db.prepare(`SELECT d.ticket_id FROM dispatches d JOIN tickets t ON t.id=d.ticket_id WHERE RTRIM(LOWER(REPLACE(t.worktree,'\\','/')),'/')=?${host ? ' AND d.host=?' : ''}${dExClause} AND d.finished_at IS NULL LIMIT 1`).get(...args) as { ticket_id: string } | undefined;
     if (d) return d.ticket_id;
     const gExClause = excludeTicketId ? ' AND ticket_id!=?' : '';
-    return (this.db.prepare(`SELECT ticket_id FROM gc_queue WHERE RTRIM(LOWER(REPLACE(worktree,'\\','/')),'/')=?${hClause}${gExClause} AND state='running'`).get(...args) as { ticket_id: string } | undefined)?.ticket_id;
+    const gc = (this.db.prepare(`SELECT ticket_id FROM gc_queue WHERE RTRIM(LOWER(REPLACE(worktree,'\\','/')),'/')=?${hClause}${gExClause} AND state='running'`).get(...args) as { ticket_id: string } | undefined)?.ticket_id;
+    if (gc) return gc;
+    for (const row of this.db.prepare(`SELECT value FROM meta WHERE key LIKE 'escalation_arbitration:%'`).all() as Array<{ value: string }>) {
+      try {
+        const a = JSON.parse(row.value) as { ticket_id?: string; host?: string; worktree?: string; status?: string };
+        if (a.ticket_id && a.ticket_id !== excludeTicketId && (a.status === 'pending' || a.status === 'stopping') && normWtKey(a.worktree ?? '') === key && (!host || a.host === host)) return a.ticket_id;
+      } catch {}
+    }
+    return undefined;
   }
   worktreeBusy(worktree: string, host?: string, excludeTicketId?: string): string | undefined {
     return this.isWorktreeProtected(worktree, host, excludeTicketId);

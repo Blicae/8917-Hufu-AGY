@@ -86,6 +86,8 @@ test('auto_publish_skip is revision-scoped and successful publishing or source c
       result_sha: null, target_tip: base, target_branch: 'main', ci_state: 'success', ci_head_sha: head,
     } }]]);
     assert.equal(classifyPlanScope(c, ['T-publish']).dead.has('T-publish'), false, 'a live MR at reviewed_sha heals the skip');
+    c.store.audit('T-publish', 'auto_merge_skip', 'source_sha', null, { rev: 1 });
+    assert.equal(classifyPlanScope(c, ['T-publish']).dead.has('T-publish'), false, 'caught-up publishing also heals a stale merge gate skip');
   } finally { c.stale = true; c.store.db.close(); }
 });
 

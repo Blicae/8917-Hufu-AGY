@@ -260,6 +260,47 @@ test('card decisions mark arbitration stopping and reconciliation cancels it out
   } finally { store.db.close(); fs.rmSync(dir, { recursive: true, force: true }); }
 });
 
+test('legacy arbitration keys remain pending, settle in place, and prevent duplicate dispatch after upgrade', async () => {
+  const { dir, store, engine, requests, finishArbitration } = escalationFixture(2, true, true);
+  try {
+    await engine.submitReview('T-escalation', 'gemini', 'fail', HEAD, 'T-escalation-review', '[SUGGEST] 旧版仲裁仍在运行');
+    const currentKey = 'escalation_arbitration:T-escalation:1', legacyKey = 'escalation_arbitration:T-escalation';
+    store.db.prepare('UPDATE meta SET key=? WHERE key=?').run(legacyKey, currentKey);
+    assert.equal(pendingEscalationArbitrations(store, ['T-escalation']), 1);
+    await startEscalationArbitration(store, engine.adapter, 'T-escalation');
+    assert.equal(requests.length, 1, 'an active legacy arbitration must not be dispatched again');
+    finishArbitration('旧版仲裁意见已返回');
+    assert.equal(await syncEscalationArbitrations(store, engine.adapter, ['T-escalation']), true);
+    assert.equal(store.getMetaJson<{ status: string }>(legacyKey)?.status, 'done');
+    assert.equal(store.getMetaJson(currentKey), null, 'completion must not create a parallel revisioned record');
+    assert.match(store.listOpenCards()[0]!.body, /旧版仲裁意见已返回/);
+  } finally { store.db.close(); fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('late probes cannot revive stopping arbitration and unknown cancellation keeps the worktree protected', async () => {
+  const { dir, store, engine } = escalationFixture(2, true, true);
+  try {
+    await engine.submitReview('T-escalation', 'gemini', 'fail', HEAD, 'T-escalation-review', '[SUGGEST] 等待人工返修裁决');
+    let resolveStatus!: () => void;
+    engine.adapter.status = async (id) => new Promise<DispatchObservation>((resolve) => {
+      resolveStatus = () => resolve({ schema_version: 1, dispatch_id: id, remote: 'unknown' });
+    });
+    const probing = syncEscalationArbitrations(store, engine.adapter, ['T-escalation']);
+    assert.deepEqual(decideCardAction(store, 'card:T-escalation:review_cap:1', 'retry_impl'), { ok: true });
+    resolveStatus();
+    await probing;
+    const key = 'escalation_arbitration:T-escalation:1';
+    assert.equal(store.getMetaJson<{ status: string }>(key)?.status, 'stopping');
+    engine.adapter.cancel = async () => ({ remote: 'unknown' });
+    await syncEscalationArbitrations(store, engine.adapter, ['T-escalation']);
+    assert.equal(store.getMetaJson<{ status: string }>(key)?.status, 'stopping', 'unknown cancellation is not terminal');
+    const current = store.getTicket('T-escalation')!;
+    const next = engine.blank(current, 'impl', 'codex', 'openai');
+    assert.equal(store.claimWorktreeDispatch(current.id, next), false, 'an unconfirmed remote cancellation must block worktree reuse');
+    assert.equal(store.dispatch(next.dispatch_id), undefined);
+  } finally { store.db.close(); fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
 test('consecutive unknown arbitration observations converge instead of keeping autopilot active forever', async () => {
   const { dir, store, engine } = escalationFixture(2, true, true);
   try {
