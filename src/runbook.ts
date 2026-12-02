@@ -57,7 +57,7 @@ export interface CardAuditLike { event_type: string; summary: string; payload_js
 export function runbookTriggerForCard(cardId: string, text = ''): RunbookRule['trigger'] | null {
   if (/review_cap/i.test(cardId)) return 'review_cap_non_blocker';
   if (/scope_violation/i.test(`${cardId}\n${text}`)) return 'scope_violation';
-  if (/verify_timeout|verification timed out|校验超时/i.test(`${cardId}\n${text}`)) return 'verify_timeout';
+  if (/verify_timeout|verification timed out|timed out|校验超时/i.test(`${cardId}\n${text}`)) return 'verify_timeout';
   if (/review_stuck|review_error/i.test(cardId)) return 'review_error';
   return null;
 }
@@ -68,14 +68,23 @@ function payloadOf(record: CardAuditLike): Record<string, unknown> {
   catch { return {}; }
 }
 
+export function hasExplicitNonBlockerEvidence(records: readonly CardAuditLike[]): boolean {
+  const failures = records.filter((record) => record.event_type === 'review_verdict' && record.summary.endsWith(':fail'));
+  return failures.length > 0 && failures.every((record) => {
+    const payload = payloadOf(record), severity = String(payload.max_severity ?? 'none');
+    return payload.has_blocker === false && ['none', 'P2', 'SUGGEST'].includes(severity);
+  });
+}
+
 export function extractRunbookCandidates(records: readonly CardAuditLike[]): RunbookRule[] {
   const out: RunbookRule[] = [], seen = new Set<string>();
   for (const record of records) {
     if (record.event_type !== 'decide_card' || !ACTIONS.has(record.summary as RunbookRule['action'])) continue;
     const payload = payloadOf(record), id = typeof payload.id === 'string' ? payload.id : typeof payload.card_id === 'string' ? payload.card_id : '';
     const body = [payload.title, payload.body, payload.text].filter((x): x is string => typeof x === 'string').join('\n');
-    const trigger = runbookTriggerForCard(id, body);
-    if (!trigger || isHardRedlineBlocked(body).blocked) continue;
+    const evidence = [body, payload.evidence_text].filter((x): x is string => typeof x === 'string').join('\n');
+    const trigger = runbookTriggerForCard(id, evidence);
+    if (!trigger || isHardRedlineBlocked(evidence).blocked || (trigger === 'review_cap_non_blocker' && payload.non_blocker !== true)) continue;
     const action = record.summary as RunbookRule['action'], path_prefixes = nonEmptyStrings(payload.path_prefixes ?? payload.paths), tags = nonEmptyStrings(payload.tags);
     const key = JSON.stringify([trigger, action, path_prefixes, tags]);
     if (seen.has(key)) continue;

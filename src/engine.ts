@@ -257,7 +257,8 @@ export class HufuEngine {
     if (superseded) return { ok: false, voided: true };
     if (!matched) return { ok: false };
     for (const s of siblings) await this.cancelDispatch(s);
-    if (escalationExecutor) await this.kick(id, escalationExecutor);
+    if (escalationExecutor.startsWith('arbitrate:')) await this.routes.arbitrate(id);
+    else if (escalationExecutor) await this.kick(id, escalationExecutor);
     // 返修后首次过审（review_fails > 0 后 PASS）：事务已提交，此处同步落盘候选兵书残页草稿；失败只吞不影响主链路。
     if (!dirty && verdict === 'pass' && failsBefore > 0) { try { distillCapsuleDraft(collectFixPass(this.store.db, { id, revision: rev, title: t.title, tags: this.routes.ticketTags(t), repo_id: this.project, worktree: t.worktree })); } catch { /* 蒸馏失败不影响主链路 */ } }
     if (!dirty && verdict === 'pass') await this.maybeReady(id, head, rev, roundHandle);

@@ -9,6 +9,7 @@ import { effectiveExecutors, isSha40, normalizeFamilyName, resolveExecutorFamily
 import { detectDepMajor, safeMatchCapsules } from './capsules.ts';
 import { pendingLines, redactAuditText, type EngineAudit, type EngineGates } from './verify-gate.ts';
 import { buildArbitrationPrompt, buildEscalationChart, isHardRedlineBlocked } from './runbook.ts';
+import { startEscalationArbitration } from './escalation.ts';
 export { DEF_REV_POOL, familyOf, reviewExecutors } from './types.ts';
 export { FULL_SUMMARY_MAX, extractReviewBlockers, trustedSummaryPath } from './review-prompt.ts';
 export type { ReviewSiblingHint } from './review-prompt.ts';
@@ -303,7 +304,7 @@ export class EngineRouting {
     const pool = Object.entries(specs).filter(([name, s]) => s.coding_tier === 'escalation' && (!s.roles || s.roles.includes('impl')) && this.fam(name, t.host) && this.fam(name, t.host) !== author).map(([name]) => name);
     return pool.length ? this.rankCandidates('impl', pool, { host: t.host, tags: this.ticketTags(t) }, t).ordered[0] : undefined;
   }
-  /** 首次满轮优先一次异族外科救场；第二阶只登记只读仲裁。无合格通道时保持原人工卡。 */
+  /** 首次满轮优先一次异族外科救场；第二阶在事务外执行只读仲裁并回填意见。无合格通道时保持原人工卡。 */
   reviewCap(t: TicketRecord, reviewer: string, diffStat: string): string | null {
     const logs = this.store.why(t.id), rounds = this.engine.workflow.escalation_rounds ?? 1;
     const failures = logs.filter((e) => e.event_type === 'review_verdict' && e.summary.endsWith(':fail')).map((e) => {
@@ -311,8 +312,8 @@ export class EngineRouting {
       catch { return e.summary; }
     });
     const gates = logs.filter((e) => ['gate_reject', 'verify_failed', 'scope_violation'].includes(e.event_type)).map((e) => e.summary);
-    const redline = isHardRedlineBlocked([...failures, ...gates].join('\n')).blocked, prior = logs.findLast((e) => e.event_type === 'escalation_dispatch');
-    if (!redline && rounds >= 1 && !prior) {
+    const redline = isHardRedlineBlocked([...failures, ...gates].join('\n')), prior = logs.findLast((e) => e.event_type === 'escalation_dispatch');
+    if (!redline.blocked && rounds >= 1 && !prior) {
       const expert = this.escalationExpert(t);
       if (expert) {
         const prev = this.store.db.prepare(`SELECT executor,family FROM dispatches WHERE ticket_id=? AND role='impl' ORDER BY rowid DESC LIMIT 1`).get(t.id) as { executor: string; family: string } | undefined;
@@ -323,23 +324,27 @@ export class EngineRouting {
         return expert;
       }
     }
-    let arbitration = '';
+    let arbitration = '', arbitrationExecutor = '';
     const afterRescue = prior ? logs.filter((e) => e.seq > prior.seq && e.event_type === 'review_verdict' && e.summary.endsWith(':fail')).length : 0;
-    if (!redline && rounds === 2 && prior && afterRescue === 1) {
+    if (!redline.blocked && rounds === 2 && prior && afterRescue === 1) {
       const arbiter = this.pickFallbackReviewExecutor(t, [reviewer]);
       if (arbiter) {
-        const blockingReview = failures.at(-1) ?? reviewer, prompt = buildArbitrationPrompt({ objective: t.title, blocking_review: blockingReview, diff_stat: diffStat });
-        this.audit(t.id, 'escalation_arbitrate', `${reviewer}→${arbiter}`, null, { reviewer, arbiter, family: this.fam(arbiter, t.host), read_only: true, prompt, blocking_review: blockingReview });
-        arbitration = `\n\n会审仲裁：${arbiter}（只读、零改码，未自动放行）\n${redactAuditText(blockingReview).slice(0, 600)}`;
+        const blockingReview = failures.at(-1) ?? reviewer, implNote = this.store.lastPayload(t.id, 'impl_done');
+        const prompt = buildArbitrationPrompt({ objective: t.title, blocking_review: blockingReview, expert_summary: String(implNote?.full_summary ?? implNote?.summary ?? ''), diff_stat: diffStat });
+        this.audit(t.id, 'escalation_arbitrate', `${reviewer}→${arbiter}`, null, { reviewer, arbiter, family: this.fam(arbiter, t.host), read_only: true, status: 'pending', prompt, blocking_review: blockingReview });
+        arbitration = `\n\n会审仲裁：${arbiter}（只读、零改码，未自动放行，意见将回填本卡）\n${redactAuditText(blockingReview).slice(0, 600)}`;
+        arbitrationExecutor = arbiter;
       }
     }
     t.state = 'waiting_human';
     const hist = logs.filter((e) => e.event_type === 'review_verdict' && e.summary.includes(':fail')).slice(-3).map((e) => `- ${e.summary}`);
-    const capLead = `${hist.join('\n') || `${reviewer} 连续 ${t.review_fails} 轮复核未通过。`}\n\n已达 ${this.engine.maxReview} 轮复核上限，不再自动复审。${arbitration}`;
+    const evidence = [...failures.map((x) => `审查：${x}`), ...gates.map((x) => `门禁：${x}`)].slice(-8).join('\n');
+    const capLead = `${hist.join('\n') || `${reviewer} 连续 ${t.review_fails} 轮复核未通过。`}\n\n已达 ${this.engine.maxReview} 轮复核上限，不再自动复审。${arbitration}\n\n## 审查、门禁与红线证据\n${redline.blocked ? `红线判定：${redline.reason}` : '红线判定：未命中出厂硬红线'}\n${redactAuditText(evidence || '（无）')}`;
     const body = this.takeoverCardBody(t, capLead, 'approve_override 拍板放行；retry_impl 携带审后意见退回编码再修一轮；retry_review 仅追加 1 轮返修复核；stop 终止。');
     this.store.putCard({ id: `card:${t.id}:review_cap:${t.revision}`, ticket_id: t.id, expected_revision: t.revision, kind: 'ask', title: '连续复核未通过，请裁决', body, options_json: JSON.stringify(['approve_override', 'retry_impl', 'retry_review', 'stop']), decision: null, decided_at: null });
-    return null;
+    return arbitrationExecutor ? `arbitrate:${arbitrationExecutor}` : null;
   }
+  async arbitrate(id: string): Promise<void> { await startEscalationArbitration(this.store, this.adapter, id); }
   /** 进审前验净树、工作树锁与 HEAD !== base_sha，然后派发异家族审查。siblings 只注入提示词。 */
   async beginReviews(id: string, maxParallel?: number, maxHostInFlight?: number | null, siblings?: readonly ReviewSiblingHint[]): Promise<{ ok: boolean; reason?: string; executors?: string[] }> {
     const first = this.store.getTicket(id);
