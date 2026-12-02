@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { HufuEngine } from '../src/engine.ts';
-import { applyRunbookRules } from '../src/autopilot.ts';
+import { applyRunbookRules, classifyPlanScope } from '../src/autopilot.ts';
 import { loadConfig } from '../src/config.ts';
 import {
   buildArbitrationPrompt,
@@ -13,9 +14,10 @@ import {
   isHardRedlineBlocked,
   matchRunbookRule,
   resolveDisplayTerms,
+  syncEscalationArbitrations,
 } from '../src/runbook.ts';
 import { HufuStore } from '../src/store.ts';
-import type { DispatchRequest, RunnerAdapter, RunbookRule, TicketRecord, WorkflowConfig } from '../src/types.ts';
+import type { DispatchObservation, DispatchRequest, RunnerAdapter, RunbookRule, TicketRecord, WorkflowConfig } from '../src/types.ts';
 import type { Ctx } from '../src/mcp-snapshot.ts';
 
 const BASE = 'a'.repeat(40);
@@ -43,17 +45,21 @@ function seedCap(store: HufuStore, id: string, priorEscalation = false): TicketR
   return ticket;
 }
 
-function escalationFixture(rounds: 0 | 1 | 2, priorEscalation = false) {
+function escalationFixture(rounds: 0 | 1 | 2, priorEscalation = false, asyncArbitration = false) {
   const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'hufu-runbook-')));
   const store = new HufuStore(path.join(dir, 'hufu.sqlite'));
   const requests: DispatchRequest[] = [];
+  let arbitrationObs: DispatchObservation = { schema_version: 1, dispatch_id: '', remote: 'alive' };
   const adapter: RunnerAdapter = {
     async start(req) {
       requests.push(req);
-      if (req.dispatch_id.startsWith('arbitration-')) return { schema_version: 1, dispatch_id: req.dispatch_id, remote: 'dead', kind: 'done', summary: '仲裁意见：原阻塞属于过度挑刺，建议保留现有断言。' };
+      if (req.dispatch_id.startsWith('arbitration-')) {
+        if (asyncArbitration) return { schema_version: 1, dispatch_id: req.dispatch_id, remote: 'alive', kind: 'started' };
+        return { schema_version: 1, dispatch_id: req.dispatch_id, remote: 'dead', kind: 'done', summary: '仲裁意见：原阻塞属于过度挑刺，建议保留现有断言。' };
+      }
       return { schema_version: 1, dispatch_id: req.dispatch_id, remote: 'alive', kind: 'started' };
     },
-    async status(id) { return { schema_version: 1, dispatch_id: id, remote: 'alive' }; },
+    async status(id) { return id.startsWith('arbitration-') ? { ...arbitrationObs, dispatch_id: id } : { schema_version: 1, dispatch_id: id, remote: 'alive' }; },
     async cancel() { return { remote: 'dead' }; },
     async probeTracker() { return { schema_version: 1, project: 'p', iid: 1, url: '', state: 'opened', source_sha: null, result_sha: null, target_tip: null, ci_state: 'unknown', ci_head_sha: null }; },
     async inspectWorktree() { return { clean: true, head_sha: HEAD, stash_count: 0, extra_ignored: [], status_text: '' }; },
@@ -70,7 +76,10 @@ function escalationFixture(rounds: 0 | 1 | 2, priorEscalation = false) {
     workflow: workflow(rounds),
   });
   seedCap(store, 'T-escalation', priorEscalation);
-  return { dir, store, engine, requests };
+  const finishArbitration = (summary = '异步仲裁意见：原阻塞属于过度挑刺。') => {
+    arbitrationObs = { schema_version: 1, dispatch_id: '', remote: 'dead', kind: 'done', summary };
+  };
+  return { dir, store, engine, requests, finishArbitration };
 }
 
 test('resolveDisplayTerms merges locale defaults and plain custom labels', () => {
@@ -185,6 +194,22 @@ test('escalation_rounds=2 executes read-only arbitration and backfills the opini
   } finally { store.db.close(); fs.rmSync(dir, { recursive: true, force: true }); }
 });
 
+test('autopilot keeps asynchronous arbitration active until its opinion reaches the parked card', async () => {
+  const { dir, store, engine, finishArbitration } = escalationFixture(2, true, true);
+  try {
+    await engine.submitReview('T-escalation', 'gemini', 'fail', HEAD, 'T-escalation-review', '[SUGGEST] 专家修复后仍有单一命名争议');
+    const c = { store, engine, adapter: engine.adapter } as Ctx;
+    assert.equal(classifyPlanScope(c, ['T-escalation']).active, 1, 'pending arbitration must hold the quiet-window exit');
+    assert.equal(await syncEscalationArbitrations(store, engine.adapter, ['T-escalation']), false);
+    assert.equal(store.listOpenCards()[0]!.body.includes('异步仲裁意见'), false);
+    finishArbitration();
+    assert.equal(await syncEscalationArbitrations(store, engine.adapter, ['T-escalation']), true);
+    assert.match(store.listOpenCards()[0]!.body, /异步仲裁意见：原阻塞属于过度挑刺/);
+    assert.ok(store.why('T-escalation').some((e) => e.event_type === 'escalation_arbitrate_result'));
+    assert.equal(classifyPlanScope(c, ['T-escalation']).active, 0);
+  } finally { store.db.close(); fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
 test('hard redlines prevent escalation even when a Tier 3 expert is available', async () => {
   const { dir, store, engine, requests } = escalationFixture(2);
   try {
@@ -274,6 +299,23 @@ test('trusted review file prevents a short receipt from hiding security blockers
   } finally { store.db.close(); fs.rmSync(dir, { recursive: true, force: true }); }
 });
 
+test('trusted blocker wording without a severity tag still prevents automatic override', async () => {
+  const { dir, store, engine } = escalationFixture(0);
+  try {
+    const summaryPath = path.join(dir, 'review-summary.md');
+    fs.writeFileSync(summaryPath, '# 完整评审\n\n阻断合入：改动删除既有验收断言，必须修复后再复核。');
+    await engine.submitReview('T-escalation', 'gemini', 'fail', HEAD, 'T-escalation-review', '复核未通过', undefined, false, summaryPath);
+    const verdict = store.why('T-escalation').findLast((e) => e.event_type === 'review_verdict')!;
+    const payload = JSON.parse(verdict.payload_json) as { has_blocker?: boolean; max_severity?: string };
+    assert.equal(payload.has_blocker, true);
+    const t = store.getTicket('T-escalation')!;
+    const c = { store, engine, adapter: engine.adapter } as Ctx;
+    const changed = await applyRunbookRules(c, { byId: new Map([[t.id, t]]), dead: new Map([[t.id, 'waiting_human']]) }, [{ id: 'unsafe-override', trigger: 'review_cap_non_blocker', action: 'approve_override' }]);
+    assert.equal(changed, false);
+    assert.equal(store.getTicket(t.id)!.state, 'waiting_human');
+  } finally { store.db.close(); fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
 test('review_cap approve_override is allowed only with machine-checked non-blocker evidence', async () => {
   const { dir, store, engine } = escalationFixture(0);
   try {
@@ -305,6 +347,41 @@ test('runbook path filters use incident paths rather than the ticket allowlist',
     assert.equal(store.getTicket(t.id)!.state, 'waiting_human');
     assert.equal(await applyRunbookRules(c, scope, [{ id: 'actual-path', trigger: 'scope_violation', action: 'retry_impl', path_prefixes: ['docs'] }]), true);
     assert.equal(store.getTicket(t.id)!.state, 'queued');
+  } finally { store.db.close(); fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('non-scope path rules fail closed without incident paths and honor explicit review paths', async () => {
+  const { dir, store, engine } = escalationFixture(0);
+  try {
+    const repo = path.join(dir, 'repo');
+    fs.mkdirSync(repo, { recursive: true });
+    const git = (args: string[]) => execFileSync('git', ['-C', repo, ...args], { encoding: 'utf8', shell: false, windowsHide: true }).trim();
+    git(['init', '-b', 'main']); git(['config', 'user.email', 'runbook@example.com']); git(['config', 'user.name', 'runbook']);
+    fs.writeFileSync(path.join(repo, 'README.md'), 'base\n'); git(['add', 'README.md']); git(['commit', '-m', 'base']);
+    const base = git(['rev-parse', 'HEAD']);
+    fs.mkdirSync(path.join(repo, 'docs')); fs.writeFileSync(path.join(repo, 'docs', 'guide.md'), 'guide\n');
+    git(['add', 'docs/guide.md']); git(['commit', '-m', 'docs']); const head = git(['rev-parse', 'HEAD']);
+    const putIncident = (id: string, review: string) => {
+      const t: TicketRecord = {
+        id, title: '复核命名争议', state: 'waiting_human', revision: 2, host: 'local', worktree: repo,
+        branch: `feat/${id}`, target_branch: 'main', base_sha: base, head_sha: head, reviewed_sha: null,
+        author_family: 'openai', mr_iid: null, mr_url: null, start_fails: 0, review_fails: 2, hops: 1,
+        pending_input_json: '[]', tags_json: '[]', updated_at: store.now(),
+      };
+      store.putTicket(t);
+      store.audit(id, 'review_verdict', 'gemini:fail', null, { full_summary: review, has_blocker: false, max_severity: 'SUGGEST' });
+      store.putCard({ id: `card:${id}:review_cap:2`, ticket_id: id, expected_revision: 2, kind: 'ask', title: '连续复核未通过', body: review, options_json: JSON.stringify(['retry_impl', 'stop']), decision: null, decided_at: null });
+      return t;
+    };
+    const unknown = putIncident('T-path-unknown', '[SUGGEST] 命名风格仍有争议');
+    const c = { store, engine } as Ctx;
+    const unknownScope = { byId: new Map([[unknown.id, unknown]]), dead: new Map([[unknown.id, 'waiting_human']]) };
+    assert.equal(await applyRunbookRules(c, unknownScope, [{ id: 'must-not-match-commit', trigger: 'review_cap_non_blocker', action: 'retry_impl', path_prefixes: ['docs'] }]), false);
+    assert.equal(store.getTicket(unknown.id)!.state, 'waiting_human');
+    const explicit = putIncident('T-path-explicit', '[SUGGEST] docs/guide.md:12 命名风格仍有争议');
+    const explicitScope = { byId: new Map([[explicit.id, explicit]]), dead: new Map([[explicit.id, 'waiting_human']]) };
+    assert.equal(await applyRunbookRules(c, explicitScope, [{ id: 'matches-review-path', trigger: 'review_cap_non_blocker', action: 'retry_impl', path_prefixes: ['docs'] }]), true);
+    assert.equal(store.getTicket(explicit.id)!.state, 'queued');
   } finally { store.db.close(); fs.rmSync(dir, { recursive: true, force: true }); }
 });
 
@@ -350,18 +427,16 @@ test('an unavailable escalate rule does not block the next executable rule', asy
   } finally { store.db.close(); fs.rmSync(dir, { recursive: true, force: true }); }
 });
 
-test('a runbook escalate rule performs a real cross-family surgical handoff', async () => {
+test('escalation_rounds=0 forbids runbook escalate handoffs', async () => {
   const { dir, store, engine, requests } = escalationFixture(0);
   try {
     await engine.submitReview('T-escalation', 'gemini', 'fail', HEAD, 'T-escalation-review', '[SUGGEST] 普通空值争议');
     const t = store.getTicket('T-escalation')!;
     const c = { store, engine, adapter: engine.adapter } as Ctx;
     const changed = await applyRunbookRules(c, { byId: new Map([[t.id, t]]), dead: new Map([[t.id, 'waiting_human']]) }, [{ id: 'expert-handoff', trigger: 'review_cap_non_blocker', action: 'escalate', max_auto: 1 }]);
-    assert.equal(changed, true);
-    assert.equal(requests.length, 1);
-    assert.equal(requests[0]!.executor, 'kimi-escalation');
-    assert.match(fs.readFileSync(requests[0]!.prompt_path, 'utf8'), /急诊病历本/);
-    assert.ok(store.why(t.id).some((e) => e.event_type === 'escalation_dispatch'));
-    assert.ok(store.why(t.id).some((e) => e.event_type === 'runbook_auto' && e.summary === 'expert-handoff:escalate'));
+    assert.equal(changed, false);
+    assert.equal(requests.length, 0);
+    assert.equal(store.getTicket(t.id)!.state, 'waiting_human');
+    assert.equal(store.why(t.id).some((e) => e.event_type === 'escalation_dispatch' || e.event_type === 'runbook_auto'), false);
   } finally { store.db.close(); fs.rmSync(dir, { recursive: true, force: true }); }
 });

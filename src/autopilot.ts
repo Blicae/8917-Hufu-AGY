@@ -9,7 +9,7 @@ import { type Ctx, DONE, admissionFor, autoMergeEvidenceOk, depsOf, getKickPendi
 import { effectiveExecutors, isSha40, normalizeVerifyCommands, resolveExecutorFamily, type AutopilotState, type AutopilotStatus, type CampaignPlan, type SessionPolicy, type TicketRecord } from './types.ts';
 import { resolveNotifyMode } from './watch.ts';
 import { decideCardAction, verifyApproveOverride } from './mcp-cards.ts';
-import { buildEscalationChart, extractRunbookCandidates, formatRunbookCandidateSection, hasExplicitNonBlockerEvidence, isHardRedlineBlocked, matchRunbookRule, parseRunbookRules, resolveDisplayTerms, runbookAutoCounts, runbookTriggerForCard, syncEscalationArbitrations } from './runbook.ts';
+import { buildEscalationChart, extractIncidentPaths, extractRunbookCandidates, formatRunbookCandidateSection, hasExplicitNonBlockerEvidence, isHardRedlineBlocked, matchRunbookRule, parseRunbookRules, pendingEscalationArbitrations, resolveDisplayTerms, runbookAutoCounts, runbookTriggerForCard, syncEscalationArbitrations } from './runbook.ts';
 import type { AuditRecord, CardRecord, RunbookRule, Sha40 } from './types.ts';
 import { pendingLines, runVerifyCommand } from './verify-gate.ts';
 
@@ -106,7 +106,7 @@ export function classifyPlanScope(c: Ctx, ids: readonly string[], opts?: { deadl
     }
   }
   const scopeSet = new Set(ids);
-  let active = c.store.inflight().filter((d) => scopeSet.has(d.ticket_id)).length;
+  let active = c.store.inflight().filter((d) => scopeSet.has(d.ticket_id)).length + pendingEscalationArbitrations(c.store, ids);
   let runnable = 0, merged = 0, stopped = 0, chainWaiting = 0, maxNotBefore = 0;
   for (const [id, t] of byId) {
     if (t.state === 'merged') { merged += 1; continue; }
@@ -157,16 +157,7 @@ function auditPayload(record: AuditRecord): Record<string, unknown> {
   try { const value = JSON.parse(record.payload_json) as unknown; return value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {}; }
   catch { return {}; }
 }
-function incidentPaths(t: TicketRecord, logs: readonly AuditRecord[], trigger: RunbookRule['trigger'] | null): string[] {
-  const scope = trigger === 'scope_violation' ? logs.findLast((e) => e.event_type === 'scope_violation') : undefined;
-  const outside = scope ? auditPayload(scope).outside : undefined;
-  if (Array.isArray(outside)) return outside.filter((x): x is string => typeof x === 'string');
-  if (t.host !== 'local' || !isSha40(t.base_sha) || !isSha40(t.head_sha)) return [];
-  try {
-    return execFileSync('git', ['-C', t.worktree, 'diff', '--no-renames', '--name-only', '-z', `${t.base_sha}..${t.head_sha}`, '--'], { encoding: 'utf8', shell: false, windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'], timeout: 5000 }).split('\0').filter(Boolean);
-  } catch { return []; }
-}
-function runbookEvidence(t: TicketRecord, card: CardRecord, reason: string, logs: readonly AuditRecord[]) {
+function runbookEvidence(card: CardRecord, reason: string, logs: readonly AuditRecord[]) {
   const cardText = [reason, card.title, card.body].join('\n'), trigger = runbookTriggerForCard(card.id, cardText);
   const relevant = logs.filter((e) => e.event_type === 'review_verdict' || ['gate_reject', 'verify_failed', 'scope_violation'].includes(e.event_type));
   const details = relevant.map((e) => {
@@ -179,13 +170,13 @@ function runbookEvidence(t: TicketRecord, card: CardRecord, reason: string, logs
   const gates = logs.filter((e) => ['gate_reject', 'verify_failed', 'scope_violation'].includes(e.event_type)).map((e) => {
     const p = auditPayload(e); return String(p.full_summary ?? p.summary ?? p.reason ?? e.summary);
   });
-  return { text: [cardText, ...details].join('\n'), trigger, paths: incidentPaths(t, logs, trigger), nonBlocker: hasExplicitNonBlockerEvidence(logs), reviews, gates };
+  return { text: [cardText, ...details].join('\n'), trigger, paths: extractIncidentPaths(logs, trigger), nonBlocker: hasExplicitNonBlockerEvidence(logs), reviews, gates };
 }
 function durableRunbookCounts(c: Ctx): Record<string, number> {
   return runbookAutoCounts(c.store.db.prepare(`SELECT * FROM audit_log WHERE event_type='runbook_auto'`).all() as unknown as AuditRecord[]);
 }
 function runbookExpert(c: Ctx, t: TicketRecord, logs: readonly AuditRecord[]): string | undefined {
-  if (logs.some((e) => e.event_type === 'escalation_dispatch')) return undefined;
+  if ((c.engine.workflow.escalation_rounds ?? 1) < 1 || logs.some((e) => e.event_type === 'escalation_dispatch')) return undefined;
   const opts = { host: t.host, executors: c.engine.executors, families: c.engine.families, sshHosts: c.engine.sshHosts };
   const author = resolveExecutorFamily(t.author_family, opts);
   return Object.entries(effectiveExecutors(c.engine.executors, c.engine.sshHosts, t.host)).sort(([a], [b]) => a.localeCompare(b)).find(([name, spec]) =>
@@ -206,7 +197,7 @@ export async function applyRunbookRules(c: Ctx, scope: { byId: ReadonlyMap<strin
   for (const [id, reason] of scope.dead) {
     const t = scope.byId.get(id), card = cards.find((x) => x.ticket_id === id);
     if (!t || !card) continue;
-    const logs = c.store.why(id), evidence = runbookEvidence(t, card, reason, logs), trigger = evidence.trigger;
+    const logs = c.store.why(id), evidence = runbookEvidence(card, reason, logs), trigger = evidence.trigger;
     if (!trigger || isHardRedlineBlocked(evidence.text).blocked || (trigger === 'review_cap_non_blocker' && !evidence.nonBlocker)) continue;
     const expert = runbookExpert(c, t, logs);
     const eligible = rules.filter((rule) => rule.action !== 'escalate' || (trigger === 'review_cap_non_blocker' && Boolean(expert)));
@@ -248,7 +239,7 @@ function runbookCandidateRecords(c: Ctx, ticketIds: readonly string[], startedAt
     try { return String((JSON.parse(row.payload_json) as { card_id?: unknown }).card_id ?? ''); } catch { return ''; }
   }));
   return extractRunbookCandidates(cards.filter((card) => ids.has(card.ticket_id) && card.decision && !automated.has(card.id)).map((card) => {
-    const t = c.store.getTicket(card.ticket_id)!, evidence = runbookEvidence(t, card, 'human_decision', c.store.why(card.ticket_id));
+    const t = c.store.getTicket(card.ticket_id)!, evidence = runbookEvidence(card, 'human_decision', c.store.why(card.ticket_id));
     return { event_type: 'decide_card', summary: card.decision!, created_at: card.decided_at ?? undefined,
       payload_json: JSON.stringify({ id: card.id, title: card.title, body: card.body, evidence_text: evidence.text, non_blocker: evidence.nonBlocker, paths: evidence.paths, tags: ticketTags(t) }) };
   }));

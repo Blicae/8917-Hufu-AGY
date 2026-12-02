@@ -42,7 +42,7 @@ export function extractReviewSeverity(text: string | null | undefined): ReviewSe
     const r = SEV_RANK[tag];
     if (r > rank) { rank = r; max = tag; }
   }
-  return { max_severity: max, has_blocker };
+  return { max_severity: max, has_blocker: has_blocker || /\b(?:P0|P1|BLOCK)\b|阻断|(?<!无)(?<!非)阻塞|必须修/i.test(String(text ?? '')) };
 }
 
 const DUAL_WORKFLOW: WorkflowConfig = { review_mode: 'dual', review_executors: [], auto_detect_skills: false, enabled_skills: [], extra_instructions: [] };

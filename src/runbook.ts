@@ -73,6 +73,28 @@ function payloadOf(record: CardAuditLike): Record<string, unknown> {
   catch { return {}; }
 }
 
+export function extractIncidentPaths(records: readonly AuditRecord[], trigger: RunbookRule['trigger'] | null): string[] {
+  const event = trigger === 'scope_violation' ? 'scope_violation' : trigger === 'verify_timeout' ? 'verify_failed' : trigger === 'review_cap_non_blocker' ? 'review_verdict' : trigger === 'review_error' ? 'review_error' : '';
+  const incident = records.findLast((record) => record.event_type === event && (event !== 'review_verdict' || record.summary.endsWith(':fail')));
+  if (!incident) return [];
+  const payload = payloadOf(incident), out = new Set<string>();
+  const add = (value: unknown) => {
+    if (typeof value !== 'string') return;
+    const raw = value.trim().replace(/\\/g, '/').replace(/:\d+(?::\d+)?$/, '').replace(/^[.,;'\"`([{]+|[.,;'\"`)\]}]+$/g, '');
+    const normalized = normPath(raw);
+    if (!normalized || normalized.startsWith('/') || /^[A-Za-z]:\//.test(normalized) || normalized.split('/').includes('..') || /^https?:\/\//i.test(normalized)) return;
+    out.add(normalized);
+  };
+  for (const key of ['outside', 'paths', 'files', 'changed_files', 'failed_files']) {
+    const value = payload[key];
+    if (Array.isArray(value)) for (const item of value) add(item);
+  }
+  for (const key of ['path', 'file', 'file_path']) add(payload[key]);
+  const text = [payload.full_summary, payload.summary, payload.reason, incident.summary].filter((x): x is string => typeof x === 'string').join('\n');
+  for (const match of text.matchAll(/(?:^|[\s`'"(（])((?:[\p{L}\p{N}_.@-]+\/)+[\p{L}\p{N}_.@-]+(?::\d+(?::\d+)?)?)/gmu)) add(match[1]);
+  return [...out];
+}
+
 export function hasExplicitNonBlockerEvidence(records: readonly CardAuditLike[]): boolean {
   const failures = records.filter((record) => record.event_type === 'review_verdict' && record.summary.endsWith(':fail'));
   return failures.length > 0 && failures.every((record) => {
@@ -153,6 +175,9 @@ interface ArbitrationState {
   revision: number; receipt_path: string; prompt_path: string; status: 'pending' | 'done' | 'error'; result?: string;
 }
 const arbitrationKey = (ticketId: string): string => `escalation_arbitration:${ticketId}`;
+export function pendingEscalationArbitrations(store: HufuStore, ticketIds: readonly string[]): number {
+  return ticketIds.reduce((count, id) => count + (store.getMetaJson<ArbitrationState>(arbitrationKey(id))?.status === 'pending' ? 1 : 0), 0);
+}
 const arbitrationPayload = (record: AuditRecord): Record<string, unknown> => {
   try { return JSON.parse(record.payload_json) as Record<string, unknown>; } catch { return {}; }
 };
