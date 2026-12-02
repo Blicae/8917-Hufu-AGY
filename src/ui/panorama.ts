@@ -23,13 +23,14 @@ export function streamsOf(s: Snap, rows: Row[]): Stream[] {
   });
 }
 
-export function overviewControls(mode: 'list' | 'panorama', streams: Stream[], selected: string | null, lang: Lang): string {
+export function overviewControls(mode: 'list' | 'panorama', streams: Stream[], selected: string | null, lang: Lang, tall = false): string {
   const text = (zh: string, en: string) => lang === 'zh' ? zh : en;
   const route = (label: string, id: string | null) => `<button type="button" class="ov-chip" data-act="ov-stream"${id === null ? '' : ` data-stream="${esc(id)}"`} aria-pressed="${selected === id}">${esc(label)}</button>`;
+  const toolbar = mode === 'panorama' ? `<div class="pan-toolbar"><span>${text('拖动画布平移 · 滚轮缩放', 'Drag to pan · Scroll to zoom')}</span><button type="button" class="ov-chip" data-act="pan-fit">${text('适应画布', 'Fit canvas')}</button><button type="button" class="ov-chip" data-act="pan-tall" aria-pressed="${tall}">${tall ? text('标准高度', 'Standard height') : text('加高画布', 'Taller canvas')}</button></div>` : '';
   return `<div class="ov-controls"><div class="ov-modes" role="group" aria-label="${text('总览视图', 'Overview view')}">${(['list', 'panorama'] as const).map((key) =>
     `<button type="button" class="ov-chip" data-act="ov-mode" data-mode="${key}" aria-pressed="${mode === key}">${key === 'list' ? text('列表', 'List') : text('全景沙盘', 'Panorama')}</button>`).join('')}</div>${streams.length > 1
-    ? `<div class="ov-routes" role="group" aria-label="${text('筛选路线', 'Filter streams')}">${route(text('全部路线', 'All streams'), null)}${streams.map((s) => route(s.label, s.id)).join('')}</div>`
-    : ''}</div>`;
+    ? `<div class="ov-routes" role="group" aria-label="${text('筛选路线', 'Filter streams')}">${route(text('全部路线', 'All streams'), null)}${streams.map((s) => route(`${s.label} ${s.merged ?? 0}/${s.total ?? 0}`, s.id)).join('')}</div>`
+    : ''}${toolbar}</div>`;
 }
 
 const byWave = (a: Row, b: Row) => a.wave - b.wave || a.id.localeCompare(b.id);
@@ -93,7 +94,7 @@ function topology(rows: Row[]) {
   return { ordered, rank, next };
 }
 
-export function panoramaHTML(s: Snap, rows: Row[], streams: Stream[], streamId: string | null, selectedId: string | undefined, lang: Lang): string {
+export function panoramaHTML(s: Snap, rows: Row[], streams: Stream[], streamId: string | null, selectedId: string | undefined, lang: Lang, tall = false): string {
   const text = (zh: string, en: string) => lang === 'zh' ? zh : en;
   const { ordered, rank, next } = topology(rows);
   const shown = streams.filter((stream) => streamId === null || stream.id === streamId);
@@ -159,7 +160,7 @@ export function panoramaHTML(s: Snap, rows: Row[], streams: Stream[], streamId: 
   const goal = s.plan?.goal || s.plan?.campaign_id || s.repo || text('当前计划', 'Current plan');
   const branch = s.target_branch || rows.find((r) => r.target)?.target || 'main';
   const empty = !points.size ? `<p class="pan-empty" style="top:${source.y - 7}px">${text('工单出现后，将沿路线流向合流口。', 'Tickets will flow along their streams as they arrive.')}</p>` : '';
-  return `<section class="panorama"><div class="pan-toolbar"><span>${text('拖动画布平移 · 滚轮缩放', 'Drag to pan · Scroll to zoom')}</span><button type="button" class="ov-chip" data-act="pan-fit">${text('适应画布', 'Fit canvas')}</button></div>
+  return `<section class="panorama${tall ? ' tall' : ''}">
 <div class="pan-viewport" role="region" aria-label="${text('多路合流全景沙盘', 'Stream panorama')}"><div class="pan-stage" style="width:${width}px;height:${height}px">
 ${lanes.join('')}<svg class="pan-ink" viewBox="0 0 ${width} ${height}" aria-hidden="true">${edges.join('')}</svg>${waves}${nodes.join('')}${empty}
 <div class="pan-anchor pan-source" style="${box(source)}" title="${esc(goal)}"><small>${text('计划源头', 'Plan')}</small><strong>${esc(goal)}</strong></div>

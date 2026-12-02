@@ -16,7 +16,10 @@ export type Snap = {
   unbound?: boolean;
   workspace_id?: string; workspaces?: WorkspaceSummary[]; synced_at?: string; server_version?: string;
   repo?: string; target_branch?: string; tracker_kind?: TrackerKind; workflow?: WorkflowConfig; routing?: RoutingConfig; config_meta?: ConfigMeta; capabilities?: Capability[]; bulletin?: Bulletin[];
-  cards?: Card[]; ready?: Ticket[]; flying?: Ticket[]; gc_queue?: Gc[]; done?: Ticket[]; waves?: WaveSummary[]; tracks?: TrackSummary[]; plan?: (Plan & { streams?: Stream[] }) | null; autopilot?: AutopilotView | null; streams?: Stream[]; release?: Release | null;
+  cards?: Card[]; ready?: Ticket[]; flying?: Ticket[]; gc_queue?: Gc[]; done?: Ticket[]; waves?: WaveSummary[]; tracks?: TrackSummary[]; autopilot?: AutopilotView | null; streams?: Stream[]; release?: Release | null;
+  plan?: (Plan & { streams?: Stream[]; tracker_binding?: { mode?: string; kind?: string; project?: string; milestone?: string; milestone_url?: string | null } | null }) | null;
+  today_workload?: { merged_tickets?: number; dispatches?: number; input_tokens?: number; output_tokens?: number };
+  detected_tracker?: { kind?: string; project?: string };
   policy?: Policy | null; executors?: { coding?: string[]; review?: string[]; pools?: Record<string, string> }; busy_executors?: Record<string, BusyExec>; host_health?: HostHealthSnapshot | null; guard?: Guard | null; scorecard?: Day[]; telemetry?: Telemetry | null;
   auto_merge?: boolean; gc_auto_delete?: boolean;
   bulletin_total?: number; bulletin_today?: number; scorecard_by_host?: Record<string, Day[]>;
@@ -120,7 +123,11 @@ export function clock(ts: string): string {
   return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
 }
 const localTodayStartMs = (nowMs = Date.now()): number => { const d = new Date(nowMs); return new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime(); };
-export const isArchivedRow = (r: Row, _nowMs = Date.now()): boolean => r.state === 'merged' || r.state === 'stopped';
+export const isArchivedRow = (r: Row, nowMs = Date.now()): boolean => {
+  if (r.state !== 'merged') return r.state === 'stopped';
+  if (Date.parse(r.updatedAt ?? '') >= localTodayStartMs(nowMs)) return false;
+  return true;
+};
 const resetTxt = (hours?: number | null): string => (hours == null || !Number.isFinite(hours) || hours < 0 ? '' : hours < 24 ? `${Math.max(1, Math.round(hours))} 小时后重置` : `${Math.max(1, Math.round(hours / 24))} 天后重置`);
 function brandOf(name: string): Brand | null {
   const s = name.toLowerCase();
@@ -209,10 +216,37 @@ export function visibleBulletinsOf(s: Snap, rows: Row[], showDone: boolean, nowM
 function bulletinTotalOf(s: Snap): number {
   return typeof s.bulletin_total === 'number' && Number.isFinite(s.bulletin_total) ? Math.max(0, Math.floor(s.bulletin_total)) : (s.bulletin ?? []).length;
 }
-function bulletinTodayOf(s: Snap): number {
+export function bulletinTodayOf(s: Snap): number {
   if (typeof s.bulletin_today === 'number' && Number.isFinite(s.bulletin_today)) return Math.max(0, Math.floor(s.bulletin_today));
   const start = localTodayStartMs();
   return (s.bulletin ?? []).filter((b) => { const ms = Date.parse(b.ts); return Number.isFinite(ms) && ms >= start; }).length;
+}
+export function todayWorkloadHTML(s: Snap, rows: Row[], lang: Lang): string {
+  const workload = s.today_workload, nowMs = Date.now(), start = localTodayStartMs(nowMs);
+  const liveDay = (s.scorecard_by_host?.all ?? s.scorecard)?.find((day) => day.live);
+  const modelEvents = (s.bulletin ?? []).filter((b) => (b.role === 'impl' || b.role === 'review') && Date.parse(b.ts) >= start);
+  const knownDispatches = new Set(modelEvents.flatMap((b) => b.dispatch_id ? [b.dispatch_id] : [])).size;
+  const usage = sumBulletinUsage(modelEvents);
+  const merged = num0(workload?.merged_tickets, rows.filter((r) => r.state === 'merged' && !isArchivedRow(r, nowMs)).length);
+  const dispatches = num0(workload?.dispatches, Math.max(num0(liveDay?.runs), knownDispatches));
+  const inT = num0(workload?.input_tokens, usage.inT ?? 0), outT = num0(workload?.output_tokens, usage.outT ?? 0);
+  const [title, mergedLabel, dispatchLabel, inLabel, outLabel] = lang === 'zh'
+    ? ['今日工作量', '已合', '外模派发', 'Token 入', '出']
+    : ['Today’s workload', 'Merged', 'Model dispatches', 'Tokens in', 'out'];
+  return `<div class="workload"><strong>${esc(title)}</strong><span>${esc(`${mergedLabel} ${merged}`)}</span><span>${esc(`${dispatchLabel} ${dispatches}`)}</span><span>${esc(`${inLabel} ${inT.toLocaleString(lang)} / ${outLabel} ${outT.toLocaleString(lang)}`)}</span></div>`;
+}
+function trackerBindingHTML(s: Snap, lang: Lang, canLink?: boolean): string {
+  const binding = s.plan?.tracker_binding;
+  if (!binding) return '';
+  if (binding.mode === 'local_only' || binding.kind === 'local') return `<span class="ov-branch">${lang === 'zh' ? '仅本地' : 'Local only'}</span>`;
+  const kind = binding.kind || s.detected_tracker?.kind;
+  const tracker = kind === 'github' ? 'GitHub' : kind === 'gitlab' ? 'GitLab' : kind;
+  const label = [tracker, binding.project || s.detected_tracker?.project, binding.milestone && `Milestone ${binding.milestone}`].filter(Boolean).join(' · ');
+  const url = canLink ? safeHttpUrl(binding.milestone_url) : null;
+  if (!label) return '';
+  return url
+    ? `<button type="button" class="ov-chip" data-act="link" data-url="${esc(url)}">${esc(label)}</button>`
+    : `<span class="ov-branch">${esc(label)}</span>`;
 }
 export function contextBand(guard: Guard, comp: number, ctxTok: number | null): { level: 'ok' | 'warn' | 'critical'; ceiling: number; pct: number } {
   const ceiling = num0(guard.context_ceiling, 0) || num0(guard.observed_compact_tokens, 0) || 512000;
@@ -377,7 +411,7 @@ function matrixProgressHTML(scopeRows: Row[], label: string, archivedN: number, 
 
 type OverviewOptions = {
   lang: Lang; t: Translate; showDone: boolean; guardPinned: boolean | null; debtOpen: boolean;
-  briefOpen: boolean; showRel: boolean; openTasks: ReadonlySet<string>; connLost?: boolean;
+  briefOpen: boolean; showRel: boolean; openTasks: ReadonlySet<string>; connLost?: boolean; canLink?: boolean;
   docButtons: string; todayLabel: string; controls: string; panorama: string | null;
   streamId: string | null; taskDetailHTML: (r: Row) => string;
 };
@@ -457,10 +491,13 @@ export function overviewHTML(s: Snap, rows: Row[], opts: OverviewOptions): strin
   const projectList = () => {
     const scopedRows = opts.streamId === null ? allRepRows : allRepRows.filter((r) => r.streamId === opts.streamId);
     const nowMs = Date.now();
-    const archivedN = scopedRows.filter((r) => isArchivedRow(r, nowMs)).length;
-    const visibleRows = (showDone ? scopedRows : scopedRows.filter((r) => !isArchivedRow(r, nowMs)))
+    const currentRows = scopedRows.filter((r) => !isArchivedRow(r, nowMs));
+    const archivedN = scopedRows.length - currentRows.length;
+    const finishedStream = opts.streamId !== null && archivedN > 0 && currentRows.length === 0;
+    const showingArchive = showDone || finishedStream;
+    const visibleRows = (showingArchive ? scopedRows : currentRows)
       .sort((a, b) => (taskOrder(a.state) - taskOrder(b.state)) || ((Date.parse(b.updatedAt || '') || 0) - (Date.parse(a.updatedAt || '') || 0)) || a.id.localeCompare(b.id));
-    const matrixHtml = matrixProgressHTML(visibleRows, showDone ? '全盘进度（含历史）' : '活跃与今日进度', archivedN, showDone, lang);
+    const matrixHtml = matrixProgressHTML(visibleRows, showingArchive ? '全盘进度（含历史）' : '活跃与今日进度', finishedStream ? 0 : archivedN, showingArchive, lang);
 
     const cliCounts = new Map<string, number>();
     for (const r of scopedRows.filter((x) => FLYING_EXEC.has(x.state))) {
@@ -479,7 +516,7 @@ export function overviewHTML(s: Snap, rows: Row[], opts: OverviewOptions): strin
     if (vReady > 0) statParts.push(`待合 ${vReady}`);
     if (vHold > 0) statParts.push(`待裁 ${vHold}`);
     if (vFail > 0) statParts.push(`异常 ${vFail}`);
-    if (vMerged > 0) statParts.push(`${showDone ? '已合' : '今日已合'} ${vMerged}`);
+    if (vMerged > 0) statParts.push(`${showingArchive ? '已合' : '今日已合'} ${vMerged}`);
     const statText = statParts.length ? `${statParts.join(' · ')}（共 ${visibleRows.length}）` : `共 ${visibleRows.length}`;
 
     const rowsHtml = visibleRows.map((r) => {
@@ -494,10 +531,10 @@ export function overviewHTML(s: Snap, rows: Row[], opts: OverviewOptions): strin
       return `<div class="task-row" data-task-id="${esc(r.id)}"><button type="button" class="task-btn" data-act="detail" data-id="${esc(r.id)}" aria-expanded="${open ? 'true' : 'false'}"><span class="task-main"><code class="tk-id">${esc(r.id)}</code><span class="task-name">${clean(rawTitle(r.title))}</span></span><span class="task-status">${cliTag}<span>${esc(stTxt)}</span><span class="dot ${dotClsFor(r.state)}"></span></span></button><div class="acc ${open ? 'open' : ''}"><div class="acc-in">${open ? taskDetailHTML(r) : ''}</div></div></div>`;
     }).join('') || `<p class="empty">${archivedN > 0 ? `${esc(t('noActive'))} ${archivedN} ${esc(t('histTail'))}` : esc(t('emptyTickets'))}</p>`;
 
-    const hiddenHint = !showDone && archivedN > 0 && visibleRows.length > 0 ? ` · 已折叠完结 ${archivedN}` : '';
-    const toggleDoneBtn = archivedN > 0 ? `<button type="button" class="text-link" data-act="toggle-done">${showDone ? '仅看在推进' : `查看已完结 (${archivedN})`}</button>` : '';
+    const hiddenHint = !showingArchive && archivedN > 0 && visibleRows.length > 0 ? ` · 已折叠完结 ${archivedN}` : '';
+    const toggleDoneBtn = !finishedStream && archivedN > 0 ? `<button type="button" class="text-link" data-act="toggle-done">${showDone ? '仅看在推进' : `查看已完结 (${archivedN})`}</button>` : '';
     const subBar = `<div class="grp-subbar"><span>${esc(TRACK[s.tracker_kind ?? 'auto'] ?? '自动')} · ${esc(MODE[s.workflow?.review_mode ?? 'single'] ?? '单审')}${esc(hiddenHint)}</span><span>${toggleDoneBtn ? `${toggleDoneBtn} · ` : ''}<button type="button" class="text-link" data-act="jump-feed">看实时流水 ↗</button></span></div>`;
-    const queueCard = `<article class="grp-card"><div class="grp-hd"><span class="grp-hd-l"><span class="dot ${listDot}"></span><span class="grp-title">${esc(showDone ? t('allTasks') : t('activeToday'))}</span>${cliChips ? `<span class="grp-clis">${cliChips}</span>` : ''}</span><span class="grp-hd-r"><span class="grp-stat">${esc(statText)}</span></span></div><div class="grp-body">${subBar}${rowsHtml}</div></article>`;
+    const queueCard = `<article class="grp-card"><div class="grp-hd"><span class="grp-hd-l"><span class="dot ${listDot}"></span><span class="grp-title">${esc(showingArchive ? t('allTasks') : t('activeToday'))}</span>${cliChips ? `<span class="grp-clis">${cliChips}</span>` : ''}</span><span class="grp-hd-r"><span class="grp-stat">${esc(statText)}</span></span></div><div class="grp-body">${subBar}${rowsHtml}</div></article>`;
     return scopedRows.length ? `${matrixHtml}${queueCard}` : `<p class="empty">${esc(t('emptyTickets'))}</p>`;
   };
   const bodyWaves = opts.panorama ?? projectList();
@@ -521,26 +558,31 @@ export function overviewHTML(s: Snap, rows: Row[], opts: OverviewOptions): strin
     return `<div class="ap-strip tone-${tone}"><span class="ap-l"><span class="dot ${tone}"></span><b>${esc(label)}</b></span><span class="ap-r">${esc(right)}</span></div>`;
   })() : '';
 
-  return `${opts.controls}<div class="ov-id"><b>${esc(s.repo || t('repoFallback'))}</b>${s.target_branch ? `<span class="ov-branch">${esc(s.target_branch)}</span>` : ''}${convShort ? `<span class="ov-branch" title="当前绑定的主会话短 ID">会话 ${esc(convShort)}</span>` : ''}</div>
-${apBar}<p class="editorial-lead">${lead}</p>
+  return `<div class="ov-id"><b>${esc(s.repo || t('repoFallback'))}</b>${s.target_branch ? `<span class="ov-branch">${esc(s.target_branch)}</span>` : ''}${convShort ? `<span class="ov-branch" title="当前绑定的主会话短 ID">会话 ${esc(convShort)}</span>` : ''}${trackerBindingHTML(s, lang, opts.canLink)}</div>
+${todayWorkloadHTML(s, rows, lang)}${apBar}<p class="editorial-lead">${lead}</p>
 <div class="nums-row"><div class="num-item"><span class="num-val accent">${activeTracks}</span><span class="num-lbl">${esc(t('parallel'))}</span></div><div class="num-item"><span class="num-val">${readyTracks}</span><span class="num-lbl">${esc(t('readyMerge'))}</span></div><div class="num-item" title="${esc(`${t('cum')} ${totalN}`)}"><span class="num-val">${todayN}</span><span class="num-lbl">${esc(opts.todayLabel)}</span></div><div class="num-item"><span class="num-val ${band.level === 'critical' ? 'err' : band.level === 'warn' ? 'warn' : ''}">${comp} ${esc(t('times'))}</span><span class="num-lbl">${esc(t('compacts'))}</span></div></div>
 ${guardShell}${decisionCard}${releaseHTML(s.release, showRel)}
-<section class="waves-sec">${bodyWaves}</section>`;
+<section class="waves-sec">${opts.controls}${bodyWaves}</section>`;
 }
 
 function sumBulletinUsage(list: Bulletin[]): { inT: number | null; outT: number | null; cacheT: number | null; totalKnown: number } {
-  const seen = new Set<string>();
-  let inSum = 0, outSum = 0, cacheSum = 0;
-  let hasIn = false, hasOut = false, hasCache = false;
+  const usage = new Map<string, { inT: number | null; outT: number | null; cacheT: number | null }>();
+  const reported = (n: unknown) => typeof n === 'number' && Number.isFinite(n) ? num0(n) : null;
   for (const b of list) {
-    const key = (b as { dispatch_id?: string | null }).dispatch_id ? `d:${(b as { dispatch_id?: string | null }).dispatch_id}` : `s:${b.seq}`;
-    if (seen.has(key)) continue;
-    seen.add(key);
-    if (typeof b.input_tokens === 'number' && Number.isFinite(b.input_tokens)) { hasIn = true; inSum += Math.max(0, Math.floor(b.input_tokens)); }
-    if (typeof b.output_tokens === 'number' && Number.isFinite(b.output_tokens)) { hasOut = true; outSum += Math.max(0, Math.floor(b.output_tokens)); }
-    if (typeof b.cache_read_tokens === 'number' && Number.isFinite(b.cache_read_tokens)) { hasCache = true; cacheSum += Math.max(0, Math.floor(b.cache_read_tokens)); }
+    const key = b.dispatch_id ? `d:${b.dispatch_id}` : `s:${b.seq}`;
+    const totals = usage.get(key) ?? { inT: null, outT: null, cacheT: null };
+    totals.inT ??= reported(b.input_tokens);
+    totals.outT ??= reported(b.output_tokens);
+    totals.cacheT ??= reported(b.cache_read_tokens);
+    usage.set(key, totals);
   }
-  return { inT: hasIn ? inSum : null, outT: hasOut ? outSum : null, cacheT: hasCache ? cacheSum : null, totalKnown: (hasIn ? inSum : 0) + (hasOut ? outSum : 0) };
+  let inT: number | null = null, outT: number | null = null, cacheT: number | null = null;
+  for (const totals of usage.values()) {
+    if (totals.inT !== null) inT = (inT ?? 0) + totals.inT;
+    if (totals.outT !== null) outT = (outT ?? 0) + totals.outT;
+    if (totals.cacheT !== null) cacheT = (cacheT ?? 0) + totals.cacheT;
+  }
+  return { inT, outT, cacheT, totalKnown: (inT ?? 0) + (outT ?? 0) };
 }
 
 function statePillMeta(lang: Lang, state?: string | null, label?: string | null, level?: Level): { text: string; cls: 'ok' | 'warn' | 'err' | 'accent' | 'muted' } {
@@ -572,7 +614,10 @@ export function boardHTML(s: Snap, rows: Row[], opts: BoardOptions): string {
   const { allB, visibleB, hiddenFeedCount } = opts.feed;
 
   const totalUsage = sumBulletinUsage(allB);
-  const subParts = [`${visibleB.length} / ${t('cum')} ${bulletinTotalOf(s)} ${t('feedSub')}`, totalUsage.inT !== null || totalUsage.outT !== null ? `已上报外模 ${fmtK(totalUsage.totalKnown)} tok` : ''].filter(Boolean).join(' · ');
+  const today = bulletinTodayOf(s), total = bulletinTotalOf(s);
+  const windowLabel = lang === 'zh' ? `今日 ${today} 条 · 当前窗口加载 ${allB.length} 条（累计 ${total} 条）`
+    : `Today ${today} · ${allB.length} loaded in this window (${total} total)`;
+  const subParts = [windowLabel, totalUsage.inT !== null || totalUsage.outT !== null ? `已上报外模 ${fmtK(totalUsage.totalKnown)} tok` : ''].filter(Boolean).join(' · ');
 
   const doneToggleBtn = !boardTicket && (hiddenFeedCount > 0 || showDone)
     ? `<button type="button" class="done-toggle ${showDone ? 'on' : ''}" data-act="toggle-done" aria-pressed="${showDone ? 'true' : 'false'}"><span class="chk-box">${showDone ? '✓' : ''}</span><span>${esc(t('showHist'))} (${hiddenFeedCount})</span></button>`

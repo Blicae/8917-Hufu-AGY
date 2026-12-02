@@ -2,9 +2,9 @@
 import { App, applyDocumentTheme, applyHostStyleVariables } from '@modelcontextprotocol/ext-apps';
 import type { MergeGateView, ModelScoreDay as Day, ModelScoreItem as Model, MrDetail } from '../types.ts';
 import {
-  ACTIVE, HOLD, HOT, boardHTML, clamp, clean, contextBand, dur, durMs, elapsedHtml, esc, execPill, fmtAgo, gateBannerHTML, hostTxt,
+  ACTIVE, HOLD, HOT, boardHTML, bulletinTodayOf, clamp, clean, contextBand, dur, durMs, elapsedHtml, esc, execPill, fmtAgo, gateBannerHTML, hostTxt,
   isArchivedRow, mark, mrPreviewHTML, num, num0, overviewHTML, policyHTML, rowsOf,
-  safeHttpUrl, stLabel, tokenPair, translate, visibleBulletinsOf as filterBulletins,
+  safeHttpUrl, stLabel, todayWorkloadHTML, tokenPair, translate, visibleBulletinsOf as filterBulletins,
   type Lang, type Row, type Snap, type Ticket,
 } from './views.ts';
 import { createPanorama, overviewControls, panoramaHTML, streamsOf, routeTicket } from './panorama.ts';
@@ -67,7 +67,8 @@ function dayDelta(s: Snap, day: Day): number | null {
 function bulletinMax(s: Snap): number { return (s.bulletin ?? []).reduce((m, b) => Math.max(m, b.seq), 0); }
 let canLink = false, connected = false, pending = false, again = false, refreshing = false, tab = 0;
 let debtOpen = false, briefOpen = false, showRel = false, showDone = false, hostPopOpen = false, wsPopOpen = false;
-let isGlobalSurface = false, lockedByConversation = false, selectedWorkspace: string | null = null;
+let isGlobalSurface = false, selectedWorkspace: string | null = null;
+let lastWorkspaceId: string | null = null;
 let boardView: 'stream' | 'digest' = 'digest', boardFilter: 'all' | 'active' | 'warn' | 'done' = 'all', boardTicket: string | null = null, boardLimit = 40;
 let scoreMode: 'version' | 'executor' = 'version', showLegacy = false, scoreKey: string | null = null, scoreHost = 'all', rawCfgOpen = false;
 let guardPinned: boolean | null = null;
@@ -153,23 +154,26 @@ const applyLang = (): void => {
 };
 applyLang();
 const visibleBulletinsOf = (s: Snap, rows: Row[]) => filterBulletins(s, rows, showDone);
+function workspaceButtons(list: NonNullable<Snap['workspaces']>): string {
+  return list.map((w) => {
+    const badges = [
+      w.attention ? `<span class="ws-b warn">待裁 ${num0(w.attention)}</span>` : '',
+      w.ready ? `<span class="ws-b ready">待合 ${num0(w.ready)}</span>` : '',
+      w.active ? `<span class="ws-b accent">在飞 ${num0(w.active)}</span>` : '',
+    ].join('');
+    const label = [w.name, w.target_branch].filter(Boolean).join(' · ');
+    return `<button type="button" class="ws-item ${w.current ? 'on' : ''}" data-act="ws-pick" data-ws="${esc(w.id)}"><span>${w.current ? '✓ ' : ''}${esc(label)}</span>${badges}</button>`;
+  }).join('');
+}
 function syncChrome(rows: Row[]): void {
   const repo = [last.repo || '当前仓库', last.target_branch].filter(Boolean).join(' · ');
   const wsList = last.workspaces ?? [];
-  const showWsSwitcher = (wsList.length > 1 || (Boolean(last.unbound) && wsList.length > 0)) && (isGlobalSurface || !lockedByConversation);
+  const showWsSwitcher = wsList.length > 1 || (Boolean(last.unbound) && wsList.length > 0);
   if (showWsSwitcher) {
     repoEl.innerHTML = `<button type="button" class="repo-btn" data-act="ws-toggle" aria-expanded="${wsPopOpen ? 'true' : 'false'}" title="切换观测项目（各项目库物理隔离）">${esc(repo)} ▾</button>`;
     if (wsPopOpen) {
       wsPopEl.hidden = false;
-      wsPopEl.innerHTML = wsList.map((w) => {
-        const badges = [
-          w.attention ? `<span class="ws-b warn">待裁 ${num0(w.attention)}</span>` : '',
-          w.ready ? `<span class="ws-b ready">待合 ${num0(w.ready)}</span>` : '',
-          w.active ? `<span class="ws-b accent">在飞 ${num0(w.active)}</span>` : '',
-        ].filter(Boolean).join('');
-        const label = [w.name, w.target_branch].filter(Boolean).join(' · ');
-        return `<button type="button" class="ws-item ${w.current ? 'on' : ''}" data-act="ws-pick" data-ws="${esc(w.id)}"><span>${w.current ? '✓ ' : ''}${esc(label)}</span>${badges}</button>`;
-      }).join('');
+      wsPopEl.innerHTML = workspaceButtons(wsList);
     } else {
       wsPopEl.hidden = true;
     }
@@ -248,7 +252,7 @@ function syncChrome(rows: Row[]): void {
   refreshEl.classList.toggle('spin', refreshing);
   tabBtns().forEach((b, i) => { const on = i === tab; b.classList.toggle('on', on); b.setAttribute('aria-selected', on ? 'true' : 'false'); });
   const { visibleB } = visibleBulletinsOf(last, rows);
-  const bLen = visibleB.length;
+  const bLen = bulletinTodayOf(last);
   const bStr = bLen > 0 ? String(bLen) : '';
   if (tlBadgeEl.textContent !== bStr) tlBadgeEl.textContent = bStr;
   dotEl.classList.toggle('hidden', !(booted && tab !== 1 && visibleB.some((b) => b.seq > seenSeq)));
@@ -257,6 +261,7 @@ function syncChrome(rows: Row[]): void {
   if (scEl.textContent !== scStr) scEl.textContent = scStr;
 }
 function accept(snap: Snap): void {
+  if (!snap.unbound && snap.workspace_id) lastWorkspaceId = snap.workspace_id;
   const first = !booted;
   const prevWs = last.workspace_id;
   const sameWs = Boolean(prevWs && snap.workspace_id && prevWs === snap.workspace_id);
@@ -347,7 +352,7 @@ function modelRowHTML(m: Model, topScore: number, badge = ''): string {
   }).join('');
   return `<article class="score-row"><div class="sc-r1"><div class="sc-left">${mark(m.executor || m.id)}<span class="sc-name">${esc(m.id)}</span><span class="sc-role">${esc(m.role)}${badge ? ` · ${esc(badge)}` : ''}</span></div><div class="sc-right"><span class="sc-num">${runs > 0 ? num(m.score) : '—'}</span>${dStr ? `<span class="sc-delta ${deltaNum >= 0 ? 'up' : 'dn'}">${esc(dStr)}</span>` : ''}</div></div><div class="sc-human">${esc(human)}</div><button type="button" class="dim-toggle" data-act="sdim" data-id="${esc(m.id)}">${open ? '收起 4 维分项 ▴' : '查看 4 维分项 ▸'}</button><div class="acc ${open ? 'open' : ''}"><div class="acc-in"><div class="dim-grid">${dimsHtml}</div>${infNote}</div></div></article>`;
 }
-function scoreHTML(s: Snap): string {
+function scoreHTML(s: Snap, rows: Row[]): string {
   const ds = daysOf(s), day = selectedDay(s);
   const rawModels = day?.models ?? [];
   const dRuns = day ? num0(day.runs) : 0;
@@ -386,7 +391,7 @@ function scoreHTML(s: Snap): string {
       }
     }
   }
-  return `<p class="editorial-lead">${esc(lead)}</p>
+  return `${s.unbound ? '' : todayWorkloadHTML(s, rows, lang)}<p class="editorial-lead">${esc(lead)}</p>
 <div><div class="bench-top"><div style="font-size:12.5px;color:var(--muted)">${day ? `${day.live ? '今日实时' : esc(day.label)} · 样本 ${dRuns} 次 · 一次通过 ${num(day.first_pass)}%` : '7 日趋势'}</div><span class="bench-avg">${day && dRuns > 0 ? num(day.avg) : '—'}${delta != null && delta !== 0 ? `<small style="font:12px var(--sans);margin-left:6px;color:${delta > 0 ? 'var(--ok)' : 'var(--err)'}">${delta > 0 ? `+${num(delta)}` : num(delta)}</small>` : ''}</span></div><div class="day-strip">${bars}</div></div>
 ${hostBar}<div class="filter-bar"><div class="seg-tabs" role="group" aria-label="评分分组"><button type="button" class="seg-tab ${scoreMode === 'version' ? 'on' : ''}" data-act="smode" data-mode="version">${esc(t('byVersion'))}</button><button type="button" class="seg-tab ${scoreMode === 'executor' ? 'on' : ''}" data-act="smode" data-mode="executor">${esc(t('byExec'))}</button></div><span style="font-size:12px;color:var(--subtle)">复核拦截计正绩</span></div>
 <div class="score-list">${listHtml}</div>`;
@@ -397,14 +402,15 @@ function docPreviewHTML(): string {
   return `<div class="doc-pop" role="dialog" aria-label="${esc(docPreview.title)}"><div class="doc-pop-hd"><b>${esc(docPreview.title)}</b><button type="button" data-act="doc-close">${esc(t('close'))}</button></div>${note}<pre class="doc-pre">${esc(docPreview.text)}</pre></div>`;
 }
 const camera = createPanorama();
-let overviewMode: 'list' | 'panorama' | null = null, selectedStream: string | null = null, panoramaTicket: string | null = null;
+let overviewMode: 'list' | 'panorama' | null = null, selectedStream: string | null = null, panoramaTicket: string | null = null, panTall = false;
 const currentMode = () => overviewMode ?? (isGlobalSurface ? 'panorama' : 'list');
 function overview(s: Snap, rows: Row[]): string {
   const mode = currentMode();
   if (s.unbound) {
-    const wsCount = (s.workspaces ?? []).length;
-    const empty = mode === 'panorama' ? panoramaHTML({}, [], [], null, undefined, lang) : '';
-    return `${overviewControls(mode, [], null, lang)}<div class="ov-id"><b>未绑定项目工作区</b></div><p class="editorial-lead">当前面板尚未锚定具体项目库（各项目按 <code>.hufu</code> 物理隔离，绝不跨仓混显）。${wsCount > 0 ? '请点击顶部工作区下拉切换观测项目，或在当前会话调用一次虎符工具自动绑定。' : '请在当前项目会话调用一次虎符工具以绑定工作区。'}</p>${empty}`;
+    const wsList = s.workspaces ?? [];
+    const projects = wsList.length ? `<div class="ws-grid" role="group" aria-label="已登记工作区">${workspaceButtons(wsList)}</div>` : '';
+    const empty = mode === 'panorama' ? panoramaHTML({}, [], [], null, undefined, lang, panTall) : '';
+    return `<div class="ov-id"><b>未绑定项目工作区</b></div><p class="editorial-lead">${projects ? '请选择要观测的项目。' : '请在当前项目会话调用一次虎符工具以绑定工作区。'}</p>${projects}${overviewControls(mode, [], null, lang, panTall)}${empty}`;
   }
   const ho = s.guard?.handoff;
   const hoFile = String(ho?.file_path ?? '').replace(/\\/g, '/');
@@ -418,10 +424,10 @@ function overview(s: Snap, rows: Row[]): string {
     : '';
   return overviewHTML(s, rows, {
     lang, t, showDone, guardPinned, debtOpen, briefOpen, showRel, openTasks, docButtons, streamId, taskDetailHTML,
-    connLost: connState !== 'ok',
+    canLink, connLost: connState !== 'ok',
     todayLabel: lang === 'zh' ? '今日推进' : 'Moved today',
-    controls: overviewControls(mode, streams, streamId, lang),
-    panorama: mode === 'panorama' ? panoramaHTML(s, rows, streams, streamId, active?.id, lang) + detail : null,
+    controls: overviewControls(mode, streams, streamId, lang, panTall),
+    panorama: mode === 'panorama' ? panoramaHTML(s, rows, streams, streamId, active?.id, lang, panTall) + detail : null,
   });
 }
 function viewHTML(rows: Row[]): string {
@@ -432,14 +438,14 @@ function viewHTML(rows: Row[]): string {
       ? `${esc(t('feedFold'))} ${feed.hiddenFeedCount} ${esc(t('feedFoldTail'))}`
       : esc(t('digestEmpty'));
     body = boardHTML(last, rows, { lang, t, showDone, boardView, boardFilter, boardTicket, boardLimit, openMs, openStream, feed, emptyDigestMsg });
-  } else body = tab === 2 ? scoreHTML(last) : tab === 3 ? policyHTML(last, rawCfgOpen, t) : overview(last, rows);
+  } else body = tab === 2 ? scoreHTML(last, rows) : tab === 3 ? policyHTML(last, rawCfgOpen, t) : overview(last, rows);
   return body + docPreviewHTML();
 }
 function captureFocus(): (() => void) | null {
   const ae = document.activeElement;
   if (!(ae instanceof HTMLElement) || !viewEl.contains(ae)) return null;
   if (ae.id) { const id = ae.id; return () => { const n = document.getElementById(id); if (n instanceof HTMLElement && viewEl.contains(n)) n.focus({ preventScroll: true }); }; }
-  const attrs = (['data-act', 'data-id', 'data-wave', 'data-key', 'data-ticket', 'data-tab', 'data-mode', 'data-stream'] as const)
+  const attrs = (['data-act', 'data-id', 'data-wave', 'data-key', 'data-ticket', 'data-tab', 'data-mode', 'data-stream', 'data-ws'] as const)
     .map((k) => [k, ae.getAttribute(k)] as const).filter((pair): pair is readonly [typeof pair[0], string] => pair[1] !== null);
   if (!attrs.length) return null;
   const sel = ae.tagName.toLowerCase() + attrs.map(([k, v]) => `[${k}="${CSS.escape(v)}"]`).join('');
@@ -462,11 +468,12 @@ function render(): void {
 }
 async function loadDetail(id: string): Promise<void> {
   if (!id) return;
-  const viewWs = last?.workspace_id || selectedWorkspace || '';
+  const activeWs = selectedWorkspace || lastWorkspaceId || '';
+  if (activeWs && activeWs !== last.workspace_id) return;
   const entry = { ...detailCache.get(id), loading: true, err: '' };
   detailCache.set(id, entry); render();
   try {
-    const res = await callUiTool('hufu_ui_ticket_detail', { ticket_id: id, ...(viewWs ? { workspace: viewWs } : {}) });
+    const res = await callUiTool('hufu_ui_ticket_detail', { ticket_id: id, ...(activeWs ? { workspace: activeWs } : {}) });
     if (detailCache.get(id) !== entry) return;
     detailCache.set(id, res.isError ? { loading: false, err: res.content?.[0]?.text || '加载失败' } : { loading: false, data: (res.structuredContent ?? null) as DetailBody | null });
   } catch {
@@ -477,15 +484,17 @@ async function loadDetail(id: string): Promise<void> {
 }
 async function openDoc(doc: string, owner?: string): Promise<void> {
   if (doc !== 'state' && doc !== 'handoff') return;
-  const seq = ++docSeq, wsAt = selectedWorkspace, viewWs = last?.workspace_id || selectedWorkspace;
+  const activeWs = selectedWorkspace || lastWorkspaceId || '';
+  if (activeWs && activeWs !== last.workspace_id) return;
+  const seq = ++docSeq;
   const title = doc === 'state' ? 'STATE.md' : 'HANDOFF.md';
   docPreview = { title, text: t('docLoading') }; render();
   try {
     const args: Record<string, string> = { doc };
     if (doc === 'handoff' && owner && /^[0-9a-f]{6,24}$/i.test(owner)) args.owner = owner.toLowerCase();
-    if (viewWs) args.workspace = viewWs;
+    if (activeWs) args.workspace = activeWs;
     const res = await callUiTool('hufu_ui_doc_preview', args);
-    if (seq !== docSeq || wsAt !== selectedWorkspace || (last?.workspace_id && viewWs && last.workspace_id !== viewWs)) return;
+    if (seq !== docSeq || activeWs !== (selectedWorkspace || lastWorkspaceId || '')) return;
     if (res.isError) docPreview = { title, text: '', err: res.content?.[0]?.text || t('docFail') };
     else {
       const sc = res.structuredContent && typeof res.structuredContent === 'object' ? res.structuredContent as { text?: string; truncated?: boolean } : {};
@@ -493,7 +502,7 @@ async function openDoc(doc: string, owner?: string): Promise<void> {
       docPreview = { title, text: sc.truncated ? `${text}\n${t('docTrunc')}` : text };
     }
   } catch {
-    if (seq !== docSeq || wsAt !== selectedWorkspace) return;
+    if (seq !== docSeq || activeWs !== (selectedWorkspace || lastWorkspaceId || '')) return;
     docPreview = { title, text: '', err: t('docFail') };
   }
   render();
@@ -532,12 +541,22 @@ async function poll(force = false): Promise<void> {
   if (document.hidden && !force) return;
   if (pending) { again = true; againForce = againForce || force; return; }
   pending = true;
+  const activeWs = selectedWorkspace || lastWorkspaceId || '';
   const prevConn = connState;
   if (force) { refreshing = true; syncChrome(rowsOf(last)); }
   try {
-    const snap = unpack(await callUiTool('hufu_ui_poll', { ...(force ? { force: true } : {}), ...(selectedWorkspace ? { workspace: selectedWorkspace } : {}) }));
-    if (snap) { pollFails = 0; connState = 'ok'; accept(snap); render(); }
-    else { pollFails += 1; if (pollFails >= 2) connState = 'lost'; }
+    const snap = unpack(await callUiTool('hufu_ui_poll', { ...(force ? { force: true } : {}), ...(activeWs ? { workspace: activeWs } : {}) }));
+    if (activeWs === (selectedWorkspace || lastWorkspaceId || '')) {
+      if (snap) {
+        // A server fallback must not display a different project under the requested workspace.
+        const matched = !activeWs || snap.unbound || snap.workspace_id === activeWs;
+        accept(matched ? snap : {
+          unbound: true, repo: '未绑定工作区', synced_at: snap.synced_at, server_version: snap.server_version,
+          workspaces: snap.workspaces?.map((w) => ({ ...w, current: false })),
+        });
+        pollFails = 0; connState = 'ok'; render();
+      } else { pollFails += 1; if (pollFails >= 2) connState = 'lost'; }
+    }
   } catch { pollFails += 1; if (pollFails >= 2) connState = 'lost'; }
   pending = false; refreshing = false;
   if (connState !== prevConn) render(); else syncChrome(rowsOf(last));
@@ -632,6 +651,7 @@ board.addEventListener('click', (ev: MouseEvent): void => {
     return;
   }
   if (act === 'pan-fit') { camera.fit(true); return; }
+  if (act === 'pan-tall') { panTall = !panTall; render(); return; }
   if (act === 'pan-close' && panoramaTicket) {
     openTasks.delete(panoramaTicket); panoramaTicket = null; render(); return;
   }
@@ -704,16 +724,13 @@ void (async (): Promise<void> => {
   app.ontoolinput = (p): undefined => {
     const arg = (p as { arguments?: Record<string, unknown> } | undefined)?.arguments;
     inputHadCwd = Boolean(arg && typeof arg.cwd === 'string' && arg.cwd.trim());
-    if (inputHadCwd) lockedByConversation = true;
     return undefined;
   };
   app.ontoolresult = (p: Parameters<NonNullable<App['ontoolresult']>>[0]): void => {
     const s = asSnap(p.structuredContent);
-    if (!s) return;
-    if (!isGlobalSurface && inputHadCwd && !s.unbound) {
-      lockedByConversation = true;
-      if (s.workspace_id) selectedWorkspace = s.workspace_id;
-    }
+    if (s && !s.unbound && s.workspace_id && inputHadCwd) selectedWorkspace = s.workspace_id;
+    inputHadCwd = false;
+    if (!s || (selectedWorkspace && selectedWorkspace !== s.workspace_id)) return;
     accept(s);
     render();
     if (timer) { clearTimeout(timer); timer = undefined; }
