@@ -160,6 +160,8 @@ export interface TrackSummary {
 export interface TrackerSnapshot {
   schema_version: 1; kind?: 'gitlab' | 'github' | 'local'; project: string; iid: number; url: string; state: 'opened' | 'merged' | 'closed' | 'unknown';
   source_sha: Sha40 | null; result_sha: Sha40 | null; target_tip: Sha40 | null; target_branch?: string | null; source_branch?: string | null;
+  /** 源仓库路径与是否来自 fork；tracker 未回报时为 undefined / null。 */
+  source_project?: string | null; forked?: boolean;
   ci_state: 'pending' | 'running' | 'success' | 'failed' | 'unknown'; ci_head_sha: Sha40 | null;
 }
 export interface WorktreeInspection { clean: boolean; head_sha: Sha40 | null; stash_count: number; extra_ignored: string[]; status_text: string; missing?: boolean; }

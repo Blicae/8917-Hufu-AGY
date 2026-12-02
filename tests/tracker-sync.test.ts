@@ -14,7 +14,7 @@ import { runSubmitTicket, runSubmitWave } from '../src/mcp-submit.ts';
 import { HufuStore } from '../src/store.ts';
 import * as trackerSync from '../src/tracker-sync.ts';
 import { detectRepoTracker, syncPlanTracker } from '../src/tracker-sync.ts';
-import type { CampaignPlan, DetectedTracker, DispatchRecord, HufuConfig, TicketRecord } from '../src/types.ts';
+import type { CampaignPlan, DetectedTracker, DispatchRecord, HufuConfig, TicketRecord, TrackerSnapshot } from '../src/types.ts';
 
 function trackerRepo(t: TestContext) {
   // macOS 的 os.tmpdir() 是 /var/... 软链，而 git 回报 /private/var/...：取 realpath 保证两边路径一致。
@@ -466,7 +466,7 @@ function auditingHooks(c: ReturnType<typeof openCtx>) {
     },
   };
 }
-async function catchUpFixture(t: TestContext, workflow: Record<string, unknown>, run: (f: { c: ReturnType<typeof openCtx>; pushes: string[]; hooks: ReturnType<typeof auditingHooks>; setOutcome: (next: { ok: true; sync: 'fast_forward' } | { ok: false; code: string; error?: string }) => void }) => Promise<void>) {
+async function catchUpFixture(t: TestContext, workflow: Record<string, unknown>, run: (f: { c: ReturnType<typeof openCtx>; pushes: string[]; hooks: ReturnType<typeof auditingHooks>; setOutcome: (next: { ok: true; sync: 'fast_forward' } | { ok: false; code: string; error?: string }) => void; remoteHeads: Map<number, string>; sourceOf: Map<number, Partial<TrackerSnapshot>>; pushed: Set<string> }) => Promise<void>) {
   const { dir, git, write } = trackerRepo(t);
   git('remote', 'add', 'origin', 'https://github.com/example/Hufu.git');
   write('user.json', { workflow });
@@ -474,14 +474,19 @@ async function catchUpFixture(t: TestContext, workflow: Record<string, unknown>,
   try {
     const pushes: string[] = [];
     let outcome: { ok: true; sync: 'fast_forward' } | { ok: false; code: string; error?: string } = { ok: true, sync: 'fast_forward' };
-    // 远端 MR #8 已对齐 reviewed 提交，其余落后。
+    // 远端 MR 头：#8 已对齐 reviewed 提交，其余落后；成功的补推会把该分支的 MR 头推到 reviewed 提交。
+    const remoteHeads = new Map<number, string>([[8, reviewedSha]]);
+    // 绑定 MR 的源分支 / fork 标识：默认与同名票据分支一致，各用例按需覆盖。
+    const sourceOf = new Map<number, Partial<TrackerSnapshot>>([7, 8, 9].map((iid) => { const name = { 7: 'behind', 8: 'aligned', 9: 'diverged' }[iid]!; return [iid, { source_branch: `hufu/T-${name}` }]; }));
+    const pushed = new Set<string>();
     c.adapter.probeTracker = async (_project: string, iid: number) => ({
       schema_version: 1, project: github.project, kind: 'github', iid, url: `https://github.com/example/Hufu/pull/${iid}`,
-      state: 'opened', source_sha: iid === 8 ? reviewedSha : behindSha, result_sha: null, target_tip: null, ci_state: 'unknown', ci_head_sha: null, source_branch: `hufu/T-${iid}`, target_branch: 'main',
+      state: 'opened', source_sha: [...pushed].includes(sourceOf.get(iid)?.source_branch ?? '') ? reviewedSha : (remoteHeads.get(iid) ?? behindSha), result_sha: null, target_tip: null, ci_state: 'unknown', ci_head_sha: null,
+      target_branch: 'main', ...sourceOf.get(iid),
     });
     // pushMrBranch 由 TrackerOps 提供（RunnerAdapter 接口之外），这里只替换实现。
-    Object.assign(c.adapter, { pushMrBranch: async (_host: string, _worktree: string, branch: string, sha: string, guard?: () => boolean) => { pushes.push(`${branch}@${sha.slice(0, 8)}:${guard?.()}`); return outcome; } });
-    await run({ c, pushes, hooks: auditingHooks(c), setOutcome: (next) => { outcome = next; } });
+    Object.assign(c.adapter, { pushMrBranch: async (_host: string, _worktree: string, branch: string, sha: string, guard?: () => boolean) => { pushes.push(`${branch}@${sha.slice(0, 8)}:${guard?.()}`); if (outcome.ok) pushed.add(branch); return outcome; } });
+    await run({ c, pushes, hooks: auditingHooks(c), setOutcome: (next) => { outcome = next; }, remoteHeads, sourceOf, pushed });
   } finally { c.store.db.close(); }
 }
 
@@ -513,6 +518,64 @@ test('auto_merge alone never grants push permission to a lagging MR', async (t) 
     assert.deepEqual(pushes, []);
     assert.ok(c.store.why('T-behind').some((e) => e.event_type === 'auto_publish_skip' && e.summary === 'behind_mr: auto_publish_mr is not authorized'));
     assert.equal(c.store.getTicket('T-behind')?.state, 'ready_to_merge');
+  });
+});
+
+test('a transient catch-up failure releases its claim and the same reviewed SHA is retried once the worktree is clean', async (t) => {
+  await catchUpFixture(t, { auto_publish_mr: true }, async ({ c, pushes, hooks, setOutcome, sourceOf }) => {
+    t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+    sourceOf.set(7, { source_branch: 'hufu/T-flaky' });
+    c.store.putTicket(boundTicket('T-flaky', 7));
+    setOutcome({ ok: false, code: 'dirty', error: 'worktree is not clean' });
+    assert.equal(await mrAutopublish.reconcileReadyTicketMrs(c, hooks), true);
+    assert.equal(pushes.length, 1);
+    assert.ok(c.store.why('T-flaky').some((e) => e.event_type === 'auto_publish_skip' && e.summary === 'dirty: worktree is not clean'));
+    assert.equal(c.store.getTicket('T-flaky')?.state, 'ready_to_merge');
+    // 轮询节流窗口内不重复探测；窗口过后条件恢复即重试。
+    assert.equal(await mrAutopublish.reconcileReadyTicketMrs(c, hooks), false);
+    assert.equal(pushes.length, 1);
+    setOutcome({ ok: true, sync: 'fast_forward' });
+    t.mock.timers.tick(31_000);
+    assert.equal(await mrAutopublish.reconcileReadyTicketMrs(c, hooks), true);
+    assert.deepEqual(pushes, ['hufu/T-flaky@aaaaaaaa:true', 'hufu/T-flaky@aaaaaaaa:true']);
+    assert.ok(c.store.why('T-flaky').some((e) => e.event_type === 'auto_publish_mr' && e.summary === 'catch-up #7 fast_forward cccccccc->aaaaaaaa'));
+    // 成功后同一提交不再触碰远端。
+    t.mock.timers.tick(31_000);
+    assert.equal(await mrAutopublish.reconcileReadyTicketMrs(c, hooks), false);
+    assert.equal(pushes.length, 2);
+  });
+});
+
+test('a push that leaves the bound MR behind is never recorded as a catch-up and is retried', async (t) => {
+  await catchUpFixture(t, { auto_publish_mr: true }, async ({ c, pushes, hooks, pushed }) => {
+    c.store.putTicket(boundTicket('T-lag', 7));
+    // git push 回执成功，但 tracker 侧 MR 源提交没有跟上。
+    t.mock.method(c.adapter, 'probeTracker', async (_project: string, iid: number) => ({ schema_version: 1, project: github.project, kind: 'github', iid, url: '', state: 'opened', source_sha: behindSha, result_sha: null, target_tip: null, ci_state: 'unknown', ci_head_sha: null, source_branch: 'hufu/T-lag', target_branch: 'main' }));
+    assert.equal(await mrAutopublish.reconcileReadyTicketMrs(c, hooks), true);
+    assert.equal(pushes.length, 1);
+    assert.equal(c.store.why('T-lag').some((e) => e.event_type === 'auto_publish_mr'), false);
+    assert.ok(c.store.why('T-lag').some((e) => e.event_type === 'auto_publish_skip' && e.summary === 'catchup_unconfirmed: #7 source cccccccc != reviewed'));
+    assert.equal(pushed.size, 1);
+  });
+});
+
+test('a lagging MR is pushed only when it really sources from the ticket branch on the origin project', async (t) => {
+  await catchUpFixture(t, { auto_publish_mr: true }, async ({ c, pushes, hooks, sourceOf }) => {
+    sourceOf.set(11, { source_branch: 'hufu/someone-else' });
+    sourceOf.set(12, { source_branch: null });
+    sourceOf.set(13, { forked: true, source_project: 'someone/Hufu', source_branch: 'hufu/T-fork' });
+    const cases: Array<[string, number, string]> = [
+      ['T-other-branch', 11, 'source_branch_mismatch: hufu/someone-else'],
+      ['T-no-branch', 12, 'source_branch_unknown'],
+      ['T-fork', 13, 'fork_source'],
+    ];
+    for (const [id, iid] of cases) c.store.putTicket(boundTicket(id, iid));
+    assert.equal(await mrAutopublish.reconcileReadyTicketMrs(c, hooks), true);
+    assert.deepEqual(pushes, [], 'no push may update origin for an MR it does not belong to');
+    for (const [id, , reason] of cases) {
+      assert.ok(c.store.why(id).some((e) => e.event_type === 'auto_publish_skip' && e.summary === `behind_mr: ${reason}`), id);
+      assert.equal(c.store.getTicket(id)!.state, 'ready_to_merge');
+    }
   });
 });
 

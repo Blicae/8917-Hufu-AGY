@@ -124,7 +124,7 @@ export async function reconcileReadyTicketMrs(c: Ctx, { bindMr, skipAuditDedup, 
 
 const catchupProbeAt = new WeakMap<Ctx, Map<string, { mark: string; at: number }>>();
 /** 落后 MR 补推：已绑定 MR 的 source_sha 落后于 reviewed_sha 时，重核 `auto_publish_mr` 授权后做一次标准快进推送。
- *  工作树必须干净且 HEAD === reviewed_sha（由 pushMrBranch 核验）；远端已一致不推，分叉不强推。 */
+ *  工作树必须干净且 HEAD === reviewed_sha（由 pushMrBranch 核验）；远端已一致不推，分叉不强推，补推后以 MR 源提交对齐确认为准。 */
 async function catchUpBehindMr(c: Ctx, hooks: Pick<MrHooks, 'skipAuditDedup' | 'expired'>, row: TicketRecord, identity: string, project: string): Promise<boolean> {
   const adapter = c.adapter, sha = row.reviewed_sha, iid = row.mr_iid;
   if (row.state !== 'ready_to_merge' || iid == null || !isSha40(sha) || !(adapter instanceof TrackerOps)) return false;
@@ -142,15 +142,27 @@ async function catchUpBehindMr(c: Ctx, hooks: Pick<MrHooks, 'skipAuditDedup' | '
   marks.set(row.id, { mark, at: Date.now() });
   const tr = await adapter.probeTracker(project, iid).catch(() => null);
   if (!current() || tr?.state !== 'opened' || (tr.target_branch && tr.target_branch !== row.target_branch) || !isSha40(tr.source_sha) || tr.source_sha === sha) return false;
+  // 推送只会更新 origin 上的票据分支：绑定 MR 必须确实以它为源，且不来自 fork，否则补推成了而 MR 仍落后。
+  const sourceErr = tr.source_branch == null ? 'source_branch_unknown' : tr.source_branch !== row.branch ? `source_branch_mismatch: ${tr.source_branch}` : tr.forked ? 'fork_source' : '';
+  if (sourceErr) return hooks.skipAuditDedup(c, row.id, row.revision, 'auto_publish_skip', `behind_mr: ${sourceErr}`);
   const cfg = c.cfg, guard = pushAuthorized(c, cfg, current), key = `auto_catchup_mr_attempt:${JSON.stringify([row.id, row.revision, sha, tr.source_sha])}`;
-  if (c.store.getMetaJson(key)) return false;
+  if (isClaimed(c.store, key)) return false;
   if (!guard()) return hooks.skipAuditDedup(c, row.id, row.revision, 'auto_publish_skip', 'behind_mr: auto_publish_mr is not authorized');
   // 与缺 MR 发布共用认领纪律：认领在事务内，推送在事务外。
-  if (!(c.store.tx(() => { if (c.store.getMetaJson(key) || !current()) return false; c.store.setMetaJson(key, true); return true; }))) return false;
+  if (!claimAttempt(c.store, key, current)) return false;
+  const release = () => c.store.tx(() => { c.store.db.prepare('DELETE FROM meta WHERE key=?').run(key); });
   let res: PushBranchResult;
   try { res = await adapter.pushMrBranch(row.host, row.worktree, row.branch, sha, guard); }
   catch { res = { ok: false, code: 'failed' }; }
+  // 分叉对同一远端头不会自愈，认领保留；其余失败（脏工作树、网络、撤权）在条件恢复后允许再试。
+  if (!res.ok && res.code !== 'diverged') release();
   if (res.ok) {
+    // 以绑定 MR 的源提交对齐为准，而不是以 git push 的回执为准。
+    const after = await adapter.probeTracker(project, iid).catch(() => null);
+    if (!current() || after?.source_sha !== sha) {
+      release();
+      return hooks.skipAuditDedup(c, row.id, row.revision, 'auto_publish_skip', `catchup_unconfirmed: #${iid} source ${String(after?.source_sha ?? '').slice(0, 8)} != reviewed`);
+    }
     c.store.audit(row.id, 'auto_publish_mr', `catch-up #${iid} ${res.sync} ${tr.source_sha.slice(0, 8)}->${sha.slice(0, 8)}`, null, { mr_iid: iid, from_sha: tr.source_sha, sha, sync: res.sync });
     // 合入门禁的 15s 探测缓存仍指向旧头：作废后下一轮轮询按新提交重取 CI。
     for (const k of [...(c.probeCache?.keys() ?? [])]) if (k.endsWith(`:${iid}`)) c.probeCache!.delete(k);
@@ -158,6 +170,17 @@ async function catchUpBehindMr(c: Ctx, hooks: Pick<MrHooks, 'skipAuditDedup' | '
   }
   if (res.code === 'auth_revoked') return false;
   return hooks.skipAuditDedup(c, row.id, row.revision, 'auto_publish_skip', oneLine(redactViewText(`${res.code || 'failed'}${res.error ? `: ${res.error}` : ''}`), 500));
+}
+
+const CLAIM_TTL_MS = 10 * 60_000;
+type Claim = { at: number };
+/** 一次性尝试认领：同一键只允许一个在途尝试（MCP 与 autopilot 共享库），进程崩溃遗留的认领过期后可重新认领。 */
+function isClaimed(store: HufuStore, key: string): boolean {
+  const held = store.getMetaJson<Claim>(key);
+  return Boolean(held && Date.now() - held.at < CLAIM_TTL_MS);
+}
+function claimAttempt(store: HufuStore, key: string, current: () => boolean): boolean {
+  return store.tx(() => { if (isClaimed(store, key) || !current()) return false; store.setMetaJson(key, { at: Date.now() } satisfies Claim); return true; });
 }
 
 /** 就绪票自动合入。三 SHA 对齐（MR source === ci_head === reviewed）由引擎门禁以实时探测裁决，这里只管同领域串行与审查凭证。 */

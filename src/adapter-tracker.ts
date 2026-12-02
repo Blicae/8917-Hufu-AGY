@@ -61,7 +61,8 @@ export function parseWtEntry(porcelain: string, target: string): { registered: b
   }
   return { registered: false, isMain: false, branch: null };
 }
-const HUFU_DIRTY_OK = /^\?\? \.hufu\/(?:(?:STATE|HANDOFF)\.md|handoffs\/[0-9a-f]{6,24}\.md|states\/[A-Za-z0-9._-]{1,48}\.md)$/;
+/** 引擎自己落在仓库里的状态文件不算脏：STATE.md 旁的 signals.json 是同一写入方一并归档的看板事实。 */
+const HUFU_DIRTY_OK = /^\?\? \.hufu\/(?:(?:STATE|HANDOFF)\.md|signals\.json|handoffs\/[0-9a-f]{6,24}\.md|states\/[A-Za-z0-9._-]{1,48}\.md)$/;
 /** 分支同步回执：`aligned` 远端已是 reviewed 提交（未推）、`fast_forward` 同源快进补推、`created` 远端分支新建。 */
 export type PushBranchResult = { ok: true; sync: 'aligned' | 'fast_forward' | 'created' } | { ok: false; code: string; error?: string; guidance?: string };
 const NON_FAST_FORWARD = /non-fast-forward|fetch first|stale info/i;
@@ -114,12 +115,16 @@ export abstract class TrackerOps {
     if (kind === 'github') {
       if (!isValidTrackerProject(project)) return { ...parseGhPrOutput(''), project, iid };
       const cli = this.trackerCli('github');
-      const view = await this.tRun(['pr', 'view', String(iid), '-R', project, '--json', 'number,url,state,headRefOid,headRefName,baseRefOid,baseRefName,mergeCommit,statusCheckRollup'], cli);
+      const view = await this.tRun(['pr', 'view', String(iid), '-R', project, '--json', 'number,url,state,headRefOid,headRefName,baseRefOid,baseRefName,mergeCommit,statusCheckRollup,isCrossRepository,headRepository,headRepositoryOwner'], cli);
       if (view.code !== 0) return { ...parseGhPrOutput(''), project, iid };
       const doc = parseJson(view.stdout);
       let snap = parseGhPrOutput(view.stdout); const base = String(doc?.baseRefName ?? '');
       if (!snap.target_tip && base) { const br = await this.tRun(['api', `repos/${this.encProject(project)}/branches/${encodeURIComponent(base)}`], cli); const tip = br.code === 0 ? shaOf(parseJson(br.stdout)?.commit?.sha) : null; if (tip) snap = parseGhPrOutput(view.stdout, tip); }
-      return { ...snap, project, iid, target_branch: base || null, source_branch: String(doc?.headRefName ?? '') || null };
+      // fork 判定优先看 GitHub 的 isCrossRepository；回报了头仓库路径时再按路径兜底。
+      const headRepo = String(doc?.headRepository?.nameWithOwner ?? ''), headOwner = String(doc?.headRepositoryOwner?.login ?? ''), headName = String(doc?.headRepository?.name ?? '');
+      const sourceProject = headRepo || (headOwner && headName ? `${headOwner}/${headName}` : '') || null;
+      const forked = typeof doc?.isCrossRepository === 'boolean' ? doc.isCrossRepository : sourceProject ? sourceProject.toLowerCase() !== project.toLowerCase() : undefined;
+      return { ...snap, project, iid, target_branch: base || null, source_branch: String(doc?.headRefName ?? '') || null, source_project: sourceProject, forked };
     }
     if (!isValidTrackerProject(project)) return { ...parseGlabMrOutput(''), project, iid };
     const cli = this.trackerCli('gitlab');
@@ -128,7 +133,11 @@ export abstract class TrackerOps {
     const doc = parseJson(mr.stdout);
     let snap = parseGlabMrOutput(mr.stdout); const rawMrTarget = String(doc?.target_branch ?? ''), mrTarget = rawMrTarget || this.cfg.tracker.target_branch;
     if (!snap.target_tip && mrTarget) { const br = await this.tRun(['api', `projects/${encodeURIComponent(project)}/repository/branches/${encodeURIComponent(mrTarget)}`], cli); const tip = br.code === 0 ? shaOf(parseJson(br.stdout)?.commit?.id) : null; if (tip) snap = parseGlabMrOutput(mr.stdout, tip); }
-    return { ...snap, project, iid, target_branch: rawMrTarget || null, source_branch: String(doc?.source_branch ?? '') || null };
+    // GitLab 的 fork 只能靠源/目标项目 id 判定；id 缺失时不猜，回报 undefined。
+    const srcId = Number(doc?.source_project_id), tgtId = Number(doc?.target_project_id);
+    const forked = Number.isInteger(srcId) && srcId > 0 && Number.isInteger(tgtId) && tgtId > 0 ? srcId !== tgtId : undefined;
+    const sourceProject = forked ? String(srcId) : String(doc?.references?.full ?? doc?.project_path ?? '') || null;
+    return { ...snap, project, iid, target_branch: rawMrTarget || null, source_branch: String(doc?.source_branch ?? '') || null, source_project: sourceProject, forked };
   }
   async findMrByBranch(project: string, sourceBranch: string, targetBranch: string) {
     const kind = await this.detectTracker(this.repoDir);

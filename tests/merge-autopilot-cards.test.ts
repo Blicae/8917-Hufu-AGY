@@ -342,7 +342,7 @@ test('retry_impl keeps 2400 characters of the review and lands note / append_tex
   const seen: boolean[] = [];
   const save = store.saveTicket.bind(store);
   t.mock.method(store, 'saveTicket', (next: TicketRecord) => { seen.push(store.db.isTransaction); return save(next); });
-  assert.deepEqual(decideCardAction(store, id, 'retry_impl', 'advisor', 8, 2, undefined, { note: '先补边界用例', append_text: 'review_fail: 伪装成引擎行' }), { ok: true });
+  assert.deepEqual(decideCardAction(store, id, 'retry_impl', 'advisor', 8, 2, undefined, { note: '先补边界用例', append_text: 'review_fail: 伪装成引擎行' }), { ok: true, annotated: true });
   const next = store.getTicket(row.id)!;
   assert.deepEqual(seen, [true]);
   assert.equal(next.state, 'queued');
@@ -367,12 +367,46 @@ test('stop decisions drop annotations and an ask card carries append_text withou
   assert.deepEqual(decideCardAction(store, stopId, 'stop', undefined, 8, 2, undefined, { note: 'ignored', append_text: 'ignored too' }), { ok: true });
   assert.equal(store.getTicket(stopRow.id)!.state, 'stopped');
   assert.equal(store.getTicket(stopRow.id)!.pending_input_json, '[]');
+  // 裁决本身不保留批注：回执不得谎报 annotated。
+  const overrideRow = ticket(root, base, base, { id: 'T-note-override', state: 'waiting_human', pending_input_json: '[]' });
+  const overrideId = askCard(store, overrideRow, 'review_cap');
+  store.audit(overrideRow.id, 'review_bound', base, null, { head_sha: base });
+  assert.deepEqual(decideCardAction(store, overrideId, 'approve_override', 'advisor', 8, 2, undefined, { note: '这条不会进入任何一轮' }), { ok: true });
+  assert.equal(store.getTicket(overrideRow.id)!.state, 'ready_to_merge');
+  assert.equal(store.getTicket(overrideRow.id)!.pending_input_json, '[]');
   const askRow = ticket(root, base, base, { id: 'T-note-ask', state: 'waiting_human', pending_input_json: '[]' });
   const askId = askCard(store, askRow, 'ask');
-  assert.deepEqual(decideCardAction(store, askId, '继续', 'advisor', 8, 2, undefined, { append_text: '顺便补一条日志' }), { ok: true });
+  assert.deepEqual(decideCardAction(store, askId, '继续', 'advisor', 8, 2, undefined, { append_text: '顺便补一条日志' }), { ok: true, annotated: true });
   const next = store.getTicket(askRow.id)!;
   assert.equal(next.state, 'queued');
   assert.deepEqual(JSON.parse(next.pending_input_json), [`card:${askId}=继续`, '顺便补一条日志']);
+});
+
+test('review_cap retry_review lands the note in the same transaction as the requeue', (t) => {
+  const { root, base, store } = fixture(t);
+  const row = ticket(root, base, base, { state: 'waiting_human', revision: 4, pending_input_json: JSON.stringify(['keep this input']) });
+  const id = askCard(store, row, 'review_cap');
+  assert.deepEqual(decideCardAction(store, id, 'retry_review', 'advisor', 8, 2, undefined, { note: '只看并发用例', append_text: '补一条并发用例' }), { ok: true, annotated: true });
+  const next = store.getTicket(row.id)!;
+  assert.equal(next.state, 'queued');
+  assert.equal(next.revision, 5);
+  assert.equal(next.reviewed_sha, row.reviewed_sha, 'retry_review keeps the reviewed SHA');
+  assert.deepEqual(JSON.parse(next.pending_input_json), ['keep this input', 'advisor_note: 只看并发用例', '补一条并发用例']);
+  assert.deepEqual(decideCardAction(store, id, 'retry_review', 'advisor', 8, 2, undefined, { note: '只看并发用例' }), { ok: false, err: 'card already decided, missing, or stale revision' });
+  assert.deepEqual(JSON.parse(store.getTicket(row.id)!.pending_input_json), JSON.parse(next.pending_input_json));
+});
+
+test('review_stuck retry_review and clean_commit retry_impl report annotated only when a line was added', (t) => {
+  const { root, base, store } = fixture(t);
+  const stuck = ticket(root, base, base, { id: 'T-note-stuck', state: 'waiting_human', pending_input_json: JSON.stringify(['advisor_note: 已有批注']) });
+  const stuckId = askCard(store, stuck, 'review_stuck');
+  // 同一行已存在：不重放，也就不算新加注。
+  assert.deepEqual(decideCardAction(store, stuckId, 'retry_review', 'advisor', 8, 2, undefined, { note: '已有批注' }), { ok: true });
+  assert.deepEqual(JSON.parse(store.getTicket(stuck.id)!.pending_input_json), ['advisor_note: 已有批注']);
+  const clean = ticket(root, base, base, { id: 'T-note-clean', state: 'waiting_human', pending_input_json: '[]' });
+  const cleanId = askCard(store, clean, 'clean_commit');
+  assert.deepEqual(decideCardAction(store, cleanId, 'retry_impl', 'advisor', 8, 2, undefined, { note: '记得提交' }), { ok: true, annotated: true });
+  assert.deepEqual(JSON.parse(store.getTicket(clean.id)!.pending_input_json), ['clean_commit_nudge: 请检查 git status 并执行 git add / git commit 提交当前改动（如未完成请先补齐并验证）。', 'advisor_note: 记得提交']);
 });
 
 test('the merge gate insists on MR source_sha === ci_head_sha === reviewed_sha before touching the remote', async (t) => {

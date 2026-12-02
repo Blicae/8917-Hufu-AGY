@@ -4201,6 +4201,14 @@ test('hufu_answer_card lands retry_impl with note / append_text atomically and s
   });
   seed.audit('T-NOTE', 'review_verdict', 'openai-rev:fail', null, { full_summary: '补齐边界校验'.repeat(110) });
   seed.putCard({ id: 'card:T-NOTE:review_cap:2', ticket_id: 'T-NOTE', expected_revision: 2, kind: 'ask', title: '审查超限', body: 'cap', options_json: '["approve_override","retry_impl","retry_review","stop"]', decision: null, decided_at: null });
+  // 审查超限卡选 retry_review：批注必须随入队一起落库，而不是只回一个 annotated: true。
+  seed.putTicket({
+    id: 'T-NOTE-RV', title: 'retry review ticket', state: 'waiting_human', revision: 3, host: 'local', worktree: path.join(root, 'wt-note-rv'),
+    branch: 'feat/note-rv', target_branch: 'main', base_sha: head, head_sha: head, reviewed_sha: null, author_family: 'coder',
+    mr_iid: null, mr_url: null, start_fails: 0, review_fails: 2, hops: 2, pending_input_json: JSON.stringify(['keep this input']),
+    depends_on_json: '[]', updated_at: seed.now(),
+  });
+  seed.putCard({ id: 'card:T-NOTE-RV:review_cap:3', ticket_id: 'T-NOTE-RV', expected_revision: 3, kind: 'ask', title: '审查超限', body: 'cap', options_json: '["approve_override","retry_impl","retry_review","stop"]', decision: null, decided_at: null });
   seed.db.close();
 
   const serverScript = path.join(process.cwd(), 'dist', 'mcp-server.mjs');
@@ -4228,6 +4236,9 @@ test('hufu_answer_card lands retry_impl with note / append_text atomically and s
     assert.deepEqual(res.result.structuredContent, { decided: true, annotated: true });
     const replay = await client.request('tools/call', { name: 'hufu_answer_card', arguments: { card_id: 'card:T-NOTE:review_cap:2', decision: 'retry_impl', note: '先补边界用例' } });
     assert.equal(replay.result.isError, true, 'a replayed decision must be rejected instead of appending a second note');
+    const rv = await client.request('tools/call', { name: 'hufu_answer_card', arguments: { card_id: 'card:T-NOTE-RV:review_cap:3', decision: 'retry_review', note: '只看并发用例' } });
+    assert.equal(rv.result.isError ?? false, false, JSON.stringify(rv.result));
+    assert.deepEqual(rv.result.structuredContent, { decided: true, annotated: true });
     const poll = await client.request('tools/call', { name: 'hufu_ui_poll', arguments: { _ui_token: '', force: true } });
     assert.equal(poll.result.isError, true, 'app-only tools still require the ui token');
     const read = new HufuStore(dbPath);
@@ -4239,6 +4250,8 @@ test('hufu_answer_card lands retry_impl with note / append_text atomically and s
       assert.deepEqual(pending.filter((line) => !line.startsWith('review_fail:')), ['keep this input', 'advisor_note: 先补边界用例', '顺便加一条日志']);
       assert.equal(pending.filter((line) => line.startsWith('review_fail:')).length, 1);
       assert.equal(pending.find((line) => line.startsWith('review_fail:'))!.includes('补齐边界校验'.repeat(110)), true, 'the whole 770-char review reaches the next coding round');
+      assert.deepEqual((JSON.parse(read.getTicket('T-NOTE-RV')!.pending_input_json!) as string[]).slice(1), ['advisor_note: 只看并发用例']);
+      assert.equal(read.getTicket('T-NOTE-RV')!.state, 'queued');
     } finally { read.db.close(); }
   } finally { await client.close(); }
 });
