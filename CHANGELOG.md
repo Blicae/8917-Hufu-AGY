@@ -6,6 +6,7 @@
 
 ### 新增
 
+- **五维扩展评测账本与票级结案汇总**：`usage-ledger.jsonl` 在不改 SQLite schema 的前提下追加任务体量 / diff、实现 / 校验 / 审查 / 人工等待拆时、失败根因、思考 Token / 提交后滞留及结果结算维度；合入后以幂等 meta 键追加唯一票级汇总行，旧账本行保持兼容且不参与重复 Token 聚合。
 - **四大核心算法直接导入核验（[patent-algorithms.test.ts](./tests/patent-algorithms.test.ts)）**：以固定输入覆盖 P-01 测试断言计数与既有 `parkOnGateCap()` 两轮门禁熔断、P-02 贝叶斯平滑 / Pass³ / 确定性路由、P-03 Ed25519 DSSE 防篡改 / 纪元重算 / 600 字节与 5ms 匹配预算 / 180 天 Stale 归档，以及 P-04 写集冲突 / 错峰端口 / 目录 Merkle 确定性指纹。
 - **黄金插槽与双层兵书残页口径**：文档明确 worker / orchestrator 经验胶囊、声明式并行模板、Git / 目录双快照与当前运行时边界，不夸大未纳入本版的内核能力。
 

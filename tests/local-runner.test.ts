@@ -2132,7 +2132,11 @@ setTimeout(() => console.log('preparing the fix'), 3500);
 setTimeout(() => {
   const git = (...args) => spawnSync('git', args, { encoding: 'utf8', shell: false, windowsHide: true });
   git('add', '-A'); git('commit', '-m', 'late commit');
-  setTimeout(() => { console.log('finished after commit'); process.exit(0); }, 1500);
+  setTimeout(() => {
+    console.log('finished after commit');
+    console.log(JSON.stringify({ usage: { input_tokens: 9, output_tokens: 2, reasoning_tokens: 5 } }));
+    process.exit(0);
+  }, 1500);
 }, 4800);
 `);
     fs.writeFileSync(execResultBin, `
@@ -2187,6 +2191,9 @@ setInterval(() => console.log('still talking'), 150);
     assert.match(obsLate.summary ?? '', /finished after commit/);
     assert.notEqual(git(wt, ['rev-parse', 'HEAD']), baseSha, 'the late commit must have landed');
     assert.equal(git(wt, ['status', '--porcelain']), '', 'the worker exits on its own after committing');
+    const rawLate = JSON.parse(fs.readFileSync(rLate, 'utf8')) as DispatchObservation;
+    assert.equal(rawLate.usage?.reasoning_tokens, 5);
+    assert.ok((rawLate.post_commit_linger_ms ?? -1) >= 0, `post_commit_linger_ms=${rawLate.post_commit_linger_ms}`);
 
     // 2. 通用结束帧 exec.result：进程赖着不退出，尾部宽限到期后按正常完成收尾。
     assert.equal(obsExec.kind, 'done', JSON.stringify(obsExec));
@@ -2197,6 +2204,42 @@ setInterval(() => console.log('still talking'), 150);
     assert.equal(obsChatter.remote, 'dead');
     assert.equal(obsChatter.error_code, 'INFRA_TIMEOUT');
     assert.match(obsChatter.summary ?? '', /worker timeout after 1200ms/);
+  } finally {
+    if (prevUserCfg === undefined) delete process.env.HUFU_USER_CONFIG; else process.env.HUFU_USER_CONFIG = prevUserCfg;
+    try { fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); } catch {}
+  }
+});
+
+test('local-runner recovers from transient reconnect errors before a passing review end frame', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'hufu-lr-reconnect-'));
+  const prevUserCfg = process.env.HUFU_USER_CONFIG;
+  try {
+    const { repo, wt, baseSha } = setupRepo(root);
+    const cli = path.join(root, 'reconnect.mjs');
+    fs.writeFileSync(cli, `
+import fs from 'node:fs';
+fs.readFileSync(0, 'utf8');
+console.log(JSON.stringify({ type: 'error', message: 'Reconnecting... 2/5 (Selected model is at capacity...)' }));
+console.log(JSON.stringify({ type: 'item.completed', item: { type: 'agent_message', text: 'VERDICT: PASS' } }));
+console.log(JSON.stringify({ type: 'turn.completed', usage: { input_tokens: 3, output_tokens: 1, reasoning_output_tokens: 2 } }));
+`);
+    const userCfg = path.join(root, 'user.json');
+    fs.writeFileSync(userCfg, JSON.stringify({
+      schema_version: 1,
+      runner: { command: 'builtin', executors: { 'rev-reconnect': { command: cli, review_args: [], family: 'openai', prompt_mode: 'stdin' } } },
+    }));
+    process.env.HUFU_USER_CONFIG = userCfg;
+    fs.mkdirSync(path.join(repo, '.hufu'), { recursive: true });
+    fs.writeFileSync(path.join(repo, '.hufu', 'config.json'), JSON.stringify({ schema_version: 1, tracker: { kind: 'local', target_branch: 'main' } }));
+    const adapter = createAdapter(loadConfig(repo), { repoDir: repo });
+    const promptPath = path.join(root, 'prompt.md'), receiptPath = path.join(root, 'receipt.json');
+    fs.writeFileSync(promptPath, 'review');
+    await adapter.start({ schema_version: 1, ticket_id: 'T-RECONNECT', dispatch_id: 'd-reconnect', revision: 1, host: 'local', worktree: wt, branch: 'feat/local', prompt_path: promptPath, receipt_path: receiptPath, executor: 'rev-reconnect', role: 'review', head_sha: baseSha });
+    const obs = await settleStatus(adapter, 'd-reconnect', receiptPath, (remote) => remote === 'dead');
+    assert.equal(obs.kind, 'done', JSON.stringify(obs));
+    assert.equal(obs.review?.verdict, 'pass');
+    const raw = JSON.parse(fs.readFileSync(receiptPath, 'utf8')) as DispatchObservation;
+    assert.equal(raw.usage?.reasoning_tokens, 2);
   } finally {
     if (prevUserCfg === undefined) delete process.env.HUFU_USER_CONFIG; else process.env.HUFU_USER_CONFIG = prevUserCfg;
     try { fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); } catch {}

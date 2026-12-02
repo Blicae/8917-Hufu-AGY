@@ -23,7 +23,8 @@ export interface DispatchObservation {
   activity?: string;
   worker_duration_ms?: number;
   duration_ms?: number;
-  usage?: { input_tokens?: number | null; output_tokens?: number | null; cache_read_tokens?: number | null };
+  post_commit_linger_ms?: number | null;
+  usage?: { input_tokens?: number | null; output_tokens?: number | null; cache_read_tokens?: number | null; reasoning_tokens?: number | null };
 }
 export type TrackerKind = 'auto' | 'gitlab' | 'github' | 'local';
 export type TrackerBindingMode = 'local_only' | 'bound_plan' | 'bound_mr';
