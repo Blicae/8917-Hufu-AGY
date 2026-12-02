@@ -110,8 +110,7 @@ export function redactCommandArgv(argv: readonly string[]): string[] {
 
 export const redactTicketForView = <T extends { verify_commands?: string[][] }>(ticket: T): T =>
   ticket.verify_commands?.length ? { ...ticket, verify_commands: ticket.verify_commands.map((argv) => redactCommandArgv(argv)) } : ticket;
-export const redactWorkflowForView = <T extends { final_verify_commands?: string[][] } | undefined>(wf: T): T => {
-  if (!wf || !('final_verify_commands' in wf)) return wf;
-  const { final_verify_commands: _f, ...rest } = wf;
-  return rest as T;
+export const redactWorkflowForView = <T extends { final_verify_commands?: string[][]; auto_publish_mr?: boolean }>(wf: T | undefined) => {
+  const { final_verify_commands: _f, ...rest } = wf ?? {};
+  return { ...rest, auto_publish_mr: Boolean(wf?.auto_publish_mr) };
 };

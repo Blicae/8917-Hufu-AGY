@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { HufuStore } from './store.ts';
+import { syncBoundTrackerIssuesBestEffort } from './tracker-sync.ts';
 import { assertSha40, fileMatchesAllowed, isSha40, isStreamId, normalizeRepoPath, normalizeReviewGroup, normalizeTicketSpec, streamIdFromTags, type SessionPolicy, type TicketRecord, type TicketSpec, type TrackerSnapshot } from './types.ts';
 import { isInsideReal, isSelfPluginDir, normFsPath, resolveWorkspace } from './workspace.ts';
 import { type Ctx, DONE, admissionCfgFor, admissionFor, clearKickPending, depsOf, ensureFreshHostHealth, errRes, getKickPending, isExternalAutopilotLive, okRes, presentTicket, setKickPending, setKickPendingDirect, strArr } from './mcp-snapshot.ts';
@@ -353,6 +354,7 @@ export async function runSubmitTicket(c: Ctx, args: Record<string, any>, flag: {
       c.store.audit(record.id, 'upsert', record.state);
     });
     if (subErr) return errRes(subErr);
+    syncBoundTrackerIssuesBestEffort(c.store, c.cwd, c.cfg, 'upsert', [record]);
     flag.mutated = true;
     const watch_cmd = watchCommand(c.cwd);
     const blocked_by = deps.filter((dep) => c.store.getTicket(dep)?.state !== 'merged');
@@ -455,6 +457,7 @@ export async function runSubmitWave(c: Ctx, args: Record<string, any>, flag: { m
       }
     });
     if (subErr) return errRes(subErr);
+    syncBoundTrackerIssuesBestEffort(c.store, c.cwd, c.cfg, 'upsert', prepped.map((p) => p.record));
     flag.mutated = true;
     const readyItems: typeof prepped = [], blockedIds: string[] = [];
     for (const p of prepped) {

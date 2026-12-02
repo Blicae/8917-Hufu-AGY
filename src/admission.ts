@@ -41,7 +41,9 @@ function diskOf(dir: string): { avail: number; usedPct: number } {
 
 export function evaluateAdmission(probe: HostHealthSnapshot | null, cfg: AdmissionConfig | undefined, ctx: { inFlight: number; role: 'impl' | 'review'; recent429: number }): AdmissionDecision {
   const paceMs = Math.max(1000, Math.min(60000, Number(cfg?.pace_interval_ms) || 6000));
-  const maxConc = typeof cfg?.max_concurrency === 'number' && Number.isFinite(cfg.max_concurrency) && cfg.max_concurrency >= 1 ? Math.floor(cfg.max_concurrency) : null;
+  const reviewMax = cfg?.max_review_concurrency;
+  const cap = ctx.role === 'review' && typeof reviewMax === 'number' && Number.isInteger(reviewMax) && reviewMax >= 1 ? reviewMax : cfg?.max_concurrency;
+  const maxConc = typeof cap === 'number' && Number.isFinite(cap) && cap >= 1 ? Math.floor(cap) : null;
   const est = ctx.role === 'review' ? Math.max(0.25, Number(cfg?.est_mem_per_review_gib) || 0.5) : Math.max(0.25, Number(cfg?.est_mem_per_ticket_gib) || 0.8);
   const burst = Math.min(16, Math.max(1, Number(cfg?.burst_step) || Math.min(8, Math.max(2, Math.floor((probe?.cpu_cores || 4) / 2)))));
   const red = (reason: string): AdmissionDecision => ({ zone: 'red', allowCount: 0, headroom: 0, paceMs, reason });

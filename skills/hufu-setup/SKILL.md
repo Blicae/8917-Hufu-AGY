@@ -22,6 +22,7 @@ description: Guide users through scanning local headless agent CLIs, probing opt
      ```
    - 核对要点：① 远端需 `node >= 24`、`git`、`python3` 与目标 CLI；② 若交互终端里有而 `BatchMode=yes` 下找不到，把对应目录写进宿主级 `runner.ssh_hosts.<host>.env.PATH`（与 `PI_CODING_AGENT_DIR`、`CODEX_HOME` 一起放，不要按执行器复制）；③ `repo_dir` 必须是远端已存在的真实 Git 仓库，且配置好 `~/.ssh/known_hosts`（`StrictHostKeyChecking=yes` 要求主机指纹已信任）。
    - 若用户还需接入自定义额度探针（`telemetry.command`），验证其标准输出符合 `docs/RUNNER-PROTOCOL.md` JSON 契约；
+   - 若用户希望过审后全自动创建并合入 MR，先核验目标执行主机对该仓库源分支的 `git push` 权限，再核验控制端对应实例的登录态（GitHub 用 `gh auth status`，GitLab 用 `glab auth status`）。权限齐备且用户选择启用后，配置 `workflow.auto_publish_mr` 和 `workflow.auto_merge`。权限未配齐时，保留手工推送、创建 MR 后调用 `hufu_bind_mr` 的流程。
    - `admission` 省略即使用内置安全默认（`host_probe` + Paced Burst）；严禁把私有主机名、凭据、私钥或个人路径写入开源项目仓的 `.hufu/config.json`。
 
 3. **再配（安全双层落盘，先展示 diff 再写入）**：
@@ -29,13 +30,16 @@ description: Guide users through scanning local headless agent CLIs, probing opt
      - `codex`：在 `args` 与 `review_args` 中包含 `--dangerously-bypass-approvals-and-sandbox --json --ephemeral -`；
      - `grok`：包含 `--always-approve --output-format streaming-json`（审查侧加 `--tools Read,Grep,Glob --disallowed-tools Write`）；
      - 国产模型经 `pi` 调度（MiniMax / GLM / Kimi 等）：包含 `-p --no-session --no-mcp --no-skills --no-approve`（审查侧加 `--tools read,grep,find,ls`）。
-   - **仓库声明层**（`<repo>/.hufu/config.json`）：仅存放可入库共享的 `workflow.review_mode`、`budgets`（`max_review_fails` 上限固定 `<= 2`）与 `hooks`；本机个人授权（`workflow.auto_merge` / `gc.auto_delete`）覆盖写入未跟踪 `.hufu/config.local.json` 并确保 `.hufu/` 在 `.gitignore` 中。
+   - **仓库声明层**（`<repo>/.hufu/config.json`）存放可入库共享的 `workflow.review_mode`、`budgets`（`max_review_fails` 上限为 2）与 `hooks`。本机个人授权（`workflow.auto_publish_mr`、`workflow.auto_merge`、`gc.auto_delete`）可写入未跟踪且被 Git 忽略的 `.hufu/config.local.json`。
    - **默认值继承**：写入用户层或仓库层时，省略 `admission`、`gc.allowed_ignored_dirs` 与 `hooks.handoff.max_bytes` 即跟随插件当前校准默认值；只需追加忽略目录时写 `gc.extra_allowed_ignored_dirs`。
 
 4. **收尾自检（一轮通检）**：
    - 运行 `npm run --silent doctor -- --cwd "<repo>" --offline --json` 验证 Node.js 24、Git、配置分层、本机/SSH 执行器可达性、Windows `.cmd` 启动合规性与已安装插件一致性（`13/13`）；
+   - 开启自动 MR 后，去掉 `--offline` 再运行 doctor，确认 `tracker_auth` 通过。执行主机的推送权限按第 2 步单独核验。
    - 调用 `hufu_board_summary({ cwd: "<repo>", compact: true })` 验证以下 4 项：
      1. `config_meta.sources` 包含预期的 `~/.hufu/config.json` 与仓内 `.hufu/config.json`，无非预期 `warnings` 或剥离告警；
      2. `executors.coding` 与 `executors.review` 至少存在跨家族组合；
      3. `host_health.zone` 在场景 A/B 目标主机上正常可探测（非长期 `probe_unavailable` 或配置错主机名）；
      4. `tracker_kind` 与目标分支（如 `main`）符合当前仓库预期。
+
+审查达到上限出现 `review_cap` 卡片时，可选 `retry_impl` 让实现方按复核反馈返工。只需重新审查时选 `retry_review`。
