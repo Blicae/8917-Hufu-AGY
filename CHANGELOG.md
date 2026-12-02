@@ -56,7 +56,7 @@
 - **Plan 级有界无人值守闭环（[autopilot.ts](./src/autopilot.ts)、[mcp-reconcile.ts](./src/mcp-reconcile.ts)、[mcp-server.ts](./src/mcp-server.ts)、[hooks.ts](./src/hooks.ts)）**：
   - 新增 `node dist/hooks.mjs autopilot --cwd <repo> [--tickets ...] [--interval 3000] [--max-minutes 360]` 有界伴随驱动器，基于 SQLite `BEGIN IMMEDIATE` 30s 原子 PID 租约实现 Single Active Driver Lease（外部 `autopilot` 存活时 IDE `mcp-server` 自动退让 `syncInflight`、动态绑定 `reconcileOnBoot` 与 Paced Burst 定时器，租约丢失立即中止副作用退出）；
   - 实现同 `review_group` 领域内多线按 `(wave, id)` 偏序串审接力（前序审查结论核对 `head_sha` 后与 `allowed_files` 一并透传后序，异领域组保持并行），并在本地合入冲突时自动 `merge --abort` 保护主干干净、建 `merge_conflict` 卡安全泊车至 `waiting_human`；
-  - 严守 `D-09` 可信边界：`workflow.final_verify_commands` 仅从受信任用户配置或 `trusted_workspaces` 加载（不可信仓及 `hufu_set_campaign` 注入均被拦截，公开快照隐藏命令正文并遮蔽回显敏感参数），在主工作树核验本轮新合入提交祖先关系后执行终验，落盘脱敏全天候战报至 `git-common-dir/hufu/autopilot-report.md` 并按收敛态退出；
+  - 严守 `D-09` 可信边界：`workflow.final_verify_commands` 仅从受信任用户配置或 `trusted_workspaces` 加载（不可信仓及 `hufu_set_campaign` 注入均被拦截，公开快照隐藏命令正文并遮蔽回显敏感参数），在主工作树核验本轮新合入提交祖先关系后执行终验，落盘脱敏晨报至 `git-common-dir/hufu/autopilot-report.md` 并按收敛态退出；
   - 看板顶栏（`#ap-pill`）与总览（`.ap-strip` + `· 串审排队`）实时展示经进程存活核验的无人值守进度，断连期间自动降级为「重连核验中」防僵尸绿灯。
 - **四层领域模型、水墨合流全景沙盘与显性信源打标（[panorama.ts](./src/ui/panorama.ts)、[store.ts](./src/store.ts)、[mcp-bulletin.ts](./src/mcp-bulletin.ts)、[token-ledger.ts](./src/token-ledger.ts)）**：
   - 升级 `State → Plan → Stream → Ticket` 四层结构（无损兼容自动补齐 `tickets.stream_id` 并输出 `StreamSummary` 与 `actor_from → actor_to` 流转链路），新增零依赖纯只读 SVG 水墨合流全景沙盘 `panorama.ts`；
