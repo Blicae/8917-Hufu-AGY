@@ -29,7 +29,7 @@ const TOOLS = [
   { name: 'hufu_close_ticket', description: '手动核销或收口单张非在飞票据（indirect_merged 或 stopped）', inputSchema: { type: 'object', required: ['ticket_id', 'resolution'], properties: { cwd: S_OPT, ticket_id: S_OPT, resolution: S_OPT, reason: S_OPT } } },
   { name: 'hufu_gc_prune', description: '按确认预览并清理已合入票据的工作树残留（默认 dry_run=true 只预览，显式 dry_run=false 且 confirm=true 才执行）', inputSchema: { type: 'object', properties: { cwd: S_OPT, ticket_ids: S_ARR, dry_run: B_OPT, confirm: B_OPT, force_dirty: B_OPT } } },
   { name: 'hufu_why', description: '读取指定票据的审计因果链', inputSchema: { type: 'object', required: ['ticket_id'], properties: { cwd: S_OPT, ticket_id: S_OPT } } },
-  { name: 'hufu_set_campaign', description: '记录战役计划（含波次插槽 wave_slots）、发版态势与本会话置顶策略，并可选更新工作流技能', inputSchema: { type: 'object', properties: { cwd: S_OPT, plan: NULL_OBJ, release: NULL_OBJ, policy: NULL_OBJ, enabled_skills: S_ARR } } },
+  { name: 'hufu_set_campaign', description: '记录战役计划（含波次插槽 wave_slots）、发版态势与本会话置顶策略，并可选更新工作流技能', inputSchema: { type: 'object', properties: { cwd: S_OPT, plan: NULL_OBJ, release: NULL_OBJ, policy: NULL_OBJ, enabled_skills: S_ARR, sync_remote: B_OPT } } },
   { name: 'hufu_ui_poll', description: '面板只读轮询', inputSchema: { type: 'object', properties: { force: B_OPT, workspace: S_OPT } }, _meta: APP_META },
   { name: 'hufu_ui_ticket_detail', description: '面板只读读取票据与 MR/CI 详情', inputSchema: { type: 'object', required: ['ticket_id'], properties: { ticket_id: S_OPT, workspace: S_OPT } }, _meta: APP_META },
   { name: 'hufu_ui_doc_preview', description: '面板只读预览当前工作区的 STATE.md 或 HANDOFF 交接文档（脱敏纯文本，不提供写入）', inputSchema: { type: 'object', required: ['doc'], properties: { doc: S_OPT, owner: S_OPT, workspace: S_OPT } }, _meta: APP_META },
@@ -95,7 +95,7 @@ async function main(): Promise<void> {
         next = openCtx(norm, uiToken);
         ctxPool.set(norm, next);
         idToRoot.set(pathHash(norm), norm);
-        if (process.env.HUFU_SKIP_BOOT_RECONCILE !== '1' && !isSelfPluginDir(norm) && !isExternalAutopilotLive(next.store)) {
+        if (process.env.HUFU_SKIP_BOOT_RECONCILE !== '1' && !next.managedTicketWorktree && !isSelfPluginDir(norm) && !isExternalAutopilotLive(next.store)) {
           enter(next);
           try { await next.engine.reconcileOnBoot(); writeStateMd(next); } catch (e) { process.stderr.write(`[hufu] boot reconcile err: ${(e as Error).message}\n`); } finally { leave(next); }
         }
@@ -183,13 +183,13 @@ async function main(): Promise<void> {
     if (hits.length > 1) throw new Error('ambiguous_workspace: multiple active workspaces contain this card_id; pass cwd explicitly');
     return hits[0];
   };
-  if (process.env.HUFU_SKIP_BOOT_RECONCILE !== '1' && !isSelfPluginDir(holder.cur.cwd) && !isExternalAutopilotLive(holder.cur.store)) {
+  if (process.env.HUFU_SKIP_BOOT_RECONCILE !== '1' && !holder.cur.managedTicketWorktree && !isSelfPluginDir(holder.cur.cwd) && !isExternalAutopilotLive(holder.cur.store)) {
     const c0 = enter(holder.cur);
     try { await c0.engine.reconcileOnBoot(); writeStateMd(c0); } catch (e) { process.stderr.write(`[hufu] boot reconcile err: ${(e as Error).message}\n`); } finally { leave(c0); }
   }
   setInterval(() => {
     for (const ctx of ctxPool.values()) {
-      if (ctx.stale || isSelfPluginDir(ctx.cwd)) continue;
+      if (ctx.stale || ctx.managedTicketWorktree || isSelfPluginDir(ctx.cwd)) continue;
       if (ctx !== holder.cur) {
         const needsBg = ctx.store.inflight().length > 0 || ctx.store.listTickets().some((t) => FLYING.has(t.state) || t.state === 'ready_to_merge');
         if (!needsBg) continue;

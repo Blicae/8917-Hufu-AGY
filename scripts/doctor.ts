@@ -7,12 +7,12 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { PLUGIN_FILES } from './install-plugin.ts';
 import { loadConfigWithSig, type ExecutorSpec, type HufuConfig, type SshHostSpec } from '../src/types.ts';
-import { resolveWorkspace } from '../src/workspace.ts';
+import { parseOriginTracker, resolveWorkspace } from '../src/workspace.ts';
 
 export type DoctorStatus = 'ok' | 'warn' | 'fail';
 
 export interface DoctorCheck {
-  id: 'node' | 'git' | 'config' | 'executors' | 'ssh' | 'plugin';
+  id: 'node' | 'git' | 'config' | 'executors' | 'ssh' | 'telemetry' | 'tracker_auth' | 'plugin';
   status: DoctorStatus;
   summary: string;
   detail?: string;
@@ -534,9 +534,17 @@ function sshCheck(cfg: HufuConfig): DoctorCheck {
   if (host !== 'local' && !hosts[host]) {
     lines.push({ status: 'warn', line: `target_host ${oneLine(host)} is not a configured ssh host` });
   }
+  const targets = new Map<string, string>();
   for (const alias of aliases) {
     const spec = hosts[alias] ?? {};
     lines.push(...sshHostLines(alias, spec));
+    const target = spec.ssh_host?.trim() || alias, repoDir = spec.repo_dir?.trim();
+    if (repoDir && inspectSshTarget(target).ok && inspectRepoDir(repoDir).ok) {
+      const key = JSON.stringify([target, repoDir.replace(/\/+$/, '')]);
+      const first = targets.get(key);
+      if (first) lines.push({ status: 'warn', line: `${first} and ${alias} share a host and repo_dir. Consolidate the aliases to avoid duplicate worktree disk usage.` });
+      else targets.set(key, alias);
+    }
   }
   if (!lines.length) {
     return { id: 'ssh', status: 'ok', summary: 'no ssh_hosts configured' };
@@ -548,6 +556,35 @@ function sshCheck(cfg: HufuConfig): DoctorCheck {
     ? `${checked} ssh host(s) syntax-checked`
     : `${checked} ssh host(s); ${lines.filter((line) => line.status === 'fail').length} fail, ${lines.filter((line) => line.status === 'warn').length} warn`;
   return { id: 'ssh', status, summary, detail: lines.map((line) => line.line).join('\n') };
+}
+
+function telemetryCheck(cfg: HufuConfig): DoctorCheck {
+  const names = new Set([...cfg.runner.coding_executors, ...engineReviewPool(cfg)]);
+  const missing = [...names].filter((name) => !cfg.runner.executors?.[name]?.telemetry_pool);
+  return missing.length
+    ? { id: 'telemetry', status: 'warn', summary: 'active executors missing telemetry_pool', detail: `Configure executors[name].telemetry_pool for ${missing.join(', ')}.` }
+    : { id: 'telemetry', status: 'ok', summary: 'active executors have telemetry pools' };
+}
+
+function trackerAuthCheck(cfg: HufuConfig, cwd: string, exec: DoctorExec, offline: boolean): DoctorCheck | null {
+  const configured = cfg.tracker.kind;
+  if ((!cfg.workflow?.auto_publish_mr && !cfg.workflow?.auto_merge) || configured === 'local') return null;
+  const remote = exec('git', ['-C', cwd, 'remote', 'get-url', 'origin']);
+  const origin = parseOriginTracker(remote.ok ? remote.stdout : '');
+  const kind = configured === 'auto' ? origin.kind : configured;
+  if (kind === 'local') return null;
+  const tool = kind === 'github' ? 'gh' : 'glab', publicHost = `${kind}.com`;
+  const host = origin.host && (origin.kind === kind || (origin.kind === 'local' && !/^(?:www\.|ssh\.)?(github|gitlab)\.com$/i.test(origin.host)))
+    ? origin.host.replace(/^(?:www\.|ssh\.)(github\.com)$|^www\.(gitlab\.com)$/i, '$1$2') : publicHost;
+  const cli = cfg.tracker.cli && !['auto', 'git'].includes(cfg.tracker.cli) ? cfg.tracker.cli : tool;
+  const permissions = `auto_publish_mr requires git push permission on the execution host and ${tool} login on the controller.`;
+  if (offline) return { id: 'tracker_auth', status: 'ok', summary: `${tool} auth probe skipped (offline)`, detail: permissions };
+  const result = exec(cli, ['auth', 'status', '--hostname', host]);
+  if (result.ok) return { id: 'tracker_auth', status: 'ok', summary: `${tool} auth status passed`, detail: permissions };
+  return {
+    id: 'tracker_auth', status: 'warn', summary: `${tool} login unavailable for the tracker`,
+    detail: `Install ${tool} if needed and run \`${tool} auth login --hostname ${host === publicHost ? host : '<tracker-host>'}\` on the controller. ${permissions}`,
+  };
 }
 
 function normForCompare(p: string): string {
@@ -671,6 +708,9 @@ export function runDoctor(opts: DoctorOptions, platform = process.platform): Doc
         safeCheck('executors', () => executorCheck(loaded, exec, platform, homeDir)),
         safeCheck('ssh', () => sshCheck(loaded)),
       );
+      if (loaded.telemetry && loaded.telemetry.mode !== 'off') checks.push(telemetryCheck(loaded));
+      const auth = trackerAuthCheck(loaded, cwd, exec, opts.offline === true);
+      if (auth) checks.push(auth);
     }
     const pluginDir = defaultPluginDir(process.env, opts.pluginDir);
     checks.push(safeCheck('plugin', () => checkPluginParity(repoRoot(), pluginDir)));

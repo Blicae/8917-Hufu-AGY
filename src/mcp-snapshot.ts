@@ -4,18 +4,22 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { buildRemoteRunnerEnv, redactTicketForView, redactWorkflowForView } from './env.ts';
+import { buildRemoteRunnerEnv, redactTicketForView, redactWorkflowForView as redactWorkflowCommands } from './env.ts';
 import { evaluateAdmission, probeLocalHost, Recent429Tracker } from './admission.ts';
 import { configSignature, isSha40, isStreamId, loadConfigWithSig, normalizeFamilyName, resolveExecutorFamily, type AutopilotState, type AutopilotView, type CampaignPlan, type CapabilityItem, type HostHealthSnapshot, type HufuConfig, type MergeGateCheck, type MergeGateView, type ModelScoreDay, type MrDetail, type RunnerAdapter, type SessionGuardSnapshot, type SessionPolicy, type StreamSummary, type TelemetryPool, type TelemetrySnapshot, type TicketRecord, type TicketState, type TrackerSnapshot, type WaveSummary, type WorkspaceSummary } from './types.ts';
 import { HufuStore, resolveDbPath } from './store.ts';
 import { HufuEngine } from './engine.ts';
 import { createAdapter } from './adapter.ts';
 import { inspectHandoff, readSessionHealth, redactSecrets } from './hooks.ts';
-import { normFsPath, pathHash, resolveWorkspace } from './workspace.ts';
+import { isInsideReal, normFsPath, normWtKey, pathHash, resolveWorkspace } from './workspace.ts';
 import { NOISE_LIST, REASON_CN, boardPresentation, bulletinOf, computeTodayWorkload, okRes, oneLine, redactEvents, redactViewText, writeStateDocument } from './mcp-bulletin.ts';
-import { detectRepoTracker, isTrackerBinding, syncPlanTracker } from './tracker-sync.ts';
+import { detectRepoTracker, isTrackerBinding, syncBoundTrackerIssuesBestEffort, syncPlanTracker, trackerProjectForAdapter } from './tracker-sync.ts';
 
 export { docPreviewRel, formatWhy, okRes, oneLine, presentTicket, readDocPreview, redactEvents } from './mcp-bulletin.ts';
+
+const redactWorkflowForView = (workflow: HufuConfig['workflow']) => ({
+  ...redactWorkflowCommands(workflow), auto_publish_mr: Boolean(workflow?.auto_publish_mr),
+});
 
 declare const __HUFU_VERSION__: string | undefined;
 function bundledVersion(): string {
@@ -39,7 +43,7 @@ const MODES = new Set(['standard', 'matt', 'single', 'dual', 'none']);
 const PCT: Record<string, number> = { queued: 10, launching: 22, running: 48, reviewing: 72, merging: 88, waiting_human: 60, cancel_uncertain: 60, ready_to_merge: 92, merged: 100, stopped: 100, failed: 100 };
 
 type HostHealthEntry = { snap: HostHealthSnapshot | null; at: number; pending?: boolean };
-export type Ctx = { cwd: string; cfg: HufuConfig; cfgPath: string; cfgSig: string; project: string; detectedTracker: ReturnType<typeof detectRepoTracker>; maxBytes: number; targetBranch: string; targetHost: string; uiToken: string; sessionId: string; store: HufuStore; adapter: RunnerAdapter; engine: HufuEngine; ops: number; stale: boolean; stateVersion: number; autopilotScope?: ReadonlySet<string> | null; autopilotParked?: Set<string>; autopilotDeadlineMs?: number; trackers429: Map<string, Recent429Tracker>; waveTimers: Set<ReturnType<typeof setTimeout>>; hostHealthMap: Map<string, HostHealthEntry>; submitTail?: Promise<void>; syncing?: boolean; syncQueued?: boolean; syncPromise?: Promise<void> | null; originHostMemo?: string; originUrlMemo?: string; telemetryCache?: TelemetrySnapshot | null; telemetryAt?: number; telemetryPending?: boolean; probeIdentity?: string; probeCache?: Map<string, { snap: TrackerSnapshot; at: number }>; probePending?: Set<string>; detailCache?: Map<string, { detail: MrDetail | null; at: number }>; mrLookupAt?: Map<string, number>; cuProbeAt?: Map<string, number>; indirectProbeAt?: Map<string, number>; gcHealAt?: Map<string, number>; lastProbe?: Map<string, number>; liveStamp?: Map<string, number>; scorecardCache?: { sig: string; days: ModelScoreDay[]; byHost: Record<string, ModelScoreDay[]> } };
+export type Ctx = { cwd: string; managedTicketWorktree: boolean; cfg: HufuConfig; cfgPath: string; cfgSig: string; project: string; detectedTracker: ReturnType<typeof detectRepoTracker>; maxBytes: number; targetBranch: string; targetHost: string; uiToken: string; sessionId: string; store: HufuStore; adapter: RunnerAdapter; engine: HufuEngine; ops: number; stale: boolean; stateVersion: number; autopilotScope?: ReadonlySet<string> | null; autopilotParked?: Set<string>; autopilotDeadlineMs?: number; trackers429: Map<string, Recent429Tracker>; waveTimers: Set<ReturnType<typeof setTimeout>>; hostHealthMap: Map<string, HostHealthEntry>; submitTail?: Promise<void>; syncing?: boolean; syncQueued?: boolean; syncPromise?: Promise<void> | null; originHostMemo?: string; originUrlMemo?: string; telemetryCache?: TelemetrySnapshot | null; telemetryAt?: number; telemetryPending?: boolean; probeIdentity?: string; probeCache?: Map<string, { snap: TrackerSnapshot; at: number }>; probePending?: Set<string>; detailCache?: Map<string, { detail: MrDetail | null; at: number }>; mrLookupAt?: Map<string, { mark: string; at: number }>; cuProbeAt?: Map<string, number>; indirectProbeAt?: Map<string, number>; gcHealAt?: Map<string, number>; lastProbe?: Map<string, number>; liveStamp?: Map<string, number>; scorecardCache?: { sig: string; days: ModelScoreDay[]; byHost: Record<string, ModelScoreDay[]> } };
 
 export function maybeReloadConfig(c: Ctx): boolean {
   const sig = configSignature(c.cwd);
@@ -52,7 +56,7 @@ export function maybeReloadConfig(c: Ctx): boolean {
     c.originHostMemo = undefined; c.originUrlMemo = undefined; c.hostHealthMap.clear();
     c.maxBytes = Math.max(256, Math.min(Number(live.hooks.state_md_max_bytes) || 2048, 2048));
     if (runnerChanged) { const nextAd = createAdapter(live, { repoDir: c.cwd }); c.adapter = nextAd; c.engine.adapter = nextAd; }
-    c.engine.project = live.tracker.project; c.engine.trackerKind = live.tracker.kind;
+    c.engine.project = trackerProjectForAdapter(live, c.detectedTracker); c.engine.trackerKind = live.tracker.kind;
     c.engine.maxStart = Math.max(1, Math.min(live.budgets.max_start_fails ?? 3, 3));
     c.engine.maxReview = Math.max(1, Math.min(live.budgets.max_review_fails ?? 2, 2));
     c.engine.maxHops = Math.max(1, Math.min(live.budgets.max_hops ?? 8, 8));
@@ -97,10 +101,10 @@ export const leave = (c: Ctx): void => {
 export const depsOf = (t: TicketRecord): string[] => { try { const v = JSON.parse(t.depends_on_json || '[]') as unknown; return Array.isArray(v) ? v.map(String) : []; } catch { return []; } };
 export const asObj = (v: unknown): Record<string, any> => v && typeof v === 'object' && !Array.isArray(v) ? v as Record<string, any> : {};
 export const strArr = (v: unknown): string[] | null => Array.isArray(v) && v.every((x) => typeof x === 'string') ? v : null;
-function engineOpts(cfg: HufuConfig, starting?: Set<string>, unstarted?: Set<string>, sessionId?: string, getTelemetry?: () => TelemetrySnapshot | null, onQuota429?: (executor: string, host?: string) => void) {
+function engineOpts(cfg: HufuConfig, project: string, starting?: Set<string>, unstarted?: Set<string>, sessionId?: string, getTelemetry?: () => TelemetrySnapshot | null, onQuota429?: (executor: string, host?: string) => void) {
   const wf = cfg.workflow;
   return {
-    project: cfg.tracker.project, maxStartFails: cfg.budgets.max_start_fails, maxReviewFails: cfg.budgets.max_review_fails, maxHops: cfg.budgets.max_hops,
+    project, maxStartFails: cfg.budgets.max_start_fails, maxReviewFails: cfg.budgets.max_review_fails, maxHops: cfg.budgets.max_hops,
     allowedIgnored: cfg.gc.allowed_ignored_dirs, codingExecutors: cfg.runner.coding_executors,
     reviewExecutors: wf?.review_executors?.length ? wf.review_executors : cfg.runner.review_executors,
     families: cfg.runner.families, executors: cfg.runner.executors, sshHosts: cfg.runner.ssh_hosts, routing: cfg.routing,
@@ -117,14 +121,15 @@ function countHost429(c: Ctx, host: string): number {
   return c.trackers429.get(host)?.totalCount() ?? 0;
 }
 export function openCtx(dir: string, uiToken: string): Ctx {
-  const root = resolveWorkspace(dir).worktreeRoot;
+  const ws = resolveWorkspace(dir), root = ws.worktreeRoot;
+  const managedTicketWorktree = normWtKey(ws.normCwd).includes('/.git/hufu/worktrees/') || Boolean(ws.isLinkedWorktree && ws.gitCommonDir && isInsideReal(path.join(ws.gitCommonDir, 'hufu', 'worktrees'), root));
   const { cfg, file: cfgPath, sig: cfgSig } = loadConfigWithSig(root), dbFile = resolveDbPath(process.env.HUFU_DB_PATH, root), legacyZero = path.join(root, '.hufu', 'hufu.sqlite');
   if (path.resolve(legacyZero) !== path.resolve(dbFile)) { try { if (fs.statSync(legacyZero).size === 0) fs.unlinkSync(legacyZero); } catch {} }
   const store = new HufuStore(dbFile), adapter = createAdapter(cfg, { repoDir: root });
   const sessionId = crypto.randomBytes(8).toString('hex'), initVer = Number(store.getMetaJson<number>('state_version') ?? 0) || 0;
   const detectedTracker = detectRepoTracker(root, cfg);
-  const ctx: Ctx = { cwd: root, cfg, cfgPath, cfgSig, project: detectedTracker.project, detectedTracker, maxBytes: Math.max(256, Math.min(Number(cfg.hooks.state_md_max_bytes) || 2048, 2048)), targetBranch: cfg.tracker.target_branch, targetHost: cfg.runner.target_host, uiToken, sessionId, store, adapter, engine: null as unknown as HufuEngine, ops: 0, stale: false, stateVersion: initVer, trackers429: new Map(), waveTimers: new Set(), hostHealthMap: new Map() };
-  ctx.engine = new HufuEngine(store, adapter, engineOpts(cfg, undefined, undefined, sessionId, () => ctx.telemetryCache ?? null, (ex, h) => recordHost429(ctx, ex, h)));
+  const ctx: Ctx = { cwd: root, managedTicketWorktree, cfg, cfgPath, cfgSig, project: detectedTracker.project, detectedTracker, maxBytes: Math.max(256, Math.min(Number(cfg.hooks.state_md_max_bytes) || 2048, 2048)), targetBranch: cfg.tracker.target_branch, targetHost: cfg.runner.target_host, uiToken, sessionId, store, adapter, engine: null as unknown as HufuEngine, ops: 0, stale: false, stateVersion: initVer, trackers429: new Map(), waveTimers: new Set(), hostHealthMap: new Map() };
+  ctx.engine = new HufuEngine(store, adapter, engineOpts(cfg, trackerProjectForAdapter(cfg, detectedTracker), undefined, undefined, sessionId, () => ctx.telemetryCache ?? null, (ex, h) => recordHost429(ctx, ex, h)));
   refreshHostHealth(ctx, ctx.targetHost || 'local');
   return ctx;
 }
@@ -430,7 +435,7 @@ export function admissionFor(c: Ctx, role: 'impl' | 'review', host: string) {
   const diskOk = Boolean(fresh && fresh.disk_avail_gib >= 15 && fresh.disk_used_pct < 90);
   const loadOk = Boolean(fresh && (fresh.load_ratio == null || fresh.load_ratio < 2.0));
   if (inFlight === 0 && cfg?.enabled !== false && cfg?.mem_reserve_gib === undefined && fresh && fresh.mem_avail_gib >= 2.0 && diskOk && loadOk && recent429 === 0 && ((dec.zone === 'red' && dec.reason === 'mem_low') || (role === 'review' && dec.zone === 'yellow' && dec.reason === 'mem_warm'))) {
-    const revMax = cfg?.max_concurrency != null ? Math.min(2, Math.max(0, cfg.max_concurrency)) : 2;
+    const revMax = cfg?.max_review_concurrency ?? Math.min(2, cfg?.max_concurrency ?? 2);
     const allow = role === 'review' ? revMax : 1;
     if (allow > 0) return { ...dec, zone: 'yellow' as const, allowCount: allow, reason: 'mem_warm' };
   }
@@ -602,11 +607,11 @@ export function autoMergeEvidenceOk(c: Ctx, t: TicketRecord, cfg: HufuConfig = c
 }
 
 export const sameTarget = (a: HufuConfig, b: HufuConfig): boolean => a.tracker.kind === b.tracker.kind && a.tracker.project === b.tracker.project && a.tracker.cli === b.tracker.cli && a.tracker.target_branch === b.tracker.target_branch && a.runner.target_host === b.runner.target_host && a.runner.command === b.runner.command && JSON.stringify(a.runner.args) === JSON.stringify(b.runner.args);
-export function liveAuthorizedConfig(c: Ctx, field: 'auto_merge' | 'auto_delete'): HufuConfig | null {
+export function liveAuthorizedConfig(c: Ctx, field: 'auto_merge' | 'auto_delete' | 'auto_publish_mr'): HufuConfig | null {
   try {
     maybeReloadConfig(c);
     const live = loadConfigWithSig(c.cwd).cfg;
-    const on = field === 'auto_merge' ? isAutoMergeActive(live) : live.gc.auto_delete === true;
+    const on = field === 'auto_merge' ? isAutoMergeActive(live) : field === 'auto_delete' ? live.gc.auto_delete === true : live.workflow?.auto_publish_mr === true;
     return on ? live : null;
   } catch {
     return null;
@@ -700,10 +705,10 @@ export function setCampaign(c: Ctx, args: Record<string, any>, flag: { mutated: 
       }
     }
   } catch (e) { return errRes((e as Error).message); }
-  if (args.auto_merge !== undefined || args.auto_delete !== undefined) return errRes('forbidden: auto_merge and auto_delete require trusted config');
+  if ([args, asObj(args.workflow), asObj(plan?.workflow)].some((obj) => 'auto_publish_mr' in obj) || args.auto_merge !== undefined || args.auto_delete !== undefined) return errRes('forbidden: automatic actions require trusted config');
   if (plan) {
     const ap = plan.autopilot && typeof plan.autopilot === 'object' ? plan.autopilot as Record<string, unknown> : null;
-    if ('auto_merge' in plan || 'auto_gc' in plan || 'auto_delete' in plan || 'final_verify_commands' in plan || (ap && ('auto_merge' in ap || 'auto_gc' in ap || 'auto_delete' in ap || 'final_verify_commands' in ap))) {
+    if ('auto_publish_mr' in plan || 'auto_merge' in plan || 'auto_gc' in plan || 'auto_delete' in plan || 'final_verify_commands' in plan || (ap && ('auto_publish_mr' in ap || 'auto_merge' in ap || 'auto_gc' in ap || 'auto_delete' in ap || 'final_verify_commands' in ap))) {
       return errRes('forbidden: autopilot permissions and commands require trusted config');
     }
     if (plan.ticket_ids !== undefined && !strArr(plan.ticket_ids)) return errRes('invalid_plan');
@@ -724,6 +729,10 @@ export function setCampaign(c: Ctx, args: Record<string, any>, flag: { mutated: 
     }
   }
   if (plan !== undefined) c.store.setMetaJson('campaign_plan', plan);
+  if (args.sync_remote === true && plan?.tracker_binding) {
+    const ids = strArr(plan.ticket_ids);
+    syncBoundTrackerIssuesBestEffort(c.store, c.cwd, c.cfg, 'upsert', ids ? c.store.listTickets().filter((t) => ids.includes(t.id)) : undefined);
+  }
   if (release !== undefined) c.store.setMetaJson('release_state', release);
   if (policy !== undefined) { c.store.setMetaJson(`session_policy:${c.sessionId}`, policy); c.store.setMetaJson('session_policy:active', policy); }
   if (args.enabled_skills !== undefined) {

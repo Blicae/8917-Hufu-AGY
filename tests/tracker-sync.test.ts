@@ -3,12 +3,117 @@ import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import test from 'node:test';
+import test, { type TestContext } from 'node:test';
 import * as bulletin from '../src/mcp-bulletin.ts';
+import { evaluateAdmission } from '../src/admission.ts';
+import { loadConfigWithSig } from '../src/config.ts';
+import { bindMr, syncInflight } from '../src/mcp-reconcile.ts';
 import { openCtx, setCampaign, snapshot, writeStateMd } from '../src/mcp-snapshot.ts';
 import { HufuStore } from '../src/store.ts';
+import * as trackerSync from '../src/tracker-sync.ts';
 import { detectRepoTracker, syncPlanTracker } from '../src/tracker-sync.ts';
 import type { CampaignPlan, DetectedTracker, DispatchRecord, HufuConfig, TicketRecord } from '../src/types.ts';
+
+function trackerRepo(t: TestContext) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hufu-tracker-'));
+  assert.ok(path.resolve(dir).startsWith(path.resolve(os.tmpdir()) + path.sep));
+  const userFile = path.join(dir, 'user.json');
+  const git = (...args: string[]) => execFileSync('git', ['-C', dir, ...args], { shell: false, windowsHide: true, stdio: 'pipe' });
+  git('init', '--quiet');
+  const env = { HUFU_USER_CONFIG: userFile, HUFU_CONFIG: '', HUFU_PROFILE: '', HUFU_DB_PATH: '', HUFU_TRACKER_PROJECT: undefined, HUFU_TARGET_BRANCH: undefined };
+  for (const [key, value] of Object.entries(env)) {
+    const previous = process.env[key];
+    if (value === undefined) delete process.env[key]; else process.env[key] = value;
+    t.after(() => { if (previous === undefined) delete process.env[key]; else process.env[key] = previous; });
+  }
+  const write = (file: string, config: object) => {
+    const abs = path.join(dir, file);
+    fs.mkdirSync(path.dirname(abs), { recursive: true });
+    fs.writeFileSync(abs, JSON.stringify(config));
+  };
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  return { dir, git, write };
+}
+
+test('canonical origins adapt cross-platform user defaults; profiles and enterprise origins keep their defaults', (t) => {
+  const { dir, git, write } = trackerRepo(t);
+  const load = () => loadConfigWithSig(dir).cfg;
+  const defaults = { tracker: { kind: 'gitlab', cli: 'glab', project: 'example/other' }, profiles: { explicit: { tracker: { kind: 'gitlab' } } } };
+  write('user.json', defaults);
+  git('remote', 'add', 'origin', 'ssh://git@ssh.github.com/example/Hufu.git');
+  assert.deepEqual(load().tracker, { ...defaults.tracker, kind: 'auto', cli: 'auto', target_branch: 'main' });
+  assert.ok(load().config_meta?.warnings.includes('adapted_cross_platform_user_tracker'));
+  write('user.json', { ...defaults, active_profile: 'explicit' });
+  assert.equal(load().tracker.cli, 'glab');
+  write('user.json', defaults);
+  git('remote', 'set-url', 'origin', 'https://my-github-proxy.example.com/example/Hufu.git');
+  assert.equal(load().tracker.kind, 'gitlab');
+  write('user.json', { tracker: { kind: 'github', cli: 'gh' } });
+  git('remote', 'set-url', 'origin', 'https://www.gitlab.com/example/Hufu.git');
+  assert.equal(load().tracker.kind, 'auto');
+  assert.equal(load().tracker.cli, 'auto');
+});
+
+test('local tracker overrides and publishing require trusted configuration; review admission uses its own cap', (t) => {
+  const { dir, git, write } = trackerRepo(t);
+  const load = () => loadConfigWithSig(dir).cfg;
+  write('user.json', { runner: { admission: { max_concurrency: 2, max_review_concurrency: 5 } } });
+  write('.hufu/config.json', { workflow: { auto_publish_mr: true } });
+  assert.equal(load().workflow?.auto_publish_mr, false);
+  const adm = load().runner.admission;
+  assert.equal(adm?.max_review_concurrency, 5);
+  assert.equal(evaluateAdmission(null, adm, { role: 'impl', recent429: 0, inFlight: 2 }).allowCount, 0);
+  assert.equal(evaluateAdmission(null, adm, { role: 'review', recent429: 0, inFlight: 3 }).allowCount, 2);
+  write('.hufu/config.local.json', { tracker: { kind: 'gitlab', project: 'example/other', target_branch: 'stable', cli: 'bad' }, workflow: { auto_publish_mr: true } });
+  assert.deepEqual(load().tracker, { kind: 'gitlab', project: 'example/other', target_branch: 'stable', cli: 'auto' });
+  assert.equal(load().workflow?.auto_publish_mr, true);
+  git('add', '.hufu/config.local.json');
+  assert.equal(load().workflow?.auto_publish_mr, false);
+  write('user.json', { trusted_workspaces: [dir], runner: { admission: { max_review_concurrency: null } } });
+  assert.equal(load().workflow?.auto_publish_mr, true);
+  assert.equal(load().runner.admission?.max_review_concurrency, null);
+  write('user.json', { runner: { admission: { max_review_concurrency: 1.5 } } });
+  assert.equal(load().runner.admission?.max_review_concurrency, undefined);
+});
+
+test('workflow views expose the publication setting and keep verification commands private', (t) => {
+  const { dir, write } = trackerRepo(t);
+  write('user.json', { workflow: { final_verify_commands: [['git', 'status']] } });
+  const c = openCtx(dir, 'test');
+  try {
+    assert.deepEqual(c.cfg.workflow?.final_verify_commands, [['git', 'status']]);
+    const view = snapshot(c).workflow;
+    assert.equal(view.auto_publish_mr, false);
+    assert.equal('final_verify_commands' in view, false);
+    const response = setCampaign(c, { plan: { goal: 'Ship' } }, { mutated: false });
+    const { workflow } = JSON.parse(response.content[0]!.text);
+    assert.equal(workflow.auto_publish_mr, false);
+    assert.equal('final_verify_commands' in workflow, false);
+    c.cfg.workflow = undefined;
+    assert.equal(snapshot(c).workflow.auto_publish_mr, false);
+  } finally { c.store.db.close(); }
+});
+
+test('a managed ticket worktree shares SQLite without driving other tickets', async (t) => {
+  const { dir, git, write } = trackerRepo(t);
+  write('user.json', {});
+  git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.com', 'commit', '--allow-empty', '-qm', 'fixture');
+  const child = path.join(dir, '.git', 'hufu', 'worktrees', 'T-child');
+  git('worktree', 'add', '-qb', 'ticket-child', child);
+  const main = openCtx(dir, 'test'), nested = openCtx(child, 'test');
+  try {
+    assert.equal(main.managedTicketWorktree, false);
+    assert.equal(nested.managedTicketWorktree, true);
+    assert.equal(nested.store.dbDir, main.store.dbDir);
+    main.store.putTicket(ticket('T-other', 'ready_to_merge'));
+    assert.equal(nested.store.getTicket('T-other')?.state, 'ready_to_merge');
+    nested.store.listTickets = () => assert.fail('managed ticket worktree must not scan shared tickets');
+    await syncInflight(nested);
+  } finally {
+    nested.store.db.close();
+    main.store.db.close();
+  }
+});
 
 function config(tracker: Partial<HufuConfig['tracker']> = {}): HufuConfig {
   return { tracker: { kind: 'auto', cli: 'auto', project: '', target_branch: 'main', ...tracker } } as HufuConfig;
@@ -53,6 +158,141 @@ test('detects GitHub and GitLab origin paths and caches CLI readiness per execut
 const github: DetectedTracker = { kind: 'github', project: 'example/Hufu', cli: 'gh', cli_ready: true };
 const gitlab: DetectedTracker = { kind: 'gitlab', project: 'group/sub/repo', cli: 'glab', cli_ready: true };
 const plan: CampaignPlan = { campaign_id: 'C1', goal: 'Ship C1', streams: [{ id: 'core', label: 'Core' }], tracker_binding: { mode: 'bound_plan' } };
+
+const reviewedSha = 'a'.repeat(40);
+function ticket(id: string, state: TicketRecord['state'], extra: Partial<TicketRecord> = {}): TicketRecord {
+  return {
+    id, state, title: 'Ship change', revision: 1, host: 'local', worktree: 'fixture-worktree', branch: `hufu/${id}`,
+    target_branch: 'main', base_sha: 'b'.repeat(40), head_sha: reviewedSha, reviewed_sha: reviewedSha, author_family: 'coder',
+    mr_iid: null, mr_url: null, start_fails: 0, review_fails: 0, hops: 1, pending_input_json: '[]',
+    updated_at: '2026-01-01T00:00:00Z', ...extra,
+  };
+}
+
+test('GitHub Issue sync matches precise ticket prefixes across pages, ignores PRs, and uses a redacted title', () => {
+  const endpoint = 'repos/example/Hufu/issues';
+  const { exec, done } = cliFixture([
+    [['gh', ['api', `${endpoint}?milestone=7&state=all&per_page=100`, '--paginate', '--slurp']], '[[{"title":"[T-10] Other","number":10,"state":"open"},{"title":"[T-1] Pull request","number":12,"state":"open","pull_request":{}}],[{"title":"[T-2]","number":5,"state":"open"}]]'],
+    [['gh', ['api', '-X', 'POST', endpoint, '-f', 'title=[T-1] Ship [REDACTED_SECRET] change', '-f', 'body=Hufu ticket `T-1` · stream `core`', '-F', 'milestone=7', '-f', 'labels[]=stream:core']], '{"number":13,"state":"open"}'],
+    [['gh', ['api', '-X', 'PATCH', `${endpoint}/5`, '-f', 'state=closed']], '{"number":5,"state":"closed"}'],
+  ]);
+  const rows = [ticket('T-1', 'queued', { title: 'Ship ghp_' + 'a'.repeat(36) + '\nchange', stream_id: 'core' }), ticket('T-2', 'merged')];
+  assert.deepEqual(trackerSync.syncTrackerTickets(github, { mode: 'bound_plan', milestone_number: 7, labels: ['stream:core'] }, rows, exec), { created: ['T-1'], closed: ['T-2'] });
+  done();
+});
+
+test('GitLab creates a missing Issue once and only closes merged tickets with an already registered Issue', () => {
+  const endpoint = 'projects/group%2Fsub%2Frepo/issues';
+  const list: Call = ['glab', ['api', `${endpoint}?milestone=First%20release&state=all&per_page=100`, '--paginate']];
+  const { exec, done } = cliFixture([
+    [list, '[]'],
+    [['glab', ['issue', 'create', '-R', 'group/sub/repo', '-t', '[T-1] Ship change', '-d', 'Hufu ticket `T-1` · stream `core`', '-m', 'First release', '-y', '-l', 'stream:core']], 'https://gitlab.com/group/sub/repo/-/issues/34\n'],
+    [list, '[{"title":"[T-1] Ship change","iid":34,"state":"opened"}]'],
+    [['glab', ['api', '-X', 'PUT', `${endpoint}/34`, '-f', 'state_event=close']], '{"iid":34,"state":"closed"}'],
+  ]);
+  const binding = { mode: 'bound_mr', milestone: 'First release', labels: ['stream:core'] } as const;
+  const bound = { ...binding, labels: [...binding.labels] };
+  const row = ticket('T-1', 'queued', { stream_id: 'core' });
+  assert.deepEqual(trackerSync.syncTrackerTickets(gitlab, bound, [row], exec), { created: ['T-1'], closed: [] });
+  assert.deepEqual(trackerSync.syncTrackerTickets(gitlab, bound, [{ ...row, state: 'merged' }, ticket('T-unregistered', 'merged')], exec, { createMissing: false }), { created: [], closed: ['T-1'] });
+  done();
+});
+
+test('bound Issue observations avoid repeated CLI calls for open and closed tickets', (t) => {
+  const store = new HufuStore(':memory:');
+  t.after(() => store.db.close());
+  const binding = { mode: 'bound_plan', kind: 'github', project: github.project, milestone_number: 7 };
+  store.setMetaJson('campaign_plan', { ...plan, tracker_binding: binding });
+  const cfg = config({ kind: 'github', project: github.project });
+  const endpoint = 'repos/example/Hufu/issues';
+  const origin: Call = ['git', ['-C', '/gh', 'remote', 'get-url', 'origin']];
+  const list: Call = ['gh', ['api', `${endpoint}?milestone=7&state=all&per_page=100`, '--paginate', '--slurp', '--hostname', 'github.com']];
+  const { exec, done } = cliFixture([
+    [['gh', ['--version']], 'gh version 2.105.0\n'],
+    [origin, 'https://github.com/example/Hufu.git\n'],
+    [list, '[[{"title":"[T-1] Ship change","number":5,"state":"open"}]]'],
+    [origin, 'https://github.com/example/Hufu.git\n'],
+    [list, '[[{"title":"[T-1] Ship change","number":5,"state":"open"}]]'],
+    [['gh', ['api', '-X', 'PATCH', `${endpoint}/5`, '-f', 'state=closed', '--hostname', 'github.com']], '{"number":5,"state":"closed"}'],
+  ]);
+  let calls = 0;
+  const outsideTx: typeof exec = (file, args, opts) => {
+    calls++;
+    assert.equal(store.db.isTransaction, false);
+    return exec(file, args, opts);
+  };
+  const row = ticket('T-1', 'queued');
+  store.putTicket(row);
+  trackerSync.syncBoundTrackerIssuesBestEffort(store, '/gh', cfg, 'upsert', undefined, outsideTx);
+  trackerSync.syncBoundTrackerIssuesBestEffort(store, '/gh', cfg, 'upsert', undefined, outsideTx);
+  assert.equal(calls, 3);
+  store.saveTicket({ ...row, state: 'merged' });
+  trackerSync.syncBoundTrackerIssuesBestEffort(store, '/gh', cfg, 'close_merged', undefined, outsideTx);
+  trackerSync.syncBoundTrackerIssuesBestEffort(store, '/gh', cfg, 'close_merged', undefined, outsideTx);
+  assert.equal(calls, 6);
+  assert.deepEqual(store.getMetaJson('tracker_issue_sync:github:example/Hufu:7'), { 'T-1': 'closed' });
+  done();
+});
+
+test('ready tickets check immediately, auto-publish once per reviewed SHA and preserve manual fallback on authorization failure', async (t) => {
+  const { dir, git, write } = trackerRepo(t);
+  git('remote', 'add', 'origin', 'https://github.com/example/Hufu.git');
+  write('user.json', { workflow: { auto_publish_mr: true } });
+  const c = openCtx(dir, 'test');
+  try {
+    assert.equal(c.engine.project, github.project, 'merge gates must use the same origin project as MR publication');
+    const url = 'https://github.com/example/Hufu/pull/42';
+    const findCalls: string[] = [], publishCalls: string[] = [];
+    const good = ticket('T-good', 'queued'), denied = ticket('T-denied', 'ready_to_merge');
+    c.adapter.findMrByBranch = async (_project, branch) => { findCalls.push(branch); return null; };
+    c.adapter.publishMr = async (_host, _worktree, project, branch, target, expected, title, body, guard) => {
+      publishCalls.push(branch);
+      assert.deepEqual([project, target, expected, c.store.db.isTransaction, guard?.()], [github.project, 'main', reviewedSha, false, true]);
+      assert.match(title, /^\[T-(good|denied)\]/);
+      assert.match(body, /^Hufu ticket /);
+      return branch === denied.branch ? { ok: false, code: 'push_auth', guidance: 'git push, then hufu_bind_mr' } : { ok: true, iid: 42, url };
+    };
+    c.adapter.probeTracker = async () => ({ schema_version: 1, project: github.project, kind: 'github', iid: 42, url, state: 'opened', source_sha: reviewedSha, result_sha: null, target_tip: null, ci_state: 'unknown', ci_head_sha: null, source_branch: good.branch, target_branch: 'main' });
+    const events: string[] = [];
+    const hooks = { bindMr, expired: () => false, skipAuditDedup: (_c: typeof c, _id: string, _rev: number, event: string, reason: string) => { events.push(`${event}/${reason}`); return true; } };
+    const injection = setCampaign(c, { plan: { goal: 'Ship', workflow: { auto_publish_mr: true } } }, { mutated: false });
+    assert.ok('isError' in injection && injection.isError);
+    assert.equal(snapshot(c).workflow?.auto_publish_mr, true);
+    c.store.putTicket(good);
+    assert.equal(await trackerSync.reconcileReadyTicketMrs(c, hooks), false);
+    c.store.saveTicket({ ...good, state: 'ready_to_merge' });
+    assert.equal(await trackerSync.reconcileReadyTicketMrs(c, hooks), true);
+    assert.equal(c.store.getTicket(good.id)?.mr_iid, 42);
+    assert.deepEqual(findCalls, [good.branch, good.branch]);
+    assert.ok(c.store.why(good.id).some((entry) => entry.event_type === 'auto_publish_mr' && entry.summary === '#42'));
+    c.store.putTicket(denied);
+    assert.equal(await trackerSync.reconcileReadyTicketMrs(c, hooks), true);
+    assert.equal(c.store.getTicket(denied.id)?.state, 'ready_to_merge');
+    assert.equal(c.store.getTicket(denied.id)?.mr_iid, null);
+    c.mrLookupAt?.clear();
+    assert.equal(await trackerSync.reconcileReadyTicketMrs(c, hooks), false);
+    assert.deepEqual(publishCalls, [good.branch, denied.branch]);
+    assert.deepEqual(events, ['auto_publish_skip/push_auth: git push, then hufu_bind_mr']);
+  } finally { c.store.db.close(); }
+});
+
+test('an explicit backend cannot publish to a project inferred from the opposite platform', async (t) => {
+  const { dir, git, write } = trackerRepo(t);
+  git('remote', 'add', 'origin', 'https://github.com/example/Hufu.git');
+  write('user.json', { active_profile: 'preferred', profiles: { preferred: { tracker: { kind: 'gitlab' }, workflow: { auto_publish_mr: true } } } });
+  const c = openCtx(dir, 'test');
+  try {
+    c.store.putTicket(ticket('T-1', 'ready_to_merge'));
+    assert.equal(c.cfg.tracker.kind, 'gitlab');
+    assert.equal(c.detectedTracker.kind, 'github');
+    let lookups = 0, publishes = 0;
+    c.adapter.findMrByBranch = async () => { lookups++; return null; };
+    c.adapter.publishMr = async () => { publishes++; return { ok: false }; };
+    const changed = await trackerSync.reconcileReadyTicketMrs(c, { bindMr, expired: () => false, skipAuditDedup: () => false });
+    assert.equal(changed, false);
+    assert.deepEqual([lookups, publishes, c.engine.project], [0, 0, '']);
+  } finally { c.store.db.close(); }
+});
 
 test('a configured project keeps its path while origin resolves the auto backend and API host', () => {
   const host = 'github.example.com', endpoint = 'repos/example/Hufu/milestones?state=all';

@@ -98,6 +98,74 @@ function check(report: DoctorReport, id: DoctorReport['checks'][number]['id']): 
 }
 
 describe('doctor', { concurrency: false }, () => {
+  test('telemetry warns only about unmapped active coding and review executors', (t) => {
+    const cwd = makeRepo('hufu-doctor-telemetry-');
+    const userFile = path.join(cwd, 'user.json');
+    t.after(() => fs.rmSync(cwd, { recursive: true, force: true }));
+    const { exec, calls } = recordingExec(new Set(['coder', 'reviewer']));
+    const config = {
+      runner: { coding_executors: ['coder'], review_executors: ['inactive'], executors: { coder: { command: 'coder', telemetry_pool: 'coding' } } },
+      workflow: { review_executors: ['reviewer'] },
+      telemetry: { mode: 'gate', command: 'quota-sample' },
+    };
+    const run = () => runDoctor({ cwd, offline: true, exec, env: isolatedEnv({ HUFU_USER_CONFIG: userFile }) }, 'linux');
+    writeJson(userFile, config);
+    const report = run();
+    assert.equal(report.ok, true);
+    assert.equal(check(report, 'telemetry').status, 'warn');
+    assert.match(check(report, 'telemetry').detail ?? '', /reviewer/);
+    assert.doesNotMatch(check(report, 'telemetry').detail ?? '', /inactive|coder/);
+    writeJson(userFile, { ...config, telemetry: { ...config.telemetry, mode: 'off' } });
+    assert.equal(run().checks.some((item) => item.id === 'telemetry'), false);
+    assertNoSsh(calls);
+  });
+
+  test('SSH warns when aliases share a host and repo directory', (t) => {
+    const cwd = makeRepo('hufu-doctor-duplicate-');
+    const userFile = path.join(cwd, 'user.json');
+    t.after(() => fs.rmSync(cwd, { recursive: true, force: true }));
+    writeJson(userFile, { runner: { ssh_hosts: {
+      first: { ssh_host: 'compute.example', repo_dir: '/srv/repo' },
+      second: { ssh_host: 'compute.example', repo_dir: '/srv/repo' },
+      other: { ssh_host: 'compute.example', repo_dir: '/srv/other' },
+    } } });
+    const { exec, calls } = recordingExec();
+    const report = runDoctor({ cwd, offline: true, exec, env: isolatedEnv({ HUFU_USER_CONFIG: userFile }) });
+    assert.equal(report.ok, true);
+    assert.equal(check(report, 'ssh').status, 'warn');
+    assert.match(check(report, 'ssh').detail ?? '', /first.*second.*worktree/);
+    assertNoSsh(calls);
+  });
+
+  test('tracker auth warns with login and push guidance online and skips auth offline', (t) => {
+    const cwd = makeRepo('hufu-doctor-tracker-');
+    const userFile = path.join(cwd, 'user.json');
+    t.after(() => fs.rmSync(cwd, { recursive: true, force: true }));
+    const { exec: fallback, calls } = recordingExec();
+    const auth: string[] = [];
+    const exec: DoctorExec = (cmd, args) => {
+      if (cmd === 'gh' || cmd === 'glab') {
+        auth.push(`${cmd} ${args.join(' ')}`);
+        return { ok: cmd === 'glab', stdout: '', stderr: 'not logged in' };
+      }
+      return fallback(cmd, args);
+    };
+    const run = (offline: boolean) => runDoctor({ cwd, offline, exec, env: isolatedEnv({ HUFU_USER_CONFIG: userFile }) });
+    writeJson(userFile, { tracker: { kind: 'github' }, workflow: { auto_publish_mr: true } });
+    const offline = run(true);
+    assert.equal(check(offline, 'tracker_auth').status, 'ok');
+    assert.deepEqual(auth, []);
+    const online = run(false);
+    assert.equal(online.ok, true);
+    assert.equal(check(online, 'tracker_auth').status, 'warn');
+    assert.match(check(online, 'tracker_auth').detail ?? '', /git push/);
+    assert.match(check(online, 'tracker_auth').detail ?? '', /gh auth login --hostname github\.com/);
+    writeJson(userFile, { tracker: { kind: 'gitlab' }, workflow: { auto_merge: true } });
+    assert.equal(check(run(false), 'tracker_auth').status, 'ok');
+    assert.deepEqual(auth, ['gh auth status --hostname github.com', 'glab auth status --hostname gitlab.com']);
+    assertNoSsh(calls);
+  });
+
   test('parseDoctorArgs accepts json, cwd, and offline', () => {
     const args = parseDoctorArgs(['--json', '--offline', '--cwd', 'rel-dir'], repoRoot);
     assert.equal(args.json, true);

@@ -5,6 +5,7 @@ import { toObs } from './adapter.ts';
 import { redactSecrets } from './hooks.ts';
 import type { HufuStore } from './store.ts';
 import { appendLedgerEntry } from './token-ledger.ts';
+import { reconcileReadyTicketMrs, scopedTickets, syncBoundTrackerIssuesBestEffort } from './tracker-sync.ts';
 import { isSha40, type AutopilotState, type DispatchObservation, type SessionPolicy, type TicketRecord, type TrackerSnapshot } from './types.ts';
 import { resolveRefDirFor, sameWorktree } from './mcp-submit.ts';
 import { decideCardAction } from './mcp-cards.ts';
@@ -57,10 +58,6 @@ export function quotaFreezeUntilMs(c: Ctx, p: TicketRecord): number {
     }
   }
   return max;
-}
-function scopedTickets(c: Ctx): TicketRecord[] {
-  const all = c.store.listTickets();
-  return c.autopilotScope ? all.filter((t) => c.autopilotScope!.has(t.id)) : all;
 }
 /** 与 syncInflight 的实现派发条件对齐：只把即将或正在编码的同组票当成阻塞。仅 upsert、未 kick 或已冻结的排队票不阻塞同组。 */
 export function implDispatchArmed(c: Ctx, p: TicketRecord): boolean {
@@ -328,7 +325,7 @@ function pruneRuntimeMaps(c: Ctx): void {
   if (c.liveStamp) for (const id of [...c.liveStamp.keys()]) if (!live.has(id)) c.liveStamp.delete(id);
   const openTickets = new Set(c.store.listTickets().filter((t) => !DONE.has(t.state)).map((t) => t.id));
   const dropIds = (m?: Map<string, number>) => { if (!m) return; for (const id of [...m.keys()]) if (!openTickets.has(id)) m.delete(id); };
-  dropIds(c.mrLookupAt);
+  if (c.mrLookupAt) for (const id of c.mrLookupAt.keys()) if (!openTickets.has(id)) c.mrLookupAt.delete(id);
   dropIds(c.indirectProbeAt);
   if (c.detailCache) for (const id of [...c.detailCache.keys()]) if (!openTickets.has(id.split(':').pop() ?? id)) c.detailCache.delete(id);
   const openCards = new Set(c.store.listOpenCards().map((x) => x.id));
@@ -414,7 +411,7 @@ async function ingestTerminal(c: Ctx, obs: DispatchObservation): Promise<void> {
 }
 
 export async function syncInflight(c: Ctx, driver: 'mcp' | 'autopilot' = 'mcp'): Promise<void> {
-  if (c.stale) return;
+  if (c.stale || (driver === 'mcp' && c.managedTicketWorktree)) return;
   if (driver !== 'autopilot' && isExternalAutopilotLive(c.store)) return;
   if (c.syncing) {
     c.syncQueued = true;
@@ -493,11 +490,11 @@ export async function syncInflight(c: Ctx, driver: 'mcp' | 'autopilot' = 'mcp'):
     for (const t of scopedTickets(c)) {
       if (expired()) break;
       if (c.engine.isStopIntentLive(t.id)) continue;
-      const maxConc = admissionCfgFor(c, t.host)?.max_concurrency;
+      const admission = admissionCfgFor(c, t.host), maxConc = admission?.max_concurrency, reviewMax = admission?.max_review_concurrency ?? maxConc;
       if (t.state === 'reviewing' && !open.has(t.id) && !c.store.hasInflight(t.id) && !c.store.worktreeBusy(t.worktree, t.host, t.id)) {
         const left = hostBudgetLeft(t.host, 'review');
         if (left > 0) {
-          const cr = await c.engine.continueReviewRound(t.id, left, maxConc, t.review_group ? reviewSiblingHints(c, t) : undefined);
+          const cr = await c.engine.continueReviewRound(t.id, left, reviewMax, t.review_group ? reviewSiblingHints(c, t) : undefined);
           if (cr.startedCount > 0) { markStartedHost(t.host, cr.startedCount); changed = true; }
         }
         continue;
@@ -515,7 +512,7 @@ export async function syncInflight(c: Ctx, driver: 'mcp' | 'autopilot' = 'mcp'):
         if (left <= 0) continue;
         const needRev = c.engine.workflow.review_mode === 'dual' ? 2 : 1;
         const hostInFlight = c.store.inflight().filter((d) => d.host === t.host).length;
-        if (needRev > 1 && left < needRev && hostInFlight > 0 && (maxConc == null || maxConc >= needRev)) continue;
+        if (needRev > 1 && left < needRev && hostInFlight > 0 && (reviewMax == null || reviewMax >= needRev)) continue;
         if (t.review_group && peerStillCoding(c, t, open)) {
           if (skipAuditDedup(c, t.id, t.revision, 'review_group_wait', t.review_group)) changed = true;
           continue;
@@ -525,7 +522,7 @@ export async function syncInflight(c: Ctx, driver: 'mcp' | 'autopilot' = 'mcp'):
           continue;
         }
         const siblings = t.review_group ? reviewSiblingHints(c, t) : undefined;
-        const br = await c.engine.beginReviews(t.id, Math.min(needRev, left), maxConc, siblings);
+        const br = await c.engine.beginReviews(t.id, Math.min(needRev, left), reviewMax, siblings);
         if (br.ok && br.executors?.length) markStartedHost(t.host, br.executors.length);
         if (br.reason === 'clean_commit_nudge') { changed = true; c.syncQueued = true; }
         else if (br.ok || br.reason === 'clean_commit' || br.reason === 'all_reviewers_frozen') changed = true;
@@ -552,17 +549,7 @@ export async function syncInflight(c: Ctx, driver: 'mcp' | 'autopilot' = 'mcp'):
         }
       }
     }
-    if (c.project && c.cfg.tracker.kind !== 'local' && c.adapter.findMrByBranch) {
-      const lookup = c.mrLookupAt ?? (c.mrLookupAt = new Map());
-      for (const row of scopedTickets(c)) {
-        if (expired() || row.mr_iid != null || (row.state !== 'ready_to_merge' && row.state !== 'queued')) continue;
-        if (Date.now() - (lookup.get(row.id) ?? 0) < 30000) continue;
-        lookup.set(row.id, Date.now());
-        const ident = probeIdentityOf(c);
-        const hit = await c.adapter.findMrByBranch(c.project, row.branch, row.target_branch).catch(() => null);
-        if (hit?.iid && probeIdentityOf(c) === ident) { const br = await bindMr(c, row.id, hit.iid, hit.url); if (br.ok) changed = true; }
-      }
-    }
+    if (await reconcileReadyTicketMrs(c, { bindMr, skipAuditDedup, expired })) changed = true;
     if (c.project && c.cfg.tracker.kind !== 'local') {
       for (const row of scopedTickets(c)) {
         if (expired() || DONE.has(row.state) || RECONCILE_FLYING.has(row.state) || row.mr_iid == null) continue;
@@ -624,6 +611,7 @@ export async function syncInflight(c: Ctx, driver: 'mcp' | 'autopilot' = 'mcp'):
         if (skipAuditDedup(c, g.ticket_id, rev, 'auto_gc_skip', (e as Error).message || 'gc_failed')) changed = true;
       }
     }
+      if (!expired()) syncBoundTrackerIssuesBestEffort(c.store, c.cwd, c.cfg, 'close_merged', scopedTickets(c));
       pruneRuntimeMaps(c);
       if (changed) writeStateMd(c);
     } catch (e) { process.stderr.write(`[hufu] sync err: ${(e as Error).message}\n`); }
@@ -649,6 +637,7 @@ export function runCloseTicket(c: Ctx, args: Record<string, any>, flag: { mutate
     return { ticket: markClosed(c.store, { ...cur }, resMode, reason, 'manual_close') } as const;
   });
   if ('err' in txRes && txRes.err) return errRes(txRes.err);
+  if (txRes.ticket) syncBoundTrackerIssuesBestEffort(c.store, c.cwd, c.cfg, 'close_merged', [txRes.ticket]);
   flag.mutated = true;
   return okRes({ ticket: presentTicket(txRes.ticket) });
 }
@@ -701,6 +690,7 @@ export async function runReconcile(c: Ctx, args: Record<string, any>, flag: { mu
       }
     } catch { skipped.push({ id: g.ticket_id, reason: 'gc_heal_error' }); }
   }
+  syncBoundTrackerIssuesBestEffort(c.store, c.cwd, c.cfg, 'close_merged', wantIds ? c.store.listTickets().filter((t) => wantIds.includes(t.id)) : undefined);
   return okRes({ reconciled_merged, reconciled_closed, gc_healed, skipped });
 }
 

@@ -83,6 +83,8 @@ function parseAdmission(v: unknown): AdmissionConfig | undefined {
   if (p !== undefined && p >= 0) out.pace_interval_ms = Math.floor(p);
   if (v.max_concurrency === null) out.max_concurrency = null;
   else if (mc !== undefined && mc >= 1) out.max_concurrency = Math.floor(mc);
+  const reviewMax = v.max_review_concurrency;
+  if (reviewMax === null || (typeof reviewMax === 'number' && Number.isInteger(reviewMax) && reviewMax >= 1)) out.max_review_concurrency = reviewMax;
   return Object.keys(out).length ? out : undefined;
 }
 const sshHostsMap = (v: unknown): Record<string, SshHostSpec> | undefined => {
@@ -262,7 +264,12 @@ function stripUntrusted(src: Record<string, any>, allowAuto: boolean, ignored: s
     const hasProject = Object.hasOwn(out.tracker, 'project') && out.tracker.project !== undefined;
     const project = out.tracker.project;
     const matched = Boolean(origin && hasProject && isValidTrackerProject(project) && projectMatchesOrigin(project, origin));
-    if (!matched) {
+    if (allowAuto) {
+      if (!TRACKERS.has(out.tracker.kind)) drop(out.tracker, 'kind', 'tracker.kind');
+      if (project !== '' && !isValidTrackerProject(project)) drop(out.tracker, 'project', 'tracker.project');
+      const branch = out.tracker.target_branch;
+      if (typeof branch !== 'string' || !branch.trim() || branch.trimStart().startsWith('-') || /[\x00-\x1f\x7f]/.test(branch)) drop(out.tracker, 'target_branch', 'tracker.target_branch');
+    } else if (!matched) {
       drop(out.tracker, 'project', 'tracker.project');
       drop(out.tracker, 'target_branch', 'tracker.target_branch');
       drop(out.tracker, 'kind', 'tracker.kind');
@@ -280,7 +287,10 @@ function stripUntrusted(src: Record<string, any>, allowAuto: boolean, ignored: s
   if (isObj(out.workflow)) {
     drop(out.workflow, 'extra_instructions', 'workflow.extra_instructions');
     drop(out.workflow, 'final_verify_commands', 'workflow.final_verify_commands');
-    if (!allowAuto) drop(out.workflow, 'auto_merge', 'workflow.auto_merge');
+    if (!allowAuto) {
+      drop(out.workflow, 'auto_merge', 'workflow.auto_merge');
+      drop(out.workflow, 'auto_publish_mr', 'workflow.auto_publish_mr');
+    }
   }
   if (isObj(out.gc)) {
     for (const k of ['allowed_ignored_dirs', 'extra_allowed_ignored_dirs', 'exclude_ignored_dirs']) drop(out.gc, k, `gc.${k}`);
@@ -351,6 +361,13 @@ function readConfig(cwd: string) {
   const profName = process.env.HUFU_PROFILE?.trim() || (typeof localDoc?.profile === 'string' ? localDoc.profile.trim() : '') || bindProf || (typeof uDoc.active_profile === 'string' ? uDoc.active_profile.trim() : '') || '';
   const uBase: Record<string, any> = { ...uDoc };
   for (const k of ['profiles', 'active_profile', 'workspace_bindings', 'trusted_workspaces']) delete uBase[k];
+  const originHost = remoteHost(remoteUrl).split('/')[0] ?? '';
+  if (!profName && isObj(uBase.tracker) &&
+      ((/^(?:www\.|ssh\.)?github\.com$/i.test(originHost) && uBase.tracker.kind === 'gitlab') ||
+       (/^(?:www\.)?gitlab\.com$/i.test(originHost) && uBase.tracker.kind === 'github'))) {
+    uBase.tracker = { ...uBase.tracker, kind: 'auto', cli: 'auto' };
+    warnings.push('adapted_cross_platform_user_tracker');
+  }
   const profDoc = profName && isObj(uDoc.profiles) && isObj(uDoc.profiles[profName]) ? uDoc.profiles[profName] : {};
   let merged = deepMerge(uBase, profDoc);
   const baseTrackerKind: TrackerKind = TRACKERS.has(merged.tracker?.kind) ? merged.tracker.kind : 'auto';
@@ -432,6 +449,7 @@ function readConfig(cwd: string) {
         review_mode: rMode, review_executors: revPool, auto_detect_skills: merged.workflow?.auto_detect_skills ?? true,
         enabled_skills: strArr(merged.workflow?.enabled_skills) ?? [], extra_instructions: strArr(merged.workflow?.extra_instructions) ?? [],
         auto_merge: merged.workflow?.auto_merge === true,
+        auto_publish_mr: Boolean(merged.workflow?.auto_publish_mr),
         ...(normalizeVerifyCommands(merged.workflow?.final_verify_commands).length ? { final_verify_commands: normalizeVerifyCommands(merged.workflow?.final_verify_commands) } : {}),
       },
       routing: {
