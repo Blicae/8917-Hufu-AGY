@@ -7,6 +7,7 @@ import { describe, test } from 'node:test';
 import { commandForExecutor, runDoctor, type DoctorExec, type DoctorReport } from '../scripts/doctor.ts';
 import { HufuEngine, type EngineOpts } from '../src/engine.ts';
 import { parseTicketThinkingTag, rankCandidates } from '../src/route-rank.ts';
+import { collectBuiltinOrcaTelemetry } from '../src/orca-telemetry.ts';
 import { DEF_ROUTING } from '../src/routing.ts';
 import { HufuStore } from '../src/store.ts';
 import { effectiveExecutors, loadConfig, type DispatchRecord, type DispatchRequest, type ExecutorSpec, type RunnerAdapter, type SshHostSpec, type TelemetrySnapshot, type TicketRecord, type WorkflowConfig, type WorktreeInspection } from '../src/types.ts';
@@ -682,6 +683,19 @@ describe('route-rank', { concurrency: false }, () => {
     } };
     assert.deepEqual(rankCandidates('impl', ['soft'], {}, execs, { ...DEF_ROUTING, soft_cap_pct: 90 }, cappedTel, () => '', () => false).ordered, ['soft']);
     assert.deepEqual(rankCandidates('impl', ['blocked'], {}, execs, DEF_ROUTING, cappedTel, () => '', () => false).ordered, []);
+  });
+
+  test('quota snapshots preserve stale while live Orca data stays fresh', async () => {
+    const cfg = { runner: { ssh_hosts: { lab: { quota_snapshot_path: '/srv/quota/pools.json' } } } } as unknown as Parameters<typeof collectBuiltinOrcaTelemetry>[0];
+    const snapshot = await collectBuiltinOrcaTelemetry(cfg, {
+      now: new Date('2026-12-01T00:00:00.000Z'),
+      run: async (command) => command === 'orca'
+        ? { ok: true, stdout: JSON.stringify({ accounts: [{ provider: 'codex', used_pct: 40 }] }) }
+        : { ok: true, stdout: JSON.stringify({ stale: true, pools: { gemini: { decision: 'ok', used_pct: 20 } } }) },
+    });
+    assert.equal(snapshot.stale, true);
+    assert.equal(snapshot.pools.codex?.used_pct, 40);
+    assert.equal(snapshot.pools.gemini?.used_pct, 20);
   });
 
   test('partial ssh executor overrides, streak reset after success, dual cooldown freeze, and worktree dep junction + gate cap', async () => {

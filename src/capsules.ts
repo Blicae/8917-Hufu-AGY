@@ -2,7 +2,6 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { attestCapsuleFitness, attestationMatches, capsulesRoot, ensureCapsuleKeyPair, recomputeEpochScore, redactText, scanAndRedactCapsule, type DsseEnvelope } from './capsules-crypto.ts';
-export { capsulesRoot } from './capsules-crypto.ts';
 
 /** 兵书残页：跨项目沉淀的「失败 → 修复」经验页。派单前纯代码确定性匹配注入，未命中零 Token 负担。 */
 export type CapsuleScope = 'worker' | 'orchestrator';

@@ -16,7 +16,8 @@ import { NOISE_LIST, REASON_CN, boardPresentation, bulletinOf, computeTodayWorkl
 import { detectRepoTracker, syncBoundTrackerIssuesBestEffort, trackerProjectForAdapter } from './tracker-sync.ts';
 import { collectBuiltinOrcaTelemetry } from './orca-telemetry.ts';
 import { listGoldenSlots } from './slots.ts';
-import { capsuleDraftsDir, capsulesRoot, listCapsuleSummaries, readCapsule } from './capsules.ts';
+import { capsuleDraftsDir, listCapsuleSummaries, readCapsule } from './capsules.ts';
+import { capsulesRoot } from './capsules-crypto.ts';
 
 export { docPreviewRel, formatWhy, okRes, oneLine, presentTicket, readDocPreview, redactEvents } from './mcp-bulletin.ts';
 export { setCampaign } from './mcp-submit.ts';
@@ -68,7 +69,6 @@ export function maybeReloadConfig(c: Ctx): boolean {
     c.engine.codingPool = live.runner.coding_executors?.length ? live.runner.coding_executors : ['claude', 'codex'];
     c.engine.reviewPool = live.workflow?.review_executors?.length ? live.workflow.review_executors : live.runner.review_executors;
     c.engine.families = live.runner.families; c.engine.executors = live.runner.executors; c.engine.sshHosts = live.runner.ssh_hosts;
-    c.engine.codingTiers = live.runner.coding_tiers; c.engine.reviewTiers = live.runner.review_tiers;
     if (live.routing) c.engine.routing = live.routing;
     c.engine.telemetryMode = live.telemetry?.mode ?? (live.telemetry?.command ? 'gate' : 'off');
     if (live.workflow) c.engine.workflow = live.workflow;
@@ -113,7 +113,6 @@ function engineOpts(cfg: HufuConfig, project: string, starting?: Set<string>, un
     allowedIgnored: cfg.gc.allowed_ignored_dirs, codingExecutors: cfg.runner.coding_executors,
     reviewExecutors: wf?.review_executors?.length ? wf.review_executors : cfg.runner.review_executors,
     families: cfg.runner.families, executors: cfg.runner.executors, sshHosts: cfg.runner.ssh_hosts, routing: cfg.routing,
-    codingTiers: cfg.runner.coding_tiers, reviewTiers: cfg.runner.review_tiers,
     telemetryMode: cfg.telemetry?.mode ?? (cfg.telemetry?.command ? 'gate' : 'off'), getTelemetry, onQuota429,
     trackerKind: cfg.tracker.kind, workflow: wf, starting, unstarted, sessionId,
   };
