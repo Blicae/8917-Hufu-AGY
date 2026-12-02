@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { isSha40, isValidTrackerProject, SHA40_RE, type HufuConfig, type MrDetail, type PublishMrResult, type Sha40, type TrackerSnapshot, type WorktreeInspection } from './types.ts';
 import { redactRunnerText } from './runner-shared.ts';
-import { remoteHost } from './workspace.ts';
+import { parseOriginTracker, remoteHost } from './workspace.ts';
 import type { RunResult, RunnerExec } from './adapter.ts';
 
 // Tracker 与 MR/合入操作：GitHub/GitLab 探针、MR 发布/合入、本地 tracker 合入，以及合入门禁依赖的 git 祖先关系查询。
@@ -89,7 +89,7 @@ export abstract class TrackerOps {
     let host = '';
     try {
       const url = execFileSync('git', ['-C', cwd, 'remote', 'get-url', 'origin'], { encoding: 'utf8', shell: false, windowsHide: true, timeout: 4000, stdio: ['ignore', 'pipe', 'pipe'] });
-      host = (remoteHost(url).split('/')[0] ?? '').replace(/^(?:www\.|ssh\.)(github\.com)$|^www\.(gitlab\.com)$/i, '$1$2');
+      host = parseOriginTracker(url).host.replace(/^(?:www\.|ssh\.)(github\.com)$|^www\.(gitlab\.com)$/i, '$1$2');
     } catch { /* 无 origin 时保持 CLI 默认路由。 */ }
     this.originHosts.set(cwd, host);
     return host;
