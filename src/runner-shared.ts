@@ -61,6 +61,11 @@ export function tailSummary(text: string, redact: (text: string) => string = red
   return clean.length > 1200 ? clean.slice(-1200) : clean;
 }
 
+export function runnerResultSummary(cleanAssistantText: string, output: string, stderr: string, exitCode: number | null | undefined): string {
+  const fallback = (exitCode !== 0 && stderr.trim()) || output;
+  return tailSummary(cleanAssistantText || fallback) || (exitCode === 0 ? 'completed' : `exit ${exitCode ?? 'error'}`);
+}
+
 export const readPidFile = (file: string): number | null => { try { const n = Number(fs.readFileSync(file, 'utf8').trim()); return Number.isInteger(n) && n > 0 ? n : null; } catch { return null; } };
 export const dispatchCommandMark = (dispatchId: string): string => `hufu-dispatch:${dispatchId.replace(/[^A-Za-z0-9._-]/g, '_')}`;
 

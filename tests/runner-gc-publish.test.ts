@@ -12,12 +12,12 @@ import type { DispatchRequest, HufuConfig } from '../src/types.ts';
 const sha = 'a'.repeat(40);
 const reviewText = 'Reviewed the diff.\n\nVERDICT: PASS';
 const signature = 'QUJD'.repeat(3000);
-const stream = [
-  { type: 'text', data: 'Reviewed the diff.\n\n' },
-  { type: 'text', data: 'VERDICT: PASS' },
-  { type: 'usage', stopReason: 'end_turn', signature, usage: { input_tokens: 100, output_tokens: 10 } },
-  { type: 'end', stopReason: 'end_turn', usage: { input_tokens: 200, output_tokens: 20 } },
-].map((frame) => JSON.stringify(frame)).join('\n');
+const reviewStart = { type: 'text', data: 'Reviewed the diff.\n\n' };
+const reviewEnd = { type: 'text', data: 'VERDICT: PASS' };
+const usageFrame = { type: 'usage', signature, usage: { input_tokens: 100, output_tokens: 10 } };
+const endFrame = { type: 'end', stopReason: 'end_turn', usage: { input_tokens: 200, output_tokens: 20 } };
+const jsonl = (frames: object[]) => frames.map((frame) => JSON.stringify(frame)).join('\n');
+const stream = jsonl([reviewStart, reviewEnd, usageFrame, endFrame]);
 
 function tmp(t: TestContext): string {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hufu-runner-gc-'));
@@ -44,12 +44,25 @@ test('SSH status recovers raw review output without writing to the reported remo
   assert.equal(fs.readFileSync(summaryPath, 'utf8'), 'controller fixture');
 });
 
-test('local runner stores clean review text from the Grok stream', async (t) => {
+test('SSH finalization recovers assistant text from a legacy combined log', () => {
+  const obs = finalizeRawResult({ executor: 'grok', role: 'review', exit_code: 0, head_sha: sha, stdout: '', combined: stream });
+  assert.equal(obs.summary, reviewText);
+  assert.equal(obs.review?.verdict, 'pass');
+});
+
+test('SSH finalization surfaces stderr when a failed stream has no assistant text', () => {
+  const stdout = jsonl([usageFrame]), stderr = 'fatal: CLI could not open the worktree';
+  const obs = finalizeRawResult({ executor: 'grok', exit_code: 1, stdout, stderr, combined: `${stderr}\n${stdout}` });
+  assert.equal(obs.summary, stderr);
+});
+
+test('local runner preserves the whole review when signature frames exceed the raw tail', async (t) => {
   const { dir, base } = repo(t);
   const runDir = tmp(t), cli = path.join(runDir, 'replay.mjs'), receipt = path.join(runDir, 'receipt.json');
   const prompt = path.join(runDir, 'prompt.md');
   fs.writeFileSync(prompt, 'Review the fixture.');
-  fs.writeFileSync(cli, `process.stdin.resume(); process.stdin.on('end', () => console.log(${JSON.stringify(stream)}));`);
+  const replay = jsonl([reviewStart, ...Array(24).fill(usageFrame), reviewEnd, endFrame]);
+  fs.writeFileSync(cli, `process.stdin.resume(); process.stdin.on('end', () => console.log(${JSON.stringify(replay)}));`);
   const req: DispatchRequest = {
     schema_version: 1, ticket_id: 'T1', dispatch_id: 'd1', revision: 1, role: 'review', executor: 'grok', host: 'local',
     worktree: dir, branch: 'main', head_sha: base, prompt_path: prompt, receipt_path: receipt,
@@ -62,6 +75,7 @@ test('local runner stores clean review text from the Grok stream', async (t) => 
     if (obs.remote === 'dead') {
       assert.equal(obs.summary, reviewText);
       assert.equal(obs.review?.verdict, 'pass');
+      assert.equal(obs.usage?.input_tokens, 200);
       assert.equal(fs.readFileSync(path.join(runDir, 'review-summary.md'), 'utf8'), reviewText);
       return;
     }

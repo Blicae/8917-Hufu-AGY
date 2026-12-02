@@ -6,7 +6,7 @@ import { performance } from 'node:perf_hooks';
 import { StringDecoder } from 'node:string_decoder';
 import { fileURLToPath } from 'node:url';
 import { buildWorkerEnv, redactInlineDiff, redactSecrets } from './env.ts';
-import { addModelFlag, diffCap, dispatchCommandMark, envJson, executorPreset, formatInlinePrompt, hasDispatchMark, launchedModel, parseVerdict, quotaFromStderrTail, readJson, readPidFile, readProcessCommand, redactRunnerText, resolvedThinking, tailSummary, textField, thinkingFromArgs, writeJsonAtomic } from './runner-shared.ts';
+import { addModelFlag, diffCap, dispatchCommandMark, envJson, executorPreset, formatInlinePrompt, hasDispatchMark, launchedModel, parseVerdict, quotaFromStderrTail, readJson, readPidFile, readProcessCommand, redactRunnerText, resolvedThinking, runnerResultSummary, textField, thinkingFromArgs, writeJsonAtomic } from './runner-shared.ts';
 import { extractCliUsage } from './token-ledger.ts';
 import { isSha40, normalizeFamilyName, type DispatchObservation, type DispatchRequest, type ExecutorSpec } from './types.ts';
 
@@ -303,6 +303,7 @@ async function handleWorker(statePath: string): Promise<number> {
   const checkMs = Math.min(1000, Math.max(50, Math.floor(Math.min(explicitTimeoutMs ?? SAFETY_CAP_MS, hardTimeoutMs ?? SAFETY_CAP_MS, silenceMs, tailGraceMs) / 4)));
   let spawnedPid: number | undefined, childStartedMs: number | null = null, childFinishedMs: number | null = null, firedLimit = hardTimeoutMs ?? explicitTimeoutMs ?? safetyCapMs, watcher: fs.FSWatcher | null = null;
   const startedAt = performance.now(), logPath = path.join(runDir, 'output.log');
+  let stdoutJsonLogTruncated = false;
   const asyncTaskkill = (pid: number, force: boolean) => { try { spawn('taskkill', [...(force ? ['/F'] : []), '/T', '/PID', String(pid)], { shell: false, windowsHide: true, stdio: 'ignore' }).on('error', () => {}); } catch {} };
 
   const res = await new Promise<{ code: number | null; stdout: string; stderr: string; stdoutJsonLog: string; stderrJsonLog: string; logWrittenBytes: number; errCode?: string; timedOut?: boolean; cancelled?: boolean; settled?: boolean; reaped?: boolean; sawProtocolError?: boolean; stdinErr?: string }>((resolve) => {
@@ -385,7 +386,10 @@ async function handleWorker(statePath: string): Promise<number> {
       });
       watcher.on('error', () => {});
     } catch { watcher = null; }
-    bindStream(child.stdout, (text) => { stdout = capTail(stdout, text); appendLog(text); }, (jl) => { if (stdoutJsonLog.length + jl.length + 1 <= MAX_JSON_LOG) stdoutJsonLog += `${jl}\n`; });
+    bindStream(child.stdout, (text) => { stdout = capTail(stdout, text); appendLog(text); }, (jl) => {
+      if (stdoutJsonLog.length + jl.length + 1 <= MAX_JSON_LOG) stdoutJsonLog += `${jl}\n`;
+      else stdoutJsonLogTruncated = true;
+    });
     bindStream(child.stderr, (text) => { stderr = capTail(stderr, text); appendLog(text); }, (jl) => { if (stderrJsonLog.length + jl.length + 1 <= MAX_JSON_LOG) stderrJsonLog += `${jl}\n`; });
     child.stdin?.on('error', (e) => { stdinErr = (e as NodeJS.ErrnoException).message || 'stdin error'; });
     child.on('error', (e) => { stderr = capTail(stderr, e.message); settle({ code: null, errCode: (e as NodeJS.ErrnoException).code, reaped: true }); });
@@ -413,11 +417,13 @@ async function handleWorker(statePath: string): Promise<number> {
   const afterHead = gitHead(req.worktree), settleOk = Boolean(res.settled && res.reaped && !res.sawProtocolError);
   const exitCode = res.settled ? (settleOk ? 0 : (typeof res.code === 'number' && res.code !== 0 ? res.code : 1)) : res.code;
   const fam = familyOfSpec(req.executor, spec);
-  const stdoutUsageExt = extractCliUsage(res.stdoutJsonLog || res.stdout, { cli: req.executor, family: fam });
-  const stdoutTextExt = res.stdout ? extractCliUsage(res.stdout, { cli: req.executor, family: fam }) : stdoutUsageExt;
-  const assistantText = stdoutTextExt.assistant_text?.trim() || stdoutUsageExt.assistant_text?.trim();
+  const hint = { cli: req.executor, family: fam };
+  const stdoutUsageExt = extractCliUsage(res.stdoutJsonLog || res.stdout, hint);
+  const bufferedText = stdoutUsageExt.assistant_text?.trim();
+  const assistantText = !stdoutJsonLogTruncated && bufferedText
+    ? bufferedText : extractCliUsage(res.stdout, hint).assistant_text?.trim() || bufferedText;
   const cleanText = assistantText ? redactRunnerText(assistantText) : '';
-  const summary = tailSummary(cleanText || combined) || (exitCode === 0 ? 'completed' : `exit ${exitCode ?? 'error'}`);
+  const summary = runnerResultSummary(cleanText, combined, res.stderr, exitCode);
   const usage = stdoutUsageExt.usage ?? extractCliUsage(res.stderrJsonLog || res.stderr, { cli: req.executor, family: fam }).usage ?? undefined;
   let obs: DispatchObservation;
   if (res.cancelled || res.timedOut) {
