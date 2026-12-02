@@ -506,7 +506,7 @@ export function overviewHTML(s: Snap, rows: Row[], opts: OverviewOptions): strin
       if (!badge) continue;
       cliCounts.set(badge, (cliCounts.get(badge) ?? 0) + 1);
     }
-    const cliChips = [...cliCounts.entries()].slice(0, 3).map(([badge, n]) => `<span class="grp-cli">${mark(badge)}${esc(badge)}${n > 1 ? ` ×${n}` : ''}</span>`).join('');
+    const cliChips = [...cliCounts.entries()].map(([badge, n]) => `<span class="grp-cli">${mark(badge)}${esc(badge)}${n > 1 ? ` ×${n}` : ''}</span>`).join('');
     const vActive = visibleRows.filter((r) => ACTIVE.has(r.state)).length;
     const vReady = visibleRows.filter((r) => r.state === 'ready_to_merge').length;
     const vHold = visibleRows.filter((r) => HOLD.has(r.state)).length;

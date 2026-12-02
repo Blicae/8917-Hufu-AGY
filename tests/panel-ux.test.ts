@@ -181,6 +181,26 @@ test('overview chips aggregate one canonical executor across coding and review r
   assert.doesNotMatch(html, /MiniMax-M3\.1-Flash-Preview/);
 });
 
+test('overview chips keep every concurrent executor past the old three-chip cap', () => {
+  const now = new Date().toISOString();
+  const execs = ['claude', 'codex', 'gemini', 'grok'] as const;
+  const flying = execs.map((executor, i) => ({
+    id: `T-${executor}`, title: `${executor} 票`, state: i === 3 ? 'reviewing' : 'running', executor,
+    branch: `feat/${executor}`, updated_at: now,
+    ...(i === 3 ? { model_version: 'grok-4', thinking: 'high' } : {}),
+  }));
+  flying.push({ id: 'T-GROK-2', title: 'grok 第二张', state: 'running', executor: 'grok', branch: 'feat/grok-2', updated_at: now });
+  const html = renderOverview({ flying });
+  assert.equal((html.match(/class="grp-cli"/g) ?? []).length, execs.length);
+  assert.equal((html.match(/class="cli-chip"/g) ?? []).length, flying.length);
+  for (const executor of execs) {
+    assert.match(html, new RegExp(`class="grp-cli">[\\s\\S]*?${executor}(?: ×\\d+)?</span>`));
+    assert.match(html, new RegExp(`<span>${executor}</span>`));
+  }
+  assert.match(html, /grok ×2/);
+  assert.doesNotMatch(html, /grok-4/);
+});
+
 test('ssh host executor telemetry pools reach the snapshot', (t) => {
   const c = isolate(t);
   const host = 'box-a';
