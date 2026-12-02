@@ -26,6 +26,13 @@ export interface DispatchObservation {
   usage?: { input_tokens?: number | null; output_tokens?: number | null; cache_read_tokens?: number | null };
 }
 export type TrackerKind = 'auto' | 'gitlab' | 'github' | 'local';
+export type TrackerBindingMode = 'local_only' | 'bound_plan' | 'bound_mr';
+export interface TrackerBinding {
+  mode: TrackerBindingMode; kind?: Exclude<TrackerKind, 'auto'>; project?: string; milestone?: string;
+  milestone_number?: number | null; milestone_url?: string | null; labels?: string[]; synced_at?: string;
+}
+export interface DetectedTracker { kind: Exclude<TrackerKind, 'auto'>; project: string; cli: string; cli_ready: boolean; }
+export interface TodayWorkload { merged_tickets: number; dispatches: number; input_tokens: number; output_tokens: number; }
 export type ReviewMode = 'standard' | 'matt' | 'single' | 'dual' | 'none';
 export interface WorkflowConfig {
   review_mode: ReviewMode; review_executors: string[];
@@ -42,7 +49,7 @@ export interface AutopilotView extends Omit<AutopilotState, 'owner' | 'expires_a
 export interface WaveSlotSpec { label?: string; summary?: string; rules?: string[]; }
 export interface StreamSpec { id: string; label: string; summary?: string; }
 export interface StreamSummary extends StreamSpec { total: number; merged: number; ready: number; active: number; attention: number; failed: number; stopped?: number; }
-export interface CampaignPlan { campaign_id?: string; goal: string; doc?: string; milestone?: string; policy?: string; tips?: string; ticket_ids?: string[]; wave_slots?: Record<string, string | WaveSlotSpec>; streams?: StreamSpec[]; updated_at?: string; }
+export interface CampaignPlan { campaign_id?: string; goal: string; doc?: string; milestone?: string; policy?: string; tips?: string; ticket_ids?: string[]; wave_slots?: Record<string, string | WaveSlotSpec>; streams?: StreamSpec[]; updated_at?: string; tracker_binding?: TrackerBinding | null; }
 export const isStreamId = (value: unknown): value is string => typeof value === 'string' && /^[A-Za-z0-9._-]{1,64}$/.test(value);
 export function streamIdFromTags(tags: unknown): string | null {
   if (!Array.isArray(tags)) return null;
