@@ -237,8 +237,8 @@ export class HufuEngine {
       }
       if (dirty) { cur.state = 'queued'; this.store.saveTicket(cur); this.audit(id, 'review_void', executor, row.dispatch_id, { head }); return true; }
       failsBefore = cur.review_fails;
-      const fullRevNote = verdict === 'fail' && note ? redactAuditText(note).replace(/\s+/g, ' ').trim().slice(0, FULL_SUMMARY_MAX) : '';
-      const sev = extractReviewSeverity(note);
+      const fullRevNote = verdict === 'fail' ? redactAuditText(feedback).replace(/\s+/g, ' ').trim().slice(0, FULL_SUMMARY_MAX) : '';
+      const sev = extractReviewSeverity(verdict === 'fail' ? feedback : note);
       this.audit(id, 'review_verdict', `${executor}:${verdict}`, row.dispatch_id, pay({ head, family: this.routes.fam(executor, cur.host), verdict_invalid: verdictInvalid === true, max_severity: sev.max_severity, has_blocker: sev.has_blocker, ...(fullRevNote ? { full_summary: fullRevNote } : {}) }, note));
       if (verdict === 'fail') {
         const arr = JSON.parse(cur.pending_input_json || '[]') as string[];

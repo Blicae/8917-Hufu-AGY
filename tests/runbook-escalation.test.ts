@@ -254,6 +254,26 @@ test('review_cap automation reads full review evidence and requires explicit non
   } finally { store.db.close(); fs.rmSync(dir, { recursive: true, force: true }); }
 });
 
+test('trusted review file prevents a short receipt from hiding security blockers', async () => {
+  const { dir, store, engine } = escalationFixture(0);
+  try {
+    const summaryPath = path.join(dir, 'review-summary.md');
+    fs.writeFileSync(summaryPath, '# 完整评审\n\n[P0] security auth bypass permits injection\n\n必须修复后再合入。');
+    await engine.submitReview('T-escalation', 'gemini', 'fail', HEAD, 'T-escalation-review', '复核未通过', undefined, false, summaryPath);
+    const verdict = store.why('T-escalation').findLast((e) => e.event_type === 'review_verdict')!;
+    const payload = JSON.parse(verdict.payload_json) as { full_summary?: string; has_blocker?: boolean; max_severity?: string };
+    assert.equal(payload.has_blocker, true);
+    assert.equal(payload.max_severity, 'P0');
+    assert.match(payload.full_summary ?? '', /security auth bypass/);
+    const t = store.getTicket('T-escalation')!;
+    const c = { store, engine, adapter: engine.adapter } as Ctx;
+    const changed = await applyRunbookRules(c, { byId: new Map([[t.id, t]]), dead: new Map([[t.id, 'waiting_human']]) }, [{ id: 'unsafe-override', trigger: 'review_cap_non_blocker', action: 'approve_override' }]);
+    assert.equal(changed, false);
+    assert.equal(store.getTicket(t.id)!.state, 'waiting_human');
+    assert.equal(store.getTicket(t.id)!.reviewed_sha, null);
+  } finally { store.db.close(); fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
 test('review_cap approve_override is allowed only with machine-checked non-blocker evidence', async () => {
   const { dir, store, engine } = escalationFixture(0);
   try {
