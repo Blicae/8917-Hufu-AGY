@@ -1,13 +1,14 @@
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { executorFreezeKey, type ReviewSiblingHint } from './engine.ts';
 import { toObs } from './adapter.ts';
 import { redactSecrets } from './hooks.ts';
 import type { HufuStore } from './store.ts';
-import { appendLedgerEntry } from './token-ledger.ts';
+import { appendLedgerEntry, buildTicketSummaryLedger, classifyFailureKind, parseGitShortstat } from './token-ledger.ts';
 import { autoMergeReadyTickets, bindMr, markClosed, markMerged, reconcileReadyTicketMrs } from './mr-autopublish.ts';
 import { scopedTickets, syncBoundTrackerIssuesBestEffort } from './tracker-sync.ts';
-import { isSha40, type AutopilotState, type DispatchObservation, type SessionPolicy, type TicketRecord, type TrackerSnapshot } from './types.ts';
+import { isSha40, type AutopilotState, type DispatchObservation, type DispatchRecord, type SessionPolicy, type TicketRecord, type TrackerSnapshot } from './types.ts';
 import { resolveRefDirFor, sameWorktree } from './mcp-submit.ts';
 import { decideCardAction } from './mcp-cards.ts';
 import { type Ctx, DONE, admissionCfgFor, admissionFor, autoMergeEvidenceOk, clearKickPending, depsOf, enter, errRes, getKickPending, isExternalAutopilotLive, leave, liveAuthorizedConfig, maybeReloadConfig, okRes, oneLine, presentTicket, probeCached, probeIdentityOf, refreshHostHealth, repoOriginHost, sameTarget, setKickPending, strArr, writeStateMd } from './mcp-snapshot.ts';
@@ -341,6 +342,43 @@ async function maybeSyncDepBase(c: Ctx, t: TicketRecord): Promise<boolean> {
   }
   return false;
 }
+function receiptExtras(row: DispatchRecord, obs?: DispatchObservation): { reasoning_tokens: number | null; post_commit_linger_ms: number | null } {
+  let raw: Record<string, unknown> = {};
+  try { raw = JSON.parse(fs.readFileSync(row.receipt_path, 'utf8')) as Record<string, unknown>; } catch {}
+  const usage = raw.usage && typeof raw.usage === 'object' ? raw.usage as Record<string, unknown> : {};
+  const num = (v: unknown): number | null => typeof v === 'number' && Number.isFinite(v) && v >= 0 ? Math.floor(v) : null;
+  return {
+    reasoning_tokens: num(obs?.usage?.reasoning_tokens) ?? num(usage.reasoning_tokens),
+    post_commit_linger_ms: num(obs?.post_commit_linger_ms) ?? num(raw.post_commit_linger_ms),
+  };
+}
+
+function appendMergedTicketSummaries(c: Ctx): void {
+  for (const ticket of scopedTickets(c)) {
+    if (ticket.state !== 'merged') continue;
+    const key = `ticket_summary_ledger:${ticket.id}`;
+    try {
+      if (!c.store.db.prepare('INSERT OR IGNORE INTO meta(key,value) VALUES (?,?)').run(key, JSON.stringify(ticket.updated_at)).changes) continue;
+      try {
+        const dispatches = c.store.db.prepare('SELECT * FROM dispatches WHERE ticket_id=? ORDER BY rowid').all(ticket.id) as unknown as DispatchRecord[];
+        const head = ticket.reviewed_sha || ticket.head_sha;
+        let diffStat: ReturnType<typeof parseGitShortstat> = null;
+        if (ticket.worktree && isSha40(ticket.base_sha) && isSha40(head)) {
+          try {
+            const text = execFileSync('git', ['-C', ticket.worktree, 'diff', '--shortstat', `${ticket.base_sha}..${head}`], {
+              encoding: 'utf8', shell: false, windowsHide: true, maxBuffer: 1024 * 1024,
+              env: { ...process.env, GIT_TERMINAL_PROMPT: '0' }, stdio: ['ignore', 'pipe', 'ignore'],
+            });
+            diffStat = parseGitShortstat(text);
+          } catch { /* 工作树已清理或对象不可读时保留 null。 */ }
+        }
+        const enriched = dispatches.map((d) => ({ ...d, ...receiptExtras(d) }));
+        appendLedgerEntry(path.join(c.store.dbDir, 'usage-ledger.jsonl'), buildTicketSummaryLedger(ticket, enriched, c.store.why(ticket.id), diffStat, c.project || path.basename(c.cwd)));
+      } catch { c.store.db.prepare('DELETE FROM meta WHERE key=?').run(key); }
+    } catch { /* 账本失败不阻塞合入或后续对账。 */ }
+  }
+}
+
 async function ingestTerminal(c: Ctx, obs: DispatchObservation): Promise<void> {
   try { await c.engine.ingest(obs); }
   finally {
@@ -352,13 +390,17 @@ async function ingestTerminal(c: Ctx, obs: DispatchObservation): Promise<void> {
         // 两个 MCP 进程可能同时拿到同一条在飞记录。只有一个进程能领取写入权。
         if (c.store.db.prepare('INSERT OR IGNORE INTO meta(key,value) VALUES (?,?)').run(key, JSON.stringify(row.finished_at)).changes) {
           try {
+            const ticket = c.store.getTicket(row.ticket_id), extras = receiptExtras(row, obs);
             appendLedgerEntry(file, {
               ts: row.finished_at, repo: c.project || path.basename(c.cwd), host: row.host,
               ticket_id: row.ticket_id, dispatch_id: row.dispatch_id, role: row.role,
-              executor: row.executor, family: row.family, state: row.state,
+              executor: row.executor, family: row.family, state: row.state, entry_kind: 'dispatch',
               model_version: row.model_version ?? null, thinking: row.thinking ?? null,
               duration_ms: row.duration_ms ?? null, input_tokens: row.input_tokens ?? null,
               output_tokens: row.output_tokens ?? null, cache_read_tokens: row.cache_read_tokens ?? null,
+              stream_id: ticket?.stream_id ?? null, allowed_files_count: ticket?.allowed_files?.length ?? null,
+              reasoning_tokens: extras.reasoning_tokens, post_commit_linger_ms: extras.post_commit_linger_ms,
+              failure_kind: classifyFailureKind(c.store.why(row.ticket_id), row.state, row.error_code),
             });
           } catch { c.store.db.prepare('DELETE FROM meta WHERE key=?').run(key); }
         }
@@ -479,6 +521,9 @@ export async function syncInflight(c: Ctx, driver: 'mcp' | 'autopilot' = 'mcp'):
           continue;
         }
         const siblings = t.review_group ? reviewSiblingHints(c, t) : undefined;
+        if (t.verify_commands?.length || (t.host !== 'local' && t.allowed_files?.length)) {
+          c.store.audit(t.id, 'verify_started', String(t.hops), null, { revision: t.revision, hop: t.hops });
+        }
         const br = await c.engine.beginReviews(t.id, Math.min(needRev, left), reviewMax, siblings);
         if (br.ok && br.executors?.length) markStartedHost(t.host, br.executors.length);
         if (br.reason === 'clean_commit_nudge') { changed = true; c.syncQueued = true; }
@@ -526,6 +571,7 @@ export async function syncInflight(c: Ctx, driver: 'mcp' | 'autopilot' = 'mcp'):
         if ((await reconcileTicketMerge(c, row, { mode: 'sync_branch' })) === 'merged') changed = true;
       }
     }
+    if (!expired()) appendMergedTicketSummaries(c);
     for (const g of c.store.listGc()) {
       if (expired()) break;
       if (!inScope(g.ticket_id)) continue;
@@ -554,7 +600,10 @@ export async function syncInflight(c: Ctx, driver: 'mcp' | 'autopilot' = 'mcp'):
         if (skipAuditDedup(c, g.ticket_id, rev, 'auto_gc_skip', (e as Error).message || 'gc_failed')) changed = true;
       }
     }
-      if (!expired()) syncBoundTrackerIssuesBestEffort(c.store, c.cwd, c.cfg, 'close_merged', scopedTickets(c));
+      if (!expired()) {
+        appendMergedTicketSummaries(c);
+        syncBoundTrackerIssuesBestEffort(c.store, c.cwd, c.cfg, 'close_merged', scopedTickets(c));
+      }
       pruneRuntimeMaps(c);
       if (changed) writeStateMd(c);
     } catch (e) { process.stderr.write(`[hufu] sync err: ${(e as Error).message}\n`); }
@@ -580,7 +629,10 @@ export function runCloseTicket(c: Ctx, args: Record<string, any>, flag: { mutate
     return { ticket: markClosed(c.store, { ...cur }, resMode, reason, 'manual_close') } as const;
   });
   if ('err' in txRes && txRes.err) return errRes(txRes.err);
-  if (txRes.ticket) syncBoundTrackerIssuesBestEffort(c.store, c.cwd, c.cfg, 'close_merged', [txRes.ticket]);
+  if (txRes.ticket) {
+    appendMergedTicketSummaries(c);
+    syncBoundTrackerIssuesBestEffort(c.store, c.cwd, c.cfg, 'close_merged', [txRes.ticket]);
+  }
   flag.mutated = true;
   return okRes({ ticket: presentTicket(txRes.ticket) });
 }
@@ -633,6 +685,7 @@ export async function runReconcile(c: Ctx, args: Record<string, any>, flag: { mu
       }
     } catch { skipped.push({ id: g.ticket_id, reason: 'gc_heal_error' }); }
   }
+  appendMergedTicketSummaries(c);
   syncBoundTrackerIssuesBestEffort(c.store, c.cwd, c.cfg, 'close_merged', wantIds ? c.store.listTickets().filter((t) => wantIds.includes(t.id)) : undefined);
   return okRes({ reconciled_merged, reconciled_closed, gc_healed, skipped });
 }

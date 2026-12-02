@@ -4,12 +4,13 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import {
-  appendLedgerEntry, extractCliUsage, readLedgerEntries, summarizeLedger,
-  type CliTokenUsage, type TokenLedgerEntry,
+  appendLedgerEntry, buildTicketSummaryLedger, classifyFailureKind, extractCliUsage, parseGitShortstat,
+  readLedgerEntries, summarizeLedger, type CliTokenUsage, type TokenLedgerEntry,
 } from '../src/token-ledger.ts';
+import type { AuditRecord, DispatchRecord, TicketRecord } from '../src/types.ts';
 
-function usage(input: number | null, output: number | null, cache: number | null): CliTokenUsage {
-  return { input_tokens: input, output_tokens: output, cache_read_tokens: cache };
+function usage(input: number | null, output: number | null, cache: number | null, reasoning?: number): CliTokenUsage {
+  return { input_tokens: input, output_tokens: output, cache_read_tokens: cache, ...(reasoning === undefined ? {} : { reasoning_tokens: reasoning }) };
 }
 
 function entry(over: Partial<TokenLedgerEntry> = {}): TokenLedgerEntry {
@@ -125,7 +126,7 @@ test('codex NDJSON sums turn.completed deltas and keeps agent_message text', () 
   const got = extractCliUsage(lines.map((row) => JSON.stringify(row)).join('\n'), { cli: 'codex' });
   assert.equal(got.format, 'codex');
   assert.equal(got.assistant_text, 'first\nsecond');
-  assert.deepEqual(got.usage, usage(150, 15, 40));
+  assert.deepEqual(got.usage, usage(150, 15, 40, 81));
 });
 
 test('pretty-printed codex turns sum, and token_count snapshots do not sum', () => {
@@ -251,7 +252,7 @@ test('grok headless json keeps text and VERDICT and is not classified as claude'
   assert.equal(hinted.assistant_text, 'Reviewed the diff.\n\nVERDICT: PASS');
   assert.equal(plain.assistant_text, hinted.assistant_text);
   assert.equal(hinted.assistant_text?.includes('hidden reasoning'), false);
-  assert.deepEqual(hinted.usage, usage(7210, 1893, 41000));
+  assert.deepEqual(hinted.usage, usage(7210, 1893, 41000, 412));
   assert.deepEqual(plain.usage, hinted.usage);
 
   const minimal = {
@@ -261,7 +262,7 @@ test('grok headless json keeps text and VERDICT and is not classified as claude'
   const mini = extractCliUsage(JSON.stringify(minimal), { cli: 'grok', family: 'xai' });
   assert.equal(mini.format, 'openai_compat');
   assert.equal(mini.assistant_text, 'VERDICT: PASS');
-  assert.deepEqual(mini.usage, usage(9, 2, 0));
+  assert.deepEqual(mini.usage, usage(9, 2, 0, 4));
 
   const incomplete = { text: 'partial reply\nVERDICT: PASS', stopReason: 'end_turn', sessionId: 'sess-partial', usage_is_incomplete: true };
   const missing = extractCliUsage(JSON.stringify(incomplete), { cli: 'grok' });
@@ -299,7 +300,7 @@ test('grok streaming-json concatenates text chunks and keeps the end usage total
   assert.equal(extractCliUsage(lines.map((row) => JSON.stringify(row)).join('\n')).format, 'openai_compat');
   assert.equal(got.assistant_text, 'Reviewed the diff.\n\nVERDICT: PASS');
   assert.equal(got.assistant_text?.includes('hidden reasoning'), false);
-  assert.deepEqual(got.usage, usage(200, 20, 8));
+  assert.deepEqual(got.usage, usage(200, 20, 8, 6));
 
   const turns = [
     { type: 'text', data: 'A' },
@@ -310,7 +311,7 @@ test('grok streaming-json concatenates text chunks and keeps the end usage total
   const summed = extractCliUsage(turns.map((row) => JSON.stringify(row)).join('\n'));
   assert.equal(summed.format, 'openai_compat');
   assert.equal(summed.assistant_text, 'AB');
-  assert.deepEqual(summed.usage, usage(14, 2, 2));
+  assert.deepEqual(summed.usage, usage(14, 2, 2, 9));
 
   const failed = {
     type: 'error',
@@ -322,7 +323,7 @@ test('grok streaming-json concatenates text chunks and keeps the end usage total
   const err = extractCliUsage(JSON.stringify(failed), { cli: 'grok' });
   assert.equal(err.format, 'openai_compat');
   assert.equal(err.assistant_text, 'partial\nVERDICT: PASS');
-  assert.deepEqual(err.usage, usage(3, 1, 0));
+  assert.deepEqual(err.usage, usage(3, 1, 0, 8));
 });
 
 test('Pi JSONL sums assistant turns and ignores user rows', () => {
@@ -381,6 +382,162 @@ test('unclosed brace lines do not swallow a later JSON usage line', () => {
   assert.ok(Date.now() - started < 5000);
   assert.equal(got.format, 'generic');
   assert.deepEqual(got.usage, usage(6, 1, 2));
+});
+
+test('reasoning tokens support Claude totals, Kimi thinking tokens, and Codex deltas', () => {
+  const claude = [
+    { type: 'assistant', message: { role: 'assistant', content: 'working', usage: { input_tokens: 2, output_tokens: 1, reasoning_tokens: 4 } } },
+    { type: 'result', result: 'done', usage: { input_tokens: 8, output_tokens: 3, cache_read_input_tokens: 1, reasoning_tokens: 9 } },
+  ].map((row) => JSON.stringify(row)).join('\n');
+  assert.deepEqual(extractCliUsage(claude, { cli: 'claude' }).usage, usage(8, 3, 1, 9));
+
+  const kimi = JSON.stringify({ output: 'done', usage: { input_tokens: 5, output_tokens: 2, thinking_tokens: 7 } });
+  assert.deepEqual(extractCliUsage(kimi, { cli: 'kimi', family: 'kimi' }).usage, usage(5, 2, null, 7));
+  assert.deepEqual(extractCliUsage(JSON.stringify({ usage: { input_tokens: 1, output_tokens: 1, reasoning_tokens: -2 } })).usage, usage(1, 1, null));
+});
+
+test('parseGitShortstat handles plural, singular, missing counters, and malformed output', () => {
+  assert.deepEqual(parseGitShortstat(' 3 files changed, 10 insertions(+), 2 deletions(-)\n'), { diff_files: 3, diff_ins: 10, diff_del: 2 });
+  assert.deepEqual(parseGitShortstat('1 file changed, 1 insertion(+)'), { diff_files: 1, diff_ins: 1, diff_del: 0 });
+  assert.deepEqual(parseGitShortstat('2 files changed, 4 deletions(-)'), { diff_files: 2, diff_ins: 0, diff_del: 4 });
+  assert.equal(parseGitShortstat(''), null);
+  assert.equal(parseGitShortstat('not a git shortstat'), null);
+});
+
+const audit = (event_type: string, created_at: string, summary = '', payload: Record<string, unknown> = {}): AuditRecord => ({
+  seq: 1, ticket_id: 'T-SUM', dispatch_id: null, event_type, summary, payload_json: JSON.stringify(payload), created_at,
+});
+
+test('classifyFailureKind separates scope, verification, review, and infrastructure failures', () => {
+  assert.equal(classifyFailureKind([audit('scope_violation', '2026-04-02T00:00:00.000Z')], 'done', null), 'scope_violation');
+  assert.equal(classifyFailureKind([audit('verify_failed', '2026-04-02T00:00:00.000Z', 'verify timed out')], 'done', null), 'verify_timeout');
+  assert.equal(classifyFailureKind([audit('verify_failed', '2026-04-02T00:00:00.000Z', 'tsc', { command: ['npm', 'run', 'typecheck'] })], 'done', null), 'typecheck_fail');
+  assert.equal(classifyFailureKind([audit('verify_failed', '2026-04-02T00:00:00.000Z', 'node --test')], 'done', null), 'test_fail');
+  assert.equal(classifyFailureKind([audit('verify_failed', '2026-04-02T00:00:00.000Z', 'custom lint')], 'done', null), 'verify_fail');
+  assert.equal(classifyFailureKind([audit('review_verdict', '2026-04-02T00:00:00.000Z', 'claude:fail')], 'fail', null), 'review_blocker');
+  assert.equal(classifyFailureKind([], 'error', 'INFRA_TIMEOUT'), 'infra');
+  assert.equal(classifyFailureKind([], 'done', null), null);
+});
+
+test('classifyFailureKind keeps the current dispatch scope and does not reuse earlier failures', () => {
+  const earlierScope = audit('scope_violation', '2026-04-02T00:00:00.000Z');
+  const currentDone = audit('impl_done', '2026-04-02T00:10:00.000Z');
+  assert.equal(classifyFailureKind([earlierScope, currentDone], 'done', null), null);
+
+  const currentScope = audit('scope_violation', '2026-04-02T00:10:01.000Z');
+  assert.equal(classifyFailureKind([earlierScope, currentDone, currentScope], 'done', null), 'scope_violation');
+
+  const currentStartFail = audit('start_fail', '2026-04-02T00:20:00.000Z');
+  assert.equal(classifyFailureKind([earlierScope, currentDone, currentStartFail], 'error', null), 'infra');
+});
+
+const summaryTicket = (state: TicketRecord['state'] = 'merged'): TicketRecord => ({
+  id: 'T-SUM', title: 'ledger summary', state, revision: 2, host: 'local', worktree: '/tmp/wt', branch: 'feat/summary',
+  target_branch: 'main', base_sha: 'a'.repeat(40), head_sha: 'b'.repeat(40), reviewed_sha: 'b'.repeat(40), author_family: 'openai',
+  mr_iid: null, mr_url: null, start_fails: 0, review_fails: 1, hops: 2, pending_input_json: '[]',
+  updated_at: '2026-04-02T00:40:00.000Z', stream_id: 'S-1', allowed_files: ['src/a.ts', 'src/b.ts'],
+});
+const summaryDispatch = (dispatch_id: string, role: 'impl' | 'review', executor: string, state: string, start: string, finish: string, duration_ms: number): DispatchRecord => ({
+  dispatch_id, ticket_id: 'T-SUM', revision: 1, role, executor, family: role === 'impl' ? 'openai' : 'claude', host: 'local', state,
+  remote_handle: null, exit_code: 0, error_code: null, retry_after_at: null, receipt_path: '', created_at: `2026-04-02T${start}.000Z`,
+  finished_at: `2026-04-02T${finish}.000Z`, duration_ms,
+});
+
+test('buildTicketSummaryLedger computes stages, diff size, executors, and rework outcome', () => {
+  const dispatches = [
+    summaryDispatch('i1', 'impl', 'codex', 'done', '00:00:00', '00:10:00', 600_000),
+    summaryDispatch('r1', 'review', 'claude', 'fail', '00:12:00', '00:15:00', 180_000),
+    summaryDispatch('i2', 'impl', 'kimi', 'done', '00:20:00', '00:30:00', 600_000),
+    summaryDispatch('r2', 'review', 'claude', 'pass', '00:32:00', '00:35:00', 180_000),
+  ];
+  const events = [
+    audit('impl_done', '2026-04-02T00:10:00.000Z'), audit('verify_started', '2026-04-02T00:10:00.000Z'), audit('review_bound', '2026-04-02T00:12:00.000Z'),
+    audit('review_verdict', '2026-04-02T00:15:00.000Z', 'claude:fail'), audit('impl_done', '2026-04-02T00:30:00.000Z'),
+    audit('verify_started', '2026-04-02T00:30:00.000Z'), audit('review_bound', '2026-04-02T00:32:00.000Z'),
+    audit('review_verdict', '2026-04-02T00:35:00.000Z', 'claude:pass'), audit('merged', '2026-04-02T00:40:00.000Z'),
+  ];
+  const got = buildTicketSummaryLedger(summaryTicket(), dispatches, events, { diff_files: 2, diff_ins: 30, diff_del: 4 }, 'acme/widgets');
+  assert.equal(got.entry_kind, 'ticket_summary');
+  assert.equal(got.dispatch_id, 'ticket_summary:T-SUM');
+  assert.equal(got.stream_id, 'S-1');
+  assert.equal(got.allowed_files_count, 2);
+  assert.deepEqual([got.diff_files, got.diff_ins, got.diff_del], [2, 30, 4]);
+  assert.deepEqual([got.impl_ms, got.verify_ms, got.review_ms, got.human_wait_ms], [1_200_000, 240_000, 360_000, 0]);
+  assert.equal(got.rework_rounds, 1);
+  assert.equal(got.merge_outcome, 'rework_pass');
+  assert.equal(got.coding_executor, 'kimi');
+  assert.equal(got.review_executor, 'claude');
+  assert.equal(got.reasoning_tokens, null);
+});
+
+test('buildTicketSummaryLedger sums failed verification rounds and excludes review-group queueing', () => {
+  const dispatches = [
+    summaryDispatch('i1', 'impl', 'codex', 'done', '00:00:00', '00:10:00', 600_000),
+    summaryDispatch('i2', 'impl', 'codex', 'done', '00:20:00', '00:30:00', 600_000),
+    summaryDispatch('r1', 'review', 'claude', 'pass', '00:42:00', '00:45:00', 180_000),
+  ];
+  const events = [
+    audit('impl_done', '2026-04-02T00:10:00.000Z'),
+    audit('verify_started', '2026-04-02T00:11:00.000Z'),
+    audit('verify_failed', '2026-04-02T00:13:00.000Z', 'tsc'),
+    audit('impl_done', '2026-04-02T00:30:00.000Z'),
+    audit('review_group_wait', '2026-04-02T00:31:00.000Z', 'api'),
+    audit('review_group_chain_wait', '2026-04-02T00:32:00.000Z', 'api'),
+    audit('verify_started', '2026-04-02T00:40:00.000Z'),
+    audit('review_bound', '2026-04-02T00:42:00.000Z'),
+    audit('review_verdict', '2026-04-02T00:45:00.000Z', 'claude:pass'),
+    audit('merged', '2026-04-02T00:50:00.000Z'),
+  ];
+  const got = buildTicketSummaryLedger(summaryTicket(), dispatches, events, null, 'acme/widgets');
+  assert.equal(got.verify_ms, 240_000);
+  assert.equal(got.merge_outcome, 'rework_pass');
+});
+
+test('buildTicketSummaryLedger treats quota replacement as a clean first pass', () => {
+  const dispatches = [
+    summaryDispatch('i0', 'impl', 'codex', 'quota', '00:00:00', '00:02:00', 120_000),
+    summaryDispatch('i1', 'impl', 'codex', 'done', '00:05:00', '00:10:00', 300_000),
+    summaryDispatch('r1', 'review', 'claude', 'pass', '00:12:00', '00:15:00', 180_000),
+  ];
+  const events = [
+    audit('quota_freeze', '2026-04-02T00:02:00.000Z'),
+    audit('impl_done', '2026-04-02T00:10:00.000Z'),
+    audit('verify_started', '2026-04-02T00:10:00.000Z'),
+    audit('review_bound', '2026-04-02T00:12:00.000Z'),
+    audit('review_verdict', '2026-04-02T00:15:00.000Z', 'claude:pass'),
+    audit('merged', '2026-04-02T00:20:00.000Z'),
+  ];
+  const got = buildTicketSummaryLedger(summaryTicket(), dispatches, events, null, 'acme/widgets');
+  assert.equal(got.rework_rounds, 0);
+  assert.equal(got.merge_outcome, 'clean_pass');
+  assert.equal(got.verify_ms, 120_000);
+});
+
+test('buildTicketSummaryLedger distinguishes clean pass, human override, and human wait', () => {
+  const impl = summaryDispatch('i1', 'impl', 'codex', 'done', '00:00:00', '00:10:00', 600_000);
+  const review = summaryDispatch('r1', 'review', 'claude', 'pass', '00:12:00', '00:15:00', 180_000);
+  const clean = buildTicketSummaryLedger(summaryTicket(), [impl, review], [], null, 'acme/widgets');
+  assert.equal(clean.merge_outcome, 'clean_pass');
+  assert.equal(clean.rework_rounds, 0);
+  assert.deepEqual([clean.diff_files, clean.diff_ins, clean.diff_del], [null, null, null]);
+
+  const overrideEvents = [
+    audit('review_verdict', '2026-04-02T00:16:00.000Z', 'claude:fail'),
+    audit('decide_card', '2026-04-02T00:18:00.000Z', 'approve_override'), audit('merged', '2026-04-02T00:20:00.000Z'),
+  ];
+  const overridden = buildTicketSummaryLedger(summaryTicket(), [impl, review], overrideEvents, null, 'acme/widgets');
+  assert.equal(overridden.merge_outcome, 'human_override');
+  assert.equal(overridden.human_wait_ms, 120_000);
+  assert.equal(overridden.ts, '2026-04-02T00:20:00.000Z');
+});
+
+test('legacy aggregation counts dispatch rows only and defaults old lines to dispatch', () => {
+  const summary = buildTicketSummaryLedger(summaryTicket(), [], [], null, 'acme/widgets');
+  const got = summarizeLedger([entry(), summary]);
+  assert.equal(got.runs, 1);
+  assert.equal(got.by_repo['acme/widgets']?.runs, 1);
+  assert.equal(entry().entry_kind, undefined);
+  assert.equal(summarizeLedger([{ ...entry(), entry_kind: 'dispatch' }]).runs, 1);
 });
 
 test('append-only ledger creates parents, skips corrupt lines, and aggregates across repo and host', () => {

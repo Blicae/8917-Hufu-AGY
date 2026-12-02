@@ -146,7 +146,9 @@ function seesProtocolError(line: string): boolean {
   const s = line.trim();
   if (!s.startsWith('{') || !s.endsWith('}')) return false;
   try {
-    const obj = JSON.parse(s) as { type?: unknown; is_error?: unknown; subtype?: unknown };
+    const obj = JSON.parse(s) as { type?: unknown; is_error?: unknown; subtype?: unknown; message?: unknown; error?: { message?: unknown } };
+    const message = typeof obj.message === 'string' ? obj.message : typeof obj.error?.message === 'string' ? obj.error.message : '';
+    if (/\b(?:reconnecting|retrying)\b/i.test(message)) return false;
     return Boolean(obj && typeof obj === 'object' && (obj.is_error === true || obj.type === 'error' || (obj.type === 'result' && obj.subtype === 'error')));
   } catch { return false; }
 }
@@ -301,7 +303,8 @@ async function handleWorker(statePath: string): Promise<number> {
   const safetyCapMs = configuredMs(process.env.HUFU_SAFETY_CAP_MS, 60_000, 24 * 60 * 60 * 1000) ?? SAFETY_CAP_MS;
   const graceMs = explicitTimeoutMs !== null ? Math.min(120_000, Math.max(200, Math.floor(explicitTimeoutMs / 2))) : 0;
   const checkMs = Math.min(1000, Math.max(50, Math.floor(Math.min(explicitTimeoutMs ?? SAFETY_CAP_MS, hardTimeoutMs ?? SAFETY_CAP_MS, silenceMs, tailGraceMs) / 4)));
-  let spawnedPid: number | undefined, childStartedMs: number | null = null, childFinishedMs: number | null = null, firedLimit = hardTimeoutMs ?? explicitTimeoutMs ?? safetyCapMs, watcher: fs.FSWatcher | null = null, prevHead: string | null = explicitTimeoutMs === null ? null : gitHead(req.worktree);
+  const initialHead = req.role === 'impl' || explicitTimeoutMs !== null ? gitHead(req.worktree) : null, commitBase = req.base_sha ?? initialHead;
+  let spawnedPid: number | undefined, childStartedMs: number | null = null, childFinishedMs: number | null = null, firedLimit = hardTimeoutMs ?? explicitTimeoutMs ?? safetyCapMs, watcher: fs.FSWatcher | null = null, prevHead: string | null = initialHead, firstCommitMs: number | null = null;
   const startedAt = performance.now(), logPath = path.join(runDir, 'output.log');
   let stdoutJsonLogTruncated = false;
   const asyncTaskkill = (pid: number, force: boolean) => { try { spawn('taskkill', [...(force ? ['/F'] : []), '/T', '/PID', String(pid)], { shell: false, windowsHide: true, stdio: 'ignore' }).on('error', () => {}); } catch {} };
@@ -355,8 +358,10 @@ async function handleWorker(statePath: string): Promise<number> {
       let pending = '', ended = false, prevBase64 = false;
       const onLine = (line: string) => {
         const trimmed = line.trim();
-        if (seesEndMarker(trimmed, req.role) && !markerArmed && !done && !killReason) { markerArmed = true; settleTimer = setTimeout(() => finishKill('settle'), tailGraceMs); }
-        if (seesProtocolError(trimmed)) sawProtocolError = true;
+        const endMarker = seesEndMarker(trimmed, req.role), protocolError = seesProtocolError(trimmed);
+        if (endMarker && !protocolError) sawProtocolError = false;
+        if (endMarker && !markerArmed && !done && !killReason) { markerArmed = true; settleTimer = setTimeout(() => finishKill('settle'), tailGraceMs); }
+        if (protocolError) sawProtocolError = true;
         if (trimmed.startsWith('{') && trimmed.endsWith('}')) onJsonLine(compactRunnerSignatures(trimmed));
         const { step, keep, base64 } = liveStep(line, rawWindow, prevBase64);
         prevBase64 = base64;
@@ -401,8 +406,11 @@ async function handleWorker(statePath: string): Promise<number> {
       const stamp = treeStamp(req.worktree); if (stamp > prevStamp) lastFsAt = performance.now(); prevStamp = stamp;
       const monoNow = performance.now(), elapsed = monoNow - startedAt, nowStalled = monoNow - (sawOutput ? lastOutputAt : startedAt) >= silenceMs;
       if (nowStalled !== stalled) { stalled = nowStalled; flushLive(); }
-      // 临门新提交也算心跳：临近超时起轮询 HEAD 指向，刚产出 commit 的 worker 续上滑动宽限而不被误杀（仍受 hardTimeoutMs / safetyCapMs 封顶）。
-      if (explicitTimeoutMs !== null && prevHead !== null && elapsed + graceMs >= explicitTimeoutMs) { const head = gitHead(req.worktree); if (head && head !== prevHead) { prevHead = head; lastFsAt = monoNow; } }
+      // 编码全程记录首次新提交；临门推进同时续上滑动宽限（仍受 hardTimeoutMs / safetyCapMs 封顶）。
+      const nearTimeout = explicitTimeoutMs !== null && prevHead !== null && elapsed + graceMs >= explicitTimeoutMs;
+      const head = req.role === 'impl' || nearTimeout ? gitHead(req.worktree) : prevHead;
+      if (req.role === 'impl' && firstCommitMs === null && head && commitBase && head !== commitBase) firstCommitMs = Date.now();
+      if (head && head !== prevHead) { prevHead = head; if (nearTimeout) lastFsAt = monoNow; }
       if (hardTimeoutMs !== null && elapsed >= hardTimeoutMs) { firedLimit = hardTimeoutMs; finishKill('timeout'); return; }
       if (elapsed >= safetyCapMs) { firedLimit = safetyCapMs; finishKill('timeout'); return; }
       if (explicitTimeoutMs === null || markerArmed || elapsed < explicitTimeoutMs) return;
@@ -457,6 +465,10 @@ async function handleWorker(statePath: string): Promise<number> {
   if (modelVersion) obs.model_version = modelVersion;
   if (thinkingTier) obs.thinking = thinkingTier;
   if (childStartedMs !== null) obs.worker_duration_ms = Math.max(0, (childFinishedMs ?? Date.now()) - childStartedMs);
+  if (req.role === 'impl') {
+    if (firstCommitMs === null && afterHead && commitBase && afterHead !== commitBase) firstCommitMs = childFinishedMs ?? Date.now();
+    obs.post_commit_linger_ms = firstCommitMs === null ? null : Math.max(0, (childFinishedMs ?? Date.now()) - firstCommitMs);
+  }
   writeJsonAtomic(req.receipt_path, obs);
   return 0;
 }
