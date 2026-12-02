@@ -63,7 +63,7 @@ let drawerOpen = true, surfacePreference: 'auto' | 'wide' | 'narrow' = 'auto';
 let wizard = createWizardState();
 const openTasks = new Set<string>(), openGates = new Set<string>(), openMrFiles = new Set<string>(), openMs = new Set<string>(), openStream = new Set<number>(), openDims = new Set<string>();
 const detailCache = new Map<string, { data?: DetailBody | null; loading?: boolean; err?: string }>();
-let seenSeq = 0, booted = false, lastViewHtml = '', lastCanvasHtml = '', lastWizardHtml = '', lastSyncIso = '', timer: ReturnType<typeof setTimeout> | undefined, last: Snap = {};
+let seenSeq = 0, booted = false, lastViewHtml = '', lastCanvasHtml = '', lastWizardHtml = '', lastDocHtml = '', lastSyncIso = '', timer: ReturnType<typeof setTimeout> | undefined, last: Snap = {};
 let connState: 'ok' | 'lost' = 'ok', pollFails = 0;
 const app = new App({ name: 'Hufu', version: PANEL_VERSION }, {});
 type ThemePref = 'auto' | 'light' | 'dark';
@@ -375,7 +375,8 @@ function render(): void {
   restoreFocus?.();
   const nextWizard = wizardHTML(last, wizard, rows);
   if (nextWizard !== lastWizardHtml) { lastWizardHtml = nextWizard; wizardRootEl.innerHTML = nextWizard; }
-  docRootEl.innerHTML = docPreviewHTML();
+  const nextDoc = docPreviewHTML();
+  if (nextDoc !== lastDocHtml) { lastDocHtml = nextDoc; docRootEl.innerHTML = nextDoc; }
   ensureTick();
 }
 async function loadDetail(id: string): Promise<void> {

@@ -139,8 +139,17 @@ test('panorama cards keep absolute wave coordinates and wide details live outsid
   const canvas = src.match(/function canvasHTML\([^]*?\n\}/)?.[0] ?? '';
   assert.match(canvas, /panoramaDetailHTML\(active\)/);
   assert.match(src, /id="doc-root"/);
-  assert.match(src, /docRootEl\.innerHTML = docPreviewHTML\(\)/);
+  assert.match(src, /docRootEl\.innerHTML = nextDoc/);
   assert.doesNotMatch(src.match(/function viewHTML\([^]*?\n\}/)?.[0] ?? '', /body \+ docPreviewHTML/);
+});
+
+test('unchanged document previews survive polling renders without DOM replacement', () => {
+  const src = readFileSync(new URL('../src/ui/panel.ts', import.meta.url), 'utf8');
+  const render = src.match(/function render\(\): void \{[^]*?\n\}/)?.[0] ?? '';
+  assert.match(src, /lastDocHtml/);
+  assert.match(render, /const nextDoc = docPreviewHTML\(\)/);
+  assert.match(render, /if \(nextDoc !== lastDocHtml\)/);
+  assert.doesNotMatch(render, /docRootEl\.innerHTML = docPreviewHTML\(\)/);
 });
 
 test('slot cards show configured capacity without copying one busy ticket into every slot', () => {
