@@ -228,16 +228,21 @@ function repo(t: TestContext) {
   return { dir, git, commit, base: commit('base') };
 }
 
-test('GC accepts allowlisted root files and build caches on both runners', async (t) => {
+test('GC accepts cache files and directories while preserving same-named regular files on both runners', async (t) => {
   const { dir } = repo(t);
   for (const file of ['.coverage', '.eslintcache', 'dist', 'tsconfig.tsbuildinfo', 'unknown.keep']) fs.writeFileSync(path.join(dir, file), 'fixture');
+  fs.mkdirSync(path.join(dir, 'nested', 'dist'), { recursive: true });
+  fs.writeFileSync(path.join(dir, 'nested', 'dist', 'bundle.js'), 'fixture');
+  fs.mkdirSync(path.join(dir, 'ordinary'));
+  fs.writeFileSync(path.join(dir, 'ordinary', 'dist'), 'fixture');
   const local = await makeAdapter(dir).inspectWorktree('local', dir);
   const remote = await makeAdapter(dir, pythonSsh).inspectWorktree('remote', dir);
   for (const view of [local, remote]) {
     assert.equal(view.clean, true);
-    assert.deepEqual(view.extra_ignored, ['unknown.keep']);
+    assert.deepEqual(view.extra_ignored.sort(), ['dist', 'ordinary/dist', 'unknown.keep']);
   }
-  assert.deepEqual((await makeAdapter(dir).inspectWorktree('local', dir, [])).extra_ignored.sort(), ['.coverage', '.eslintcache', 'dist', 'tsconfig.tsbuildinfo', 'unknown.keep']);
+  const noAllowlist = await makeAdapter(dir).inspectWorktree('local', dir, []);
+  assert.deepEqual(noAllowlist.extra_ignored.sort(), ['.coverage', '.eslintcache', 'dist', 'nested/dist', 'ordinary/dist', 'tsconfig.tsbuildinfo', 'unknown.keep']);
 });
 
 const pythonSsh: RunnerExec = async (bin, args, opts) => {

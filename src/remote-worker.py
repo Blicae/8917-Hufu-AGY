@@ -678,19 +678,28 @@ def handle_cancel(payload: dict) -> dict:
         atomic_write(r_path, {"schema_version": 1, "dispatch_id": did, "remote": "dead", "kind": "error", "summary": "cancelled"})
     return {"schema_version": 1, "dispatch_id": did, "remote": rem}
 
-def extra_ignored(nul_out: str, allow: list) -> list:
+def extra_ignored(nul_out: str, allow: list, root: Path) -> list:
     found = []
     allow_build_info = any(name in allow for name in ("dist", "build", ".cache"))
     for rec in nul_out.split("\0"):
         if not rec.startswith("!! "):
             continue
-        raw = rec[3:].replace("\\", "/")
+        raw = rec[3:]
         clean = raw.rstrip("/")
         if not clean:
             continue
-        parts = [p for p in clean.split("/") if p]
-        if not (any(p in allow for p in parts) or (allow_build_info and raw.endswith(".tsbuildinfo"))):
-            found.append(clean)
+        *dirs, name = clean.split("/")
+        if any(p in allow for p in dirs) or (allow_build_info and raw.endswith(".tsbuildinfo")):
+            continue
+        if name in allow:
+            if raw.endswith("/") or (not dirs and name in (".coverage", ".eslintcache")):
+                continue
+            try:
+                if (root / clean).is_dir():
+                    continue
+            except OSError:
+                pass  # Keep unverifiable entries.
+        found.append(clean)
     return found
 
 def inspect_wt(wt: str, allow: list) -> dict:
@@ -705,7 +714,7 @@ def inspect_wt(wt: str, allow: list) -> dict:
     ok = st.returncode == 0 and hd.returncode == 0 and sh.returncode == 0 and ig.returncode == 0
     s_lines = [ln for ln in sh.stdout.splitlines() if ln.strip()] if sh.returncode == 0 else []
     sc = -1 if sh.returncode != 0 else (len([ln for ln in s_lines if ln.startswith(f"On {cur_br}:") or ln.startswith(f"WIP on {cur_br}:")]) if cur_br and cur_br != "HEAD" else len(s_lines))
-    return {"clean": bool(ok and st.stdout.strip() == ""), "head_sha": h if SHA40_RE.fullmatch(h) else None, "stash_count": sc, "extra_ignored": extra_ignored(ig.stdout, allow) if ig.returncode == 0 else [], "status_text": st.stdout}
+    return {"clean": bool(ok and st.stdout.strip() == ""), "head_sha": h if SHA40_RE.fullmatch(h) else None, "stash_count": sc, "extra_ignored": extra_ignored(ig.stdout, allow, wtp) if ig.returncode == 0 else [], "status_text": st.stdout}
 
 def handle_inspect(payload: dict) -> dict:
     req = payload["req"]

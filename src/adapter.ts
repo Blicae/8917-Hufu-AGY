@@ -119,14 +119,20 @@ function detachLinks(root: string, tracked: Set<string>): string | null {
   }
   return null;
 }
-function extraIgnored(payload: string, allow: readonly string[]): string[] {
+function extraIgnored(payload: string, allow: readonly string[], root: string): string[] {
   const found: string[] = [], allowBuildInfo = ['dist', 'build', '.cache'].some((name) => allow.includes(name));
   for (const rec of payload.split('\0')) {
     if (!rec.startsWith('!! ')) continue;
-    const raw = rec.slice(3).replace(/\\/g, '/'), clean = raw.replace(/\/+$/, '');
-    const parts = clean.split('/').filter(Boolean);
+    const raw = rec.slice(3), clean = raw.replace(/\/+$/, '');
+    if (!clean) continue;
+    const parts = clean.split('/'), name = parts.pop()!;
     if (parts.some((p) => allow.includes(p)) || (allowBuildInfo && raw.endsWith('.tsbuildinfo'))) continue;
-    if (clean) found.push(clean);
+    if (allow.includes(name)) {
+      if (raw.endsWith('/') || (!parts.length && (name === '.coverage' || name === '.eslintcache'))) continue;
+      // Git can report a directory symlink or junction without a trailing slash.
+      try { if (fs.statSync(path.join(root, clean)).isDirectory()) continue; } catch { /* keep unverifiable entries */ }
+    }
+    found.push(clean);
   }
   return found;
 }
@@ -687,7 +693,7 @@ export class LocalRunnerAdapter implements RunnerAdapter {
     const h = head.code === 0 ? head.stdout.trim() : '', curBr = br.code === 0 ? br.stdout.trim() : '', ok = st.code === 0 && head.code === 0 && stash.code === 0 && ign.code === 0;
     const stashLines = stash.code === 0 ? stash.stdout.split(/\r?\n/).filter((l) => l.trim()) : [];
     const stashCnt = stash.code !== 0 ? -1 : curBr && curBr !== 'HEAD' ? stashLines.filter((l) => l.startsWith(`On ${curBr}:`) || l.startsWith(`WIP on ${curBr}:`)).length : stashLines.length;
-    return { clean: ok && st.stdout.trim() === '', head_sha: isSha40(h) ? h : null, stash_count: stashCnt, extra_ignored: ign.code === 0 ? extraIgnored(ign.stdout, allowed) : [], status_text: st.stdout };
+    return { clean: ok && st.stdout.trim() === '', head_sha: isSha40(h) ? h : null, stash_count: stashCnt, extra_ignored: ign.code === 0 ? extraIgnored(ign.stdout, allowed, worktree) : [], status_text: st.stdout };
   }
   hasPendingDrop(worktree: string, branch: string, expectedSha?: Sha40): boolean {
     const drop = this.pendingDrop.get(path.resolve(worktree));
@@ -747,7 +753,7 @@ export class LocalRunnerAdapter implements RunnerAdapter {
     if (ign.code !== 0) return { removed: false, error: 'ignored check failed' };
     const g2 = guard ? guard() : true;
     if (g2 === false) return { removed: false, error: 'auth_revoked' };
-    if (!forceDirty && Array.isArray(g2) && extraIgnored(ign.stdout, g2).length) return { removed: false, error: 'blocked by worktree inspection' };
+    if (!forceDirty && Array.isArray(g2) && extraIgnored(ign.stdout, g2, worktree).length) return { removed: false, error: 'blocked by worktree inspection' };
     const linkError = detachLinks(worktree, new Set(trk.stdout.split('\0').filter(Boolean))); if (linkError) return { removed: false, deferred: true, error: linkError };
     const pd = { common, branch, head: view.head_sha };
     if (!keepBranch) onPendingDrop?.(pd);
