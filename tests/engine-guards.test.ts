@@ -9,7 +9,7 @@ import { HufuEngine, extractReviewSeverity } from '../src/engine.ts';
 import { redactCommandArgv, redactTicketForView } from '../src/env.ts';
 import { decideCardAction } from '../src/mcp-cards.ts';
 import { HufuStore } from '../src/store.ts';
-import type { VerifyPatchDetail } from '../src/verify-gate.ts';
+import type { VerifyPatchCall, VerifyPatchDetail } from '../src/verify-gate.ts';
 import { fileMatchesAllowed, normalizeRepoPath, normalizeTicketSpec, type DispatchRecord, type RunnerAdapter, type TicketRecord, type WorkflowConfig } from '../src/types.ts';
 
 const BASE = 'a'.repeat(40);
@@ -256,7 +256,7 @@ test('in-scope diff, missing worktree, and non-git dir do not block review; remo
     assert.equal(store.why('far').some((e) => e.event_type === 'scope_violation' || e.event_type === 'verify_failed'), false);
 
     // 适配器提供 verifyPatch：远端不再短路，改走净室重放裁判（每票独立 host 键，避免上一票在审派发占住工作树）。
-    const seen: Parameters<NonNullable<RunnerAdapter['verifyPatch']>>[] = [];
+    const seen: Parameters<VerifyPatchCall>[] = [];
     let verdict: VerifyPatchDetail | null = null;
     ad.verifyPatch = async (...args) => { seen.push(args); return verdict; };
     const remoteTicket = (id: string, verify_commands: string[][]) => store.putTicket(ticket({
@@ -268,7 +268,8 @@ test('in-scope diff, missing worktree, and non-git dir do not block review; remo
     verdict = { ok: false, exit_code: 1, summary: 'scope_violation: src/other.ts', code: 'scope_violation', outside: ['src/other.ts'] };
     remoteTicket('far-scope', farCmd);
     assert.deepEqual(await engine.beginReviews('far-scope'), { ok: false, reason: 'scope_violation' });
-    assert.deepEqual(seen.at(-1), ['remote-far-scope', repo.wt, repo.base, repo.head, ['src/ok.ts'], farCmd]);
+    assert.deepEqual(seen.at(-1)!.slice(0, 6), ['remote-far-scope', repo.wt, repo.base, repo.head, ['src/ok.ts'], farCmd]);
+    assert.deepEqual(seen.at(-1)![6], { timeoutMs: 1_100_000 }, 'without an engine deadline the adapter gets the full op budget');
     assert.equal(store.getTicket('far-scope')!.state, 'queued');
     assert.deepEqual((JSON.parse(gateEvents('far-scope', 'scope_violation')[0]!.payload_json) as { outside: string[] }).outside, ['src/other.ts']);
     assert.equal(JSON.parse(store.getTicket('far-scope')!.pending_input_json).filter((x: string) => x.startsWith('scope_violation:')).length, 1);
@@ -303,6 +304,70 @@ test('in-scope diff, missing worktree, and non-git dir do not block review; remo
     assert.equal(ad.starts, startsBefore + 1);
     assert.equal(seen.length, 5);
     assert.equal(gateEvents('far-ok', 'scope_violation').length + gateEvents('far-ok', 'verify_failed').length, 0);
+  } finally { close(store, dir); }
+});
+
+test('verify gate spends the engine deadline before dispatching, blocks on a leftover clean room, and scopes remote tickets without commands', async () => {
+  const dir = tmp();
+  const repo = makeRepo(dir);
+  const { store, engine, ad } = boot(dir, () => repo.head);
+  const seen: Parameters<VerifyPatchCall>[] = [];
+  let verdict: VerifyPatchDetail | null = { ok: true, exit_code: 0, summary: 'verify_patch: ok', verifier_cleaned: true };
+  ad.verifyPatch = async (...args) => { seen.push(args); return verdict; };
+  const cmd = [[process.execPath, '-e', 'process.exit(0)']];
+  // 每票独立工作树路径：上一票进审后占住 repo.wt，同路径的下一票会被 worktree_busy 挡在门禁之前。
+  const queued = (id: string, p: Partial<TicketRecord> = {}) => store.putTicket(ticket({ id, worktree: path.join(dir, `wt-${id}`), base_sha: repo.base, allowed_files: ['src', 'docs'], verify_commands: cmd, ...p }));
+  const auditHas = (id: string, eventType: string) => store.why(id).some((e) => e.event_type === eventType);
+  try {
+    // 引擎 deadline 已过：不得再派发净室/远端校验（单命令可占 120s，远端整次可达十余分钟），票据原样留在队列。
+    queued('spent');
+    engine.deadlineMs = Date.now() - 1;
+    assert.deepEqual(await engine.beginReviews('spent'), { ok: false, reason: 'stale_or_busy' });
+    assert.equal(seen.length, 0, 'an exhausted deadline must not start a clean-room verification');
+    assert.equal(store.getTicket('spent')!.state, 'queued');
+    assert.equal(auditHas('spent', 'verify_failed') || auditHas('spent', 'scope_violation'), false);
+
+    // 剩余预算原样传给 adapter，且永不超过 op 上限。
+    engine.deadlineMs = Date.now() + 60_000;
+    const before = Date.now();
+    assert.deepEqual(await engine.beginReviews('spent'), { ok: true, executors: ['codex'] });
+    const budget = seen.at(-1)![6]!.timeoutMs!;
+    assert.ok(budget > 0 && budget <= engine.deadlineMs - before && budget <= 1_100_000, `budget ${budget}`);
+
+    // 校验中途预算耗尽：属引擎截止时间，不记 verify_failed、不追加返修输入。
+    verdict = { ok: false, exit_code: 1, summary: 'verify_patch: verify budget exhausted', budget_exhausted: true, verifier_cleaned: true };
+    queued('cut');
+    assert.deepEqual(await engine.beginReviews('cut'), { ok: false, reason: 'stale_or_busy' });
+    assert.equal(store.getTicket('cut')!.pending_input_json, '[]');
+    assert.equal(auditHas('cut', 'verify_failed'), false);
+
+    // 裁判工作树没清干净：即使命令全绿也阻断进审；缺少清理证明同样不放行。
+    verdict = { ok: true, exit_code: 0, summary: 'verify_patch: ok', verifier_cleaned: false };
+    queued('leftover');
+    assert.deepEqual(await engine.beginReviews('leftover'), { ok: false, reason: 'verify_failed' });
+    assert.match(store.getTicket('leftover')!.pending_input_json, /verifier clean room was left behind/);
+    assert.equal(store.getTicket('leftover')!.state, 'queued');
+    verdict = { ok: true, exit_code: 0, summary: 'verify_patch: ok' };
+    queued('unproven');
+    assert.deepEqual(await engine.beginReviews('unproven'), { ok: false, reason: 'verify_failed' });
+    assert.equal(reviewCount(store, 'unproven'), 0);
+
+    // 只配 allowed_files、未配 verify_commands 的远端票：同样要过范围校验，净室侧按空命令只判越界。
+    verdict = { ok: false, exit_code: 1, summary: 'scope_violation: src/other.ts', code: 'scope_violation', outside: ['src/other.ts'] };
+    store.putTicket(ticket({ id: 'scope-only', host: 'remote-scope-only', worktree: repo.wt, base_sha: repo.base, branch: 'feat/scope-only', allowed_files: ['src/ok.ts'] }));
+    assert.deepEqual(await engine.beginReviews('scope-only'), { ok: false, reason: 'scope_violation' });
+    assert.deepEqual(seen.at(-1)!.slice(0, 6), ['remote-scope-only', repo.wt, repo.base, repo.head, ['src/ok.ts'], []]);
+    assert.ok(seen.at(-1)![6]!.timeoutMs! <= 90_000, `scope-only budget ${seen.at(-1)![6]!.timeoutMs}`);
+    assert.equal(store.getTicket('scope-only')!.state, 'queued');
+    // 读不到 diff：等价于本地 scope_unread，不归咎实现。
+    verdict = { ok: false, exit_code: 1, summary: 'verify_patch: diff_read_failed: fatal: bad revision', verifier_cleaned: true };
+    assert.deepEqual(await engine.beginReviews('scope-only'), { ok: false, reason: 'scope_unread' });
+    assert.equal(auditHas('scope-only', 'scope_unread'), true);
+    assert.equal(auditHas('scope-only', 'verify_failed'), false);
+    // 范围合规：放行进审。
+    verdict = { ok: true, exit_code: 0, summary: 'verify_patch: ok', verifier_cleaned: true };
+    assert.deepEqual(await engine.beginReviews('scope-only'), { ok: true, executors: ['codex'] });
+    assert.equal(store.getTicket('scope-only')!.state, 'reviewing');
   } finally { close(store, dir); }
 });
 

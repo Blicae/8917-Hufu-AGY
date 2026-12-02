@@ -664,6 +664,9 @@ const END_TYPES = ['exec.result', 'result', 'turn.completed', 'end'];
 test('remote worker mirrors the TS assertion invariant, zombie state, and generic end frames', () => {
   const py = findPython();
   const NODE_SKIP_SAMPLE = ['✔ passing (0.6602ms)', '﹣ conditional (0.1078ms) # posix only', 'ℹ tests 2', 'ℹ suites 0', 'ℹ pass 1', 'ℹ fail 0', 'ℹ cancelled 0', 'ℹ skipped 1', 'ℹ todo 0', 'ℹ duration_ms 182.2451', ''].join('\n');
+  // 真实样本（Node 24.18）：仅 todo 的套件退出码恒为 0，ℹ pass 0 / ℹ todo 3；混合套件 1 pass + 1 skip + 3 todo。
+  const NODE_TODO_SAMPLE = ['✔ todo-pass (0.175ms) # TODO', '✖ todo-fail (0.13ms) # TODO', '✔ todo-call (0.1369ms) # TODO', 'ℹ tests 3', 'ℹ suites 0', 'ℹ pass 0', 'ℹ fail 0', 'ℹ cancelled 0', 'ℹ skipped 0', 'ℹ todo 3', 'ℹ duration_ms 206.7586', ''].join('\n');
+  const NODE_MIX_SAMPLE = ['✔ pass (0.9747ms)', '﹣ skipme (0.255ms) # why', '✔ todo-pass (0.175ms) # TODO', '✖ todo-fail (0.1ms) # TODO', '✔ todo-call (0.1369ms) # TODO', 'ℹ tests 5', 'ℹ suites 0', 'ℹ pass 1', 'ℹ fail 0', 'ℹ cancelled 0', 'ℹ skipped 1', 'ℹ todo 3', 'ℹ duration_ms 233.9344', ''].join('\n');
   const cases = [
     { argv: ['node', '--test', 'tests/'], output: 'ℹ tests 0\nℹ pass 0\nℹ fail 0\nℹ skipped 0\nℹ todo 0\n' },
     { argv: ['node', '--test', 'tests/skip.test.ts'], output: NODE_SKIP_SAMPLE },
@@ -685,6 +688,33 @@ test('remote worker mirrors the TS assertion invariant, zombie state, and generi
     { argv: ['node', 'smoke.js', '--test'], output: '' },
     { argv: ['node', '--require', 'tsx', '--test', 'a.test.ts'], output: '' },
     { argv: ['node', '--test'], output: '' },
+    // 常用测试入口（npm / pnpm / yarn / npx）、仅 todo 套件、pytest -q 无边框终局行、unittest：远端与本地必须同判。
+    { argv: ['npm', 'test'], output: 'build finished\n' },
+    { argv: ['npm', 'run', 'test:unit'], output: '' },
+    { argv: ['npm', '--prefix', './web', 'test', '--', '--grep', 'login'], output: '' },
+    { argv: ['npm.cmd', 't'], output: '' },
+    { argv: ['pnpm', 'test'], output: '' },
+    { argv: ['yarn', 'run', 'test'], output: '      Tests  1 skipped | 4 passed (5)\n' },
+    { argv: ['npx', 'vitest', 'run'], output: '  1 skipped | 4 passed (5)\n' },
+    { argv: ['pnpm', 'dlx', 'mocha', 'spec/'], output: '  2 passing (9ms)\n  1 pending\n' },
+    { argv: ['npm', 'exec', '--', 'playwright', 'test'], output: '  11 passed (2.0m)\n' },
+    { argv: ['yarn', 'ava'], output: '  12 tests passed\n' },
+    { argv: ['npm', 'install'], output: '' },
+    { argv: ['npm', 'install', 'jest'], output: '' },
+    { argv: ['npm', 'run', 'build'], output: '' },
+    { argv: ['npx', 'playwright', 'install'], output: '' },
+    { argv: ['playwright', 'codegen'], output: '' },
+    { argv: ['bun', 'test'], output: '' },
+    { argv: ['node', '--test', 'todo.test.ts'], output: NODE_TODO_SAMPLE },
+    { argv: ['node', '--test', 'mix.test.ts'], output: NODE_MIX_SAMPLE },
+    { argv: ['pytest', '-q'], output: '...                                                               [100%]\n3 passed in 0.13s\n' },
+    { argv: ['pytest', '-q'], output: '...sxX                                                                   [100%]\n3 passed, 1 skipped, 1 xfailed, 1 xpassed in 0.13s\n' },
+    { argv: ['pytest', '-q'], output: 'no tests ran in 0.00s\n' },
+    { argv: ['pytest', '-qq'], output: '...sxX   [100%]\n' },
+    { argv: ['python3.12', '-m', 'unittest', 'discover'], output: '----------------------------------------------------------------------\nRan 2 tests in 0.000s\n\nOK (skipped=1)\n' },
+    { argv: ['python', '-m', 'unittest'], output: 'Ran 0 tests in 0.000s\n\nNO TESTS RAN\n' },
+    { argv: ['python', '-m', 'pip', 'install', 'pytest'], output: 'Ran 2 tests in 0.000s\n\nOK\n' },
+    { argv: ['mocha', 'spec/'], output: '' },
   ];
   const lines = [
     '{"type":"exec.result","usage":{"input_tokens":7}}', '{"type":"result","is_error":true}', '{"type":"turn.completed"}', '{"type":"end"}',
@@ -826,6 +856,26 @@ test('remote worker heartbeat counts a late commit, keeps the sliding grace, bou
     assert.equal(frameRes.timed_out, false);
     assert.equal(frameRes.exit_code, 0);
     assert.ok(frameRes.worker_duration_ms < 10_000, `frame case took ${frameRes.worker_duration_ms}ms`);
+
+    // 5. 结束帧先到、随后进程挂住静默并越过常规超时：尾部宽限内停用普通超时判断（静默心跳宽限 1s 会先于尾部宽限到期），按正常完成收尾。
+    //    setInterval 维持事件循环：只打印一次的脚本在帧后自然退出，走不到尾部宽限。
+    const silent = path.join(tmp, 'silent');
+    initRepo(silent);
+    const silentScript = write('silent.js', ['setInterval(() => {}, 1000);', 'setTimeout(() => process.stdout.write(\'{"type":"exec.result"}\\n\'), 200);']);
+    const silentRes = await workerCase(py, tmp, 'silent', silent, silentScript, { timeout_ms: 2000, tail_grace_ms: 1500 });
+    assert.equal(silentRes.timed_out, false, `silent: timed out after ${silentRes.worker_duration_ms}ms`);
+    assert.equal(silentRes.exit_code, 0);
+    assert.ok(silentRes.worker_duration_ms < 3500, `silent case took ${silentRes.worker_duration_ms}ms`);
+    assert.equal(finalizeRawResult(silentRes).kind, 'done');
+
+    // 6. 尾部宽限仍受总上限封顶：结束帧后挂死不能无限等。
+    const stuck = path.join(tmp, 'stuck');
+    initRepo(stuck);
+    const stuckScript = write('stuck.js', ['setInterval(() => {}, 1000);', 'setTimeout(() => process.stdout.write(\'{"type":"exec.result"}\\n\'), 100);']);
+    const stuckRes = await workerCase(py, tmp, 'stuck', stuck, stuckScript, { timeout_ms: 1000, tail_grace_ms: 120_000 });
+    assert.equal(stuckRes.timed_out, true);
+    assert.ok(stuckRes.worker_duration_ms >= 1900 && stuckRes.worker_duration_ms < 5000, `stuck case took ${stuckRes.worker_duration_ms}ms`);
+    assert.equal(finalizeRawResult(stuckRes).error_code, 'INFRA_TIMEOUT');
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
@@ -906,8 +956,84 @@ test('verify-patch op replays the allowed patch in a detached verifier worktree,
 
     const invalid = await verify({ base_sha: 'deadbeef', allowed_files: ['src/ok.ts'], verify_commands: [] });
     assert.deepEqual(invalid.out, { ok: false, exit_code: 1, summary: 'verify_patch: invalid worktree, base_sha or head_sha', verifier_cleaned: true });
+
+    // 只判范围（空命令）：不建裁判工作树；越界照常拦截。
+    const scopeOnly = await verify({ allowed_files: ['src/ok.ts'], verify_commands: [] });
+    assert.deepEqual(scopeOnly, { code: 0, out: { ok: true, exit_code: 0, summary: 'verify_patch: ok', verifier_cleaned: true } });
+    assert.deepEqual(strays(), []);
+    assert.equal(worktrees(), 1);
+    const scopeWide = await verify({ head_sha: wide, allowed_files: ['src/ok.ts'], verify_commands: [] });
+    assert.equal((scopeWide.out as { code?: string }).code, 'scope_violation');
+    assert.deepEqual(strays(), []);
+
+    // 引擎剩余预算：写进远端请求并压低 ssh 超时；远端在预算尾部前掐断命令（留出清理余量，须先于 ssh 硬超时收敛），
+    // 以 budget_exhausted 收口（不归咎票据），裁判工作树照常清理。
+    const capped = await verify({ allowed_files: ['src/ok.ts'], verify_commands: [[process.execPath, '-e', 'setTimeout(() => {}, 30_000)']], timeout_ms: 20_000 });
+    assert.equal(sshTimeoutMs, 20_000, 'the remaining budget must cap the ssh call');
+    assert.equal((capped.out as { ok: boolean }).ok, false);
+    assert.equal((capped.out as { budget_exhausted?: boolean }).budget_exhausted, true, JSON.stringify(capped.out));
+    assert.equal((capped.out as { verifier_cleaned: boolean }).verifier_cleaned, true);
+    assert.equal(worktrees(), 1);
+    assert.deepEqual(strays(), []);
   } finally {
     if (savedCtx !== undefined) process.env.NODE_TEST_CONTEXT = savedCtx;
-    fs.rmSync(tmp, { recursive: true, force: true });
+    fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  }
+});
+
+test('remote verifier cleanup does not report a clean room as cleaned while its worktree registration survives', () => {
+  const py = findPython();
+  const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'hufu-rw-drop-')));
+  const repo = path.join(tmp, 'repo');
+  const room = (name: string) => {
+    const holder = path.join(tmp, name);
+    git(repo, ['worktree', 'add', '--detach', path.join(holder, 'wt'), 'HEAD']);
+    return holder;
+  };
+  try {
+    initRepo(repo);
+    const [stale, unproven, clean] = [room('stale'), room('unproven'), room('clean')];
+    // 三种收尾：remove 失败但目录被兜底清掉（登记残留）、remove 成功但登记列表读不到（无法证明）、一切正常。
+    const probe = `
+import json, subprocess
+from pathlib import Path
+ns = {'__name__': 'rw_mod'}
+exec(Path(${JSON.stringify(srcPy)}).read_text(encoding='utf-8'), ns)
+real_git = ns['_git']
+def drop(holder, fail_remove, fail_list):
+    def fake_git(args, **kwargs):
+        if 'remove' in args and fail_remove:
+            return subprocess.CompletedProcess(args, 1, '', 'simulated remove failure')
+        if 'list' in args and fail_list:
+            return subprocess.CompletedProcess(args, 128, '', 'simulated list failure')
+        return real_git(args, **kwargs)
+    ns['_git'] = fake_git
+    try:
+        return ns['_drop_verifier'](Path(holder) / 'wt', Path(holder), ${JSON.stringify(repo)}, True)
+    finally:
+        ns['_git'] = real_git
+holder = ${JSON.stringify(stale)}
+holder2 = ${JSON.stringify(unproven)}
+holder3 = ${JSON.stringify(clean)}
+listing = real_git(['git', '-C', ${JSON.stringify(repo)}, 'worktree', 'list', '--porcelain'], capture_output=True, text=True).stdout
+print(json.dumps({
+    'stale': drop(holder, True, False),
+    'unproven': drop(holder2, False, True),
+    'clean': drop(holder3, False, False),
+    'dirs_gone': [not Path(h).exists() for h in (holder, holder2, holder3)],
+    'stale_registered': ns['parse_wt_entry'](listing, str(Path(holder) / 'wt'))[1],
+}))
+`;
+    const out = JSON.parse(execFileSync(py, ['-c', probe], { encoding: 'utf8', shell: false, windowsHide: true, env: { ...process.env, PYTHONIOENCODING: 'utf-8' } })) as { stale: boolean; unproven: boolean; clean: boolean; dirs_gone: boolean[]; stale_registered: boolean };
+    assert.equal(out.stale, false, 'a leftover worktree registration is not a cleaned clean room');
+    assert.equal(out.stale_registered, true, 'the failed remove really left the registration behind');
+    assert.equal(out.unproven, false, 'an unreadable worktree list cannot prove the registration is gone');
+    assert.equal(out.clean, true);
+    assert.deepEqual(out.dirs_gone, [true, true, true], 'the directory fallback runs regardless');
+    assert.equal(git(repo, ['worktree', 'list', '--porcelain']).split('\n').filter((l) => l.startsWith('worktree ')).length, 2, 'only the stale registration is left');
+    git(repo, ['worktree', 'prune']);
+    assert.equal(git(repo, ['worktree', 'list', '--porcelain']).split('\n').filter((l) => l.startsWith('worktree ')).length, 1);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 });

@@ -10,7 +10,7 @@ import { redactCommandArgv } from '../src/env.ts';
 import { computeFolderMerkleSnapshot, computeGitSnapshot } from '../src/snapshot-provider.ts';
 import { HufuStore } from '../src/store.ts';
 import type { HufuConfig, TicketRecord, WorkflowConfig } from '../src/types.ts';
-import { isTestCommand, parseTestAssertionInvariant, parseTestRunnerCounts, replayVerifyPatch, verifyPatchResponse, type VerifyPatchDetail, type VerifyGitPort } from '../src/verify-gate.ts';
+import { isTestCommand, parseTestAssertionInvariant, parseTestRunnerCounts, replayVerifyPatch, runVerifyCommand, verifyPatchBudgetMs, verifyPatchResponse, type VerifyBudget, type VerifyPatchCall, type VerifyPatchDetail, type VerifyGitPort } from '../src/verify-gate.ts';
 
 const IDENT = { GIT_AUTHOR_NAME: 'Hufu Test', GIT_AUTHOR_EMAIL: 'hufu-test@example.com', GIT_COMMITTER_NAME: 'Hufu Test', GIT_COMMITTER_EMAIL: 'hufu-test@example.com' };
 const FAMILIES: Record<string, string> = { 'coder-a': 'minimax', codex: 'openai' };
@@ -128,6 +128,72 @@ test('assertion invariant flags zero-test and skipped runs for known runners but
   assert.equal(isTestCommand(['node', '--test']), true);
 });
 
+test('assertion invariant recognizes common test entries and judges by the tests that actually executed', () => {
+  // 真实样本（Node 24.18）：仅含 todo 的套件无论成败退出码恒为 0，ℹ pass 0 / ℹ todo 3 —— 没有任何用例真正执行过。
+  const NODE_TODO_SAMPLE = ['✔ todo-pass (0.175ms) # TODO', '✖ todo-fail (0.13ms) # TODO', '✔ todo-call (0.1369ms) # TODO', 'ℹ tests 3', 'ℹ suites 0', 'ℹ pass 0', 'ℹ fail 0', 'ℹ cancelled 0', 'ℹ skipped 0', 'ℹ todo 3', 'ℹ duration_ms 206.7586', ''].join('\n');
+  // 真实样本：1 条通过 + 1 条 skip + 3 条 todo（其中一条断言失败）→ 实际执行 1 条。
+  const NODE_MIX_SAMPLE = ['✔ pass (0.9747ms)', '﹣ skipme (0.255ms) # why', '✔ todo-pass (0.175ms) # TODO', '✖ todo-fail (0.1ms) # TODO', '✔ todo-call (0.1369ms) # TODO', 'ℹ tests 5', 'ℹ suites 0', 'ℹ pass 1', 'ℹ fail 0', 'ℹ cancelled 0', 'ℹ skipped 1', 'ℹ todo 3', 'ℹ duration_ms 233.9344', ''].join('\n');
+  assert.deepEqual(parseTestRunnerCounts(NODE_TODO_SAMPLE), { run: 0, skipped: 0 });
+  assert.deepEqual(parseTestAssertionInvariant(['node', '--test', 'todo.test.ts'], NODE_TODO_SAMPLE), { run: 0, skipped: 0, fail: INVARIANT_ZERO });
+  assert.deepEqual(parseTestAssertionInvariant(['node', '--test', 'mix.test.ts'], NODE_MIX_SAMPLE), { run: 1, skipped: 1, fail: INVARIANT_SKIP });
+  assert.deepEqual(parseTestAssertionInvariant(['node', '--test', 'a.test.ts'], 'ℹ tests 5\nℹ pass 4\nℹ fail 0\nℹ cancelled 0\nℹ skipped 0\nℹ todo 1\n'), { run: 4, skipped: 0, fail: null });
+  // jest / vitest 的 todo 同样未执行：`Tests: 1 todo, 4 passed, 5 total` 只算 4 条。
+  assert.deepEqual(parseTestRunnerCounts('Tests: 1 todo, 4 passed, 5 total\n'), { run: 4, skipped: 0 });
+
+  // 票据常用入口 `npm test`：exit 0 却没有任何测试汇总（test 脚本只是 echo）即零执行，不得放行。
+  const silent = 'exit 0, nothing ran\n';
+  for (const argv of [
+    ['npm', 'test'], ['npm.cmd', 'test'], ['npm', 't'], ['npm', 'run', 'test'], ['npm', 'run', 'test:unit'], ['npm', '--silent', 'test'], ['npm', '--prefix', './web', 'test'],
+    ['npm', 'test', '--', '--grep', 'login'], ['pnpm', 'test'], ['pnpm', 'run', 'test'], ['yarn', 'test'], ['yarn', 'run', 'test'],
+    ['npx', 'jest'], ['npx.cmd', '--yes', 'vitest', 'run'], ['pnpm', 'dlx', 'mocha', 'spec/'], ['npm', 'exec', '--', 'playwright', 'test'], ['yarn', 'ava'],
+    ['mocha', 'spec/'], ['playwright', 'test'], ['ava'], ['python', '-m', 'unittest'], ['python3.12', '-m', 'unittest', 'discover'],
+  ]) {
+    assert.equal(isTestCommand(argv), true, argv.join(' '));
+    assert.deepEqual(parseTestAssertionInvariant(argv, silent), { run: 0, skipped: 0, fail: INVARIANT_SILENT }, argv.join(' '));
+  }
+  // 非测试入口不误杀：装包、构建、lint、装浏览器等即使 exit 0 且无汇总也放行。
+  for (const argv of [
+    ['npm', 'install'], ['npm', 'ci'], ['npm', 'install', 'jest'], ['npm', 'run', 'build'], ['npm', 'run', 'lint'], ['npm', '--prefix', './web', 'run', 'build'], ['npm', 'publish'],
+    ['pnpm', 'add', 'vitest'], ['pnpm', 'run', 'build'], ['yarn', 'build'], ['npx', 'playwright', 'install'], ['npx', 'tsc', '--noEmit'], ['npm', 'exec', '--', 'tsc'],
+    ['playwright', 'install'], ['playwright', 'codegen'], ['python', '-m', 'pip', 'install', 'pytest'], ['bun', 'test'], ['deno', 'test'],
+  ]) {
+    assert.equal(isTestCommand(argv), false, argv.join(' '));
+    assert.equal(parseTestAssertionInvariant(argv, silent), null, argv.join(' '));
+  }
+
+  // 真实样本（pytest 9.1）：-q 的终局行没有等号边框，正常通过不能被判成零执行。
+  const PYTEST_Q_PASS = '...                                                               [100%]\n3 passed in 0.13s\n';
+  const PYTEST_Q_MIX = '...sxX                                                                   [100%]\n3 passed, 1 skipped, 1 xfailed, 1 xpassed in 0.13s\n';
+  assert.deepEqual(parseTestRunnerCounts(PYTEST_Q_PASS), { run: 3, skipped: 0 });
+  assert.deepEqual(parseTestAssertionInvariant(['pytest', '-q'], PYTEST_Q_PASS), { run: 3, skipped: 0, fail: null });
+  assert.deepEqual(parseTestAssertionInvariant(['pytest', '-q'], PYTEST_Q_MIX), { run: 5, skipped: 1, fail: INVARIANT_SKIP });
+  assert.deepEqual(parseTestAssertionInvariant(['pytest', '-q', '-rs'], '...sxX   [100%]\n=========================== short test summary info ===========================\nSKIPPED [1] test_sample.py:7: posix only\n3 passed, 1 skipped, 1 xfailed, 1 xpassed in 0.10s\n'), { run: 5, skipped: 1, fail: INVARIANT_SKIP });
+  assert.deepEqual(parseTestAssertionInvariant(['pytest', '-q'], 'no tests ran in 0.00s\n'), { run: 0, skipped: 0, fail: INVARIANT_ZERO });
+  // -qq 连终局行都不打印：没有执行证据。
+  assert.deepEqual(parseTestAssertionInvariant(['pytest', '-qq'], '...sxX   [100%]\n'), { run: 0, skipped: 0, fail: INVARIANT_SILENT });
+
+  // 真实样本（Python 3.12 unittest）：`Ran N tests` 含 skip，实际执行数要减掉 skipped。
+  const UNITTEST_SKIP = '----------------------------------------------------------------------\nRan 2 tests in 0.000s\n\nOK (skipped=1)\n';
+  assert.deepEqual(parseTestRunnerCounts(UNITTEST_SKIP), { run: 1, skipped: 1 });
+  assert.deepEqual(parseTestAssertionInvariant(['python', '-m', 'unittest', '-q'], UNITTEST_SKIP), { run: 1, skipped: 1, fail: INVARIANT_SKIP });
+  assert.deepEqual(parseTestAssertionInvariant(['python', '-m', 'unittest'], 'Ran 2 tests in 0.001s\n\nOK\n'), { run: 2, skipped: 0, fail: null });
+  assert.deepEqual(parseTestAssertionInvariant(['python', '-m', 'unittest'], 'Ran 2 tests in 0.001s\n\nFAILED (failures=1)\n'), { run: 2, skipped: 0, fail: null });
+  assert.deepEqual(parseTestAssertionInvariant(['python', '-m', 'unittest'], 'Ran 0 tests in 0.000s\n\nNO TESTS RAN\n'), { run: 0, skipped: 0, fail: INVARIANT_ZERO });
+
+  // npm test 常见的下游运行器：mocha / playwright / ava 的汇总行同样按实际执行数判定。
+  const MOCHA_MIX = '  Array\n    #indexOf()\n      ✓ should return -1 when the value is not present\n\n\n  2 passing (9ms)\n  1 pending\n';
+  assert.deepEqual(parseTestRunnerCounts(MOCHA_MIX), { run: 2, skipped: 1 });
+  assert.deepEqual(parseTestAssertionInvariant(['npm', 'test'], MOCHA_MIX), { run: 2, skipped: 1, fail: INVARIANT_SKIP });
+  assert.deepEqual(parseTestAssertionInvariant(['npm', 'test'], '  3 passing (12ms)\n'), { run: 3, skipped: 0, fail: null });
+  assert.deepEqual(parseTestAssertionInvariant(['npm', 'test'], '  2 pending\n  0 passing (1ms)\n'), { run: 0, skipped: 2, fail: INVARIANT_ZERO });
+  assert.deepEqual(parseTestAssertionInvariant(['npx', 'playwright', 'test'], '  11 passed (2.0m)\n  1 flaky\n  1 skipped\n'), { run: 11, skipped: 1, fail: INVARIANT_SKIP });
+  assert.deepEqual(parseTestAssertionInvariant(['npx', 'playwright', 'test'], '  11 passed (2.0m)\n  1 flaky\n'), { run: 11, skipped: 0, fail: null });
+  assert.deepEqual(parseTestAssertionInvariant(['yarn', 'ava'], '  12 tests passed\n'), { run: 12, skipped: 0, fail: null });
+  // 终局行之外的普通日志（`1 failed, 1 passed in 0.11s` 属 pytest；`Compiled in 1.5s` 不是汇总）不能冒充汇总。
+  assert.deepEqual(parseTestAssertionInvariant(['npm', 'test'], 'Compiled in 1.5s\n      Tests  10 passed (10)\n'), { run: 10, skipped: 0, fail: null });
+  assert.deepEqual(parseTestAssertionInvariant(['npm', 'test'], 'Compiled in 1.5s\n'), { run: 0, skipped: 0, fail: INVARIANT_SILENT });
+});
+
 test('verifyPatchResponse normalizes runner receipts and fails closed on transport errors', () => {
   assert.deepEqual(
     verifyPatchResponse({ code: 0, stdout: JSON.stringify({ ok: true, exit_code: 0, summary: 'verify_patch: ok', verifier_cleaned: true, assertions_run: 3, assertions_skipped: 0 }), stderr: '' }),
@@ -235,10 +301,11 @@ test('replayVerifyPatch surfaces infra failures without leaving a clean room beh
   const missing = await replayVerifyPatch({ ...noDeps, git: async () => ({ code: 128, stdout: '', stderr: 'fatal: bad revision' }) }, repo, base, 'f'.repeat(40), ['src'], []);
   assert.equal(missing.summary, 'verify_patch: diff_read_failed: fatal: bad revision');
   assert.equal(missing.verifier_cleaned, true);
-  // 模拟 git 传输：按子命令应答并记录调用序列。
+  // 模拟 git 传输：按子命令应答并记录调用序列。空命令只判范围（见下一个用例），带上命令才会走到建裁判工作树。
+  const noop = [[process.execPath, '-e', 'process.exit(0)']];
   const calls: string[][] = [];
   const blank: VerifyGitPort['git'] = async (_cwd, args) => { calls.push(args); return { code: 0, stdout: '', stderr: '' }; };
-  const noCommon = await replayVerifyPatch({ ...noDeps, git: blank }, repo, base, head, ['src'], []);
+  const noCommon = await replayVerifyPatch({ ...noDeps, git: blank }, repo, base, head, ['src'], noop);
   assert.equal(noCommon.summary, 'verify_patch: git_common_dir_failed');
   assert.equal(noCommon.verifier_cleaned, true);
   assert.deepEqual(calls.map((args) => args.slice(0, 2)), [['diff', '--no-renames'], ['rev-parse', '--path-format=absolute']]);
@@ -248,11 +315,64 @@ test('replayVerifyPatch surfaces infra failures without leaving a clean room beh
     if (args[0] === 'worktree') return { code: 1, stdout: '', stderr: 'cannot create worktree' };
     return { code: 0, stdout: args.includes('--git-common-dir') ? path.join(repo, '.git') : '', stderr: '' };
   };
-  const refused = await replayVerifyPatch({ ...noDeps, git: refusing }, repo, base, head, ['src'], []);
+  const refused = await replayVerifyPatch({ ...noDeps, git: refusing }, repo, base, head, ['src'], noop);
   assert.equal(refused.summary, 'verify_patch: worktree_add_failed: cannot create worktree');
   assert.equal(refused.verifier_cleaned, true);
   assert.equal(calls.some((args) => args.includes('remove')), false, 'nothing registered, so no remove call');
   assert.equal(worktreeCount(repo), 1);
+});
+
+test('replayVerifyPatch stops at the engine budget, checks scope only when no command is configured, and never calls a registered clean room cleaned', async (t) => {
+  const { repo, base, head } = makeRepo(t);
+  const adapter = createAdapter(cfg(), { repoDir: repo });
+  const verify = (commands: string[][], opts?: VerifyBudget) => (adapter.verifyPatch as VerifyPatchCall)('local', repo, base, head, ['src'], commands, opts) as Promise<VerifyPatchDetail | null>;
+  // 预算口径：无 deadline 取 op 上限；有 deadline 绝不超过剩余部分。
+  assert.equal(verifyPatchBudgetMs(undefined), 1_100_000);
+  assert.equal(verifyPatchBudgetMs(1000 + 500, 1000), 500);
+  assert.equal(verifyPatchBudgetMs(999, 1000), -1);
+
+  // 空命令 = 只判范围：不建裁判工作树、不跑任何东西。
+  assert.deepEqual(await verify([]), { ok: true, exit_code: 0, summary: 'verify_patch: ok', verifier_cleaned: true });
+  assert.deepEqual(await verify([], { timeoutMs: 1 }), { ok: true, exit_code: 0, summary: 'verify_patch: ok', verifier_cleaned: true });
+  assert.equal(worktreeCount(repo), 1);
+
+  // 预算内跑不完的命令：按预算耗尽收口（引擎截止时间，不归咎票据），后续命令不再执行，裁判工作树照常清理。
+  const cut = await verify([[process.execPath, '-e', 'setTimeout(() => {}, 30_000)'], [process.execPath, '-e', 'process.exit(0)']], { timeoutMs: 1500 });
+  assert.equal(cut?.ok, false);
+  assert.equal(cut?.budget_exhausted, true);
+  assert.equal(cut?.verifier_cleaned, true);
+  assert.equal(worktreeCount(repo), 1);
+  // 被时限掐断的命令带回 timedOut，区别于真实的非零退出。
+  const slow = await runVerifyCommand(repo, [process.execPath, '-e', 'setTimeout(() => {}, 5000)'], 300);
+  assert.equal(slow.ok, false);
+  assert.equal(slow.ok === false && slow.timedOut, true, 'budget-limited timeouts are distinguishable from real failures');
+  const failed = await runVerifyCommand(repo, [process.execPath, '-e', 'process.exit(2)'], 5000);
+  assert.equal(failed.ok === false && failed.timedOut, undefined);
+
+  // git worktree remove 失败后目录虽被兜底删除，Git 登记仍在：不算清理干净。
+  const realGit = (cwd: string, args: string[]): { code: number; stdout: string; stderr: string } => {
+    try {
+      return { code: 0, stdout: execFileSync('git', ['-C', cwd, ...args], { encoding: 'utf8', shell: false, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env, GIT_TERMINAL_PROMPT: '0' } }), stderr: '' };
+    } catch (e) {
+      const err = e as { status?: number | null; stdout?: string; stderr?: string };
+      return { code: err.status ?? 1, stdout: err.stdout ?? '', stderr: err.stderr ?? '' };
+    }
+  };
+  const noop = [[process.execPath, '-e', 'process.exit(0)']];
+  const refusingRemove: VerifyGitPort = { git: async (cwd, args) => (args[0] === 'worktree' && args[1] === 'remove' ? { code: 1, stdout: '', stderr: 'simulated remove failure' } : realGit(cwd, args)), linkDeps: async () => {} };
+  const stale = await replayVerifyPatch(refusingRemove, repo, base, head, ['src'], noop);
+  assert.equal(stale?.ok, true);
+  assert.equal(stale?.verifier_cleaned, false, 'a leftover worktree registration is not a cleaned clean room');
+  assert.match(git(repo, ['worktree', 'list', '--porcelain']), /hufu-verify-/);
+  git(repo, ['worktree', 'prune']);
+  assert.equal(worktreeCount(repo), 1);
+  // 登记列表读不到：无法证明已移除，同样按未清理处理（目录本身确实已删）。
+  const blindList: VerifyGitPort = { git: async (cwd, args) => (args[0] === 'worktree' && args[1] === 'list' ? { code: 128, stdout: '', stderr: 'simulated list failure' } : realGit(cwd, args)), linkDeps: async () => {} };
+  const unproven = await replayVerifyPatch(blindList, repo, base, head, ['src'], noop);
+  assert.equal(unproven?.ok, true);
+  assert.equal(unproven?.verifier_cleaned, false);
+  assert.equal(worktreeCount(repo), 1);
+  assert.deepEqual(git(repo, ['status', '--porcelain']), '');
 });
 
 test('pre-review gate runs local verify commands through the clean room and records assertion counts', async (t) => {
@@ -299,11 +419,21 @@ test('dual snapshots are stable across recomputation and sensitive to real chang
   fs.writeFileSync(path.join(repo, 'src', 'a.ts'), 'export const a = 2;\n');
   const dirty = computeGitSnapshot(repo);
   assert.notEqual(dirty.digest, snap.digest, 'uncommitted edits must move the git digest');
+  // 同一脏文件再次改内容：porcelain 状态行不变，摘要也必须跟着变；改回原内容则摘要复原。
+  fs.writeFileSync(path.join(repo, 'src', 'a.ts'), 'export const a = 3;\n');
+  const dirtier = computeGitSnapshot(repo);
+  assert.equal(git(repo, ['status', '--porcelain']), 'M src/a.ts');
+  assert.notEqual(dirtier.digest, dirty.digest, 'changing the content of an already-dirty file must move the git digest');
+  fs.writeFileSync(path.join(repo, 'src', 'a.ts'), 'export const a = 2;\n');
+  assert.equal(computeGitSnapshot(repo).digest, dirty.digest, 'restoring the content restores the digest');
   commitAll(repo, 'edit');
   const committed = computeGitSnapshot(repo);
   assert.notEqual(committed.digest, dirty.digest, 'committing the same edit must move the git digest again');
   fs.writeFileSync(path.join(repo, 'untracked.txt'), 'x\n');
-  assert.notEqual(computeGitSnapshot(repo).digest, committed.digest, 'untracked files must move the git digest');
+  const untracked = computeGitSnapshot(repo).digest;
+  assert.notEqual(untracked, committed.digest, 'untracked files must move the git digest');
+  fs.writeFileSync(path.join(repo, 'untracked.txt'), 'y\n');
+  assert.notEqual(computeGitSnapshot(repo).digest, untracked, 'editing an untracked file must move the git digest');
   fs.rmSync(path.join(repo, 'untracked.txt'));
   assert.equal(computeGitSnapshot(repo).digest, committed.digest);
   assert.throws(() => computeGitSnapshot(path.join(dir, 'nowhere')), /computeGitSnapshot/);

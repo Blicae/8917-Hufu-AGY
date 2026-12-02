@@ -483,6 +483,15 @@ def run_worker(state_file: Path) -> int:
             settled = True
             kill_tree(proc.pid)
             break
+        if elapsed >= hard_max_s:
+            # 总上限对尾部宽限同样生效：结束帧后挂死太久仍按超时处理，不能无限等。
+            timed_out = True
+            kill_tree(proc.pid)
+            break
+        if settle_at[0]:
+            # 结束帧已到：尾部宽限内停用普通超时判断（静默时心跳宽限可能先于尾部宽限到期，误判 INFRA_TIMEOUT），只等 settle_at 或总上限。
+            time.sleep(poll_s)
+            continue
         if elapsed + grace_s >= timeout_s:
             # 临门新提交也算心跳：临近超时起轮询 HEAD 指向，刚产出 commit 的 worker 续上滑动宽限（仍受 hard_max_s 封顶）。
             head = git_head(req["worktree"])
@@ -493,7 +502,7 @@ def run_worker(state_file: Path) -> int:
             with lock:
                 quiet_s = now - last_out[0]
             quiet_s = min(quiet_s, now - last_commit[0])
-            if quiet_s < grace_s and elapsed < hard_max_s:
+            if quiet_s < grace_s:
                 if not grace_notified:
                     grace_notified = True
                     try:
@@ -1313,16 +1322,30 @@ def handle_ensure_worktree(payload: dict) -> dict:
 
 VERIFY_GIT_TIMEOUT_S = 60.0
 VERIFY_CMD_TIMEOUT_S = 120.0
+# 有引擎预算时，预算尾部留给掐断命令与清理裁判工作树的时间；远端须在 ssh 侧同一预算的硬超时之前收敛。
+VERIFY_CLEANUP_RESERVE_S = 15.0
 VERIFY_ERR_RE = re.compile(r"^\s*(?:✖|FAIL\b|FAILED\b|ERROR\b|AssertionError\b|Error:|SyntaxError:|TypeError:|ReferenceError:|.*\berror TS\d+:)", re.I)
 TEST_EXACT_RE = re.compile(r"^--test$")
 SCRIPT_LIKE_RE = re.compile(r"[\\/]|\.[cm]?js$|\.ts$", re.I)
-TEST_BIN_RE = re.compile(r"^(?:pytest|py\.test)\d*(?:\.\d+)*(?:\.exe)?$|^(?:vitest|jest)(?:\.mjs|\.cjs|\.js|\.ts)?$", re.I)
 NODE_BIN_RE = re.compile(r"^node(?:\.exe)?$", re.I)
 PYTHON_BIN_RE = re.compile(r"^python\d*(?:\.\d+)?(?:\.exe)?$", re.I)
+PM_BIN_RE = re.compile(r"^(?:npm|pnpm|yarn)(?:\.cmd|\.exe)?$", re.I)
+NPX_BIN_RE = re.compile(r"^npx(?:\.cmd|\.exe)?$", re.I)
+TEST_SCRIPT_RE = re.compile(r"^(?:t|test)(?::[A-Za-z0-9_.-]+)?$")
+RUNNER_RE = re.compile(r"^(?:vitest|jest|mocha|ava)(?:\.mjs|\.cjs|\.js|\.ts)?$", re.I)
+PLAYWRIGHT_RE = re.compile(r"^playwright(?:\.mjs|\.cjs|\.js|\.ts)?$", re.I)
+PM_VALUE_FLAGS_RE = re.compile(r"^(?:-C|-p|-w|--prefix|--package|--workspace|--loglevel|--registry|--cache|--userconfig|--dir|--cwd)$")
 NODE_SUMMARY_RE = re.compile(r"(?:^|\n)\s*(?:ℹ|#)\s*(tests|pass|fail|cancelled|skipped|todo)\s+(\d+)")
-PYTEST_SUMMARY_RE = re.compile(r"^=+ (.*?) in [\d.]+s(?: \([^)]*\))? =+\s*$", re.M)
+# pytest 终局行：默认带等号边框，`-q` 下没有边框（`3 passed in 0.13s`）；正文须是逗号分隔的状态计数，普通日志 `Compiled in 1.5s` 不算。
+PYTEST_STATUS = r"\d+ (?:passed|failed|skipped|xfailed|xpassed|errors?|warnings?|deselected|rerun)"
+PYTEST_SUMMARY_RE = re.compile(r"^(?:=+ )?(?=\S)((?:%s)(?:, %s)*|no tests ran) in [\d.]+s(?: \([^)]*\))?(?: =+)?[ \t]*$" % ((PYTEST_STATUS,) * 2), re.M)
 VITEST_SUMMARY_RE = re.compile(r"^\s*Tests\s+([^\n]+)$", re.M)
 JEST_SUMMARY_RE = re.compile(r"^\s*Tests:\s+([^\n]+)$", re.M)
+# 逐行汇总：mocha（`2 passing` / `1 pending` / `1 failing`）、playwright（`11 passed (2.0m)` / `1 skipped` / `2 flaky`）、ava（`12 tests passed`）。
+LINE_SUMMARY_RE = re.compile(r"^\s*(\d+) (passing|pending|failing|passed|failed|skipped|flaky|todo|did not run|interrupted|tests? (?:passed|failed|skipped|todo))(?: \([^)]*\))?[ \t]*$", re.M)
+LINE_LABELS = {"passing": "passed", "pending": "skipped", "failing": "failed"}
+UNITTEST_SUMMARY_RE = re.compile(r"^Ran (\d+) tests? in [\d.]+s\s*$", re.M)
+UNITTEST_STATUS_RE = re.compile(r"^(OK|FAILED|NO TESTS RAN)(?: \(([^)]*)\))?\s*$", re.M)
 COUNT_RE = re.compile(r"(\d+)\s+(passed|failed|skipped|todo|xfailed|xpassed|errors?|deselected)")
 
 def _clip_failure(output: str) -> str:
@@ -1341,32 +1364,76 @@ def _node_runs_tests(args) -> bool:
             return False
     return False
 
+def _pm_positionals(args) -> list:
+    # 包管理器命令里的位置参数：跳过 run / exec / dlx 引导词、带值选项（`--prefix <dir>` 等）与主体之后的 `--` 透传段。
+    out = []
+    skip_value = False
+    for item in args:
+        a = str(item)
+        if skip_value:
+            skip_value = False
+            continue
+        if a == "--" and out:
+            break
+        if a.startswith("-"):
+            skip_value = bool(PM_VALUE_FLAGS_RE.match(a))
+            continue
+        if not out and a in ("run", "exec", "dlx"):
+            continue
+        out.append(a.lower())
+    return out
+
 def _test_command(argv) -> bool:
-    # “明显是测试命令”的判定与 verify-gate.ts 同构：node --test、pytest、vitest、jest；构建命令不在其列。
+    # “明显是测试命令”的判定与 verify-gate.ts 同构：node --test、pytest、unittest、vitest、jest、mocha、playwright test、ava，
+    # 以及 npm / pnpm / yarn / npx 的测试脚本与透传入口（npm test、yarn run test:unit、npx jest）；构建、装包命令不在其列。
     if not argv:
         return False
+    rest = [str(a) for a in argv[1:]]
     head = str(argv[0]).replace("\\", "/").rsplit("/", 1)[-1].lower()
-    if TEST_BIN_RE.match(head):
+    if PM_BIN_RE.match(head) or NPX_BIN_RE.match(head):
+        pos = _pm_positionals(rest)
+        subject = pos[0] if pos else ""
+        return bool(TEST_SCRIPT_RE.match(subject) or RUNNER_RE.match(subject) or (subject == "playwright" and len(pos) > 1 and pos[1] == "test"))
+    if PLAYWRIGHT_RE.match(head):
+        pos = _pm_positionals(rest)
+        return bool(pos and pos[0] == "test")
+    if re.match(r"^(?:pytest|py\.test)\d*(?:\.\d+)*(?:\.exe)?$", head) or RUNNER_RE.match(head):
         return True
-    if NODE_BIN_RE.match(head) and _node_runs_tests(argv[1:]):
+    if NODE_BIN_RE.match(head) and _node_runs_tests(rest):
         return True
-    return bool(PYTHON_BIN_RE.match(head) and len(argv) > 2 and argv[1] == "-m" and str(argv[2]).lower() in ("pytest", "py.test"))
+    return bool(PYTHON_BIN_RE.match(head) and len(rest) > 1 and rest[0] == "-m" and re.match(r"^(?:pytest|py\.test|unittest)$", rest[1]))
+
+def _count_pairs(text: str) -> dict:
+    return {kind.rstrip("s"): int(n) for n, kind in COUNT_RE.findall(text)}
 
 def _test_runner_counts(output: str):
+    # `run` 只数真正执行并有裁决的用例（pass + fail）：skip 未执行，仅含 todo 的套件退出码恒为 0，都不算执行证据。
     node = {k: int(v) for k, v in NODE_SUMMARY_RE.findall(output)}
     if "tests" in node:
         skipped = node.get("skipped", 0)
-        return {"run": max(0, node["tests"] - skipped), "skipped": skipped}
+        judged = "pass" in node or "fail" in node
+        run = node.get("pass", 0) + node.get("fail", 0) if judged else max(0, node["tests"] - skipped - node.get("todo", 0))
+        return {"run": run, "skipped": skipped}
     found = PYTEST_SUMMARY_RE.search(output)
-    if not found:
-        found = VITEST_SUMMARY_RE.search(output) or JEST_SUMMARY_RE.search(output)
-        kinds = ("passed", "failed", "todo")
-    else:
-        kinds = ("passed", "failed", "xfailed", "xpassed", "error")
-    if not found:
-        return None
-    pairs = {kind.rstrip("s"): int(n) for n, kind in COUNT_RE.findall(found.group(1))}
-    return {"run": sum(pairs.get(k, 0) for k in kinds), "skipped": pairs.get("skipped", 0)}
+    if found:
+        pairs = _count_pairs(found.group(1))
+        return {"run": sum(pairs.get(k, 0) for k in ("passed", "failed", "xfailed", "xpassed", "error")), "skipped": pairs.get("skipped", 0)}
+    found = VITEST_SUMMARY_RE.search(output) or JEST_SUMMARY_RE.search(output)
+    if found:
+        pairs = _count_pairs(found.group(1))
+        return {"run": pairs.get("passed", 0) + pairs.get("failed", 0), "skipped": pairs.get("skipped", 0)}
+    ran, status = UNITTEST_SUMMARY_RE.search(output), UNITTEST_STATUS_RE.search(output)
+    if ran and status:
+        # unittest 的 `Ran N tests` 把 skip 也算在内：减掉 skipped 才是实际执行数。
+        hit = re.search(r"skipped=(\d+)", status.group(2) or "")
+        skipped = int(hit.group(1)) if hit else 0
+        return {"run": 0 if status.group(1) == "NO TESTS RAN" else max(0, int(ran.group(1)) - skipped), "skipped": skipped}
+    lines = {}
+    for n, label in LINE_SUMMARY_RE.findall(output):
+        lines[LINE_LABELS.get(label, re.sub(r"^tests? ", "", label))] = int(n)
+    if lines:
+        return {"run": lines.get("passed", 0) + lines.get("failed", 0), "skipped": lines.get("skipped", 0)}
+    return None
 
 def _assertion_invariant(argv, output: str):
     # P-01 断言执行计数不变量：明显的测试命令必须留下可识别的运行器汇总且确有用例执行，skip 视作未执行证据。
@@ -1396,13 +1463,25 @@ def _file_matches_allowed(file: str, allowed: list) -> bool:
             return True
     return False
 
-def _run_verify_commands(verifier: str, commands: list) -> dict:
+def _budget_exhausted() -> dict:
+    # 耗尽的是引擎截止预算而非票据问题：门禁据此按 stale_or_busy 收口，不记 verify_failed。
+    return {"ok": False, "exit_code": 1, "summary": "verify_patch: verify budget exhausted", "budget_exhausted": True}
+
+def _run_verify_commands(verifier: str, commands: list, deadline=None) -> dict:
+    # 每条命令的时限取 120s 与剩余预算的较小者；deadline 为 None 表示没有引擎预算。
     env = build_worker_env({}, {})
     env.pop("HUFU_WORKER", None)
     env.pop("HUFU_DISABLE_HOOKS", None)
     run_total, skipped_total, counted = 0, 0, False
     for argv in commands:
-        proc = subprocess.run(argv, cwd=verifier, env=env, shell=False, creationflags=NO_WINDOW, capture_output=True, text=True, errors="replace", timeout=VERIFY_CMD_TIMEOUT_S)
+        window = VERIFY_CMD_TIMEOUT_S if deadline is None else min(VERIFY_CMD_TIMEOUT_S, deadline - time.monotonic())
+        if window <= 0:
+            return _budget_exhausted()
+        try:
+            proc = subprocess.run(argv, cwd=verifier, env=env, shell=False, creationflags=NO_WINDOW, capture_output=True, text=True, errors="replace", timeout=window)
+        except subprocess.TimeoutExpired:
+            # 时限被预算压短后掐断：耗尽的是引擎截止时间，不是票据问题。
+            return _budget_exhausted() if window < VERIFY_CMD_TIMEOUT_S else {"ok": False, "exit_code": 1, "summary": "verify_patch: verify command timed out", "command": argv}
         output = "\n".join(x for x in (proc.stdout or "", proc.stderr or "") if x)
         if proc.returncode != 0:
             return {"ok": False, "exit_code": proc.returncode, "summary": _clip_failure(output), "command": argv}
@@ -1440,12 +1519,27 @@ def _drop_verifier(verifier: Path, holder: Path, wt: str, created: bool) -> bool
             except OSError:
                 pass
     if created:
-        try:
-            _git(["git", "-C", wt, "worktree", "remove", "--force", str(verifier)], capture_output=True, text=True, errors="replace", timeout=VERIFY_GIT_TIMEOUT_S)
-        except Exception:
-            pass
+        # 目录被刚掐断的命令进程占着时 remove 会短暂失败：稍候重试，成功后登记与目录一并移除（兜底删目录只会留下登记）。
+        for attempt in range(4):
+            try:
+                if _git(["git", "-C", wt, "worktree", "remove", "--force", str(verifier)], capture_output=True, text=True, errors="replace", timeout=VERIFY_GIT_TIMEOUT_S).returncode == 0:
+                    break
+            except Exception:
+                break
+            if attempt < 3:
+                time.sleep(0.2 * (attempt + 1))
     shutil.rmtree(holder, ignore_errors=True)
-    return not verifier.exists()
+    if not created:
+        return not verifier.exists()
+    # 目录与 Git 工作树登记须双双移除才算清理干净：remove 失败后兜底删目录会留下登记；登记列表读不到同样按未清理处理，交给门禁阻断进审。
+    try:
+        lr = _git(["git", "-C", wt, "worktree", "list", "--porcelain"], capture_output=True, text=True, errors="replace", timeout=VERIFY_GIT_TIMEOUT_S)
+    except Exception:
+        return False
+    return not verifier.exists() and lr.returncode == 0 and not parse_wt_entry(lr.stdout, str(verifier))[1]
+
+class _BudgetSpent(Exception):
+    pass
 
 def handle_verify_patch(payload: dict) -> dict:
     # 净室裁判：先判 base..head 全量变更未越界，再基于 baseSha 新建 detached 临时工作树、仅重放白名单补丁并执行校验命令。
@@ -1455,6 +1549,14 @@ def handle_verify_patch(payload: dict) -> dict:
     base, head = str(req.get("base_sha") or ""), str(req.get("head_sha") or "")
     allowed = [x for x in (req.get("allowed_files") or []) if isinstance(x, str)]
     commands = [list(c) for c in (req.get("verify_commands") or []) if isinstance(c, list) and c and all(isinstance(a, str) for a in c)][:8]
+    try:
+        budget_ms = float(req.get("timeout_ms") or 0)
+    except (TypeError, ValueError):
+        budget_ms = 0.0
+    # 引擎剩余预算随 req.timeout_ms 送到远端，ssh 侧按同一预算硬超时：预算尾部必须留给掐断命令与清理裁判工作树，
+    # 否则客户端会先一步掐死 worker，净室登记与命令进程一并泄漏。没有预算时取各步自身的上限。
+    budget_s = budget_ms / 1000.0 if budget_ms > 0 else None
+    deadline = None if budget_s is None else time.monotonic() + max(0.0, budget_s - VERIFY_CLEANUP_RESERVE_S)
 
     def fail(summary: str, **extra) -> dict:
         # 尚未创建裁判工作树即失败：无残留；进入 try 后 finally 会用实际清理结果覆盖。
@@ -1464,15 +1566,32 @@ def handle_verify_patch(payload: dict) -> dict:
         return fail("verify_patch: invalid worktree, base_sha or head_sha")
 
     def vgit(*a, cwd=wt):
-        return _git(["git", "-C", cwd, *a], capture_output=True, text=True, errors="replace", timeout=VERIFY_GIT_TIMEOUT_S)
+        window = VERIFY_GIT_TIMEOUT_S if deadline is None else min(VERIFY_GIT_TIMEOUT_S, deadline - time.monotonic())
+        if window <= 0:
+            raise _BudgetSpent()
+        try:
+            return _git(["git", "-C", cwd, *a], capture_output=True, text=True, errors="replace", timeout=window)
+        except subprocess.TimeoutExpired as exc:
+            # 时限被预算压短后掐断算预算耗尽；否则是 git 步骤自身的 60s 超时，原样上抛。
+            if window < VERIFY_GIT_TIMEOUT_S:
+                raise _BudgetSpent() from exc
+            raise
 
-    names = vgit("diff", "--no-renames", "--name-only", "-z", f"{base}..{head}", "--")
-    if names.returncode != 0:
-        return fail("verify_patch: diff_read_failed: " + (names.stderr or names.stdout).strip()[:300])
-    outside = sorted(f for f in names.stdout.split("\0") if f and allowed and not _file_matches_allowed(f, allowed))
-    if outside:
-        return fail("scope_violation: " + ", ".join(outside[:20]), code="scope_violation", outside=outside[:100], allowed_files=allowed)
-    common = vgit("rev-parse", "--path-format=absolute", "--git-common-dir")
+    try:
+        names = vgit("diff", "--no-renames", "--name-only", "-z", f"{base}..{head}", "--")
+        if names.returncode != 0:
+            return fail("verify_patch: diff_read_failed: " + (names.stderr or names.stdout).strip()[:300])
+        outside = sorted(f for f in names.stdout.split("\0") if f and allowed and not _file_matches_allowed(f, allowed))
+        if outside:
+            return fail("scope_violation: " + ", ".join(outside[:20]), code="scope_violation", outside=outside[:100], allowed_files=allowed)
+        # 未配置校验命令 = 只判范围：不建裁判工作树，自然无残留。
+        if not commands:
+            return {"ok": True, "exit_code": 0, "summary": "verify_patch: ok", "verifier_cleaned": True}
+        common = vgit("rev-parse", "--path-format=absolute", "--git-common-dir")
+    except _BudgetSpent:
+        return _budget_exhausted()
+    except subprocess.TimeoutExpired:
+        return fail("verify_patch: verify command timed out")
     common_dir = common.stdout.strip()
     if common.returncode != 0 or not os.path.isabs(common_dir):
         return fail("verify_patch: git_common_dir_failed")
@@ -1486,20 +1605,22 @@ def handle_verify_patch(payload: dict) -> dict:
     created = False
     try:
         holder.mkdir(parents=True, exist_ok=True)
-        add = _git(["git", "-C", wt, "worktree", "add", "--detach", str(verifier), base], capture_output=True, text=True, errors="replace", timeout=VERIFY_GIT_TIMEOUT_S)
+        add = vgit("worktree", "add", "--detach", str(verifier), base)
         if add.returncode != 0:
             result = fail("verify_patch: worktree_add_failed: " + (add.stderr or add.stdout).strip()[:300])
         else:
             created = True
             patch = holder / "patch.diff"
-            diff = _git(["git", "-C", wt, "diff", "--binary", "--no-renames", "--full-index", f"--output={patch}", base, head, "--", *allowed], capture_output=True, text=True, errors="replace", timeout=VERIFY_GIT_TIMEOUT_S)
-            applied = _git(["git", "-C", str(verifier), "apply", "--index", "--whitespace=nowarn", str(patch)], capture_output=True, text=True, errors="replace", timeout=VERIFY_GIT_TIMEOUT_S) if (diff.returncode == 0 and patch.is_file() and patch.stat().st_size) else None
+            diff = vgit("diff", "--binary", "--no-renames", "--full-index", f"--output={patch}", base, head, "--", *allowed)
+            applied = vgit("apply", "--index", "--whitespace=nowarn", str(patch), cwd=str(verifier)) if (diff.returncode == 0 and patch.is_file() and patch.stat().st_size) else None
             if diff.returncode != 0 or (applied is not None and applied.returncode != 0):
                 err = (applied.stderr or applied.stdout) if applied is not None else (diff.stderr or diff.stdout)
                 result = fail("verify_patch: patch_replay_failed: " + err.strip()[:300])
             else:
                 _link_shared_deps(main_res, verifier)
-                result = _run_verify_commands(str(verifier), commands)
+                result = _run_verify_commands(str(verifier), commands, deadline)
+    except _BudgetSpent:
+        result = _budget_exhausted()
     except subprocess.TimeoutExpired:
         result = fail("verify_patch: verify command timed out")
     except Exception as exc:

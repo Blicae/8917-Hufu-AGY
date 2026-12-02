@@ -200,7 +200,8 @@ export class LocalRunnerAdapter extends TrackerOps implements RunnerAdapter {
     }
     return this.reqDir;
   }
-  protected async runner(op: string, payload: Record<string, unknown>, cwd?: string): Promise<RunResult> {
+  /** `budgetMs` 是引擎交给本次 op 的剩余预算：只收紧默认时限，不放宽。 */
+  protected async runner(op: string, payload: Record<string, unknown>, cwd?: string, budgetMs?: number): Promise<RunResult> {
     const file = path.join(this.reqTmpDir(), `hufu-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2)}.json`);
     const host = typeof payload.host === 'string' ? payload.host : '';
     const remote = Boolean(host && host !== 'local');
@@ -218,7 +219,7 @@ export class LocalRunnerAdapter extends TrackerOps implements RunnerAdapter {
     fs.writeFileSync(file, JSON.stringify(payload), { mode: 0o600 });
     this.ownReqFiles.add(file);
     let timedOut = false;
-    const timeoutMs = this.timeoutMs ?? (op === 'verify-patch' ? VERIFY_PATCH_OP_TIMEOUT_MS : op === 'publish-branch' ? 140_000 : remote && op === 'start' ? 45_000 : 20_000);
+    const timeoutMs = Math.min(this.timeoutMs ?? (op === 'verify-patch' ? VERIFY_PATCH_OP_TIMEOUT_MS : op === 'publish-branch' ? 140_000 : remote && op === 'start' ? 45_000 : 20_000), budgetMs ?? Infinity);
     try { const res = await this.exec(bin, [...baseArgs, op, '--request', file], { cwd, env: { ...runnerEnv, ...extraEnv }, timeoutMs }); timedOut = Boolean(res.timedOut); return res; }
     finally { if (!timedOut) { this.ownReqFiles.delete(file); try { fs.unlinkSync(file); } catch { /* transport file only */ } } }
   }
@@ -386,11 +387,12 @@ export class LocalRunnerAdapter extends TrackerOps implements RunnerAdapter {
     const stashCnt = stash.code !== 0 ? -1 : curBr && curBr !== 'HEAD' ? stashLines.filter((l) => l.startsWith(`On ${curBr}:`) || l.startsWith(`WIP on ${curBr}:`)).length : stashLines.length;
     return { clean: ok && st.stdout.trim() === '', head_sha: isSha40(h) ? h : null, stash_count: stashCnt, extra_ignored: ign.code === 0 ? extraIgnored(ign.stdout, allowed, worktree) : [], status_text: st.stdout };
   }
-  /** 净室/远端补丁校验：本地在独立裁判工作树重放白名单补丁，远端交给 remote-worker 的 verify-patch op。 */
-  async verifyPatch(host: string, worktree: string, baseSha: Sha40, headSha: Sha40, allowedFiles: string[], verifyCommands: string[][]): Promise<VerifyPatchResult | null> {
-    if (host !== 'local') return verifyPatchResponse(await this.runner('verify-patch', { host, worktree, base_sha: baseSha, head_sha: headSha, allowed_files: allowedFiles, verify_commands: verifyCommands }));
+  /** 净室/远端补丁校验：本地在独立裁判工作树重放白名单补丁，远端交给 remote-worker 的 verify-patch op；`opts.timeoutMs` 是引擎剩余预算（第 7 参，见 VerifyPatchCall），耗尽即止。空命令只判范围。 */
+  async verifyPatch(host: string, worktree: string, baseSha: Sha40, headSha: Sha40, allowedFiles: string[], verifyCommands: string[][], opts: { timeoutMs?: number } = {}): Promise<VerifyPatchResult | null> {
+    const timeoutMs = opts.timeoutMs && opts.timeoutMs > 0 ? Math.min(VERIFY_PATCH_OP_TIMEOUT_MS, Math.floor(opts.timeoutMs)) : undefined;
+    if (host !== 'local') return verifyPatchResponse(await this.runner('verify-patch', { host, worktree, base_sha: baseSha, head_sha: headSha, allowed_files: allowedFiles, verify_commands: verifyCommands, ...(timeoutMs ? { timeout_ms: timeoutMs } : {}) }, undefined, timeoutMs));
     const git = async (cwd: string, args: string[]) => this.exec('git', ['-C', cwd, ...args], { env: this.wEnv(), timeoutMs: VERIFY_GIT_TIMEOUT_MS });
-    return replayVerifyPatch({ git, linkDeps: (wt) => this.linkSharedDeps(wt) }, worktree, baseSha, headSha, allowedFiles, verifyCommands);
+    return replayVerifyPatch({ git, linkDeps: (wt) => this.linkSharedDeps(wt) }, worktree, baseSha, headSha, allowedFiles, verifyCommands, { timeoutMs });
   }
   hasPendingDrop(worktree: string, branch: string, expectedSha?: Sha40): boolean {
     const drop = this.pendingDrop.get(path.resolve(worktree));

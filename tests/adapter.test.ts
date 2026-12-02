@@ -10,6 +10,7 @@ import { CODEX_REVIEW_ARGS_POSIX, CODEX_REVIEW_ARGS_WINDOWS, codexReviewArgs, co
 import { HufuEngine } from '../src/engine.ts';
 import { HufuStore } from '../src/store.ts';
 import type { HufuConfig, RunnerAdapter, TicketRecord, WorktreeInspection } from '../src/types.ts';
+import type { VerifyPatchCall } from '../src/verify-gate.ts';
 
 const HEAD = 'b'.repeat(40);
 const BASE = '1'.repeat(40);
@@ -561,6 +562,13 @@ test('verifyPatch forwards the whitelist patch op to the remote runner and fails
     assert.match(failed?.summary ?? '', /^verify_patch: ssh verify-patch failed/);
     reply = { code: 0, stdout: JSON.stringify({ ok: false, exit_code: 0, summary: 'assertion_invariant: test command executed 0 tests (exit 0 fake green)', assertions_run: 0, assertions_skipped: 0, command: commands[0], verifier_cleaned: true }), stderr: '' };
     assert.deepEqual(await ad.verifyPatch!('remote-box', '/srv/wt', SRC, HEAD, ['src/ok.ts'], commands), { ok: false, exit_code: 0, summary: 'assertion_invariant: test command executed 0 tests (exit 0 fake green)', assertions_run: 0, assertions_skipped: 0, verifier_cleaned: true, command: commands[0] });
+    // 引擎剩余预算作为第 7 参传入：同时压低 runner 超时并写进远端请求，且永不超过 op 上限。
+    seen.length = 0;
+    reply = { code: 0, stdout: JSON.stringify({ ok: false, exit_code: 1, summary: 'verify_patch: verify budget exhausted', budget_exhausted: true, verifier_cleaned: true }), stderr: '' };
+    assert.deepEqual(await (ad.verifyPatch as VerifyPatchCall)('remote-box', '/srv/wt', SRC, HEAD, ['src/ok.ts'], commands, { timeoutMs: 5000 }), { ok: false, exit_code: 1, summary: 'verify_patch: verify budget exhausted', budget_exhausted: true, verifier_cleaned: true });
+    assert.deepEqual(seen, [{ op: 'verify-patch', payload: { host: 'remote-box', worktree: '/srv/wt', base_sha: SRC, head_sha: HEAD, allowed_files: ['src/ok.ts'], verify_commands: commands, timeout_ms: 5000 }, timeoutMs: 5000 }]);
+    await (ad.verifyPatch as VerifyPatchCall)('remote-box', '/srv/wt', SRC, HEAD, ['src/ok.ts'], commands, { timeoutMs: 9_000_000 });
+    assert.deepEqual([seen.at(-1)?.timeoutMs, seen.at(-1)?.payload.timeout_ms], [1_100_000, 1_100_000], 'a budget above the op cap is clamped to the cap');
   } finally {
     fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   }

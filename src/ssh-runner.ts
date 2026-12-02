@@ -210,7 +210,9 @@ export async function runSshOp(op: string, req: Record<string, any>, runnerEnv: 
     script, op, req, host_cfg: minHostCfg,
     ...(op === 'start' ? { executors: startExecutors ?? {}, families: startFamilies ?? {}, prompt_text: promptText, finalize_js: finalizeJs, ...(launch ? { launch } : {}), ...(inlineReady ? { inline_ready: true } : {}), ...(String(req.context_path ?? '') ? { context_text: contextText } : {}) } : {}),
   };
-  const res = await call(payload, op === 'verify-patch' ? VERIFY_PATCH_SSH_TIMEOUT_MS : op === 'publish-branch' ? 130_000 : op === 'start' ? 40_000 : 20_000);
+  // verify-patch 的 ssh 时限同样受引擎剩余预算（req.timeout_ms，随 payload 一并送到远端）收紧，只收紧不放宽；远端在预算尾部前自行收敛并清理。
+  const reqBudgetMs = typeof req.timeout_ms === 'number' && req.timeout_ms > 0 ? req.timeout_ms : Infinity;
+  const res = await call(payload, op === 'verify-patch' ? Math.min(VERIFY_PATCH_SSH_TIMEOUT_MS, reqBudgetMs) : op === 'publish-branch' ? 130_000 : op === 'start' ? 40_000 : 20_000);
   if (res.timedOut || res.code === null || res.code !== 0) {
     const msg = (res.stderr || res.stdout || (res.timedOut ? `ssh ${op} timeout` : `ssh ${op} failed (${res.errCode ?? res.code})`)).trim().slice(0, 500);
     if (op === 'start' || op === 'status') {
