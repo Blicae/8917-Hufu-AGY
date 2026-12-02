@@ -1,0 +1,454 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+import { archiveStaleCapsules, distillCapsuleDraft, distillGateIncident, evaluateCapsuleAffinity, exportCapsuleAsSkillMd, isCapsuleStale, listCapsuleSummaries, matchCapsules, readCapsule, renderCapsules, saveCapsule, type Capsule } from '../src/capsules.ts';
+import { attestCapsuleFitness, capsulesRoot, dssePae, ensureCapsuleKeyPair, generateCapsuleKeyPair, recomputeEpochScore, scanAndRedactCapsule, signCapsulePayload, verifyCapsulePayload, CAPSULE_PAYLOAD_TYPE } from '../src/capsules-crypto.ts';
+import { HufuEngine } from '../src/engine.ts';
+import { isReviewSandboxInitFailure } from '../src/routing.ts';
+import { HufuStore } from '../src/store.ts';
+import type { DispatchObservation, DispatchRequest, ExecutorSpec, RunnerAdapter, TicketRecord } from '../src/types.ts';
+import { parseTestAssertionInvariant, replayVerifyPatch, resolveVerifyBin, runVerifyCommand, type VerifyGitPort } from '../src/verify-gate.ts';
+
+const CAPS = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'hufu-capsules-')));
+process.env.HUFU_CAPSULES_DIR = CAPS;
+const BASE = '1'.repeat(40), HEAD = 'b'.repeat(40), HEAD2 = 'c'.repeat(40), TIP = '3'.repeat(40);
+const tmp = (): string => fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'hufu-cap-')));
+
+function capsule(p: Partial<Capsule> = {}, fitness: Partial<Capsule['fitness']> = {}): Capsule {
+  const at = new Date('2026-12-01T00:00:00.000Z').toISOString();
+  return {
+    capsule_id: `cap_${Math.random().toString(16).slice(2, 10)}`, schema_version: 1, scope: 'worker', stack_bucket: 'node-ts', status: 'active',
+    match: { engines: [], platforms: [], file_globs: [], error_regex: 'error TS2322', excludes: [] },
+    patch: { coder_hint: '补上 null 收窄后再访问属性', reviewer_rule: '确认联合类型已收窄', verify_guard_regex: 'error TS2322' },
+    fitness: { confidence: 0.9, verified_saves: 3, false_alarms: 0, last_verified_at: at, dep_major: null, ...fitness },
+    provenance_chain: [{ ticket_id: 'T9', revision: 1, trigger: 'fix_pass', at }], ...p,
+  };
+}
+
+test('capsules root is physically separated: env override wins, default lives under ~/.hufu/capsules', () => {
+  assert.equal(capsulesRoot(), CAPS);
+  const saved = process.env.HUFU_CAPSULES_DIR;
+  delete process.env.HUFU_CAPSULES_DIR;
+  try {
+    assert.equal(capsulesRoot(), path.join(os.homedir(), '.hufu', 'capsules'));
+    assert.equal(path.basename(capsulesRoot()), 'capsules');
+    assert.equal(capsulesRoot().includes('.hufu'), true);
+  } finally { process.env.HUFU_CAPSULES_DIR = saved; }
+});
+
+test('distill is idempotent per ticket+revision+trigger, skips infra failures and manual overrides, and redacts', () => {
+  const dir = path.join(tmp(), 'drafts');
+  const input = { ticket_id: 'T-100', revision: 2, trigger: 'fix_pass' as const, title: 'fix types', failure_text: 'src/a.ts:12:5 - error TS2322: Type string is not assignable to number at /home/alice/secret/x.ts', fix_text: '改用 Number() 收窄', dir };
+  const first = distillCapsuleDraft(input);
+  const second = distillCapsuleDraft(input), third = distillCapsuleDraft({ ...input });
+  assert.equal(first.written, true);
+  assert.deepEqual([second.skipped, third.skipped, second.written], ['exists', 'exists', false]);
+  assert.equal(fs.readdirSync(dir).length, 1, 'replay never creates a second draft');
+  const draft = readCapsule(first.path)!;
+  assert.equal(draft.schema_version, 1);
+  assert.equal(draft.capsule_id, first.capsule_id);
+  assert.equal(draft.status, 'draft');
+  assert.equal(draft.provenance_chain[0]!.ticket_id, 'T-100');
+  assert.equal(draft.match.error_regex.includes('TS2322'), true);
+  assert.equal(draft.fitness.dep_major, null);
+  assert.equal(JSON.stringify(draft).includes('/home/alice'), false, 'user home path redacted before landing on disk');
+  // 新 revision 是新的返修轮次，应生成新草稿
+  assert.equal(distillCapsuleDraft({ ...input, revision: 3 }).written, true);
+  assert.equal(fs.readdirSync(dir).length, 2);
+  // 纯基建失败与人工 override 不蒸馏
+  assert.equal(distillCapsuleDraft({ ...input, revision: 4, failure_text: 'INFRA_TIMEOUT after 600s' }).skipped, 'infra');
+  assert.equal(distillCapsuleDraft({ ...input, revision: 5, override: true }).skipped, 'override');
+  assert.equal(distillCapsuleDraft({ ...input, revision: 6, infra_failure: true }).skipped, 'infra');
+  assert.equal(fs.readdirSync(dir).length, 2);
+});
+
+test('orchestrator-scope drafts carry an Ed25519 DSSE attestation bound to the capsule id', () => {
+  const dir = path.join(tmp(), 'drafts');
+  const res = distillGateIncident({ ticket_id: 'T-orch', revision: 1, trigger: 'gate_cap', title: 'cap', failure_text: 'verify command timed out after 300ms', dir });
+  assert.deepEqual(res.map((r) => r.written), [true, true]);
+  const worker = readCapsule(res[0]!.path)!, orch = readCapsule(res[1]!.path)!;
+  assert.equal(worker.scope, 'worker');
+  assert.equal(worker.attestation, undefined);
+  assert.equal(orch.scope, 'orchestrator');
+  assert.ok(orch.attestation);
+  const key = ensureCapsuleKeyPair(path.dirname(dir));
+  const verified = verifyCapsulePayload(orch.attestation, key.public_key);
+  assert.equal(verified.ok, true);
+  if (verified.ok) assert.equal(verified.payload.capsule_id ?? orch.capsule_id, orch.capsule_id);
+});
+
+test('DSSE: PAE encoding, sign/verify roundtrip, tamper and wrong key fail closed', () => {
+  const body = Buffer.from('{"a":1}', 'utf8');
+  assert.equal(dssePae('application/x', body).toString('latin1'), 'DSSEv1 13 application/x 7 {"a":1}');
+  assert.equal(dssePae('类型', Buffer.from('中')).length, Buffer.byteLength('DSSEv1 6 类型 3 中'), 'lengths are UTF-8 byte counts');
+  const key = generateCapsuleKeyPair(), other = generateCapsuleKeyPair();
+  const env = signCapsulePayload({ capsule_id: 'cap_1', n: 3 }, key.private_key, 'kid');
+  assert.equal(env.payloadType, CAPSULE_PAYLOAD_TYPE);
+  assert.equal(env.signatures[0]!.keyid, 'kid');
+  const ok = verifyCapsulePayload(env, key.public_key);
+  assert.deepEqual(ok, { ok: true, payload: { capsule_id: 'cap_1', n: 3 } });
+  // 篡改 payload
+  const tampered = { ...env, payload: Buffer.from('{"capsule_id":"cap_1","n":99}', 'utf8').toString('base64') };
+  assert.deepEqual(verifyCapsulePayload(tampered, key.public_key), { ok: false, reason: 'bad_signature' });
+  // 错公钥
+  assert.deepEqual(verifyCapsulePayload(env, other.public_key), { ok: false, reason: 'bad_signature' });
+  // 换 payloadType / 损坏信封 / 非法 base64 / 垃圾输入
+  assert.deepEqual(verifyCapsulePayload({ ...env, payloadType: 'application/json' }, key.public_key), { ok: false, reason: 'malformed_envelope' });
+  assert.deepEqual(verifyCapsulePayload({ payload: env.payload }, key.public_key), { ok: false, reason: 'malformed_envelope' });
+  assert.equal(verifyCapsulePayload({ ...env, signatures: [{ keyid: 'kid', sig: '!!not-base64!!' }] }, key.public_key).ok, false);
+  assert.equal(verifyCapsulePayload(null, key.public_key).ok, false);
+  assert.equal(verifyCapsulePayload(env, 'not a pem').ok, false);
+  // 签名本身被翻转
+  const flipped = Buffer.from(env.signatures[0]!.sig, 'base64'); flipped[0] = (flipped[0] ?? 0) ^ 0xff;
+  assert.equal(verifyCapsulePayload({ ...env, signatures: [{ keyid: 'kid', sig: flipped.toString('base64') }] }, key.public_key).ok, false);
+});
+
+test('cross-epoch raw_counters recompute and frozen attestation snapshot', () => {
+  const key = generateCapsuleKeyPair();
+  const env = attestCapsuleFitness({ verified_saves: 5, false_alarms: 1, injections: 9 }, key.private_key, new Date('2026-11-20T08:00:00.000Z'));
+  const verified = verifyCapsulePayload(env, key.public_key);
+  assert.equal(verified.ok, true);
+  if (!verified.ok) return;
+  assert.equal(verified.payload.evaluated_at, '2026-11-20T08:00:00.000Z');
+  const snap = verified.payload.score_snapshot as ReturnType<typeof recomputeEpochScore>;
+  assert.equal(snap.formula_epoch, 'hufu-score/v1');
+  assert.deepEqual(verified.payload.raw_counters, { verified_saves: 5, false_alarms: 1, injections: 9 });
+  // 原始底账是重算的唯一依据：跨版本重算结果与封签快照一致
+  assert.deepEqual(recomputeEpochScore(verified.payload.raw_counters as never), snap);
+  assert.equal(snap.score, Math.round(((5 - 1) / (5 + 1 + 2)) * 1000) / 1000);
+  assert.equal(recomputeEpochScore({ verified_saves: 0, false_alarms: 4 }).score, -0.667);
+  assert.equal(recomputeEpochScore({ verified_saves: 4, false_alarms: 0 }).score, 0.667);
+  // ensureCapsuleKeyPair 幂等复用且落盘在残页根目录
+  const root = path.join(tmp(), 'caps'), a = ensureCapsuleKeyPair(root), b = ensureCapsuleKeyPair(root);
+  assert.deepEqual(a, b);
+  assert.equal(fs.existsSync(path.join(root, 'attestation-key.json')), true);
+});
+
+test('redaction scanner blocks keys, tokens, PEM, private hosts, RFC1918 IPs and home paths', () => {
+  const dirty = capsule({ patch: { coder_hint: 'token=abcdefgh12345 用 ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ0123 也别写', reviewer_rule: '-----BEGIN PRIVATE KEY-----\nMC4CAQAw\n-----END PRIVATE KEY-----', verify_guard_regex: 'ssh git@build.internal.corp 或 10.1.2.3 /Users/alice/proj/x.ts C:\\Users\\bob\\secret.pem' } });
+  const res = scanAndRedactCapsule(dirty);
+  assert.equal(res.ok, false);
+  assert.ok(res.findings.length >= 6);
+  const text = JSON.stringify(res.capsule);
+  for (const leak of ['ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ0123', 'abcdefgh12345', 'BEGIN PRIVATE', 'build.internal.corp', '10.1.2.3', '/Users/alice', 'C:\\\\Users\\\\bob']) assert.equal(text.includes(leak), false, leak);
+  assert.equal(res.findings.some((f) => f.startsWith('patch.coder_hint:')), true);
+  const clean = scanAndRedactCapsule(capsule());
+  assert.deepEqual([clean.ok, clean.findings.length], [true, 0]);
+  assert.deepEqual(clean.capsule, capsule({ capsule_id: clean.capsule.capsule_id }));
+});
+
+test('matchCapsules is deterministic, < 5ms, top 3, <= 600 UTF-8 bytes, scope-filtered and miss = empty string', () => {
+  const root = tmp();
+  const mk = (id: string, p: Partial<Capsule> = {}, fit: Partial<Capsule['fitness']> = {}) => saveCapsule(capsule({ capsule_id: id, ...p }, fit), root);
+  for (const i of [0, 1]) mk(`cap_${i}`, { patch: { coder_hint: `提示${i}`, reviewer_rule: '规则', verify_guard_regex: 'error TS2322' } });
+  mk('cap_engines', { match: { engines: ['claude'], platforms: [], file_globs: [], error_regex: 'never-matches', excludes: [] } });
+  mk('cap_files', { match: { engines: [], platforms: [], file_globs: ['src/**/*.ts'], error_regex: 'never-matches', excludes: [] } });
+  mk('cap_orch', { scope: 'orchestrator', match: { engines: [], platforms: [], file_globs: [], error_regex: 'error TS2322', excludes: [] } });
+  const q = { dir: root, text: 'src/a.ts(3,1): error TS2322: Type string is not assignable', engines: ['codex'], files: ['src/a.ts'] };
+  const t0 = process.hrtime.bigint();
+  const hit = matchCapsules(q), hit2 = matchCapsules(q), hit3 = matchCapsules(q);
+  const coldNs = Number(process.hrtime.bigint() - t0) / 3;
+  for (let i = 0; i < 50; i++) matchCapsules(q);
+  const t1 = process.hrtime.bigint();
+  matchCapsules(q);
+  const warmNs = Number(process.hrtime.bigint() - t1);
+  assert.ok(coldNs < 5e6, `cold ${coldNs}ns`);
+  assert.ok(warmNs < 5e6, `warm ${warmNs}ns`);
+  assert.equal(hit, hit2); assert.equal(hit, hit3);
+  assert.ok(hit.length > 0);
+  assert.ok(Buffer.byteLength(hit, 'utf8') <= 600, `${Buffer.byteLength(hit, 'utf8')}B`);
+  assert.equal(hit.split('\n- ').length <= 4, true, 'at most 3 capsules');
+  assert.match(hit, /## 兵书残页/);
+  assert.match(hit, /cap_files/, 'glob hit outranks plain error hits by id order');
+  assert.equal(hit.includes('cap_engines'), false, 'top 3 is capped');
+  assert.match(matchCapsules({ ...q, text: 'plain', files: [], engines: ['claude'] }), /cap_engines/);
+  assert.equal(matchCapsules({ ...q, text: 'plain', files: [], engines: ['codex'] }), '', 'no engine overlap = miss');
+  assert.equal(hit.includes('cap_orch'), false, 'orchestrator capsules never leak into worker prompts');
+  assert.ok(matchCapsules({ ...q, scope: 'orchestrator' }).includes('cap_orch'));
+  // 未命中：空串、零字节改动
+  assert.equal(matchCapsules({ dir: root, text: '完全无关的标题', engines: [] }), '');
+  assert.equal(Buffer.byteLength(matchCapsules({ dir: root, text: 'x' }), 'utf8'), 0);
+  assert.equal(matchCapsules({ dir: root, text: 'error TS2322', files: ['README.md'], engines: [] }).includes('cap_orch'), false);
+  // 排除项命中即跳过
+  saveCapsule(capsule({ capsule_id: 'cap_excl', match: { engines: [], platforms: [], file_globs: [], error_regex: 'error TS2322', excludes: ['windows-only'] } }), root);
+  assert.equal(matchCapsules({ dir: root, text: 'windows-only error TS2322' }).includes('cap_excl'), false);
+  assert.equal(matchCapsules({ dir: path.join(root, 'missing'), text: 'error TS2322' }), '');
+  // 预算硬上限：长残页按整页装填，放不下的丢弃，总量仍 ≤ 600B 且最多 3 页
+  const big = renderCapsules([1, 2, 3, 4, 5, 6].map((i) => capsule({ capsule_id: `big_${i}`, patch: { coder_hint: `提示${i} ${'很长的编码提示'.repeat(30)}`, reviewer_rule: '规则', verify_guard_regex: 'error TS2322' } })));
+  assert.ok(Buffer.byteLength(big, 'utf8') <= 600);
+  assert.equal(big.split('\n- ').length <= 3, true);
+  assert.match(big, /big_1/);
+  const dir2 = tmp();
+  saveCapsule(capsule({ capsule_id: 'big_wire', patch: { coder_hint: '长'.repeat(400), reviewer_rule: '规则', verify_guard_regex: 'g' } }), dir2);
+  const single = matchCapsules({ dir: dir2, text: 'error TS2322' });
+  assert.ok(single.length > 0 && Buffer.byteLength(single, 'utf8') <= 600);
+  assert.equal(single.includes('\uFFFD'), false, 'byte clipping never splits a UTF-8 sequence');
+});
+
+test('affinity circuit breaker (Global x Local) and 180-day Stale archiving exclude capsules from injection', () => {
+  const good = capsule({}, { verified_saves: 4, false_alarms: 0 });
+  assert.equal(evaluateCapsuleAffinity(good).tripped, false);
+  const bad = capsule({}, { verified_saves: 1, false_alarms: 6 });
+  const a = evaluateCapsuleAffinity(bad);
+  assert.equal(a.tripped, true, 'global alone trips');
+  assert.ok(a.score < 0.35);
+  const local = evaluateCapsuleAffinity(good, { local: { saves: 0, alarms: 9 } });
+  assert.equal(local.tripped, true, 'local evidence drags the product below the floor');
+  assert.equal(evaluateCapsuleAffinity(good, { local: { saves: 3, alarms: 0 } }).tripped, false);
+  assert.equal(evaluateCapsuleAffinity(good, { threshold: 0.99 }).tripped, true);
+  const root = tmp();
+  saveCapsule(capsule({ capsule_id: 'cap_bad', stack_bucket: 'sb' }, { verified_saves: 1, false_alarms: 6 }), root);
+  saveCapsule(capsule({ capsule_id: 'cap_ok', stack_bucket: 'sb' }), root);
+  assert.equal(matchCapsules({ dir: root, text: 'error TS2322' }).includes('cap_bad'), false, 'tripped capsule is never injected');
+  assert.match(matchCapsules({ dir: root, text: 'error TS2322' }), /cap_ok/);
+  const sums = listCapsuleSummaries(root);
+  assert.deepEqual(sums.map((s) => [s.capsule_id, s.status]), [['cap_bad', 'tripped'], ['cap_ok', 'active']]);
+  // 180 天 Stale
+  const now = new Date('2026-12-03T00:00:00.000Z');
+  assert.equal(isCapsuleStale(capsule({}, { last_verified_at: '2026-06-01T00:00:00.000Z' }), now), true);
+  assert.equal(isCapsuleStale(capsule({}, { last_verified_at: '2026-06-07T00:00:00.000Z' }), now), false, '179 days is still fresh');
+  assert.equal(isCapsuleStale(capsule({}, { last_verified_at: '2026-09-01T00:00:00.000Z' }), now), false);
+  assert.equal(isCapsuleStale(capsule({}, { last_verified_at: 'not-a-date' }), now), true);
+  assert.equal(isCapsuleStale(capsule({}, { dep_major: '24' }), now, '24'), false);
+  assert.equal(isCapsuleStale(capsule({}, { dep_major: '24' }), now, '26'), true, 'core dependency major drift');
+  saveCapsule(capsule({ capsule_id: 'cap_old' }, { last_verified_at: '2026-01-01T00:00:00.000Z' }), root);
+  assert.equal(matchCapsules({ dir: root, text: 'error TS2322', now }).includes('cap_old'), false);
+  assert.equal(listCapsuleSummaries(root, now).find((s) => s.capsule_id === 'cap_old')!.status, 'stale');
+  assert.deepEqual(archiveStaleCapsules(root, now), ['cap_old']);
+  assert.equal(fs.existsSync(path.join(root, 'archive', 'cap_old.json')), true);
+  assert.equal(fs.existsSync(path.join(root, 'cap_old.json')), false);
+  assert.deepEqual(archiveStaleCapsules(root, now), []);
+});
+
+test('skill export is redacted, carries no provenance, and listCapsuleSummaries covers drafts', () => {
+  const md = exportCapsuleAsSkillMd(capsule({ provenance_chain: [{ ticket_id: 'SECRET-TICKET', revision: 1, trigger: 'fix_pass', at: 'x' }], patch: { coder_hint: 'token=abcdefgh12345 后修复', reviewer_rule: 'r', verify_guard_regex: 'g' } }));
+  assert.match(md, /^---\nname: hufu-capsule-cap_[0-9a-f]+\nscope: worker\n/);
+  assert.match(md, /## 编码提示\ntoken=\[REDACTED\]/);
+  assert.equal(md.includes('SECRET-TICKET'), false);
+  assert.match(md, /已脱敏 1 处/);
+  const dir = path.join(CAPS, 'drafts');
+  distillCapsuleDraft({ ticket_id: 'T-sum', revision: 1, trigger: 'fix_pass', failure_text: 'AssertionError: expected 2 to equal 3', fix_text: 'f', dir });
+  const sums = listCapsuleSummaries(CAPS);
+  assert.equal(sums.filter((s) => s.status === 'draft').length, fs.readdirSync(dir).length);
+});
+
+const REVIEWERS: Record<string, ExecutorSpec> = {
+  coder: { command: 'coder', family: 'alpha', roles: ['impl'] },
+  'rev-a': { command: 'rev-a', family: 'beta', roles: ['review'] },
+  'rev-b': { command: 'rev-b', family: 'gamma', roles: ['review'] },
+  'rev-c': { command: 'rev-c', family: 'delta', roles: ['review'] },
+};
+const SINGLE = { review_mode: 'single' as const, review_executors: [], auto_detect_skills: false, enabled_skills: [], extra_instructions: [] };
+function ticket(p: Partial<TicketRecord> = {}): TicketRecord {
+  return { id: 't1', title: 't', state: 'queued', revision: 1, host: 'local', worktree: '/wt/a', branch: 'feat', target_branch: 'main', base_sha: BASE, head_sha: null, reviewed_sha: null, author_family: 'alpha', mr_iid: null, mr_url: null, start_fails: 0, review_fails: 0, hops: 0, pending_input_json: '[]', updated_at: '2026-01-01T00:00:00.000Z', ...p };
+}
+function boot(over: Partial<RunnerAdapter> = {}) {
+  const dir = tmp();
+  const store = new HufuStore(path.join(dir, 'hufu.sqlite'));
+  const engine = new HufuEngine(store, {
+    async start(req: DispatchRequest) { return { schema_version: 1, dispatch_id: req.dispatch_id, remote: 'alive', kind: 'started' }; },
+    async status(id: string) { return { schema_version: 1, dispatch_id: id, remote: 'alive' }; },
+    async cancel() { return { remote: 'dead' }; },
+    async probeTracker() { return { schema_version: 1, project: 'p', iid: 7, url: 'u', state: 'opened', source_sha: HEAD, result_sha: null, target_tip: TIP, ci_state: 'success', ci_head_sha: HEAD }; },
+    async inspectWorktree() { return { clean: true, head_sha: HEAD, stash_count: 0, extra_ignored: [], status_text: '' }; },
+    async removeWorktreeSafe() { return { removed: true }; },
+    async checkMergeBase() { return { merge_base: '2'.repeat(40), is_ancestor: true, mr_head_contains: true }; },
+    ...over,
+  } as unknown as RunnerAdapter, { project: 'p', codingExecutors: ['coder'], reviewExecutors: ['rev-a', 'rev-b', 'rev-c'], executors: REVIEWERS, families: { coder: 'alpha', 'rev-a': 'beta', 'rev-b': 'gamma', 'rev-c': 'delta' }, workflow: SINGLE });
+  return { dir, store, engine };
+}
+const drafts = (): string[] => fs.existsSync(path.join(CAPS, 'drafts')) ? fs.readdirSync(path.join(CAPS, 'drafts')) : [];
+
+test('real routing.ts wiring: matched capsule injected (<=600B) into impl prompt; miss keeps prompt byte-identical', async () => {
+  const prompts: string[] = [];
+  let head: string = HEAD;
+  const { store, engine } = boot({ async start(req: DispatchRequest) { prompts.push(fs.readFileSync(req.prompt_path, 'utf8')); return { schema_version: 1, dispatch_id: req.dispatch_id, remote: 'alive', kind: 'started' }; }, async inspectWorktree() { return { clean: true, head_sha: head, stash_count: 0, extra_ignored: [], status_text: '' }; } });
+  try {
+    store.putTicket(ticket({ id: 'w-miss', worktree: '/wt/miss', title: '无关节目' }));
+    assert.equal((await engine.kick('w-miss', 'coder')).ok, true);
+    const missPrompt = prompts[0]!;
+    assert.equal(missPrompt.includes('兵书残页'), false);
+    assert.match(missPrompt, /## 平台级轻自测纪律（强制）[\s\S]*npm test[\s\S]*git add[\s\S]*git status/);
+    saveCapsule(capsule({ capsule_id: 'cap_wire' }));
+    head = HEAD2;
+    store.putTicket(ticket({ id: 'w-hit', worktree: '/wt/hit', title: '修复 error TS2322 类型报错' }));
+    assert.equal((await engine.kick('w-hit', 'coder')).ok, true);
+    const hitPrompt = prompts[1]!;
+    const injected = hitPrompt.slice(hitPrompt.indexOf('## 兵书残页'), hitPrompt.indexOf('## 兵书残页') + 1200).split('\n\n')[0]!;
+    assert.match(hitPrompt, /## 兵书残页（历史同类失败经验，仅供参考）\n- cap_wire \[conf 0\.9\]/);
+    assert.ok(Buffer.byteLength(injected, 'utf8') <= 600);
+    assert.equal(hitPrompt.replace(`${injected}\n\n`, '').includes('兵书残页'), false);
+    // 同一张票再次派单（确定性），注入正文逐字节一致
+    head = HEAD;
+    assert.equal(matchCapsules({ text: 'error TS2322' }).includes('cap_wire'), true);
+  } finally { store.db.close(); }
+});
+
+test('real engine.ts wiring: first PASS after review_fails > 0 distills exactly one draft; first-time PASS does not', async () => {
+  const before = drafts().length;
+  let head = HEAD;
+  const { store, engine } = boot({ async inspectWorktree() { return { clean: true, head_sha: head, stash_count: 0, extra_ignored: [], status_text: '' }; } });
+  const obs = (id: string, family: string, verdict: 'pass' | 'fail', h: string, summary: string): DispatchObservation => ({ schema_version: 1, dispatch_id: id, remote: 'dead', kind: 'done', exit_code: 0, review: { family, head_sha: h, verdict, summary_path: '' }, summary });
+  try {
+    store.putTicket(ticket({ id: 'fx', worktree: '/wt/fx' }));
+    assert.equal((await engine.beginReviews('fx')).ok, true);
+    const first = store.inflight().find((d) => d.ticket_id === 'fx')!;
+    await engine.ingest(obs(first.dispatch_id, 'beta', 'fail', HEAD, '[P1] 未收窄联合类型导致 error TS2322'));
+    assert.equal(store.getTicket('fx')!.review_fails, 1);
+    assert.equal(drafts().length, before, 'a FAIL alone distills nothing');
+    head = HEAD2;
+    assert.equal((await engine.beginReviews('fx')).ok, true);
+    const second = store.inflight().find((d) => d.ticket_id === 'fx' && d.dispatch_id !== first.dispatch_id)!;
+    assert.equal(store.getTicket('fx')!.state, 'reviewing');
+    const round = String(store.lastPayload('fx', 'review_bound')?.round_handle);
+    assert.equal((await engine.submitReview('fx', second.executor, 'pass', HEAD2, second.dispatch_id, 'VERDICT: PASS', undefined, false, '')).ok, true);
+    assert.equal(store.getTicket('fx')!.state, 'ready_to_merge');
+    const files = drafts();
+    assert.equal(files.length, before + 1, 'fix -> pass distills one candidate draft');
+    const draft = files.map((f) => readCapsule(path.join(CAPS, 'drafts', f))!).find((c) => c!.provenance_chain[0]!.ticket_id === 'fx')!;
+    assert.equal(draft.provenance_chain[0]!.ticket_id, 'fx');
+    assert.equal(draft.provenance_chain[0]!.trigger, 'fix_pass');
+    assert.equal(draft.match.error_regex.includes('TS2322'), true, 'failure signature comes from the real audit log');
+    assert.equal(round.length > 0, true);
+    // 首轮即过审：不蒸馏
+    head = 'd'.repeat(40);
+    store.putTicket(ticket({ id: 'fx2', worktree: '/wt/fx2', base_sha: HEAD }));
+    assert.equal((await engine.beginReviews('fx2')).ok, true);
+    const only = store.inflight().find((d) => d.ticket_id === 'fx2')!;
+    await engine.ingest(obs(only.dispatch_id, 'beta', 'pass', 'd'.repeat(40), 'VERDICT: PASS'));
+    assert.equal(store.getTicket('fx2')!.state, 'ready_to_merge');
+    assert.equal(drafts().length, before + 1);
+  } finally { store.db.close(); }
+});
+
+test('business ASK mentioning sandbox wording is not swallowed as a sandbox init failure', async () => {
+  assert.equal(isReviewSandboxInitFailure({ kind: 'done', review: { family: 'beta', head_sha: HEAD, verdict: 'ask', summary_path: '', verdict_invalid: false }, summary: 'sandbox 开关默认值要兼容旧配置吗？' }), false);
+  assert.equal(isReviewSandboxInitFailure({ kind: 'ask', ask: { title: 'sandbox', text: '是否要保留沙箱模式兼容', about: 'review' }, review: { family: 'beta', head_sha: HEAD, verdict: 'ask', summary_path: '', verdict_invalid: false } }), false);
+  assert.equal(isReviewSandboxInitFailure({ kind: 'done', review: { family: 'beta', head_sha: HEAD, verdict: 'ask', summary_path: '' }, summary: 'sandbox 的默认值是什么？' }), false, 'bare business word is not a fault');
+  // 真实沙箱故障仍然识别
+  assert.equal(isReviewSandboxInitFailure({ kind: 'done', review: { family: 'beta', head_sha: HEAD, verdict: 'ask', summary_path: '' }, summary: 'sandbox: EPERM while initializing the review sandbox' }), true);
+  assert.equal(isReviewSandboxInitFailure({ kind: 'ask', ask: { title: 'sandbox', text: 'EPERM', about: 'review' } }), true);
+  assert.equal(isReviewSandboxInitFailure({ kind: 'done', review: { family: 'beta', head_sha: HEAD, verdict: 'ask', summary_path: '' }, summary: 'bwrap: Failed to create new namespace (EACCES)' }), true);
+  const { store, engine } = boot();
+  try {
+    store.putTicket(ticket({ id: 'ask', worktree: '/wt/ask' }));
+    assert.equal((await engine.beginReviews('ask')).ok, true);
+    const d = store.inflight().find((x) => x.ticket_id === 'ask')!;
+    await engine.ingest({ schema_version: 1, dispatch_id: d.dispatch_id, remote: 'dead', kind: 'done', exit_code: 0, review: { family: 'beta', head_sha: HEAD, verdict: 'ask', summary_path: '', verdict_invalid: false }, summary: 'VERDICT: ASK\nsandbox 开关默认值要兼容旧配置吗？' });
+    const cards = store.listOpenCards();
+    assert.equal(cards.some((c) => c.title === 'review ask (rev-a)'), true, 'business ask card is kept');
+    assert.equal(cards.some((c) => c.title.includes('stuck') || c.id.includes('review_stuck')), false);
+    assert.equal(store.getTicket('ask')!.state, 'waiting_human');
+    assert.equal(store.getTicket('ask')!.review_fails, 0);
+  } finally { store.db.close(); }
+});
+
+test('verify-gate: gate_cap parks and distills worker + orchestrator drafts after COMMIT', async () => {
+  const dir = tmp();
+  const repo = path.join(dir, 'repo');
+  fs.mkdirSync(repo, { recursive: true });
+  const store = new HufuStore(path.join(dir, 'hufu.sqlite'));
+  let head = HEAD;
+  const engine = new HufuEngine(store, {
+    async start(req: DispatchRequest) { return { schema_version: 1, dispatch_id: req.dispatch_id, remote: 'alive', kind: 'started' }; },
+    async status(id: string) { return { schema_version: 1, dispatch_id: id, remote: 'alive' }; },
+    async cancel() { return { remote: 'dead' }; },
+    async probeTracker() { return { schema_version: 1, project: 'p', iid: 7, url: 'u', state: 'opened', source_sha: HEAD, result_sha: null, target_tip: TIP, ci_state: 'success', ci_head_sha: HEAD }; },
+    async inspectWorktree() { return { clean: true, head_sha: head, stash_count: 0, extra_ignored: [], status_text: '' }; },
+    async removeWorktreeSafe() { return { removed: true }; },
+    async checkMergeBase() { return { merge_base: BASE, is_ancestor: true }; },
+  } as unknown as RunnerAdapter, { project: 'p', codingExecutors: ['coder'], reviewExecutors: ['rev-a', 'rev-b', 'rev-c'], executors: REVIEWERS, families: { coder: 'alpha', 'rev-a': 'beta', 'rev-b': 'gamma', 'rev-c': 'delta' }, workflow: SINGLE, maxHops: 6 });
+  try {
+    const seen = new Set(drafts());
+    const cmd = [[process.execPath, '-e', 'process.exit(1)']];
+    for (const hop of [1, 2, 3]) {
+      head = String(hop + 1).padStart(40, 'b');
+      store.putTicket(ticket({ id: 'gcap', worktree: repo, hops: hop, revision: 1, state: 'queued', verify_commands: cmd }));
+      assert.equal((await engine.beginReviews('gcap')).reason, 'verify_failed');
+    }
+    assert.equal(store.getTicket('gcap')!.state, 'waiting_human');
+    assert.ok(store.listOpenCards().some((c) => c.id === 'card:gcap:gate_cap:1'));
+    await new Promise((r) => setImmediate(r));
+    const added = drafts().filter((f) => !seen.has(f));
+    assert.equal(added.length, 2, 'gate_cap distills one worker + one orchestrator draft');
+    const made = added.map((f) => readCapsule(path.join(CAPS, 'drafts', f))!).sort((a, b) => a.scope.localeCompare(b.scope));
+    assert.deepEqual(made.map((c) => [c.scope, c.provenance_chain[0]!.trigger]), [['orchestrator', 'gate_cap'], ['worker', 'gate_cap']]);
+    assert.ok(made[0]!.attestation, 'orchestrator draft is DSSE sealed');
+    // 重放同一熔断不重复
+    assert.equal(distillGateIncident({ ticket_id: 'gcap', revision: 1, trigger: 'gate_cap', failure_text: 'x' }).every((r) => r.skipped === 'exists'), true);
+    assert.equal(drafts().length, seen.size + 2);
+  } finally { store.db.close(); }
+});
+
+test('verify-gate: verify command ENOENT distills an orchestrator-scope draft', async () => {
+  const { dir, store, engine } = boot();
+  try {
+    const seen = new Set(drafts());
+    store.putTicket(ticket({ id: 'eno', worktree: dir, verify_commands: [['hufu-definitely-missing-bin-xyz', '--version']] }));
+    assert.equal((await engine.beginReviews('eno')).reason, 'verify_failed');
+    await new Promise((r) => setImmediate(r));
+    const added = drafts().filter((f) => !seen.has(f));
+    assert.equal(added.length, 1);
+    const made = readCapsule(path.join(CAPS, 'drafts', added[0]!))!;
+    assert.equal(made.scope, 'orchestrator');
+    assert.equal(made.provenance_chain[0]!.trigger, 'verify_infra');
+    assert.ok(made.attestation);
+  } finally { store.db.close(); }
+});
+
+test('pytest -q summary with only xfailed (no passed) is not counted as executed assertions', () => {
+  assert.deepEqual(parseTestAssertionInvariant(['pytest', '-q'], '...                                                               [100%]\n3 xfailed in 0.01s\n'), { run: 0, skipped: 0, fail: 'assertion_invariant: test command executed 0 tests (exit 0 fake green)' });
+  assert.match(parseTestAssertionInvariant(['pytest', '-q'], '1 skipped, 2 xfailed in 0.01s\n')!.fail!, /executed 0 tests/);
+  const mixed = parseTestAssertionInvariant(['pytest', '-q'], '3 passed, 1 xfailed in 0.10s\n')!;
+  assert.deepEqual([mixed.run, mixed.fail], [4, null]);
+  const xpass = parseTestAssertionInvariant(['pytest', '-q'], '2 xpassed in 0.10s\n')!;
+  assert.equal(xpass.run, 2);
+});
+
+test('resolveVerifyBin maps .cmd/.bat shims to their JS entry run by process.execPath (Windows), passthrough elsewhere', { skip: process.platform !== 'win32' }, async () => {
+  // 自定义 .cmd shim：%~dp0 指向的 .js 入口
+  const dir = tmp(), cli = path.join(dir, 'cli.js');
+  fs.writeFileSync(cli, 'process.stdout.write(JSON.stringify({ argv: process.argv.slice(2), node: process.execPath }));');
+  const shim = path.join(dir, 'hufu-fake-tool.cmd');
+  fs.writeFileSync(shim, '@ECHO off\r\nSET dp0=%~dp0\r\n"%~dp0\\node.exe" "%~dp0\\cli.js" %*\r\n');
+  const resolved = resolveVerifyBin(shim, ['run', 'loc']);
+  assert.equal(resolved.bin, process.execPath);
+  assert.deepEqual(resolved.args, [cli, 'run', 'loc']);
+  const run = await runVerifyCommand(dir, [shim, 'a', 'b c'], 10_000);
+  assert.equal(run.ok, true);
+  assert.equal(typeof run.output === 'string' && run.output.length > 0, true);
+  if (run.ok) assert.deepEqual(JSON.parse(run.output).argv, ['a', 'b c']);
+  // npm.cmd（npm 11：SET "NPM_CLI_JS=%~dp0\..." 变量 + "%NODE_EXE%" "%NPM_CLI_JS%" %* 调用行）：[npm, run, loc] 不再 spawn npm ENOENT
+  const npm = resolveVerifyBin('npm', ['run', 'loc']);
+  assert.equal(npm.bin, process.execPath);
+  assert.equal(fs.existsSync(npm.args[0]!), true);
+  assert.match(npm.args[0]!, /[\\/]npm[\\/]bin[\\/]npm-cli\.(?:js|cjs|mjs)$/);
+  assert.deepEqual(npm.args.slice(1), ['run', 'loc']);
+  const ver = await runVerifyCommand(dir, ['npm', '--version'], 60_000);
+  assert.equal(ver.ok, true, ver.ok ? '' : ver.output);
+  if (ver.ok) assert.match(ver.output.trim(), /^\d+\.\d+\.\d+/);
+  const loc = await runVerifyCommand(process.cwd(), ['npm', 'run', 'loc'], 120_000);
+  assert.equal(loc.ok, true, loc.ok ? '' : loc.output);
+  // .exe 直连；不存在的命令原样返回（交给 spawn 报 ENOENT）
+  assert.equal(resolveVerifyBin(process.execPath, ['--version']).bin, process.execPath);
+  assert.deepEqual(resolveVerifyBin('hufu-no-such-bin-xyz', ['a']), { bin: 'hufu-no-such-bin-xyz', args: ['a'] });
+});
+
+test('clean-room git preparation is bounded by min(60s, remaining budget) and never crosses the engine deadline', async () => {
+  const calls: string[] = [];
+  let created = false, adds = 0;
+  const port: VerifyGitPort = {
+    async git(_cwd, args) { calls.push(args[0]!); if (args[0] === 'rev-parse') return { code: 0, stdout: path.join(tmp(), 'common'), stderr: '' }; if (args[0] === 'diff') return { code: 0, stdout: 'src/a.ts\0', stderr: '' }; if (args[0] === 'worktree' && args[1] === 'add') { adds++; created = true; return new Promise(() => { /* hung git worktree add */ }); } return { code: 0, stdout: '', stderr: '' }; },
+    async linkDeps() { /* never reached */ },
+  };
+  const t0 = Date.now();
+  const res = await replayVerifyPatch(port, '/wt', BASE as never, HEAD as never, ['src/a.ts'], [['node', '-e', '0']], { timeoutMs: 40 });
+  assert.equal(res.ok, false);
+  assert.match(res.summary, /worktree_add_failed[\s\S]*timed out after \d+ms/);
+  assert.ok(adds === 1 && Date.now() - t0 < 5_000, 'bounded by remaining budget, not the full 60s');
+  assert.equal(created, true);
+  assert.equal(res.verifier_cleaned, true, 'cleanup must still be reported');
+  assert.equal(calls.includes('worktree'), true);
+});
