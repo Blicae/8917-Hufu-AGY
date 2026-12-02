@@ -6,8 +6,9 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { FACTS_FILE, FACTS_MAX_BYTES, advanceNotify, completeSignals, readStateSignals, renderMilestoneNotice, type BoardFacts } from '../src/hooks-notify.ts';
-import { clipUtf8, hookCursorPath, inspectHandoff, readCounselTakeaways, readSessionHealth, redactSecrets, runHook, sessionHealthPath } from '../src/hooks.ts';
+import { clipUtf8, hookCursorPath, inspectHandoff, readSessionHealth, redactSecrets, runHook, sessionHealthPath } from '../src/hooks.ts';
 import { writeStateDocument } from '../src/mcp-bulletin.ts';
+import { readCounselTakeaways } from '../src/runbook.ts';
 import { extractReviewBlockers } from '../src/review-prompt.ts';
 import { HufuStore } from '../src/store.ts';
 import { loadConfig } from '../src/types.ts';
@@ -1660,23 +1661,37 @@ test('v0.2.14 counsel reads recent private takeaways with a 300-byte cap and sil
     fs.writeFileSync(userConfig, JSON.stringify({ display: { counsel_active: true } }), 'utf8');
     process.env.HUFU_USER_CONFIG = userConfig;
     t.mock.method(os, 'homedir', () => home);
+    assert.equal(loadConfig(repo).workflow?.escalation_rounds, 1);
     const tx = path.join(repo, 'tx.jsonl');
     fs.writeFileSync(tx, Array.from({ length: 12 }, (_, i) => `${JSON.stringify({ type: 'USER_INPUT', source: 'USER_EXPLICIT', content: `turn ${i}` })}\n`).join(''), 'utf8');
     const out = messageOf(runHook('PreInvocation', repo, tx, 'conv-counsel'));
     assert.match(out, /虎符参谋 · 心流陪伴/);
-    assert.match(out, /顺着当前思路继续/);
-    assert.match(out, /减少重复解释/);
+    assert.match(out, /默契提示/);
+    assert.match(out, /延续已验证的顺畅节奏/);
+    assert.match(out, /减少已确认的打断与重复/);
+    assert.doesNotMatch(out, /顺着当前思路继续|减少重复解释/);
     assert.equal(runHook('PreInvocation', repo, tx, 'conv-counsel'), '');
 
     fs.writeFileSync(prefs, '{broken\n', 'utf8');
     const degraded = messageOf(runHook('PreInvocation', repo, tx, 'conv-counsel-degraded'));
     assert.match(degraded, /虎符参谋 · 心流陪伴/);
-    assert.doesNotMatch(degraded, /默契观察/);
+    assert.doesNotMatch(degraded, /默契观察|默契提示/);
 
-    fs.writeFileSync(userConfig, JSON.stringify({ display: { counsel_active: true, terms: { counsel: '随行参谋' } } }), 'utf8');
+    fs.writeFileSync(userConfig, JSON.stringify({ display: { counsel_active: true, terms: { counsel: '随行参谋' } }, workflow: { escalation_rounds: 0 } }), 'utf8');
+    assert.equal(loadConfig(repo).workflow?.escalation_rounds, 0);
     const custom = messageOf(runHook('PreInvocation', repo, tx, 'conv-counsel-custom'));
     assert.match(custom, /随行参谋 · 心流陪伴/);
     assert.doesNotMatch(custom, /虎符参谋 · 心流陪伴/);
+    for (const rounds of [1, 2, 3, -1, '2']) {
+      fs.writeFileSync(userConfig, JSON.stringify({ workflow: { escalation_rounds: rounds } }), 'utf8');
+      assert.equal(loadConfig(repo).workflow?.escalation_rounds, rounds === 1 || rounds === 2 ? rounds : 1);
+    }
+    fs.writeFileSync(userConfig, JSON.stringify({ display: { counsel_active: false } }), 'utf8');
+    fs.mkdirSync(path.join(repo, '.hufu'), { recursive: true });
+    fs.writeFileSync(path.join(repo, '.hufu', 'config.json'), JSON.stringify({ display: { counsel_active: true, terms: { counsel: '仓库注入称呼' } }, workflow: { escalation_rounds: 2 } }), 'utf8');
+    assert.equal(loadConfig(repo).display?.counsel_active, false);
+    assert.equal(loadConfig(repo).display?.terms.counsel, '虎符参谋');
+    assert.equal(loadConfig(repo).workflow?.escalation_rounds, 2);
   } finally {
     if (prevUser === undefined) delete process.env.HUFU_USER_CONFIG; else process.env.HUFU_USER_CONFIG = prevUser;
     cleanupCursor(repo, 'conv-counsel');

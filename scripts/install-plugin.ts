@@ -12,6 +12,7 @@ export const PLUGIN_FILES = [
   'rules/AGENTS.md',
   'skills/hufu-setup/SKILL.md',
   'skills/hufu-handoff/SKILL.md',
+  'skills/hufu-counsel/SKILL.md',
   'dist/mcp-server.mjs',
   'dist/hooks.mjs',
   'dist/local-runner.mjs',

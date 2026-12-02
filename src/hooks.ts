@@ -6,6 +6,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { DEFAULT_HANDOFF, loadConfig } from './config.ts';
 import { redactSecrets } from './env.ts';
+import { counselAnchor, DEFAULT_DISPLAY_TERMS } from './runbook.ts';
 import { bindSessionHealthReader, formatHandoffIndex, inspectHandoff, maybeHandoffPrompt, readFencedHandoff, shortConv, syncHandoffMtime } from './handoff.ts';
 import { FACTS_FILE, FACTS_MAX_BYTES, VER, advanceNotify, bulletinDelta, completeSignals, readStateSignals, renderMilestoneNotice, seedSignals, type NotifyCursor } from './hooks-notify.ts';
 import type { HandoffConfig, HufuConfig, NotifyMode } from './types.ts';
@@ -58,70 +59,13 @@ export type SessionHealth = {
   sessions?: Record<string, SessionHealthSlot>;
 };
 const DEFAULT_COMPACT_CEILING = 512000;
-const DEFAULT_DISPLAY_TERMS = {
-  autopilot: '夜巡', bulletin: '战报', capsules: '兵书残页',
-  sparks: '灵感匣', counsel: '虎符参谋', runbook: '值守手册',
-} as const;
 type CounselDisplay = { counsel_active: boolean; terms: Record<string, string> };
 const defaultDisplay = (): CounselDisplay => ({ counsel_active: false, terms: { ...DEFAULT_DISPLAY_TERMS } });
-function readDisplay(): CounselDisplay {
-  const out = defaultDisplay();
-  try {
-    const file = process.env.HUFU_USER_CONFIG || path.join(os.homedir(), '.hufu', 'config.json');
-    const doc = JSON.parse(fs.readFileSync(file, 'utf8')) as { display?: { counsel_active?: unknown; terms?: Record<string, unknown> } };
-    out.counsel_active = doc.display?.counsel_active === true;
-    for (const [key, value] of Object.entries(doc.display?.terms ?? {})) {
-      if (Object.hasOwn(DEFAULT_DISPLAY_TERMS, key) && typeof value === 'string' && value.trim()) out.terms[key] = value.trim();
-    }
-  } catch { return out; }
-  return out;
-}
-function readCounselTail(file: string): string {
-  let fd: number | undefined;
-  try {
-    if (!fs.lstatSync(file).isFile()) return '';
-    fd = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0));
-    const st = fs.fstatSync(fd);
-    if (!st.isFile()) return '';
-    const size = Math.min(st.size, 65536), buf = Buffer.allocUnsafe(size);
-    const n = fs.readSync(fd, buf, 0, size, st.size - size);
-    return buf.subarray(0, n).toString('utf8');
-  } catch { return ''; }
-  finally { if (fd !== undefined) try { fs.closeSync(fd); } catch {} }
-}
-function counselTakeaway(line: string): string | null {
-  try {
-    const row = JSON.parse(line) as { ts?: unknown; kind?: unknown; scene?: unknown; takeaway?: unknown };
-    if (typeof row?.ts !== 'string' || !row.ts || (row.kind !== 'resonance' && row.kind !== 'friction')) return null;
-    if (typeof row.scene !== 'string' || !row.scene.trim() || typeof row.takeaway !== 'string') return null;
-    return row.takeaway.replace(/\s+/g, ' ').trim() || null;
-  } catch { return null; }
-}
-export function readCounselTakeaways(file = path.join(os.homedir(), '.hufu', 'counsel-prefs.jsonl'), maxBytes = 300): string {
-  const latest = readCounselTail(file).split(/\r?\n/).map(counselTakeaway).filter((x): x is string => Boolean(x)).slice(-3).reverse();
-  const picked: string[] = [];
-  let left = Math.max(0, maxBytes);
-  for (const text of latest) {
-    const overhead = picked.length ? 3 : 2;
-    if (left <= overhead) break;
-    const clipped = clipUtf8(Buffer.from(text), left - overhead, true, '');
-    if (!clipped) break;
-    picked.push(clipped);
-    left -= Buffer.byteLength(clipped, 'utf8') + overhead;
-    if (clipped !== text) break;
-  }
-  return picked.reverse().map((x) => `- ${x}`).join('\n');
-}
-function counselAnchor(display: CounselDisplay, reanchor: boolean, turns: number, newTurn: boolean): string {
-  if (!display.counsel_active || (!reanchor && (turns < 12 || !newTurn))) return '';
-  const notes = readCounselTakeaways();
-  return `【${display.terms.counsel || DEFAULT_DISPLAY_TERMS.counsel} · 心流陪伴】延续当前目标与协作节奏；先保心流，需要裁决时再展开。${notes ? `\n【默契观察】\n${notes}` : ''}`;
-}
 function safeHooksCfg(cwd: string): HufuConfig['hooks'] & { notify_mode: NotifyMode; handoff: HandoffConfig; compaction_warn_count: number; contextCeiling: number | null; display: CounselDisplay } {
   try {
-    const { hooks: h, config_meta: meta } = loadConfig(cwd), th = h.handoff?.context_token_threshold;
+    const { hooks: h, display, config_meta: meta } = loadConfig(cwd), th = h.handoff?.context_token_threshold;
     return {
-      display: readDisplay(),
+      display: display ?? defaultDisplay(),
       notify_mode: h.notify_mode ?? 'milestone',
       state_md_max_bytes: h.state_md_max_bytes || MAX, transcript_warn_bytes: h.transcript_warn_bytes || WARN,
       compaction_warn_count: h.compaction_warn_count || 4, handoff: { ...DEFAULT_HANDOFF, ...(h.handoff ?? {}) },
