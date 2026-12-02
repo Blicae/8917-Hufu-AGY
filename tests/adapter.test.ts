@@ -1,13 +1,16 @@
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { CODEX_REVIEW_ARGS_POSIX, CODEX_REVIEW_ARGS_WINDOWS, codexReviewArgs, commandMarksFor, createAdapter, dispatchCommandMark, judgeMarkedLiveness, withDefaultCodexReview, type RunnerExec } from '../src/adapter.ts';
+import * as trackerModule from '../src/adapter-tracker.ts';
+import * as adapterModule from '../src/adapter.ts';
+import { CODEX_REVIEW_ARGS_POSIX, CODEX_REVIEW_ARGS_WINDOWS, codexReviewArgs, commandMarksFor, createAdapter, defaultExec, defaultProbePid, dispatchCommandMark, judgeMarkedLiveness, parseGhPrOutput, parseGlabMrOutput, procStateOf, withDefaultCodexReview, type RunnerExec } from '../src/adapter.ts';
 import { HufuEngine } from '../src/engine.ts';
 import { HufuStore } from '../src/store.ts';
 import type { HufuConfig, RunnerAdapter, TicketRecord, WorktreeInspection } from '../src/types.ts';
+import type { VerifyPatchCall } from '../src/verify-gate.ts';
 
 const HEAD = 'b'.repeat(40);
 const BASE = '1'.repeat(40);
@@ -485,6 +488,87 @@ test('local ensureWorktree syncFromSha fast-forwards untouched worktrees and rej
     assert.equal(renConflict.ok, false);
     assert.equal(renConflict.error, 'worktree_ignored_conflict');
     assert.equal(fs.readFileSync(path.join(wt2, 'renamed-ignored.txt'), 'utf8'), 'keep-rename-secret\n');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+  }
+});
+
+test('defaultProbePid reads Linux Z/X zombies as dead while other platforms ignore /proc state', () => {
+  // /proc/<pid>/stat：comm 可含空格与括号，调度状态位在最后一个 ")" 之后。
+  assert.equal(procStateOf('4242 (code (worker) x) Z 1 4241 4241'), 'Z');
+  assert.equal(procStateOf('7 (a (b) c) R 1 0 0'), 'R');
+  assert.equal(procStateOf('77 (node) X 0 0'), 'X');
+  assert.equal(procStateOf('no parens here'), '');
+  assert.equal(procStateOf(''), '');
+  const exited = spawnSync(process.execPath, ['-e', 'process.exit(0)']);
+  assert.ok(exited.pid && exited.pid > 0);
+  // 僵尸对 kill(pid, 0) 仍可见：必须按状态位判死，否则已退出的 worker 会被当作存活。
+  for (const state of ['Z', 'X']) assert.equal(defaultProbePid(process.pid, 'linux', () => state), false, state);
+  assert.equal(defaultProbePid(process.pid, 'linux', () => 'S'), true);
+  assert.equal(defaultProbePid(exited.pid, 'linux', () => 'R'), false);
+  assert.equal(defaultProbePid(exited.pid, 'darwin', () => 'Z'), false);
+  assert.equal(defaultProbePid(process.pid, 'darwin', () => 'Z'), true, 'non-Linux hosts never consult /proc state');
+  assert.equal(defaultProbePid(0, 'linux', () => 'R'), false);
+  assert.equal(defaultProbePid(-1, 'linux', () => 'R'), false);
+  assert.equal(defaultProbePid(1.5, 'linux', () => 'R'), false);
+  assert.equal(defaultProbePid(process.pid), true);
+});
+
+test('adapter.ts re-exports the tracker parsers split into adapter-tracker.ts without changing behaviour', () => {
+  // 原样 re-export：同一函数对象，既有调用方与测试零破坏。
+  assert.equal(parseGlabMrOutput, trackerModule.parseGlabMrOutput);
+  assert.equal(parseGhPrOutput, trackerModule.parseGhPrOutput);
+  for (const name of ['buildWorkerEnv', 'withDefaultCodexReview', 'codexReviewArgs', 'dispatchCommandMark', 'commandMarksFor', 'judgeMarkedLiveness', 'toObs', 'defaultExec', 'defaultProbePid', 'LocalRunnerAdapter', 'createAdapter']) {
+    assert.equal(typeof (adapterModule as Record<string, unknown>)[name], 'function', `${name} must stay exported from adapter.ts`);
+  }
+  assert.equal(CODEX_REVIEW_ARGS_POSIX, adapterModule.CODEX_REVIEW_ARGS_POSIX);
+  assert.equal(CODEX_REVIEW_ARGS_WINDOWS, adapterModule.CODEX_REVIEW_ARGS_WINDOWS);
+  assert.equal(typeof (adapterModule as Record<string, unknown>).buildWorkerEnv, 'function');
+  const SRC = 'a'.repeat(40), RESULT = 'b'.repeat(40), CI = 'c'.repeat(40), TIP = 'd'.repeat(40);
+  const url = 'https://gitlab.example.test/grp/proj/-/merge_requests/9';
+  assert.deepEqual(parseGlabMrOutput(JSON.stringify({ iid: 9, state: 'merged', web_url: url, references: { full: 'grp/proj!9' }, sha: SRC, diff_refs: { head_sha: SRC }, merge_commit_sha: RESULT, head_pipeline: { status: 'success', sha: CI } }), TIP), {
+    schema_version: 1, kind: 'gitlab', project: 'grp/proj!9', iid: 9, url, state: 'merged', source_sha: SRC, result_sha: RESULT, target_tip: TIP, ci_state: 'success', ci_head_sha: CI,
+  });
+  const ghUrl = 'https://github.example.test/grp/proj/pull/7';
+  assert.deepEqual(parseGhPrOutput(JSON.stringify({ number: 7, url: ghUrl, state: 'MERGED', headRefOid: SRC, baseRefOid: RESULT, mergeCommit: { oid: RESULT }, statusCheckRollup: [{ conclusion: 'SUCCESS' }, { state: 'NEUTRAL' }] })), {
+    schema_version: 1, kind: 'github', project: '', iid: 7, url: ghUrl, state: 'merged', source_sha: SRC, result_sha: RESULT, target_tip: RESULT, ci_state: 'success', ci_head_sha: SRC,
+  });
+  // Tracker 与 MR/合入操作迁入基类，实例方法与既有 t.mock.method(prototype) 用法保持兼容。
+  const ad = createAdapter(cfg());
+  assert.ok(ad instanceof trackerModule.TrackerOps);
+  for (const name of ['detectTracker', 'probeTracker', 'findMrByBranch', 'publishMr', 'fetchMrDetail', 'mergeMr', 'mergeLocal', 'resolveRef', 'isAncestor', 'checkMergeBase', 'changedFilesOverlap']) {
+    assert.equal(typeof (ad as unknown as Record<string, unknown>)[name], 'function', name);
+  }
+  assert.equal(adapterModule.parseGlabMrOutput(JSON.stringify({ iid: 1 }), TIP).target_tip, TIP);
+});
+
+test('verifyPatch forwards the whitelist patch op to the remote runner and fails closed on transport errors', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hufu adapter verify '));
+  const seen: Array<{ op: string; payload: Record<string, unknown>; timeoutMs?: number }> = [];
+  let reply = { code: 0, stdout: JSON.stringify({ ok: true, exit_code: 0, summary: 'verify_patch: ok', verifier_cleaned: true, assertions_run: 4, assertions_skipped: 0 }), stderr: '' };
+  const exec: RunnerExec = async (bin, args, opts) => {
+    if (!args[0]?.endsWith('ssh-runner.ts') && !args[0]?.endsWith('ssh-runner.mjs')) return defaultExec(bin, args, opts);
+    seen.push({ op: args[1]!, payload: JSON.parse(fs.readFileSync(args.at(-1)!, 'utf8')), timeoutMs: opts.timeoutMs });
+    return reply;
+  };
+  try {
+    const ad = createAdapter(cfg({ runner: { command: 'builtin', args: [], target_host: 'local', coding_executors: [], review_executors: [], ssh_hosts: { 'remote-box': {} } } }), { exec, repoDir: dir });
+    const SRC = 'a'.repeat(40), HEAD = 'b'.repeat(40), commands = [['node', '--test', 'tests/']];
+    assert.deepEqual(await ad.verifyPatch!('remote-box', '/srv/wt', SRC, HEAD, ['src/ok.ts'], commands), { ok: true, exit_code: 0, summary: 'verify_patch: ok', assertions_run: 4, assertions_skipped: 0, verifier_cleaned: true });
+    assert.deepEqual(seen, [{ op: 'verify-patch', payload: { host: 'remote-box', worktree: '/srv/wt', base_sha: SRC, head_sha: HEAD, allowed_files: ['src/ok.ts'], verify_commands: commands }, timeoutMs: 1_100_000 }]);
+    reply = { code: 1, stdout: '', stderr: 'ssh verify-patch failed (255)' };
+    const failed = await ad.verifyPatch!('remote-box', '/srv/wt', SRC, HEAD, ['src/ok.ts'], commands);
+    assert.equal(failed?.ok, false);
+    assert.match(failed?.summary ?? '', /^verify_patch: ssh verify-patch failed/);
+    reply = { code: 0, stdout: JSON.stringify({ ok: false, exit_code: 0, summary: 'assertion_invariant: test command executed 0 tests (exit 0 fake green)', assertions_run: 0, assertions_skipped: 0, command: commands[0], verifier_cleaned: true }), stderr: '' };
+    assert.deepEqual(await ad.verifyPatch!('remote-box', '/srv/wt', SRC, HEAD, ['src/ok.ts'], commands), { ok: false, exit_code: 0, summary: 'assertion_invariant: test command executed 0 tests (exit 0 fake green)', assertions_run: 0, assertions_skipped: 0, verifier_cleaned: true, command: commands[0] });
+    // 引擎剩余预算作为第 7 参传入：同时压低 runner 超时并写进远端请求，且永不超过 op 上限。
+    seen.length = 0;
+    reply = { code: 0, stdout: JSON.stringify({ ok: false, exit_code: 1, summary: 'verify_patch: verify budget exhausted', budget_exhausted: true, verifier_cleaned: true }), stderr: '' };
+    assert.deepEqual(await (ad.verifyPatch as VerifyPatchCall)('remote-box', '/srv/wt', SRC, HEAD, ['src/ok.ts'], commands, { timeoutMs: 5000 }), { ok: false, exit_code: 1, summary: 'verify_patch: verify budget exhausted', budget_exhausted: true, verifier_cleaned: true });
+    assert.deepEqual(seen, [{ op: 'verify-patch', payload: { host: 'remote-box', worktree: '/srv/wt', base_sha: SRC, head_sha: HEAD, allowed_files: ['src/ok.ts'], verify_commands: commands, timeout_ms: 5000 }, timeoutMs: 5000 }]);
+    await (ad.verifyPatch as VerifyPatchCall)('remote-box', '/srv/wt', SRC, HEAD, ['src/ok.ts'], commands, { timeoutMs: 9_000_000 });
+    assert.deepEqual([seen.at(-1)?.timeoutMs, seen.at(-1)?.payload.timeout_ms], [1_100_000, 1_100_000], 'a budget above the op cap is clamped to the cap');
   } finally {
     fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   }

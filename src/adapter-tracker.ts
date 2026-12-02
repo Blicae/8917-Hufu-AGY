@@ -1,0 +1,364 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { isSha40, isValidTrackerProject, SHA40_RE, type HufuConfig, type MrDetail, type PublishMrResult, type Sha40, type TrackerSnapshot, type WorktreeInspection } from './types.ts';
+import { redactRunnerText } from './runner-shared.ts';
+import { remoteHost } from './workspace.ts';
+import type { RunResult, RunnerExec } from './adapter.ts';
+
+// Tracker 与 MR/合入操作：GitHub/GitLab 探针、MR 发布/合入、本地 tracker 合入，以及合入门禁依赖的 git 祖先关系查询。
+const CI_MAP: Record<string, TrackerSnapshot['ci_state']> = { created: 'pending', pending: 'pending', waiting_for_resource: 'pending', preparing: 'pending', scheduled: 'pending', manual: 'pending', running: 'running', success: 'success', failed: 'failed', canceled: 'failed', cancelled: 'failed' };
+const shaOf = (v: unknown): Sha40 | null => (isSha40(v) ? v : null), parseJson = (t: string): any => { try { return JSON.parse(t); } catch { return undefined; } };
+export function parseGlabMrOutput(jsonText: string, targetTip?: string): TrackerSnapshot {
+  const doc = parseJson(jsonText), pipe = doc?.head_pipeline ?? doc?.pipeline ?? {}, st = doc?.state;
+  return {
+    schema_version: 1, kind: 'gitlab', project: String(doc?.references?.full ?? doc?.project_path ?? ''), iid: Number(doc?.iid ?? 0), url: String(doc?.web_url ?? ''),
+    state: st === 'opened' || st === 'merged' || st === 'closed' ? st : 'unknown',
+    source_sha: doc ? shaOf(doc.diff_refs?.head_sha) ?? shaOf(doc.sha) : null, result_sha: doc ? shaOf(doc.squash_commit_sha) ?? shaOf(doc.merge_commit_sha) ?? shaOf(doc.rebase_commit_sha) : null,
+    target_tip: shaOf(targetTip) ?? shaOf(doc?.target_tip) ?? shaOf(doc?.target_branch_sha), ci_state: doc ? CI_MAP[String(pipe.status ?? '')] ?? 'unknown' : 'unknown', ci_head_sha: doc ? shaOf(pipe.sha) : null,
+  };
+}
+const GH_FAIL = new Set(['FAILURE', 'ERROR', 'CANCELLED', 'TIMED_OUT', 'ACTION_REQUIRED']);
+const GH_RUN = new Set(['PENDING', 'IN_PROGRESS', 'QUEUED', 'EXPECTED', 'WAITING']);
+const GH_OK = new Set(['SUCCESS', 'NEUTRAL', 'SKIPPED']);
+const GH_MR: Record<string, TrackerSnapshot['state']> = { OPEN: 'opened', MERGED: 'merged', CLOSED: 'closed' };
+const ghUp = (v: unknown) => typeof v === 'string' ? v.trim().toUpperCase() : '';
+function ghCi(doc: any, source: Sha40 | null): Pick<TrackerSnapshot, 'ci_state' | 'ci_head_sha'> {
+  const roll = Array.isArray(doc?.statusCheckRollup) ? doc.statusCheckRollup as any[] : [];
+  const rank = (item: any): TrackerSnapshot['ci_state'] => {
+    const primary = [ghUp(item?.conclusion), ghUp(item?.state)].filter(Boolean);
+    const vals = primary.length ? primary : [ghUp(item?.status)].filter(Boolean);
+    if (vals.some((v) => GH_FAIL.has(v))) return 'failed';
+    if (vals.some((v) => GH_RUN.has(v))) return 'running';
+    if (vals.length > 0 && vals.every((v) => GH_OK.has(v))) return 'success';
+    return 'unknown';
+  };
+  const marks = roll.map(rank);
+  const ci_state: TrackerSnapshot['ci_state'] = !doc || marks.length === 0 ? 'unknown' : marks.some((m) => m === 'failed') ? 'failed' : marks.some((m) => m === 'running') ? 'running' : marks.every((m) => m === 'success') ? 'success' : 'unknown';
+  return { ci_state, ci_head_sha: ci_state === 'unknown' ? null : source };
+}
+export function parseGhPrOutput(jsonText: string, targetTip?: string): TrackerSnapshot {
+  const doc = parseJson(jsonText), source_sha = shaOf(doc?.headRefOid);
+  return {
+    schema_version: 1, kind: 'github', project: '', iid: Number(doc?.number ?? 0), url: String(doc?.url ?? ''),
+    state: GH_MR[typeof doc?.state === 'string' ? doc.state : ''] ?? 'unknown', source_sha, result_sha: shaOf(doc?.mergeCommit?.oid),
+    target_tip: shaOf(targetTip) ?? shaOf(doc?.baseRefOid), ...ghCi(doc, source_sha),
+  };
+}
+const cliOf = (cli: string, args: string[]): [string, string[]] => /\.(?:mjs|cjs|js)$/i.test(cli) ? [process.execPath, [cli, ...args]] : [cli, args];
+// 以下三个 git 小工具由 adapter.ts（建/删工作树）与本地 tracker 合入共用，单一出处避免漂移。
+export const BAD_BRANCH = /^$|^[-/]|[\s\x00-\x20\x7f~^:?*\\\[]|\.\.|@\{|\/\/|[/.]$|(?:^|\/)\.|\.lock(?:\/|$)/;
+export function normWtPath(p: string): string {
+  const abs = path.resolve(p);
+  let real = abs;
+  try { real = fs.realpathSync.native(abs); } catch { /* path may not exist yet */ }
+  return process.platform === 'win32' ? real.toLowerCase() : real;
+}
+export function parseWtEntry(porcelain: string, target: string): { registered: boolean; isMain: boolean; branch: string | null } {
+  const want = normWtPath(target), blocks = porcelain.trim().split(/\r?\n\r?\n/);
+  for (let i = 0; i < blocks.length; i++) {
+    const lines = blocks[i]!.split(/\r?\n/), wtLine = lines.find((l) => l.startsWith('worktree '));
+    if (wtLine && normWtPath(wtLine.slice(9)) === want) { const b = lines.find((l) => l.startsWith('branch ')); return { registered: true, isMain: i === 0, branch: b ? b.slice(7).replace(/^refs\/heads\//, '') : null }; }
+  }
+  return { registered: false, isMain: false, branch: null };
+}
+const HUFU_DIRTY_OK = /^\?\? \.hufu\/(?:(?:STATE|HANDOFF)\.md|handoffs\/[0-9a-f]{6,24}\.md|states\/[A-Za-z0-9._-]{1,48}\.md)$/;
+
+/** Tracker/MR 操作所需的执行底座，由 LocalRunnerAdapter 提供；方法体原样迁入，调用链不变。 */
+export abstract class TrackerOps {
+  protected abstract readonly cfg: HufuConfig;
+  protected abstract readonly exec: RunnerExec;
+  protected abstract readonly timeoutMs: number | undefined;
+  protected abstract readonly baseEnv: NodeJS.ProcessEnv;
+  protected abstract readonly repoDir: string;
+  protected abstract wEnv(): NodeJS.ProcessEnv;
+  protected abstract gitReadEnv(): NodeJS.ProcessEnv;
+  protected abstract runner(op: string, payload: Record<string, unknown>, cwd?: string): Promise<RunResult>;
+  abstract inspectWorktree(host: string, worktree: string, allowedIgnored?: string[]): Promise<WorktreeInspection>;
+  private tRun(args: string[], cli = this.cfg.tracker.cli, timeoutMs?: number, cwd?: string) { const [bin, full] = cliOf(cli, args); return this.exec(bin, full, { cwd, env: { ...process.env, ...this.baseEnv }, timeoutMs: timeoutMs ?? this.timeoutMs ?? 20000 }); }
+  private trackerCli(kind: 'gitlab' | 'github') { const cli = this.cfg.tracker.cli, custom = cli && cli !== 'auto' && cli !== 'git'; return kind === 'github' ? (custom ? cli : 'gh') : (custom ? cli : 'glab'); }
+  private encProject(project: string): string {
+    return project.split('/').map((seg) => encodeURIComponent(seg)).join('/');
+  }
+  async detectTracker(cwd: string): Promise<'gitlab' | 'github' | 'local'> {
+    const configured = this.cfg.tracker.kind;
+    if (configured !== 'auto') return configured;
+    const res = await this.exec('git', ['-C', cwd, 'remote', 'get-url', 'origin'], { env: this.gitReadEnv(), timeoutMs: this.timeoutMs });
+    const url = res.code === 0 ? res.stdout.trim() : '';
+    if (!url || (!url.includes('://') && !url.includes('@'))) return 'local';
+    const hostName = remoteHost(url).split('/')[0] ?? '';
+    return /github/i.test(hostName) ? 'github' : /gitlab/i.test(hostName) ? 'gitlab' : 'local';
+  }
+  async resolveRef(host: string, worktree: string, ref: string): Promise<Sha40 | null> {
+    if (!ref) return null;
+    if (host !== 'local') {
+      const run = await this.runner('resolve-ref', { host, worktree, ref });
+      if (run.timedOut || run.code !== 0) return null;
+      return shaOf(parseJson(run.stdout)?.sha);
+    }
+    const dir = fs.existsSync(worktree) ? worktree : this.repoDir;
+    if (!fs.existsSync(dir)) return null;
+    const cands = (SHA40_RE.test(ref) || ref.startsWith('refs/') || ref === 'HEAD') ? [`${ref}^{commit}`] : [`refs/heads/${ref}^{commit}`, `${ref}^{commit}`];
+    for (const target of cands) {
+      const r = await this.exec('git', ['-C', dir, 'rev-parse', '--verify', target], { env: this.wEnv(), timeoutMs: this.timeoutMs });
+      if (r.code === 0) return shaOf(r.stdout.trim());
+    }
+    return null;
+  }
+  async probeTracker(project: string, iid: number): Promise<TrackerSnapshot> {
+    const kind = await this.detectTracker(this.repoDir);
+    if (kind === 'local') return { schema_version: 1, kind: 'local', project, iid, url: '', state: 'unknown', source_sha: null, result_sha: null, target_tip: null, ci_state: 'unknown', ci_head_sha: null };
+    if (kind === 'github') {
+      if (!isValidTrackerProject(project)) return { ...parseGhPrOutput(''), project, iid };
+      const cli = this.trackerCli('github');
+      const view = await this.tRun(['pr', 'view', String(iid), '-R', project, '--json', 'number,url,state,headRefOid,headRefName,baseRefOid,baseRefName,mergeCommit,statusCheckRollup'], cli);
+      if (view.code !== 0) return { ...parseGhPrOutput(''), project, iid };
+      const doc = parseJson(view.stdout);
+      let snap = parseGhPrOutput(view.stdout); const base = String(doc?.baseRefName ?? '');
+      if (!snap.target_tip && base) { const br = await this.tRun(['api', `repos/${this.encProject(project)}/branches/${encodeURIComponent(base)}`], cli); const tip = br.code === 0 ? shaOf(parseJson(br.stdout)?.commit?.sha) : null; if (tip) snap = parseGhPrOutput(view.stdout, tip); }
+      return { ...snap, project, iid, target_branch: base || null, source_branch: String(doc?.headRefName ?? '') || null };
+    }
+    if (!isValidTrackerProject(project)) return { ...parseGlabMrOutput(''), project, iid };
+    const cli = this.trackerCli('gitlab');
+    const mr = await this.tRun(['mr', 'view', String(iid), '-R', project, '-F', 'json'], cli);
+    if (mr.code !== 0) return { ...parseGlabMrOutput(''), project, iid };
+    const doc = parseJson(mr.stdout);
+    let snap = parseGlabMrOutput(mr.stdout); const rawMrTarget = String(doc?.target_branch ?? ''), mrTarget = rawMrTarget || this.cfg.tracker.target_branch;
+    if (!snap.target_tip && mrTarget) { const br = await this.tRun(['api', `projects/${encodeURIComponent(project)}/repository/branches/${encodeURIComponent(mrTarget)}`], cli); const tip = br.code === 0 ? shaOf(parseJson(br.stdout)?.commit?.id) : null; if (tip) snap = parseGlabMrOutput(mr.stdout, tip); }
+    return { ...snap, project, iid, target_branch: rawMrTarget || null, source_branch: String(doc?.source_branch ?? '') || null };
+  }
+  async findMrByBranch(project: string, sourceBranch: string, targetBranch: string) {
+    const kind = await this.detectTracker(this.repoDir);
+    if (kind === 'local' || !isValidTrackerProject(project) || !sourceBranch) return null;
+    const gh = kind === 'github', cli = this.trackerCli(gh ? 'github' : 'gitlab');
+    const pick = (stdout: string) => {
+      const arr = parseJson(stdout);
+      if (!Array.isArray(arr) || arr.length !== 1) return null;
+      const x = arr[0];
+      return gh
+        ? { iid: Number(x.number), url: String(x.url ?? ''), source_sha: shaOf(x.headRefOid), target_branch: String(x.baseRefName ?? '') || null }
+        : { iid: Number(x.iid), url: String(x.web_url ?? ''), source_sha: shaOf(x.diff_refs?.head_sha) ?? shaOf(x.sha), target_branch: String(x.target_branch ?? '') || null };
+    };
+    const argSets = gh
+      ? [
+          ['pr', 'list', '-R', project, '--state', 'open', '--head', sourceBranch, '--base', targetBranch, '--json', 'number,url,headRefOid,baseRefName'],
+          ['pr', 'list', '-R', project, '--state', 'merged', '--head', sourceBranch, '--base', targetBranch, '--json', 'number,url,headRefOid,baseRefName'],
+        ]
+      : [
+          ['mr', 'list', '-R', project, '--source-branch', sourceBranch, '--target-branch', targetBranch, '-F', 'json'],
+          ['mr', 'list', '--merged', '-R', project, '--source-branch', sourceBranch, '--target-branch', targetBranch, '-F', 'json'],
+        ];
+    for (const args of argSets) {
+      const r = await this.tRun(args, cli, 8000, this.repoDir);
+      const hit = r.code === 0 ? pick(r.stdout) : null;
+      if (hit) return hit;
+    }
+    return null;
+  }
+  private pushFailure(stderr: string, stdout: string): string {
+    const hooks = new Set<string>(), diagnostics: string[] = [];
+    let refused = false;
+    // Git reports a silent pre-push failure as a generic push error on stderr.
+    for (const line of stderr.split(/\r?\n/)) {
+      const event = line.startsWith('{"event":') ? parseJson(line) : null;
+      if (typeof event?.sid !== 'string') { diagnostics.push(line); continue; }
+      if (!Number.isInteger(event.child_id)) continue;
+      const child = `${event.sid}:${event.child_id}`;
+      if (event.event === 'child_start' && event.hook_name === 'pre-push') hooks.add(child);
+      if (event.event === 'child_exit' && hooks.has(child) && Number.isInteger(event.code) && event.code !== 0) refused = true;
+    }
+    const message = diagnostics.join('\n').trim() || stdout.trim();
+    return refused ? `pre-push hook declined${message ? `\n${message}` : ''}` : message;
+  }
+  async publishMr(host: string, worktree: string, project: string, branch: string, targetBranch: string, expectedSha: Sha40, title: string, body: string, guard?: () => boolean): Promise<PublishMrResult> {
+    const revoked = { ok: false, code: 'failed', error: 'auth_revoked' } as const;
+    const kind = await this.detectTracker(this.repoDir);
+    if (kind === 'local') return { ok: false, code: 'unsupported', error: 'local tracker does not support merge requests' };
+    if (!isValidTrackerProject(project) || BAD_BRANCH.test(branch) || BAD_BRANCH.test(targetBranch) || !isSha40(expectedSha)) {
+      return { ok: false, code: 'failed', error: 'invalid project, branch or expected_sha' };
+    }
+    if (guard && !guard()) return revoked;
+    const view = await this.inspectWorktree(host, worktree);
+    if (!view.clean) return { ok: false, code: 'dirty', error: 'worktree is not clean' };
+    if (view.head_sha !== expectedSha) return { ok: false, code: 'head_mismatch', error: 'worktree HEAD differs from reviewed SHA' };
+
+    let pushError = '';
+    if (host === 'local') {
+      const env: NodeJS.ProcessEnv = this.gitReadEnv(), ref = `refs/heads/${branch}`;
+      delete env.HUFU_WORKER;
+      delete env.HUFU_DISABLE_HOOKS;
+      const source = await this.exec('git', ['-C', worktree, 'rev-parse', '--verify', ref], { env, timeoutMs: this.timeoutMs });
+      if (source.code !== 0 || source.stdout.trim() !== expectedSha) return { ok: false, code: 'head_mismatch', error: 'branch differs from reviewed SHA' };
+      if (guard && !guard()) return revoked;
+      const r = await this.exec('git', ['-C', worktree, 'push', '-u', 'origin', `${ref}:${ref}`], { env: { ...env, GIT_TRACE2_EVENT: '2' }, timeoutMs: this.timeoutMs ?? 120_000 });
+      if (r.code !== 0) pushError = this.pushFailure(r.stderr, r.stdout) || (r.timedOut ? 'git push timed out' : 'git push failed');
+    } else {
+      if (guard && !guard()) return revoked;
+      const r = await this.runner('publish-branch', { host, worktree, branch, expected_sha: expectedSha });
+      const pushed = r.timedOut ? null : parseJson(r.stdout);
+      if (r.code === 0 && (pushed?.code === 'dirty' || pushed?.code === 'head_mismatch')) return { ok: false, code: pushed.code, error: pushed.error };
+      if (r.code !== 0 || pushed?.ok !== true) pushError = String(pushed?.error || r.stderr || (r.timedOut ? 'remote git push timed out' : 'remote git push failed'));
+    }
+    if (pushError) {
+      const error = redactRunnerText(pushError).slice(0, 500);
+      if (/pre-push|hook declined/i.test(pushError)) return { ok: false, code: 'hook_failed', error };
+      if (/permission (?:to .* )?denied|authentication failed|could not read username/i.test(pushError)) {
+        return { ok: false, code: 'push_auth', error, guidance: '运行 doctor 或 hufu-setup 配置执行主机的 Git 推送权限，或手工推送后调用 hufu_bind_mr。' };
+      }
+      return { ok: false, code: 'failed', error };
+    }
+
+    const mrHeadMismatch = { ok: false, code: 'head_mismatch', error: 'merge request source differs from reviewed SHA' } as const;
+    const find = async () => {
+      const hit = await this.findMrByBranch(project, branch, targetBranch);
+      if (hit?.source_sha && hit.source_sha !== expectedSha) return mrHeadMismatch;
+      return hit && Number.isInteger(hit.iid) && hit.iid > 0 && hit.url ? { ok: true, iid: hit.iid, url: hit.url } : null;
+    };
+    const existing = await find();
+    if (existing) return existing;
+    if (guard && !guard()) return revoked;
+    const gh = kind === 'github';
+    const endpoint = gh ? `repos/${this.encProject(project)}/pulls` : `projects/${encodeURIComponent(project)}/merge_requests`;
+    const args = gh ? ['-f', `title=${title}`, '-f', `head=${branch}`, '-f', `base=${targetBranch}`, '-f', `body=${body}`]
+      : ['-f', `source_branch=${branch}`, '-f', `target_branch=${targetBranch}`, '-f', `title=${title}`, '-f', `description=${body}`];
+    const res = await this.tRun(['api', '-X', 'POST', endpoint, ...args], this.trackerCli(kind), undefined, this.repoDir);
+    if (res.code === 0) {
+      const data = parseJson(res.stdout), iid = gh ? data?.number : data?.iid, url = gh ? data?.html_url : data?.web_url;
+      const sourceSha = gh ? shaOf(data?.head?.sha) : shaOf(data?.diff_refs?.head_sha) ?? shaOf(data?.sha);
+      if (sourceSha && sourceSha !== expectedSha) return mrHeadMismatch;
+      if (Number.isInteger(iid) && iid > 0 && typeof url === 'string' && url) return { ok: true, iid, url };
+      return { ok: false, code: 'failed', error: 'invalid tracker response' };
+    }
+    const failure = [res.stderr, res.stdout].filter(Boolean).join('\n').trim();
+    if (/already (?:exists|open|been taken)/i.test(failure)) { const hit = await find(); if (hit) return hit; }
+    const error = redactRunnerText(failure).slice(0, 500) || 'tracker API request failed';
+    if (/\b(?:401|403|unauthorized|forbidden)\b|bad credentials|authentication failed|auth login/i.test(failure)) {
+      return { ok: false, code: 'tracker_auth', error, guidance: `在控制面执行 ${gh ? 'gh' : 'glab'} auth login 后重试。` };
+    }
+    return { ok: false, code: 'failed', error };
+  }
+  async fetchMrDetail(project: string, iid: number): Promise<MrDetail | null> {
+    const kind = await this.detectTracker(this.repoDir);
+    if (kind === 'local' || !isValidTrackerProject(project)) return null;
+    if (kind === 'github') {
+      const r = await this.tRun(['pr', 'view', String(iid), '-R', project, '--json', 'number,title,state,url,body,headRefName,headRefOid,baseRefName,files,statusCheckRollup'], this.trackerCli('github'), 8000);
+      const d = r.code === 0 ? parseJson(r.stdout) : null;
+      if (!d || typeof d !== 'object') return null;
+      const snap = parseGhPrOutput(r.stdout);
+      const files = (Array.isArray(d.files) ? d.files : []).slice(0, 40).map((f: any) => ({ path: String(f.path ?? ''), added: Number(f.additions ?? 0), removed: Number(f.deletions ?? 0) }));
+      const jobs = (Array.isArray(d.statusCheckRollup) ? d.statusCheckRollup : []).slice(0, 30).map((j: any) => ({ name: String(j.name ?? j.context ?? 'check'), status: String(j.conclusion ?? j.state ?? j.status ?? 'unknown').toLowerCase() }));
+      return { iid, title: String(d.title ?? ''), state: snap.state, description: String(d.body ?? '').slice(0, 2000), web_url: String(d.url ?? ''), source_branch: String(d.headRefName ?? ''), target_branch: String(d.baseRefName ?? ''), head_sha: snap.source_sha, ci_state: snap.ci_state, jobs, files, additions: files.reduce((s: number, f: { added?: number }) => s + (f.added ?? 0), 0), deletions: files.reduce((s: number, f: { removed?: number }) => s + (f.removed ?? 0), 0) };
+    }
+    const cli = this.trackerCli('gitlab');
+    const [mr, ch] = await Promise.all([
+      this.tRun(['mr', 'view', String(iid), '-R', project, '-F', 'json'], cli, 8000),
+      this.tRun(['api', `projects/${encodeURIComponent(project)}/merge_requests/${iid}/changes`], cli, 8000),
+    ]);
+    const d = mr.code === 0 ? parseJson(mr.stdout) : null;
+    if (!d || typeof d !== 'object') return null;
+    const snap = parseGlabMrOutput(mr.stdout), cDoc = ch.code === 0 ? parseJson(ch.stdout) : null;
+    const rawFiles = Array.isArray(cDoc?.changes) ? cDoc.changes : [];
+    const files = rawFiles.slice(0, 40).map((f: any) => {
+      let added = 0, removed = 0;
+      for (const ln of String(f.diff ?? '').split(/\r?\n/)) { if (ln.startsWith('+') && !ln.startsWith('+++')) added++; else if (ln.startsWith('-') && !ln.startsWith('---')) removed++; }
+      return { path: String(f.new_path ?? f.old_path ?? ''), added, removed, status: f.new_file ? 'added' : f.deleted_file ? 'deleted' : f.renamed_file ? 'renamed' : 'modified' };
+    });
+    const jobsRaw = Array.isArray(d.head_pipeline?.jobs) ? d.head_pipeline.jobs : [];
+    const jobs = jobsRaw.slice(0, 30).map((j: any) => ({ name: String(j.name ?? 'job'), status: String(j.status ?? 'unknown'), stage: typeof j.stage === 'string' ? j.stage : undefined }));
+    return { iid, title: String(d.title ?? ''), state: snap.state, description: String(d.description ?? '').slice(0, 2000), web_url: String(d.web_url ?? ''), source_branch: String(d.source_branch ?? ''), target_branch: String(d.target_branch ?? ''), head_sha: snap.source_sha, ci_state: snap.ci_state, jobs, files, additions: files.reduce((s: number, f: { added?: number }) => s + (f.added ?? 0), 0), deletions: files.reduce((s: number, f: { removed?: number }) => s + (f.removed ?? 0), 0) };
+  }
+  async mergeMr(project: string, iid: number, expectedSha: Sha40, guard?: () => boolean): Promise<{ merged: boolean; error?: string }> {
+    const kind = await this.detectTracker(this.repoDir);
+    if (kind === 'local') return { merged: false, error: 'local tracker uses mergeLocal' };
+    if (!isValidTrackerProject(project)) return { merged: false, error: 'invalid tracker project' };
+    if (guard && !guard()) return { merged: false, error: 'auth_revoked' };
+    if (kind === 'github') {
+      const res = await this.tRun(['pr', 'merge', String(iid), '-R', project, '--match-head-commit', expectedSha, '--merge'], this.trackerCli('github'));
+      return res.code === 0 ? { merged: true } : { merged: false, error: (res.stderr || res.stdout || 'merge failed').trim() };
+    }
+    const res = await this.tRun(['mr', 'merge', String(iid), '-R', project, '--sha', expectedSha, '-y'], this.trackerCli('gitlab'));
+    return res.code === 0 ? { merged: true } : { merged: false, error: (res.stderr || res.stdout || 'merge failed').trim() };
+  }
+  async mergeLocal(host: string, worktree: string, branch: string, targetBranch: string, expectedSha: Sha40, guard?: () => boolean): Promise<{ merged: boolean; error?: string }> {
+    if (host !== 'local') {
+      if (guard && !guard()) return { merged: false, error: 'auth_revoked' };
+      const r = await this.runner('merge-local', { host, worktree, branch, target_branch: targetBranch, expected_sha: expectedSha });
+      const d = !r.timedOut ? parseJson(r.stdout) : undefined;
+      if (d && typeof d === 'object' && typeof d.merged === 'boolean') {
+        if (d.merged === true && r.code === 0) return { merged: true };
+        const error = typeof d.error === 'string' && d.error ? d.error : (r.stderr || r.stdout || 'merge-local failed').trim();
+        return { merged: false, error: error || 'merge-local failed' };
+      }
+      return { merged: false, error: (r.stderr || r.stdout || (r.timedOut ? 'merge-local timeout' : 'merge-local failed')).trim() || 'merge-local failed' };
+    }
+    const git = (args: string[], cwd?: string) => this.exec('git', args, { env: this.wEnv(), timeoutMs: this.timeoutMs, ...(cwd ? { cwd } : {}) });
+    const head = await git(['-C', worktree, 'rev-parse', 'HEAD']);
+    if (head.code !== 0 || head.stdout.trim() !== expectedSha) return { merged: false, error: 'worktree head mismatch' };
+    const commonRun = await git(['-C', worktree, 'rev-parse', '--path-format=absolute', '--git-common-dir']);
+    if (commonRun.code !== 0) return { merged: false, error: commonRun.stderr.trim() || 'git-common-dir failed' };
+    const common = commonRun.stdout.trim();
+    const listRun = await git(['--git-dir', common, 'worktree', 'list', '--porcelain'], path.dirname(common));
+    if (listRun.code !== 0) return { merged: false, error: listRun.stderr.trim() || 'worktree list failed' };
+    const mainLine = (listRun.stdout.trim().split(/\r?\n\r?\n/)[0] ?? '').split(/\r?\n/).find((l) => l.startsWith('worktree '));
+    const mainDir = mainLine ? mainLine.slice(9).trim() : '';
+    const entry = parseWtEntry(listRun.stdout, worktree);
+    if (!mainDir || !entry.registered || entry.isMain) return { merged: false, error: entry.isMain ? 'refuses main worktree' : 'worktree not registered' };
+    if (entry.branch !== branch) return { merged: false, error: 'worktree branch mismatch' };
+    const brSha = await git(['--git-dir', common, 'rev-parse', '--verify', `refs/heads/${branch}`], path.dirname(common));
+    if (brSha.code !== 0 || brSha.stdout.trim() !== expectedSha) return { merged: false, error: 'branch head mismatch' };
+    const st = await git(['-C', mainDir, 'status', '--porcelain', '-uall', '--', '.']);
+    if (st.code !== 0) return { merged: false, error: st.stderr.trim() || 'status failed' };
+    const dirtyLines = st.stdout.split(/\r?\n/).filter((l) => l.trim() !== '' && !HUFU_DIRTY_OK.test(l));
+    if (dirtyLines.length > 0) return { merged: false, error: 'main worktree is dirty' };
+    const br = await git(['-C', mainDir, 'rev-parse', '--abbrev-ref', 'HEAD']);
+    if (br.code !== 0 || br.stdout.trim() !== targetBranch) return { merged: false, error: 'target branch mismatch' };
+    if (guard && !guard()) return { merged: false, error: 'auth_revoked' };
+    const merged = await git(['-C', mainDir, 'merge', '--no-ff', '-m', `Merge branch '${branch}'`, '--', expectedSha]);
+    if (merged.code === 0) return { merged: true };
+    if (fs.existsSync(path.join(common, 'MERGE_HEAD'))) await git(['-C', mainDir, 'merge', '--abort']).catch(() => null);
+    return { merged: false, error: (merged.stderr || merged.stdout || 'merge failed').trim() };
+  }
+  async isAncestor(host: string, worktree: string, sha: Sha40, targetRef: string): Promise<boolean> {
+    if (host !== 'local') {
+      const r = await this.runner('is-ancestor', { host, worktree, sha, target_ref: targetRef });
+      const d = !r.timedOut && r.code === 0 ? parseJson(r.stdout) : undefined;
+      return d?.is_ancestor === true;
+    }
+    const dir = fs.existsSync(worktree) ? worktree : this.repoDir;
+    if (!fs.existsSync(dir)) return false;
+    const cands = SHA40_RE.test(targetRef) || targetRef.startsWith('refs/') || /^(?:HEAD|FETCH_HEAD|ORIG_HEAD|MERGE_HEAD)(?:[~^].*)?$/.test(targetRef)
+      ? [targetRef]
+      : [`refs/heads/${targetRef}`, `refs/remotes/origin/${targetRef}`];
+    for (const ref of cands) {
+      const anc = await this.exec('git', ['-C', dir, 'merge-base', '--is-ancestor', sha, ref], { env: this.wEnv(), timeoutMs: this.timeoutMs });
+      if (anc.code === 0) return true;
+    }
+    return false;
+  }
+  async checkMergeBase(host: string, worktree: string, headSha: Sha40, targetTip: Sha40, mrIid?: number) {
+    if (host !== 'local') {
+      const r = await this.runner('merge-base', { host, worktree, head_sha: headSha, target_tip: targetTip, ...(mrIid != null ? { mr_iid: mrIid } : {}) });
+      const d = !r.timedOut && r.code === 0 ? parseJson(r.stdout) : undefined;
+      return { merge_base: shaOf(d?.merge_base), is_ancestor: d?.is_ancestor === true, ...(typeof d?.mr_head_contains === 'boolean' ? { mr_head_contains: d.mr_head_contains } : {}) };
+    }
+    const mb = await this.exec('git', ['-C', worktree, 'merge-base', headSha, targetTip], { env: this.wEnv() });
+    const anc = await this.exec('git', ['-C', worktree, 'merge-base', '--is-ancestor', targetTip, headSha], { env: this.wEnv() });
+    let mrContains: boolean | undefined;
+    if (mrIid != null) { const f = await this.exec('git', ['-C', worktree, 'fetch', 'origin', `refs/merge-requests/${mrIid}/head`], { env: this.gitReadEnv(), timeoutMs: this.timeoutMs ?? 10000 }); if (f.code === 0) { const a = await this.exec('git', ['-C', worktree, 'merge-base', '--is-ancestor', headSha, 'FETCH_HEAD'], { env: this.wEnv() }); mrContains = a.code === 0; } }
+    const mSha = mb.code === 0 ? mb.stdout.trim() : '';
+    return { merge_base: isSha40(mSha) ? mSha : null, is_ancestor: anc.code === 0, mr_head_contains: mrContains };
+  }
+  async changedFilesOverlap(host: string, worktree: string, baseSha: Sha40, headA: Sha40, headB: Sha40): Promise<boolean | null> {
+    if (![baseSha, headA, headB].every((sha) => typeof sha === 'string' && /^[0-9a-f]{40}$/i.test(sha))) return null;
+    const base = baseSha.toLowerCase(), aHead = headA.toLowerCase(), bHead = headB.toLowerCase();
+    if (host !== 'local') {
+      const r = await this.runner('diff-overlap', { host, worktree, base_sha: base, head_a: aHead, head_b: bHead });
+      const overlap = r.code === 0 && !r.timedOut ? parseJson(r.stdout)?.overlap : null;
+      return typeof overlap === 'boolean' ? overlap : null;
+    }
+    const diff = (head: Sha40) => this.exec('git', ['-C', worktree, 'diff', '--no-renames', '--name-only', '-z', `${base}..${head}`, '--'], { env: this.wEnv(), timeoutMs: this.timeoutMs });
+    const [a, b] = await Promise.all([diff(aHead), diff(bHead)]);
+    if (a.code !== 0 || b.code !== 0) return null;
+    const files = new Set(a.stdout.split('\0').filter(Boolean));
+    return b.stdout.split('\0').some((file) => files.has(file));
+  }
+}

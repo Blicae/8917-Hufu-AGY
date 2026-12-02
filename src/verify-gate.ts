@@ -1,11 +1,14 @@
 import { spawn, spawnSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import type { HufuEngine } from './engine.ts';
+import type { RunResult } from './adapter.ts';
 import { buildWorkerEnv, redactCommandArgv, redactInlineDiff, redactSecrets } from './env.ts';
-import { fileMatchesAllowed, isSha40, normalizeRepoPath, type GcRecord, type RemoveWorktreeResult, type Sha40, type TicketRecord, type TrackerSnapshot, type WorktreeInspection } from './types.ts';
+import { fileMatchesAllowed, isSha40, normalizeRepoPath, type GcRecord, type RemoveWorktreeResult, type Sha40, type TicketRecord, type TrackerSnapshot, type VerifyPatchResult, type WorktreeInspection } from './types.ts';
 import { normWtKey } from './workspace.ts';
+import { parseWtEntry } from './adapter-tracker.ts';
 
 export type EngineAudit = (ticketId: string, event: string, summary: string, dispatchId?: string | null, payload?: unknown) => void;
 export const BOOT_ID = crypto.randomBytes(8).toString('hex');
@@ -41,18 +44,18 @@ function verifyRunEnv(): NodeJS.ProcessEnv {
   return env;
 }
 
-export type VerifyResult = { ok: true } | { ok: false; argv: string[]; output: string };
+export type VerifyResult = { ok: true; output: string } | { ok: false; argv: string[]; output: string; code: number | null; timedOut?: boolean };
 
 export async function runVerifyCommand(cwd: string, argv: string[], timeoutMs = 60_000): Promise<VerifyResult> {
   const bin = argv[0];
-  if (!bin) return { ok: false, argv, output: 'empty argv' };
+  if (!bin) return { ok: false, argv, output: 'empty argv', code: null };
   try {
     return await new Promise<VerifyResult>((resolve) => {
       const child = spawn(bin, argv.slice(1), {
         cwd, shell: false, windowsHide: true, env: verifyRunEnv(), stdio: ['ignore', 'pipe', 'pipe'],
       });
       const maxBuffer = 1024 * 1024;
-      let failure = '';
+      let failure = '', timedOut = false;
       const kill = (reason: string) => {
         if (failure) return;
         failure = reason;
@@ -72,17 +75,17 @@ export async function runVerifyCommand(cwd: string, argv: string[], timeoutMs = 
       };
       const stdout = collect(child.stdout, 'stdout'), stderr = collect(child.stderr, 'stderr');
       const ms = Math.max(1, Math.floor(timeoutMs));
-      const timer = setTimeout(() => kill(`verify command timed out after ${ms}ms`), ms);
+      const timer = setTimeout(() => { timedOut = true; kill(`verify command timed out after ${ms}ms`); }, ms);
       child.on('error', (err) => { failure ||= err.message; });
       child.once('close', (status) => {
         clearTimeout(timer);
-        if (!failure && status === 0) { resolve({ ok: true }); return; }
-        const output = [`exit ${status ?? 'null'}`, Buffer.concat(stdout).toString('utf8'), Buffer.concat(stderr).toString('utf8'), failure].filter(Boolean).join('\n');
-        resolve({ ok: false, argv, output });
+        const output = [Buffer.concat(stdout).toString('utf8'), Buffer.concat(stderr).toString('utf8')].filter(Boolean).join('\n');
+        if (!failure && status === 0) { resolve({ ok: true, output }); return; }
+        resolve({ ok: false, argv, output: [`exit ${status ?? 'null'}`, output, failure].filter(Boolean).join('\n'), code: status, ...(timedOut ? { timedOut: true } : {}) });
       });
     });
   } catch (e) {
-    return { ok: false, argv, output: (e as Error).message };
+    return { ok: false, argv, output: (e as Error).message, code: null };
   }
 }
 
@@ -99,6 +102,197 @@ export function summarizeVerifyFailure(output: string): string {
 }
 
 const runOneVerify = (t: TicketRecord, argv: string[]) => runVerifyCommand(t.worktree, argv, 120_000);
+
+const VERIFY_CMD_TIMEOUT_MS = 120_000, SHARED_DEPS = ['node_modules', '.venv'] as const;
+export const VERIFY_GIT_TIMEOUT_MS = 60_000;
+/** verify-patch op 的传输上限：8 条命令 × 120s 加 git 准备/清理余量，须大于远端 worker 自身的总预算。 */
+export const VERIFY_PATCH_OP_TIMEOUT_MS = 1_100_000;
+/** verify-patch 只判范围（无校验命令）：一次 git diff 加 ssh 连接余量。 */
+export const VERIFY_SCOPE_TIMEOUT_MS = 90_000;
+/** 引擎交给净室/远端校验的剩余预算：无截止时间取 op 上限，有 deadlineMs 时绝不超过剩余部分（与逐条命令旧路径同一口径）。 */
+export const verifyPatchBudgetMs = (deadlineMs: number | undefined, now = Date.now()): number => Math.min(VERIFY_PATCH_OP_TIMEOUT_MS, deadlineMs ? deadlineMs - now : Infinity);
+/** W0 共享接口固定 6 参；门禁经此扩展类型把剩余预算作为第 7 参传给 adapter（旧桩适配器忽略即可）。 */
+export type VerifyPatchCall = (host: string, worktree: string, baseSha: Sha40, headSha: Sha40, allowedFiles: string[], verifyCommands: string[][], opts?: VerifyBudget) => Promise<VerifyPatchResult | null>;
+/** 只配 allowed_files 的远端票靠它换一次范围校验：调用方仅凭 verify_commands 非空才进入校验门，门禁内按空命令处理（只判越界）。 */
+const SCOPE_ONLY_TRIGGER: string[][] = [[]];
+
+/** verifyPatch 的完整回执：`code` / `outside` / `command` 供门禁分流到越界或校验失败反馈；`budget_exhausted` 表示耗尽的是引擎截止预算而非票据问题。 */
+export type VerifyPatchDetail = VerifyPatchResult & { code?: 'scope_violation'; outside?: string[]; allowed_files?: string[]; command?: string[]; budget_exhausted?: boolean };
+const verifyPatchFail = (summary: string, extra: Record<string, unknown> = {}): VerifyPatchDetail => ({ ok: false, exit_code: 1, summary, ...extra });
+const budgetExhausted = (): VerifyPatchDetail => verifyPatchFail('verify_patch: verify budget exhausted', { budget_exhausted: true });
+const parseJsonObject = (text: string): Record<string, unknown> | null => { try { const v = JSON.parse(text.trim()) as unknown; return v && typeof v === 'object' && !Array.isArray(v) ? v as Record<string, unknown> : null; } catch { return null; } };
+const stringList = (v: unknown): string[] => (Array.isArray(v) ? v.map(String) : []);
+const intOrNull = (v: unknown): number | null => (Number.isInteger(v) ? (v as number) : null);
+
+/** 把 runner op 回执（本地/远端同构 JSON）收敛为校验结果；传输失败一律按未通过处理（fail-closed）。 */
+export function verifyPatchResponse(run: RunResult): VerifyPatchDetail {
+  const doc = parseJsonObject(run.stdout);
+  if (run.timedOut || run.code === null || run.code !== 0 || !doc) return verifyPatchFail(`verify_patch: ${run.timedOut ? 'runner timeout' : (run.stderr || run.stdout || 'runner failed').trim().slice(0, 300)}`);
+  return {
+    ok: doc.ok === true, exit_code: typeof doc.exit_code === 'number' ? doc.exit_code : doc.ok === true ? 0 : 1,
+    summary: typeof doc.summary === 'string' ? doc.summary.slice(0, 850) : '',
+    ...(intOrNull(doc.assertions_run) !== null ? { assertions_run: intOrNull(doc.assertions_run) } : {}), ...(intOrNull(doc.assertions_skipped) !== null ? { assertions_skipped: intOrNull(doc.assertions_skipped) } : {}),
+    ...(typeof doc.verifier_cleaned === 'boolean' ? { verifier_cleaned: doc.verifier_cleaned } : {}),
+    ...(doc.budget_exhausted === true ? { budget_exhausted: true } : {}),
+    ...(doc.code === 'scope_violation' ? { code: 'scope_violation' as const, outside: stringList(doc.outside), allowed_files: stringList(doc.allowed_files) } : {}),
+    ...(Array.isArray(doc.command) ? { command: stringList(doc.command) } : {}),
+  };
+}
+
+export interface VerifyGitPort {
+  git(cwd: string, args: string[]): Promise<{ code: number | null; stdout: string; stderr: string }>;
+  linkDeps(worktree: string): Promise<void>;
+}
+/** 引擎交给净室/远端校验的剩余预算；缺省取 op 自身上限。 */
+export interface VerifyBudget { timeoutMs?: number }
+
+/** 顺序执行校验命令：任一命令非零退出或触发断言计数不变量即判失败，并带回失败命令与用例计数留痕；每条命令的时限取 120s 与剩余预算的较小者，预算耗尽即止。 */
+async function runInvariantCommands(cwd: string, commands: readonly string[][], deadline: number): Promise<VerifyPatchDetail> {
+  let run = 0, skipped = 0, counted = false;
+  for (const argv of commands) {
+    const left = Math.floor(deadline - Date.now());
+    if (left <= 0) return budgetExhausted();
+    const hit = await runVerifyCommand(cwd, argv, Math.min(VERIFY_CMD_TIMEOUT_MS, left));
+    // 时限被预算压短后掐断：耗尽的是引擎截止时间，不是票据问题。
+    if (!hit.ok && hit.timedOut && left < VERIFY_CMD_TIMEOUT_MS) return budgetExhausted();
+    if (!hit.ok) return verifyPatchFail(summarizeVerifyFailure(hit.output), { exit_code: hit.code ?? 1, command: [...argv] });
+    const inv = parseTestAssertionInvariant(argv, hit.output);
+    if (inv?.fail) return { ok: false, exit_code: 0, summary: inv.fail, assertions_run: inv.run, assertions_skipped: inv.skipped, command: [...argv] };
+    if (inv) { run += inv.run; skipped += inv.skipped; counted = true; }
+  }
+  return { ok: true, exit_code: 0, summary: 'verify_patch: ok', ...(counted ? { assertions_run: run, assertions_skipped: skipped } : {}) };
+}
+
+type VerifyGitFn = VerifyGitPort['git'];
+const clipGit = (run: { stdout: string; stderr: string }) => (run.stderr || run.stdout).trim().slice(0, 300);
+
+/** 裁判主体：越界 → 建 detached 工作树 → 仅重放白名单补丁 → 执行校验命令；工作树建成时回调登记。 */
+async function judgeInCleanRoom(git: VerifyGitFn, port: VerifyGitPort, worktree: string, verifier: string, patch: string, baseSha: Sha40, headSha: Sha40, allowedFiles: readonly string[], commands: readonly string[][], deadline: number, onCreated: () => void): Promise<VerifyPatchDetail> {
+  const names = await git(worktree, ['diff', '--no-renames', '--name-only', '-z', `${baseSha}..${headSha}`, '--']);
+  if (names.code !== 0) return verifyPatchFail(`verify_patch: diff_read_failed: ${clipGit(names)}`);
+  const outside = allowedFiles.length ? names.stdout.split('\0').filter((f) => f && !fileMatchesAllowed(f, allowedFiles)).sort() : [];
+  if (outside.length) return verifyPatchFail(`scope_violation: ${outside.slice(0, 20).join(', ')}`, { code: 'scope_violation', outside: outside.slice(0, 100), allowed_files: [...allowedFiles] });
+  // 未配置校验命令 = 只判范围：不建裁判工作树，自然无残留。
+  if (!commands.length) return { ok: true, exit_code: 0, summary: 'verify_patch: ok', verifier_cleaned: true };
+  if (deadline - Date.now() <= 0) return budgetExhausted();
+  const common = (await git(worktree, ['rev-parse', '--path-format=absolute', '--git-common-dir'])).stdout.trim();
+  if (!path.isAbsolute(common)) return verifyPatchFail('verify_patch: git_common_dir_failed');
+  const add = await git(worktree, ['worktree', 'add', '--detach', verifier, baseSha]);
+  if (add.code !== 0) return verifyPatchFail(`verify_patch: worktree_add_failed: ${clipGit(add)}`);
+  onCreated();
+  const diff = await git(worktree, ['diff', '--binary', '--no-renames', '--full-index', `--output=${patch}`, baseSha, headSha, '--', ...allowedFiles]);
+  const apply = diff.code !== 0 ? null : fs.statSync(patch).size > 0 ? await git(verifier, ['apply', '--index', '--whitespace=nowarn', patch]) : { code: 0, stdout: '', stderr: '' };
+  if (!apply || apply.code !== 0) return verifyPatchFail(`verify_patch: patch_replay_failed: ${clipGit(apply ?? diff)}`);
+  await port.linkDeps(verifier);
+  return runInvariantCommands(verifier, commands, deadline);
+}
+
+/** 净室裁判（本地宿主）：先判 `base..head` 全量变更未越界，再基于 baseSha 新建 detached 临时工作树、仅重放白名单补丁并执行校验命令；所有出口都经 finally 物理清理并标记 verifier_cleaned。 */
+export async function replayVerifyPatch(port: VerifyGitPort, worktree: string, baseSha: Sha40, headSha: Sha40, allowedFiles: readonly string[], commands: readonly string[][], opts: VerifyBudget = {}): Promise<VerifyPatchDetail> {
+  const holder = fs.mkdtempSync(path.join(os.tmpdir(), 'hufu-verify-')), verifier = path.join(holder, 'wt'), patch = path.join(holder, 'patch.diff');
+  const deadline = Date.now() + (opts.timeoutMs && opts.timeoutMs > 0 ? Math.floor(opts.timeoutMs) : VERIFY_PATCH_OP_TIMEOUT_MS);
+  let result: VerifyPatchDetail = verifyPatchFail('verify_patch: diff_read_failed'), created = false;
+  const safeGit = async (args: string[]) => { try { return await port.git(worktree, args); } catch { return null; } };
+  try { result = await judgeInCleanRoom((cwd, args) => port.git(cwd, args), port, worktree, verifier, patch, baseSha, headSha, allowedFiles, commands, deadline, () => { created = true; }); }
+  catch (e) { result = verifyPatchFail(`verify_patch: ${(e as Error).message.slice(0, 300)}`); }
+  finally {
+    // Windows 上 git worktree remove 不跟随 junction 却会留下链接骨架：先摘共享依赖软链，再移除登记，最后兜底清目录。
+    for (const name of SHARED_DEPS) { try { fs.unlinkSync(path.join(verifier, name)); } catch { try { fs.rmdirSync(path.join(verifier, name)); } catch { /* absent */ } } }
+    // 目录被刚掐断的命令进程占着时 remove 会短暂失败：稍候重试，成功后登记与目录一并移除（兜底删目录只会留下登记）。
+    for (let attempt = 0; created && attempt < 4; attempt++) {
+      if ((await safeGit(['worktree', 'remove', '--force', verifier]))?.code === 0) break;
+      if (attempt < 3) await new Promise((resolve) => setTimeout(resolve, 200 * (attempt + 1)));
+    }
+    try { fs.rmSync(holder, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }); } catch { /* locked file */ }
+    // 目录与 Git 工作树登记须双双移除才算清理干净：remove 失败后兜底删目录会留下登记；登记列表读不到同样按未清理处理，交给门禁阻断进审。
+    const list = created ? await safeGit(['worktree', 'list', '--porcelain']) : null;
+    result = { ...result, verifier_cleaned: !fs.existsSync(verifier) && (!created || (list?.code === 0 && !parseWtEntry(list.stdout, verifier).registered)) };
+  }
+  return result;
+}
+
+const NODE_SUMMARY_RE = /(?:^|\n)\s*(?:ℹ|#)\s*(tests|pass|fail|cancelled|skipped|todo)\s+(\d+)/g;
+// pytest 终局行：默认带等号边框，`-q` 下没有边框（`3 passed in 0.13s`）；正文须是逗号分隔的状态计数，普通日志 `Compiled in 1.5s` 不算。
+const PYTEST_STATUS = String.raw`\d+ (?:passed|failed|skipped|xfailed|xpassed|errors?|warnings?|deselected|rerun)`;
+const PYTEST_SUMMARY_RE = new RegExp(String.raw`^(?:=+ )?(?=\S)((?:${PYTEST_STATUS})(?:, ${PYTEST_STATUS})*|no tests ran) in [\d.]+s(?: \([^)]*\))?(?: =+)?[ \t]*$`, 'm');
+const VITEST_SUMMARY_RE = /^\s*Tests\s+([^\n]+)$/m, JEST_SUMMARY_RE = /^\s*Tests:\s+([^\n]+)$/m;
+// 逐行汇总：mocha（`2 passing` / `1 pending` / `1 failing`）、playwright（`11 passed (2.0m)` / `1 skipped` / `2 flaky`）、ava（`12 tests passed`）。
+const LINE_SUMMARY_RE = /^\s*(\d+) (passing|pending|failing|passed|failed|skipped|flaky|todo|did not run|interrupted|tests? (?:passed|failed|skipped|todo))(?: \([^)]*\))?[ \t]*$/gm;
+const UNITTEST_SUMMARY_RE = /^Ran (\d+) tests? in [\d.]+s\s*$/m, UNITTEST_STATUS_RE = /^(OK|FAILED|NO TESTS RAN)(?: \(([^)]*)\))?\s*$/m;
+const COUNT_RE = /(\d+)\s+(passed|failed|skipped|todo|xfailed|xpassed|errors?|deselected)/g;
+const countPairs = (text: string): Record<string, number> => Object.fromEntries([...text.matchAll(COUNT_RE)].map((m) => [m[2]!.replace(/s$/, ''), Number(m[1])]));
+const counted = (pairs: Record<string, number>, kinds: readonly string[]) => kinds.reduce((sum, kind) => sum + (pairs[kind] ?? 0), 0);
+const LINE_LABELS: Record<string, string> = { passing: 'passed', pending: 'skipped', failing: 'failed' };
+const lineLabel = (label: string): string => LINE_LABELS[label] ?? label.replace(/^tests? /, '');
+
+/** 常见测试运行器（Node --test / pytest / unittest / vitest / jest / mocha / playwright / ava）的用例计数：`run` 只数真正执行并有裁决的用例（pass + fail），skip / todo 不在内；无法识别返回 null。 */
+export function parseTestRunnerCounts(output: string): { run: number; skipped: number } | null {
+  const node = Object.fromEntries([...output.matchAll(NODE_SUMMARY_RE)].map((m) => [m[1]!, Number(m[2])]));
+  if (node.tests !== undefined) {
+    // 仅含 todo 的套件无论成败退出码恒为 0：实际执行数取 pass + fail，缺这两项时才退回 tests − skipped − todo。
+    const judged = node.pass !== undefined || node.fail !== undefined;
+    return { run: judged ? (node.pass ?? 0) + (node.fail ?? 0) : Math.max(0, node.tests - (node.skipped ?? 0) - (node.todo ?? 0)), skipped: node.skipped ?? 0 };
+  }
+  const pytest = PYTEST_SUMMARY_RE.exec(output)?.[1];
+  if (pytest !== undefined) { const pairs = countPairs(pytest); return { run: counted(pairs, ['passed', 'failed', 'xfailed', 'xpassed', 'error']), skipped: pairs.skipped ?? 0 }; }
+  const summary = VITEST_SUMMARY_RE.exec(output)?.[1] ?? JEST_SUMMARY_RE.exec(output)?.[1];
+  if (summary !== undefined) { const pairs = countPairs(summary); return { run: counted(pairs, ['passed', 'failed']), skipped: pairs.skipped ?? 0 }; }
+  const ran = UNITTEST_SUMMARY_RE.exec(output), status = UNITTEST_STATUS_RE.exec(output);
+  if (ran && status) {
+    // unittest 的 `Ran N tests` 把 skip 也算在内：减掉 skipped 才是实际执行数。
+    const skipped = Number(status[2]?.match(/skipped=(\d+)/)?.[1] ?? 0);
+    return { run: status[1] === 'NO TESTS RAN' ? 0 : Math.max(0, Number(ran[1]) - skipped), skipped };
+  }
+  const lines = Object.fromEntries([...output.matchAll(LINE_SUMMARY_RE)].map((m) => [lineLabel(m[2]!), Number(m[1])]));
+  return Object.keys(lines).length ? { run: (lines.passed ?? 0) + (lines.failed ?? 0), skipped: lines.skipped ?? 0 } : null;
+}
+
+const TEST_EXACT_RE = /^--test$/, SCRIPT_LIKE_RE = /[\\/]|\.[cm]?js$|\.ts$/i;
+/** node 自身选项里的 `--test` 才算数：脚本路径之后的参数属于脚本（`node scripts/smoke.js --test` 不是测试命令）；选项值（`--require tsx`）不是脚本。 */
+const nodeRunsTests = (args: readonly string[]): boolean => {
+  for (const a of args) {
+    if (TEST_EXACT_RE.test(a)) return true;
+    if (!a.startsWith('-') && SCRIPT_LIKE_RE.test(a)) return false;
+  }
+  return false;
+};
+const PM_RE = /^(?:npm|pnpm|yarn)(?:\.cmd|\.exe)?$/, NPX_RE = /^npx(?:\.cmd|\.exe)?$/, TEST_SCRIPT_RE = /^(?:t|test)(?::[A-Za-z0-9_.-]+)?$/;
+const RUNNER_RE = /^(?:vitest|jest|mocha|ava)(?:\.mjs|\.cjs|\.js|\.ts)?$/, PLAYWRIGHT_RE = /^playwright(?:\.mjs|\.cjs|\.js|\.ts)?$/;
+const PM_VALUE_FLAGS_RE = /^(?:-C|-p|-w|--prefix|--package|--workspace|--loglevel|--registry|--cache|--userconfig|--dir|--cwd)$/;
+/** 包管理器命令里的位置参数：跳过 `run` / `exec` / `dlx` 引导词、带值选项（`--prefix <dir>` 等）与主体之后的 `--` 透传段。 */
+const pmPositionals = (args: readonly string[]): string[] => {
+  const out: string[] = [];
+  let skipValue = false;
+  for (const a of args) {
+    if (skipValue) { skipValue = false; continue; }
+    if (a === '--' && out.length) break;
+    if (a.startsWith('-')) { skipValue = PM_VALUE_FLAGS_RE.test(a); continue; }
+    if (!out.length && (a === 'run' || a === 'exec' || a === 'dlx')) continue;
+    out.push(a.toLowerCase());
+  }
+  return out;
+};
+/** “明显是测试命令”的判定：node --test、pytest、unittest、vitest、jest、mocha、playwright test、ava，以及 npm / pnpm / yarn / npx 的测试脚本与透传入口（`npm test`、`yarn run test:unit`、`npx jest`）；tsc / build / loc / 装包等不在其列。 */
+export const isTestCommand = (argv: readonly string[]): boolean => {
+  const head = (argv[0] ?? '').replace(/\\/g, '/').split('/').pop()!.toLowerCase(), rest = argv.slice(1);
+  if (PM_RE.test(head) || NPX_RE.test(head)) {
+    const [subject, next] = pmPositionals(rest);
+    return TEST_SCRIPT_RE.test(subject ?? '') || RUNNER_RE.test(subject ?? '') || (subject === 'playwright' && next === 'test');
+  }
+  return /^(?:pytest|py\.test)\d*(?:\.\d+)*(?:\.exe)?$/.test(head) || RUNNER_RE.test(head) || (PLAYWRIGHT_RE.test(head) && pmPositionals(rest)[0] === 'test')
+    || (/^node(?:\.exe)?$/.test(head) && nodeRunsTests(rest))
+    || (/^python\d*(?:\.\d+)?(?:\.exe)?$/.test(head) && rest[0] === '-m' && /^(?:pytest|py\.test|unittest)$/.test(rest[1] ?? ''));
+};
+
+export interface TestAssertionInvariant { run: number; skipped: number; fail: string | null }
+/** P-01 断言执行计数不变量：明显的测试命令必须留下可识别的运行器汇总且确有用例执行，skip 视作未执行证据；返回 null 表示无从判定（非测试命令）。 */
+export function parseTestAssertionInvariant(argv: readonly string[], output: string): TestAssertionInvariant | null {
+  const counts = parseTestRunnerCounts(output);
+  if (!counts) return isTestCommand(argv) ? { run: 0, skipped: 0, fail: 'assertion_invariant: test command exited 0 without any test summary (0 tests ran)' } : null;
+  if (counts.run === 0) return { ...counts, fail: 'assertion_invariant: test command executed 0 tests (exit 0 fake green)' };
+  if (counts.skipped > 0) return { ...counts, fail: `assertion_invariant: ${counts.skipped} test(s) skipped; every test must execute` };
+  return { ...counts, fail: null };
+}
 
 type GateHost = Pick<HufuEngine, 'store' | 'adapter' | 'project' | 'trackerKind' | 'allowedIgnored' | 'deadlineMs'>;
 
@@ -125,6 +319,7 @@ export class EngineGates {
   }
   private scopeHit(t: TicketRecord, headHint?: string | null): { outside: string[]; allowed: string[]; base: string; head: string } | { unread: true; base: string; head: string } | null {
     const allowed = t.allowed_files ?? [];
+    // 同步 diff 只认本机工作树；远端越界由 blockOnVerify 的 verifyPatch 判定。
     if (!allowed.length || t.host !== 'local' || !t.worktree || !fs.existsSync(t.worktree) || !fs.existsSync(path.join(t.worktree, '.git'))) return null;
     const base = typeof t.base_sha === 'string' ? t.base_sha.trim().toLowerCase() : '';
     if (!isSha40(base)) return null;
@@ -226,7 +421,8 @@ export class EngineGates {
       const cur = this.store.getTicket(id);
       if (!cur || cur.revision !== rev || cur.state !== 'queued' || this.store.isStopIntentLive(id) || this.store.isWorktreeProtected(cur.worktree, cur.host) || this.verifyLockActive(id)) return null;
       if (pendingLines(cur.pending_input_json).some((x) => x.startsWith('clean_commit_nudge:'))) return null;
-      return cur;
+      // 远端票的越界只能在异步净室 op 内判定，而调用方仅凭 verify_commands 非空才进入校验门：只配 allowed_files 的远端票由此占位换一次范围校验。
+      return cur.host !== 'local' && cur.allowed_files?.length && !cur.verify_commands?.length ? { ...cur, verify_commands: SCOPE_ONLY_TRIGGER } : cur;
     });
   }
   blockOnScope(t: TicketRecord, rev: number, headHint?: string | null): 'scope_violation' | 'scope_unread' | 'stale_or_busy' | null {
@@ -238,7 +434,7 @@ export class EngineGates {
     this.noteScopeViolation(t.id, rev, hit);
     return 'scope_violation';
   }
-  private noteVerifyFailed(t: TicketRecord, rev: number, argv: string[], output: string): boolean {
+  private noteVerifyFailed(t: TicketRecord, rev: number, argv: string[], output: string, trace: Record<string, unknown> = {}): boolean {
     const safeCmd = redactCommandArgv(argv);
     const clipped = summarizeVerifyFailure(output);
     const line = redactAuditText(`verify_failed: ${JSON.stringify(safeCmd)} :: ${clipped}`);
@@ -248,17 +444,60 @@ export class EngineGates {
       const arr = pendingLines(cur.pending_input_json).filter((x) => !x.startsWith('verify_failed:'));
       arr.push(line);
       cur.pending_input_json = JSON.stringify(arr);
-      this.audit(t.id, 'verify_failed', safeCmd[0] ?? 'verify', null, pay({ command: safeCmd, revision: rev, hop: cur.hops }, clipped));
+      this.audit(t.id, 'verify_failed', safeCmd[0] ?? 'verify', null, pay({ command: safeCmd, revision: rev, hop: cur.hops, ...trace }, clipped));
       if (!this.parkOnGateCap(cur, rev, '校验命令已达返修上限', line)) { cur.state = 'queued'; this.store.saveTicket(cur); }
       return true;
     });
   }
-  /** 每条命令续约校验锁，停票看见校验锁时转入 cancel_uncertain。 */
-  async blockOnVerify(t: TicketRecord, rev: number, headSha: string): Promise<'verify_failed' | 'stale_or_busy' | null> {
+  /** 命令全部通过后复核：占位仍归本次、工作树干净且 HEAD 未动、票据仍可进审。 */
+  private async verifySettled(t: TicketRecord, rev: number, headSha: string, owner: string): Promise<null | 'stale_or_busy'> {
+    if (!this.currentVerifyTicket(t, rev)) return 'stale_or_busy';
+    const inspected = await this.adapter.inspectWorktree(t.host, t.worktree).catch(() => null);
+    const lock = this.store.getMetaJson<{ owner?: string }>(this.verifyLockKey(t.id));
+    return lock?.owner === owner && inspected?.clean && inspected.head_sha === headSha && this.currentVerifyTicket(t, rev) ? null : 'stale_or_busy';
+  }
+  /** 净室/远端补丁重放：越界走 scope_violation 返修，断言计数不变量、命令失败与清理残留走 verify_failed 并留下计数审计；预算耗尽按 stale_or_busy 收口。 */
+  private async verifyPatchGate(t: TicketRecord, rev: number, headSha: string, owner: string, budget: number): Promise<'scope_violation' | 'scope_unread' | 'verify_failed' | 'stale_or_busy' | 'no_result' | null> {
+    const live = this.claimVerifySlot(t, rev, owner);
+    if (!live) return 'stale_or_busy';
+    const commands = live.verify_commands ?? []; // 库内真实命令；占位触发的范围校验为空，只判越界、不建裁判工作树。
+    // 重放与远端 op 是一次长调用：校验锁周期续约，停票期间仍能看见校验在进行。
+    const renew = setInterval(() => { this.claimVerifySlot(t, rev, owner); }, 60_000);
+    let patch: VerifyPatchResult | null;
+    try { patch = await (this.adapter.verifyPatch as VerifyPatchCall)(live.host, live.worktree, live.base_sha, headSha, live.allowed_files ?? [], commands, { timeoutMs: commands.length ? budget : Math.min(budget, VERIFY_SCOPE_TIMEOUT_MS) }).catch((e): VerifyPatchDetail => verifyPatchFail(`verify_patch: ${(e as Error).message}`)); }
+    finally { clearInterval(renew); }
+    if (this.store.getMetaJson<{ owner: string }>(this.verifyLockKey(t.id))?.owner !== owner) return 'stale_or_busy';
+    if (!patch) return commands.length ? 'no_result' : (this.noteScopeUnread(t.id, rev, live.base_sha, headSha), 'scope_unread');
+    const detail = patch as VerifyPatchDetail;
+    if (detail.code === 'scope_violation') {
+      this.noteScopeViolation(t.id, rev, { outside: detail.outside ?? [], allowed: detail.allowed_files ?? live.allowed_files ?? [], base: live.base_sha, head: headSha });
+      return 'scope_violation';
+    }
+    if (!detail.ok) {
+      // 预算耗尽属引擎截止时间而非票据问题；只判范围却读不到 diff 等价于本地 scope_unread。两者都不归咎实现。
+      if (detail.budget_exhausted || (this.engine.deadlineMs && Date.now() >= this.engine.deadlineMs)) return 'stale_or_busy';
+      if (!commands.length) { this.noteScopeUnread(t.id, rev, live.base_sha, headSha); return 'scope_unread'; }
+      const trace = detail.assertions_run !== undefined || detail.assertions_skipped !== undefined ? { assertions_run: detail.assertions_run ?? null, assertions_skipped: detail.assertions_skipped ?? null } : {};
+      return this.noteVerifyFailed(t, rev, detail.command ?? commands[0] ?? [], detail.summary, trace) ? 'verify_failed' : 'stale_or_busy';
+    }
+    // 裁判工作树须目录与 Git 登记均已移除：清理失败阻断本次进审，避免残留净室污染后续校验与 GC。
+    if (detail.verifier_cleaned !== true) return this.noteVerifyFailed(t, rev, detail.command ?? commands[0] ?? [], 'verify_patch: verifier clean room was left behind') ? 'verify_failed' : 'stale_or_busy';
+    return this.verifySettled(t, rev, headSha, owner);
+  }
+  /** 每条命令续约校验锁，停票看见校验锁时转入 cancel_uncertain。adapter 提供 verifyPatch 时走净室/远端重放；远端旧 stub 未提供时平滑退化。 */
+  async blockOnVerify(t: TicketRecord, rev: number, headSha: string): Promise<'verify_failed' | 'scope_violation' | 'scope_unread' | 'stale_or_busy' | null> {
     const cmds = t.verify_commands ?? [];
-    if (!cmds.length || t.host !== 'local' || !t.worktree || !fs.existsSync(t.worktree)) return null;
+    if (!cmds.length || !t.worktree || (t.host !== 'local' && !this.adapter.verifyPatch) || (!this.adapter.verifyPatch && !fs.existsSync(t.worktree))) return null;
     const owner = `${process.pid}:${BOOT_ID}:${crypto.randomBytes(4).toString('hex')}`;
     try {
+      if (this.adapter.verifyPatch) {
+        // 与下方逐条命令的旧路径同口径：派发前先核剩余预算，引擎 deadline 已过就不再启动净室/远端校验（单命令可占 120s，远端整次可达十余分钟）。
+        const budget = verifyPatchBudgetMs(this.engine.deadlineMs);
+        if (budget <= 0) return 'stale_or_busy';
+        const judged = await this.verifyPatchGate(t, rev, headSha, owner, budget);
+        if (judged !== 'no_result') return judged;
+        if (t.host !== 'local') return this.noteVerifyFailed(t, rev, cmds[0] ?? [], 'verify_patch: remote runner returned no result') ? 'verify_failed' : 'stale_or_busy';
+      }
       for (let i = 0; i < cmds.length; i++) {
         const rem = this.engine.deadlineMs ? this.engine.deadlineMs - Date.now() : 120_000;
         if (rem <= 0) return 'stale_or_busy';
@@ -272,11 +511,8 @@ export class EngineGates {
         if (this.engine.deadlineMs && Date.now() >= this.engine.deadlineMs) return 'stale_or_busy';
         return this.noteVerifyFailed(t, rev, hit.argv, hit.output) ? 'verify_failed' : 'stale_or_busy';
       }
-      if (!this.currentVerifyTicket(t, rev)) return 'stale_or_busy';
-      const inspected = await this.adapter.inspectWorktree(t.host, t.worktree).catch(() => null);
-      const lock = this.store.getMetaJson<{ owner?: string }>(this.verifyLockKey(t.id));
-      return lock?.owner === owner && inspected?.clean && inspected.head_sha === headSha && this.currentVerifyTicket(t, rev)
-        ? null : 'stale_or_busy';
+      // 必须 await：否则 finally 会先于尾检落定释放校验锁，尾检读不到占位而误判 stale_or_busy。
+      return await this.verifySettled(t, rev, headSha, owner);
     } finally {
       this.store.releaseMetaLock(this.verifyLockKey(t.id), owner);
     }
