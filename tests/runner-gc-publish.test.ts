@@ -35,6 +35,14 @@ test('Grok stream keeps the assistant review and usage instead of signature fram
   assert.equal(fs.readFileSync(summaryPath, 'utf8'), reviewText);
 });
 
+test('a new quoted assignment is redacted even after an unclosed quote in assistant text', () => {
+  const data = ['API_KEY="first-fixture', 'PASSWORD="second-fixture"', 'VERDICT: PASS'].join('\n');
+  const obs = finalizeRawResult({ executor: 'grok', role: 'review', exit_code: 0, head_sha: sha, stdout: jsonl([{ type: 'text', data }]) });
+  assert.equal(obs.summary?.includes('first-fixture'), false);
+  assert.equal(obs.summary?.includes('second-fixture'), false);
+  assert.equal(obs.review?.verdict, 'pass');
+});
+
 test('SSH status recovers raw review output without writing to the reported remote path', async (t) => {
   const runDir = tmp(t), summaryPath = path.join(runDir, 'review-summary.md');
   fs.writeFileSync(summaryPath, 'controller fixture');
