@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { redactInlineDiff, redactTicketForView } from './env.ts';
 import { redactSecrets } from './hooks.ts';
-import { FACTS_FILE, type BoardFacts } from './hooks-notify.ts';
+import { FACTS_FILE, openFailureScope, type BoardFacts } from './hooks-notify.ts';
 import type { Ctx, snapshot } from './mcp-snapshot.ts';
 import type { HufuStore } from './store.ts';
 import type { BulletinEntry, GcRecord, TicketRecord, TodayWorkload } from './types.ts';
@@ -108,10 +108,10 @@ function refuseOutside(c: Ctx, p: string, allowMissing = false): void {
 /** Human-attention events only: routine progress (impl/review/merge/sync/GC reminders) never reaches STATE.md. */
 const STATE_EVENTS = new Set(['fuse', 'start_fail', 'verify_failed', 'review_error', 'review_void', 'stop', 'manual_close', 'cancel_uncertain']);
 /** Bulletin lines stay `<event code> <ticket id>`: no worker prose, no repeated line. */
-function stateBulletin(rows: BulletinRow[]): string[] {
+function stateBulletin(rows: BulletinRow[], isOpen: (id: string) => boolean = () => true): string[] {
   const out: string[] = [];
   for (const row of rows.slice(-12)) {
-    if (!STATE_EVENTS.has(row.code)) continue;
+    if (!STATE_EVENTS.has(row.code) || !isOpen(row.ticket_id)) continue;
     const line = oneLine(`- ${row.code} ${row.ticket_id}`, 80);
     if (!out.includes(line)) out.push(line);
     if (out.length >= 4) break;
@@ -127,11 +127,15 @@ function foldGcLines(items: GcRecord[]): string[] {
     return oneLine(`- [GC ${state}] ${list.map((g) => g.ticket_id).join(', ')}${reasons.length === 1 ? `（${REASON_CN[reasons[0]!] ?? reasons[0]}）` : ''}`, 120);
   });
 }
-/** The document below stays folded; these are the same snapshot's signals complete, filed beside it for the hook cursor. */
-const boardFacts = (s: ReturnType<typeof snapshot>, v: number): BoardFacts => ({
-  v, cards: s.cards.map((x) => x.id), failed: s.tracks.filter((x) => x.state === 'failed').map((x) => x.active_id),
-  fuse: [...new Set((s.bulletin ?? []).filter((r) => r.code === 'fuse').map((r) => r.ticket_id))], waves: s.waves.map((w) => [w.wave, w.merged, w.total]),
-});
+/** The document below stays folded; these are the same snapshot's signals complete, filed beside it for the hook cursor.
+ *  Failures and fuse rows count only for the campaign's open tickets: a merged ticket's old breaker record is history. */
+const boardFacts = (s: ReturnType<typeof snapshot>, v: number): BoardFacts => {
+  const isOpen = openFailureScope(s.tracks, s.plan);
+  return {
+    v, cards: s.cards.map((x) => x.id), failed: s.tracks.filter((x) => x.state === 'failed' && isOpen(x.active_id)).map((x) => x.active_id),
+    fuse: [...new Set((s.bulletin ?? []).filter((r) => r.code === 'fuse' && isOpen(r.ticket_id)).map((r) => r.ticket_id))], waves: s.waves.map((w) => [w.wave, w.merged, w.total]),
+  };
+};
 export function writeStateDocument(c: Ctx, readSnapshot: typeof snapshot): void {
   const tmps: string[] = [];
   try {
@@ -155,7 +159,8 @@ export function writeStateDocument(c: Ctx, readSnapshot: typeof snapshot): void 
     const activeTracks = s.tracks.filter((x) => !['merged', 'ready_to_merge', 'failed', 'stopped'].includes(x.state));
     // Priority order matters: the byte-budget loop below drops from the tail (GC first, cards last).
     const mid = [...s.cards.slice(0, 4).map((x) => oneLine(`- [CARD ${x.kind}] ${x.ticket_id} (${x.id}): ${x.title}`, 120)), ...s.ready.slice(0, 4).map((r) => oneLine(`- [READY] ${r.id} (${String(r.reviewed_sha ?? '').slice(0, 8)}) ${r.title}`, 120)), ...s.tracks.filter((x) => x.state === 'failed').slice(0, 3).map((f) => oneLine(`- [${f.state}] ${f.active_id} (${f.attempts}轮) ${f.title}`, 120)), ...activeTracks.slice(0, 6).map((f) => oneLine(`- [${f.state}] ${f.active_id} (${f.attempts}轮) ${f.title}`, 120)), ...foldGcLines(gcBlocked)];
-    const tail = ['## Latest Bulletin', ...stateBulletin(s.bulletin ?? [])];
+    // The folded bulletin shows the same open tickets as the facts, so the document fallback never revives a finished ticket's fuse row.
+    const tail = ['## Latest Bulletin', ...stateBulletin(s.bulletin ?? [], openFailureScope(s.tracks, s.plan))];
     const header = cid ? `<!-- hufu:v=${c.stateVersion} campaign=${cid} -->` : `<!-- hufu:v=${c.stateVersion} -->`;
     const pack = () => [header, '# Hufu Live State', sum, ...headExtra, ...mid, ...tail].slice(0, 60);
     let lines = pack();

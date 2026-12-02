@@ -851,8 +851,10 @@ describe('doctor', { concurrency: false }, () => {
     assert.equal(migration.summary, '2 retired setup(s) to migrate');
     assert.deepEqual((migration.detail ?? '').split('\n'), [
       'executors.rev-a (ssh_hosts.box): wrapper script rev-remote.sh around a built-in CLI family; set command to the preset id and move flags into args / review_args',
-      'telemetry.command: external quota probe my_quota_probe.py; the built-in collector reads orca account list --json locally and per ssh_hosts.<host>.orca_command / quota_snapshot_path — drop the probe or keep only scripts/telemetry-bridge.mjs',
+      'telemetry.command: external quota probe my_quota_probe.py; switch to the built-in collector instead of removing the quota source: set telemetry.command to "builtin" — it reads orca account list --json locally and per ssh_hosts.<host>.orca_command / quota_snapshot_path',
     ]);
+    assert.match(migration.detail ?? '', /switch to the built-in collector[^]*telemetry\.command to "builtin"/, 'the hint names the replacement collector, it never just says drop the probe');
+    assert.doesNotMatch(migration.detail ?? '', /drop the probe/);
     assert.doesNotMatch(migration.detail ?? '', /[\\/](?:tools|remote|probes)[\\/]/, 'script locations stay private: basenames only');
     const bridge = { command: process.execPath, args: [path.join(repoRoot, 'scripts', 'telemetry-bridge.mjs')], ttl_ms: 1000, mode: 'gate' as const };
     assert.equal(migrationCheck({ runner, telemetry: bridge } as unknown as Cfg), null, 'the bundled bridge is not a legacy probe');

@@ -108,6 +108,8 @@ function main(): void {
 
   const mode = check ? 'check' : 'installed';
   console.log(`[install:plugin] ${mode} hufu-agy@${version} -> ${dest} (${PLUGIN_FILES.length}/${PLUGIN_FILES.length} files verified)`);
+  // A hot install replaces files a running IDE still holds open: without a restart the old MCP server and panel keep serving.
+  if (mode === 'installed') console.log('[install:plugin] 提示：若 IDE 正在运行旧版 MCP 或面板，请重启 MCP Server 并重开 Hufu 面板使新版生效。');
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {

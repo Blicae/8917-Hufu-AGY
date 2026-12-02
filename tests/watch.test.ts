@@ -35,10 +35,105 @@ function schema(dbPath: string): DatabaseSync {
   fs.mkdirSync(path.dirname(dbPath), { recursive: true });
   const db = new DatabaseSync(dbPath);
   db.exec(`PRAGMA journal_mode = WAL;
-    CREATE TABLE IF NOT EXISTS tickets (id TEXT PRIMARY KEY, state TEXT NOT NULL);
-    CREATE TABLE IF NOT EXISTS cards (id TEXT PRIMARY KEY, ticket_id TEXT NOT NULL, title TEXT NOT NULL, decision TEXT);`);
+    CREATE TABLE IF NOT EXISTS tickets (id TEXT PRIMARY KEY, state TEXT NOT NULL, wave INTEGER NOT NULL DEFAULT 1);
+    CREATE TABLE IF NOT EXISTS cards (id TEXT PRIMARY KEY, ticket_id TEXT NOT NULL, title TEXT NOT NULL, decision TEXT);
+    CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);`);
   return db;
 }
+
+/** A campaign of two waves plus a failed ticket left by the previous campaign, bound through `campaign_plan`. */
+function campaignDb(): { dir: string; dbPath: string } {
+  const { dir, dbPath } = gitDb(), db = new DatabaseSync(dbPath);
+  for (const [id, wave, state] of [['W1-A', 1, 'running'], ['W1-B', 1, 'running'], ['W2-A', 2, 'queued'], ['OLD-FAIL', 1, 'failed']] as const) {
+    db.prepare('INSERT INTO tickets(id, state, wave) VALUES (?, ?, ?)').run(id, state, wave);
+  }
+  db.prepare('INSERT INTO meta(key, value) VALUES (?, ?)').run('campaign_plan', JSON.stringify({ goal: 'ship', ticket_ids: ['W1-A', 'W1-B', 'W2-A'] }));
+  db.close();
+  return { dir, dbPath };
+}
+
+test('v0.2.14 the campaign plan scopes the watcher: wave 1 finishing wakes while wave 2 is queued, an old failed ticket never blocks the final state', () => {
+  const { dir, dbPath } = campaignDb();
+  try {
+    const milestone = { alertStates: new Set(['failed']), finalStates: true };
+    let base = mustSnap(dbPath);
+    assert.equal(base.scoped, true);
+    assert.deepEqual([...base.tickets], [['W1-A', 'running'], ['W1-B', 'running'], ['W2-A', 'queued']]);
+    assert.equal(base.failed, 0, 'the previous campaign\'s failed ticket is not this campaign\'s failure');
+    assert.deepEqual(detectWatchEvents(base, base, milestone), []);
+
+    const db = new DatabaseSync(dbPath);
+    db.prepare('UPDATE tickets SET state=? WHERE id=?').run('merged', 'W1-A');
+    db.close();
+    let cur = mustSnap(dbPath);
+    assert.deepEqual(detectWatchEvents(base, cur, milestone), [], 'one of two merges is not a wave');
+    base = cur;
+
+    const db2 = new DatabaseSync(dbPath);
+    db2.prepare('UPDATE tickets SET state=? WHERE id=?').run('stopped', 'W1-B');
+    db2.close();
+    cur = mustSnap(dbPath);
+    assert.deepEqual(detectWatchEvents(base, cur, milestone), [{ type: 'wave_done', wave: 1, total: 2 }]);
+    base = cur;
+
+    const db3 = new DatabaseSync(dbPath);
+    db3.prepare('UPDATE tickets SET state=? WHERE id=?').run('merged', 'W2-A');
+    db3.close();
+    cur = mustSnap(dbPath);
+    assert.deepEqual(detectWatchEvents(base, cur, milestone), [{ type: 'all_idle', flying: 0 }, { type: 'wave_done', wave: 2, total: 1 }, { type: 'campaign_done', total: 3 }]);
+    assert.deepEqual(detectWatchEvents(base, cur).map((e) => e.type), ['state_change', 'all_idle'], 'verbose keeps its legacy stream: no wave events');
+
+    // Without a plan the whole library counts again, so the old failed ticket does hold the final state back.
+    const db4 = new DatabaseSync(dbPath);
+    db4.prepare('DELETE FROM meta WHERE key=?').run('campaign_plan');
+    db4.close();
+    const all = mustSnap(dbPath);
+    assert.equal(all.scoped, false);
+    assert.deepEqual([all.done, all.total, all.failed], [3, 4, 1]);
+    assert.deepEqual(detectWatchEvents(base, all, milestone).filter((e) => e.type === 'campaign_done'), []);
+  } finally {
+    rm(dir);
+  }
+});
+
+test('v0.2.14 a later wave landing while the lowest wave is still open is no milestone and never ends the watch', () => {
+  const { dir, dbPath } = campaignDb();
+  try {
+    const milestone = { alertStates: new Set(['failed']), finalStates: true };
+    const base = mustSnap(dbPath);
+    const db = new DatabaseSync(dbPath);
+    db.prepare('UPDATE tickets SET state=? WHERE id=?').run('stopped', 'W2-A');
+    db.close();
+    const cur = mustSnap(dbPath);
+    assert.deepEqual(detectWatchEvents(base, cur, milestone), [], 'wave 1 is the lowest open wave: stopping every wave 2 ticket is not a cleared wave');
+    assert.deepEqual(detectWatchEvents(base, cur), [], 'the early stop is not a wake in the legacy stream either');
+    assert.equal(cur.done < cur.total, true);
+
+    // Wave 1 finishing afterwards is still the milestone, even though wave 2 was already final in the baseline.
+    const db2 = new DatabaseSync(dbPath);
+    db2.prepare('UPDATE tickets SET state=? WHERE id IN (?, ?)').run('merged', 'W1-A', 'W1-B');
+    db2.close();
+    const last = mustSnap(dbPath);
+    assert.deepEqual(detectWatchEvents(cur, last, milestone), [{ type: 'all_idle', flying: 0 }, { type: 'wave_done', wave: 1, total: 2 }, { type: 'campaign_done', total: 3 }]);
+  } finally {
+    rm(dir);
+  }
+});
+
+test('v0.2.14 a plan that names no known ticket, or a missing wave column, never scopes or breaks the snapshot', () => {
+  const { dir, dbPath } = gitDb(), db = new DatabaseSync(dbPath);
+  db.exec('ALTER TABLE tickets DROP COLUMN wave');
+  db.prepare('INSERT INTO tickets(id, state) VALUES (?, ?)').run('T1', 'running');
+  db.prepare('INSERT INTO meta(key, value) VALUES (?, ?)').run('campaign_plan', JSON.stringify({ goal: 'ship', ticket_ids: ['GONE-1'] }));
+  db.close();
+  try {
+    const snap = mustSnap(dbPath);
+    assert.deepEqual([snap.scoped, snap.total, snap.waveOf.get('T1')], [false, 1, 1]);
+    assert.deepEqual(detectWatchEvents(snap, snap, { finalStates: true }), []);
+  } finally {
+    rm(dir);
+  }
+});
 
 function mustSnap(dbPath: string): WatchSnapshot {
   const snap = readWatchSnapshot(dbPath);
@@ -359,8 +454,30 @@ test('milestone (default): a single ticket merging stays quiet, the last one wak
     const result = await waitDone(child, done, 8000);
     assert.equal(result.code, 0, `${result.stderr}\n${result.stdout}`);
     const lines = milestoneLines(result.stdout);
-    assert.equal(lines[0], '【虎符 · 里程碑唤醒】[hufu-watch] MILESTONE all_idle campaign_done:2');
+    assert.equal(lines[0], '【虎符 · 里程碑唤醒】[hufu-watch] MILESTONE all_idle wave_done:W1 campaign_done:2');
     assert.equal(lines[1], '待拍板 0 · 在飞 0 · 失败 0 · 已合 2/2');
+  } finally {
+    if (child.exitCode === null) child.kill();
+    rm(dir);
+  }
+});
+
+test('milestone (default): wave 1 finishing wakes while wave 2 is still queued and the old failed ticket stays out of the count', { timeout: 40_000 }, async () => {
+  const { dir, dbPath } = campaignDb();
+  const readyFile = path.join(dir, 'ready');
+  const { child, done } = startWatch(hooksEntry, ['watch', '--cwd', dir, '--interval', '1000', '--timeout', '30'], childEnv(readyFile));
+  try {
+    await waitForReady(readyFile, child);
+    await holdQuiet(child, done, dbPath, 'W1-A', 'merged');
+    const db = new DatabaseSync(dbPath);
+    db.prepare('UPDATE tickets SET state=? WHERE id=?').run('merged', 'W1-B');
+    db.close();
+    const result = await waitDone(child, done, 8000);
+    assert.equal(result.code, 0, `${result.stderr}\n${result.stdout}`);
+    assert.doesNotMatch(result.stdout, /TIMEOUT/);
+    const lines = milestoneLines(result.stdout);
+    assert.equal(lines[0], '【虎符 · 里程碑唤醒】[hufu-watch] MILESTONE wave_done:W1');
+    assert.equal(lines[1], '待拍板 0 · 在飞 1 · 失败 0 · 已合 2/3');
   } finally {
     if (child.exitCode === null) child.kill();
     rm(dir);

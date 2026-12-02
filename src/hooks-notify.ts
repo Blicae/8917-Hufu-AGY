@@ -84,6 +84,24 @@ const factsSignals = (f: BoardFacts): StateSignals => {
   return { cards: uniq(f.cards), milestones: waveMilestones(f.waves.map(([w, m, t]) => `W${w}:${m}/${t}`).join(' ')), failures: [...failures] };
 };
 
+const FINISHED = new Set(['merged', 'stopped']);
+/** The tickets a board track stands for: its active ticket plus the earlier tickets folded into its history. */
+type TrackStates = { active_id: string; state: string; history?: Array<{ id: string; state: string }> };
+/**
+ * Which tickets' failures and circuit breaks still count as open. A merged or stopped ticket's old
+ * `quota_freeze` / fuse rows are history: they never raise an alarm for the campaign that follows it.
+ * With a campaign plan (`ticket_ids` non-empty) only its tickets count; without one every open ticket does.
+ */
+export function openFailureScope(tracks: readonly TrackStates[], plan: { ticket_ids?: unknown } | null | undefined): (id: string) => boolean {
+  const stateOf = new Map<string, string>();
+  for (const t of tracks) {
+    stateOf.set(t.active_id, t.state);
+    for (const h of t.history ?? []) stateOf.set(h.id, h.state);
+  }
+  const ids = plan?.ticket_ids, scope = Array.isArray(ids) && ids.length ? new Set(ids.filter((id): id is string => typeof id === 'string')) : null;
+  return (id) => !FINISHED.has(stateOf.get(id) ?? '') && (!scope || scope.has(id));
+}
+
 /** What the cursor reads: the complete facts when they are usable, otherwise only what the folded document shows. */
 export function completeSignals(raw: { buf: Buffer; size: number } | null, shown: StateSignals, stateVersion: number): StateSignals {
   const facts = readBoardFacts(raw, stateVersion);

@@ -993,6 +993,9 @@ def handle_gc(payload: dict) -> dict:
             gok = _git(["git", "-C", repo_dir, "rev-parse", "--git-dir"], capture_output=True, text=True)
             if gok.returncode != 0:
                 return {"removed": False, "missing": True, "error": gok.stderr.strip() or "invalid repo_dir"}
+            # 目录已不在而 git 登记可能还在：`worktree add` 写完登记后被预算掐断会留下僵尸条目，
+            # 它会让下面的分支清理误判「分支被其他工作树占用」。先 prune，再查分支。
+            _git(["git", "-C", repo_dir, "worktree", "prune"], capture_output=True, text=True)
             sr = _git(["git", "-C", repo_dir, "show-ref", "--verify", "--quiet", f"refs/heads/{br}"], capture_output=True, text=True)
             if sr.returncode == 1:
                 return {"removed": True, "already_gone": True}
@@ -1417,7 +1420,9 @@ def _test_runner_counts(output: str):
     found = PYTEST_SUMMARY_RE.search(output)
     if found:
         pairs = _count_pairs(found.group(1))
-        return {"run": sum(pairs.get(k, 0) for k in ("passed", "failed", "xfailed", "xpassed", "error")), "skipped": pairs.get("skipped", 0)}
+        # xfailed 是预期失败，`xfail(run=False)` 的用例根本没执行：没有 passed 佐证时（如 `1 xfailed in 0.05s`）不算执行证据。
+        judged = ("passed", "failed", "xpassed", "error") + (("xfailed",) if pairs.get("passed") else ())
+        return {"run": sum(pairs.get(k, 0) for k in judged), "skipped": pairs.get("skipped", 0)}
     found = VITEST_SUMMARY_RE.search(output) or JEST_SUMMARY_RE.search(output)
     if found:
         pairs = _count_pairs(found.group(1))
@@ -1505,7 +1510,7 @@ def _is_dir_link(p: Path) -> bool:
     reparse_dir = bool(getattr(st, "st_file_attributes", 0) & 0x400) and getattr(st, "st_reparse_tag", 0) in (0xA0000003, 0xA000000C)
     return stat.S_ISLNK(st.st_mode) or reparse_dir
 
-def _drop_verifier(verifier: Path, holder: Path, wt: str, created: bool) -> bool:
+def _drop_verifier(verifier: Path, holder: Path, wt: str, created: bool, add_sent: bool = False) -> bool:
     # Windows 上 git worktree remove 不跟随 junction 却会留下链接骨架：先摘共享依赖链接，再移除登记，最后兜底清目录。
     for name in ("node_modules", ".venv"):
         link = verifier / name
@@ -1530,7 +1535,14 @@ def _drop_verifier(verifier: Path, holder: Path, wt: str, created: bool) -> bool
                 time.sleep(0.2 * (attempt + 1))
     shutil.rmtree(holder, ignore_errors=True)
     if not created:
-        return not verifier.exists()
+        # add 没发出（如 holder 建不出来）：没有登记可清。
+        if not add_sent:
+            return not verifier.exists()
+        # `worktree add` 写完登记、检出途中被预算掐断：目录已删，补跑 prune 清掉指向不存在目录的僵尸登记。
+        try:
+            _git(["git", "-C", wt, "worktree", "prune"], capture_output=True, text=True, errors="replace", timeout=VERIFY_GIT_TIMEOUT_S)
+        except Exception:
+            return False
     # 目录与 Git 工作树登记须双双移除才算清理干净：remove 失败后兜底删目录会留下登记；登记列表读不到同样按未清理处理，交给门禁阻断进审。
     try:
         lr = _git(["git", "-C", wt, "worktree", "list", "--porcelain"], capture_output=True, text=True, errors="replace", timeout=VERIFY_GIT_TIMEOUT_S)
@@ -1603,8 +1615,11 @@ def handle_verify_patch(payload: dict) -> dict:
     main_res = next((p for p, is_main, _ in _parse_worktrees(common_dir) if is_main), Path(common_dir).parent)
     result = fail("verify_patch: worktree_add_failed")
     created = False
+    # 登记由 git 在检出完成前写入：add 一经发出，即使被预算掐断（created 仍为 False）也可能残留登记。
+    add_sent = False
     try:
         holder.mkdir(parents=True, exist_ok=True)
+        add_sent = True
         add = vgit("worktree", "add", "--detach", str(verifier), base)
         if add.returncode != 0:
             result = fail("verify_patch: worktree_add_failed: " + (add.stderr or add.stdout).strip()[:300])
@@ -1626,7 +1641,7 @@ def handle_verify_patch(payload: dict) -> dict:
     except Exception as exc:
         result = fail(f"verify_patch: {str(exc)[:300]}")
     finally:
-        result["verifier_cleaned"] = _drop_verifier(verifier, holder, wt, created)
+        result["verifier_cleaned"] = _drop_verifier(verifier, holder, wt, created, add_sent)
     return result
 
 if __name__ == "__main__":
