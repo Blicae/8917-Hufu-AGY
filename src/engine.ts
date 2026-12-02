@@ -245,8 +245,8 @@ export class HufuEngine {
             try { const s = (JSON.parse(e.payload_json) as { summary?: string }).summary; return `- ${e.summary}${s ? `：${s}` : ''}`; } catch { return `- ${e.summary}`; }
           });
           const capLead = `${hist.join('\n') || `${executor} 连续 ${cur.review_fails} 轮复核未通过。`}\n\n已达 ${this.maxReview} 轮复核上限，不再自动复审。`;
-          const capBody = this.routes.takeoverCardBody(cur, capLead, 'approve_override 拍板放行；retry_review 仅追加 1 轮返修复核；stop 终止。');
-          this.store.putCard({ id: `card:${id}:review_cap:${rev}`, ticket_id: id, expected_revision: rev, kind: 'ask', title: '连续复核未通过，请裁决', body: capBody, options_json: JSON.stringify(['approve_override', 'retry_review', 'stop']), decision: null, decided_at: null });
+          const capBody = this.routes.takeoverCardBody(cur, capLead, 'approve_override 拍板放行；retry_impl 携带审后意见退回编码再修一轮；retry_review 仅追加 1 轮返修复核；stop 终止。');
+          this.store.putCard({ id: `card:${id}:review_cap:${rev}`, ticket_id: id, expected_revision: rev, kind: 'ask', title: '连续复核未通过，请裁决', body: capBody, options_json: JSON.stringify(['approve_override', 'retry_impl', 'retry_review', 'stop']), decision: null, decided_at: null });
         } else {
           cur.state = 'queued';
         }

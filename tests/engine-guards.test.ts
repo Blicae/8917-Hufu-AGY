@@ -468,11 +468,12 @@ test('review_cap and review_stuck cards include head, branch, worktree, excerpt,
     assert.match(cap!.body, /review_group: billing/);
     assert.match(cap!.body, /最近审查摘要/);
     assert.match(cap!.body, /approve_override/);
+    assert.match(cap!.body, /retry_impl/);
     assert.match(cap!.body, /retry_review/);
     assert.match(cap!.body, /\bstop\b/);
     assert.equal(cap!.body.includes(TOKEN), false);
     assert.match(cap!.body, /REDACTED_SECRET/);
-    assert.deepEqual(JSON.parse(cap!.options_json ?? '[]'), ['approve_override', 'retry_review', 'stop']);
+    assert.deepEqual(JSON.parse(cap!.options_json ?? '[]'), ['approve_override', 'retry_impl', 'retry_review', 'stop']);
     assert.equal(store.getTicket('cap')!.state, 'waiting_human');
 
     store.putTicket(ticket({ id: 'stuck', state: 'reviewing', head_sha: HEAD2, branch: 'feat/stuck', worktree: '/wt/stuck', review_group: 'billing' }));

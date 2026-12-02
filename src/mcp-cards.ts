@@ -1,6 +1,7 @@
 import { isSha40, type Sha40 } from './types.ts';
 import type { HufuStore } from './store.ts';
 import type { Ctx } from './mcp-snapshot.ts';
+import { pendingLines, redactAuditText } from './verify-gate.ts';
 
 const CANCEL_OK = new Set(['confirmed_dead', '已确认停止']), CANCEL_STOP = new Set(['confirmed_dead_stop', '确认停止并归档']);
 
@@ -37,7 +38,8 @@ export function decideCardAction(store: HufuStore, cardId: string, decision: str
   const isRevStuck = Boolean(meta && /^card:.+:review_stuck:\d+$/.test(cardId));
   const isCleanOrConflict = Boolean(meta && /^card:.+:(?:clean_commit|merge_conflict):\d+$/.test(cardId));
   const isMergeConflict = Boolean(meta && /^card:.+:merge_conflict:\d+$/.test(cardId));
-  if (isRevCap && decision !== 'approve_override' && decision !== 'retry_review' && decision !== 'stop') return { ok: false, err: 'review_cap card requires approve_override, retry_review, or stop' };
+  const retryRevCap = decision === 'retry_review' || decision === 'retry_impl';
+  if (isRevCap && !retryRevCap && decision !== 'approve_override' && decision !== 'stop') return { ok: false, err: 'review_cap card requires approve_override, retry_impl, retry_review, or stop' };
   if (isRevStuck && decision !== 'retry_review' && decision !== 'stop') return { ok: false, err: 'review_stuck card requires retry_review or stop' };
   if (isCleanOrConflict && decision !== 'retry_impl' && decision !== 'stop') return { ok: false, err: 'card requires retry_impl or stop' };
   const curTicket = meta ? store.getTicket(meta.ticket_id) : undefined;
@@ -47,7 +49,7 @@ export function decideCardAction(store: HufuStore, cardId: string, decision: str
     if (Number(inFly) > 0) return { ok: false, err: 'sibling cancel in progress; retry shortly' };
   }
   if ((isRevCap || isRevStuck) && meta) {
-    if (isRevCap && decision === 'retry_review' && curTicket && curTicket.hops >= Math.max(1, maxHops)) return { ok: false, err: 'max_hops budget exhausted; choose approve_override or stop' };
+    if (isRevCap && retryRevCap && curTicket && curTicket.hops >= Math.max(1, maxHops)) return { ok: false, err: 'max_hops budget exhausted; choose approve_override or stop' };
     if (isRevCap && decision === 'approve_override' && curTicket && (!isSha40(curTicket.head_sha) || (verifiedOverrideHead && curTicket.head_sha !== verifiedOverrideHead) || store.lastPayload(curTicket.id, 'review_bound')?.head_sha !== curTicket.head_sha)) {
       return { ok: false, err: 'cannot approve_override: missing valid review_bound head_sha' };
     }
@@ -60,7 +62,7 @@ export function decideCardAction(store: HufuStore, cardId: string, decision: str
     if (!t || (meta?.kind !== 'cancel_uncertain' && t.state === 'cancel_uncertain')) return false;
     if (isRevCap) {
       const revFly = (store.db.prepare(`SELECT COUNT(*) c FROM dispatches WHERE ticket_id=? AND role='review' AND finished_at IS NULL`).get(t.id) as { c: number | bigint }).c;
-      if (Number(revFly) > 0 || t.state !== 'waiting_human' || (decision === 'retry_review' && t.hops >= Math.max(1, maxHops))) return false;
+      if (Number(revFly) > 0 || t.state !== 'waiting_human' || (retryRevCap && t.hops >= Math.max(1, maxHops))) return false;
       if (decision === 'approve_override') {
         if (!isSha40(t.head_sha) || (verifiedOverrideHead && t.head_sha !== verifiedOverrideHead) || store.lastPayload(t.id, 'review_bound')?.head_sha !== t.head_sha) return false;
         t.revision += 1; t.reviewed_sha = t.head_sha; t.state = 'ready_to_merge'; store.saveTicket(t);
@@ -69,7 +71,18 @@ export function decideCardAction(store: HufuStore, cardId: string, decision: str
       }
       t.revision += 1;
       if (decision === 'stop') { t.state = 'stopped'; store.saveTicket(t); return; }
-      t.review_fails = Math.max(0, Math.min(Math.max(1, maxReview), 2) - 1); t.state = 'queued'; store.saveTicket(t);
+      t.review_fails = Math.max(0, Math.min(Math.max(1, maxReview), 2) - 1);
+      if (decision === 'retry_impl') {
+        t.reviewed_sha = null;
+        const verdict = store.lastPayload(t.id, 'review_verdict');
+        const note = [verdict?.full_summary, verdict?.summary].find((s): s is string => typeof s === 'string' && Boolean(s.trim())) ?? '';
+        const cleanNote = [...redactAuditText(note).replace(/\s+/g, ' ').trim()].slice(0, 600).join('');
+        const arr = pendingLines(t.pending_input_json).filter((x) => !x.startsWith('review_fail:'));
+        arr.push(`review_fail: ${cleanNote ? `${cleanNote} — ` : ''}请根据上述审查阻塞点修改代码、跑通验证并提交新 commit。`);
+        t.pending_input_json = JSON.stringify(arr);
+      }
+      t.state = 'queued'; store.saveTicket(t);
+      if (decision === 'retry_impl') store.audit(t.id, 'retry_impl', cardId);
       return;
     }
     if (isRevStuck) {
@@ -110,8 +123,12 @@ export function decideCardAction(store: HufuStore, cardId: string, decision: str
     } else if (t.state !== 'waiting_human') return;
     const openCu = (store.db.prepare(`SELECT COUNT(*) c FROM cards WHERE ticket_id=? AND kind='cancel_uncertain' AND decision IS NULL AND id!=?`).get(t.id, cardId) as { c: number | bigint }).c;
     const openOther = (store.db.prepare(`SELECT COUNT(*) c FROM cards WHERE ticket_id=? AND kind!='cancel_uncertain' AND decision IS NULL AND id!=?`).get(t.id, cardId) as { c: number | bigint }).c;
-    const arr = JSON.parse(t.pending_input_json || '[]') as string[];
+    const sameHead = meta?.kind === 'ask' && /^card:.+:same_head:\d+$/.test(cardId);
+    const arr = sameHead ? pendingLines(t.pending_input_json) : JSON.parse(t.pending_input_json || '[]') as string[];
     arr.push(`card:${cardId}=${decision}${verifiedBy === 'advisor' && meta?.kind === 'cancel_uncertain' ? ' (verified_by=advisor)' : ''}`);
+    if (sameHead && decision !== 'stop' && decision !== '停止' && !arr.some((x) => x.startsWith('same_head_nudge:'))) {
+      arr.push('same_head_nudge: 上轮未产生新提交，请实际修改代码并执行 git add / git commit 生成新 HEAD 后交回。');
+    }
     t.pending_input_json = JSON.stringify(arr);
     if (Number(openCu) === 0) t.state = Number(openOther) > 0 ? 'waiting_human' : 'queued';
     store.saveTicket(t);

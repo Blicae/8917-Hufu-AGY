@@ -38,8 +38,12 @@ function mainWorktreeOf(cwd: string): { dir: string; branch: string } {
 function classifyMergeState(c: Ctx, t: TicketRecord, mergeTries?: Map<string, number>): { blocked: string | null; ciWaiting: boolean } {
   if (!liveAuthorizedConfig(c, 'auto_merge')) return { blocked: 'auto_merge_disabled', ciWaiting: false };
   if (!autoMergeEvidenceOk(c, t)) return { blocked: 'review_evidence', ciWaiting: false };
-  const rows = c.store.why(t.id).filter((e) => {
-    if (e.event_type !== 'auto_merge_skip') return false;
+  const audit = c.store.why(t.id);
+  const lastBindSeq = audit.findLast((e) => e.event_type === 'bind_mr')?.seq ?? 0;
+  const publishSkip = audit.findLast((e) => e.event_type === 'auto_publish_skip' && e.seq > lastBindSeq);
+  if (publishSkip) return { blocked: publishSkip.summary || 'auto_publish_skip', ciWaiting: false };
+  const rows = audit.filter((e) => {
+    if (e.event_type !== 'auto_merge_skip' || (e.summary === 'not_ready' && t.mr_iid != null && e.seq < lastBindSeq)) return false;
     try { const p = JSON.parse(e.payload_json) as { rev?: unknown; revision?: unknown }; return p.rev === t.revision || p.revision === t.revision; } catch { return true; }
   });
   let ciWaiting = false;
@@ -126,6 +130,16 @@ function dedupMergedVerify(tickets: TicketRecord[]): string[][] {
   return out;
 }
 
+async function remoteMergesConfirmed(c: Ctx, tickets: TicketRecord[], verifyDir: string): Promise<boolean> {
+  for (const t of tickets) {
+    const sha = t.reviewed_sha || t.head_sha;
+    if (isSha40(sha) && await c.adapter.isAncestor?.(t.host || c.targetHost, t.worktree || verifyDir, sha, t.target_branch).catch(() => false)) continue;
+    const tr = t.mr_iid == null ? null : await c.adapter.probeTracker(c.project, t.mr_iid).catch(() => null);
+    if (tr?.state !== 'merged') return false;
+  }
+  return true;
+}
+
 export async function runAutopilot(argv: string[]): Promise<number> {
   const cwd = path.resolve(argVal(argv, '--cwd', process.cwd()));
   const intervalMs = Math.max(250, Number(argVal(argv, '--interval', '3000')) || 3000);
@@ -170,6 +184,8 @@ export async function runAutopilot(argv: string[]): Promise<number> {
     hbTimer.unref?.();
     await c.engine.reconcileOnBoot(c.autopilotScope);
 
+    // Honor persisted blockers before syncInflight can attempt the first merge.
+    c.autopilotParked = new Set(classifyPlanScope(c, ticketIds, { deadlineMs: deadline, mergeTries: new Map() }).dead.keys());
     const mergeTries = new Map<string, number>();
     let lastSeq = -1, quietSince = 0, unchangedCycles = 0, outcome: AutopilotStatus = 'timeout', detailNote = '';
     while (Date.now() < deadline) {
@@ -178,7 +194,7 @@ export async function runAutopilot(argv: string[]): Promise<number> {
       if (leaseLost) { c.stale = true; process.stderr.write('[hufu] autopilot lease_lost\n'); return 1; }
       if (Date.now() >= deadline) { outcome = 'timeout'; break; }
       const cls = classifyPlanScope(c, ticketIds, { deadlineMs: deadline, mergeTries });
-      for (const id of cls.dead.keys()) c.autopilotParked.add(id);
+      c.autopilotParked = new Set(cls.dead.keys());
       const maxSeq = ((c.store.db.prepare(`SELECT COALESCE(MAX(seq), 0) AS s FROM audit_log`).get() as { s: number } | undefined)?.s ?? 0);
       const quietNeedMs = Math.max(intervalMs * 2, admissionFor(c, 'impl', c.targetHost || 'local').paceMs || 0);
       if (!saveState({ merged_count: cls.merged, parked_count: cls.dead.size, chain_waiting: cls.chainWaiting })) { c.stale = true; process.stderr.write('[hufu] autopilot lease_lost\n'); return 1; }
@@ -205,20 +221,31 @@ export async function runAutopilot(argv: string[]): Promise<number> {
     const finalCls = classifyPlanScope(c, ticketIds, { deadlineMs: deadline, mergeTries });
     const mergedNow = ticketIds.map((id) => finalCls.byId.get(id)).filter((t): t is TicketRecord => Boolean(t && t.state === 'merged' && !preMerged.has(t.id)));
     if (outcome !== 'timeout' && mergedNow.length > 0 && c.cfg.config_meta?.repo_trusted === true) {
-      const cmds = c.cfg.workflow?.final_verify_commands?.length ? c.cfg.workflow.final_verify_commands : dedupMergedVerify(mergedNow);
+      const finalCmds = c.cfg.workflow?.final_verify_commands ?? [];
+      const explicitFinalCmds = Boolean(finalCmds.length);
+      const skipInherited = c.targetHost !== 'local' || mergedNow.every((t) => t.mr_iid != null);
+      const cmds = explicitFinalCmds || skipInherited ? finalCmds : dedupMergedVerify(mergedNow);
       if (cmds.length) {
         const { dir: verifyDir, branch: verifyBr } = mainWorktreeOf(c.cwd);
         const insp = await c.adapter.inspectWorktree('local', verifyDir).catch(() => null);
-        let ancOk = Boolean(insp?.clean && isSha40(insp.head_sha) && (!verifyBr || verifyBr === c.targetBranch));
-        if (ancOk && insp?.head_sha && c.adapter.isAncestor) {
+        let ancOk = false;
+        if (insp?.clean && isSha40(insp.head_sha) && (!verifyBr || verifyBr === c.targetBranch) && c.adapter.isAncestor) {
+          ancOk = true;
           for (const t of mergedNow) {
             const tr = t.mr_iid != null ? probeCached(c, t.mr_iid) : null;
-            const sha = tr?.result_sha || tr?.target_tip || t.reviewed_sha || t.head_sha;
+            const sha = (tr?.state === 'merged' ? tr.result_sha : null) || t.reviewed_sha || t.head_sha;
             if (!isSha40(sha) || !(await c.adapter.isAncestor('local', verifyDir, sha, insp.head_sha).catch(() => false))) { ancOk = false; break; }
           }
         }
-        if (!insp?.clean) { outcome = 'verify_failed'; detailNote = 'dirty_main_worktree'; }
-        else if (!ancOk) { outcome = 'verify_failed'; detailNote = 'target_head_missing_merged_commits'; }
+        if (!ancOk) {
+          const remoteFinal = explicitFinalCmds && (c.targetHost !== 'local' || mergedNow.some((t) => t.mr_iid != null));
+          if (remoteFinal && await remoteMergesConfirmed(c, mergedNow, verifyDir)) {
+            detailNote = [detailNote, 'local_final_verify_skipped(remote_merged)'].filter(Boolean).join(' · ');
+          } else {
+            outcome = 'verify_failed';
+            detailNote = remoteFinal ? 'remote_merge_unconfirmed' : !insp?.clean ? 'dirty_main_worktree' : 'target_head_missing_merged_commits';
+          }
+        }
         else {
           if (leaseLost || !saveState({ status: 'verifying', merged_count: finalCls.merged, parked_count: finalCls.dead.size, chain_waiting: 0 })) { c.stale = true; process.stderr.write('[hufu] autopilot lease_lost\n'); return 1; }
           for (const argv of cmds) {

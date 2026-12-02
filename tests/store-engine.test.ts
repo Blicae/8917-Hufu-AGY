@@ -270,7 +270,7 @@ test('worktree and target_branch locks, budgets, and human hops', async () => {
   assert.equal(reviewed.store.getTicket('rv')!.state, 'waiting_human');
   const rvCard = reviewed.store.listOpenCards().find((c) => c.id === 'card:rv:review_cap:2');
   assert.ok(rvCard && rvCard.kind === 'ask');
-  assert.deepEqual(JSON.parse(rvCard.options_json ?? '[]'), ['approve_override', 'retry_review', 'stop']);
+  assert.deepEqual(JSON.parse(rvCard.options_json ?? '[]'), ['approve_override', 'retry_impl', 'retry_review', 'stop']);
 
   const noFake = boot();
   noFake.store.putTicket(ticket({ id: 'nf', worktree: '/wt/nf', state: 'reviewing' }));
