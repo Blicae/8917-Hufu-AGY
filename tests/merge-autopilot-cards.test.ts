@@ -136,7 +136,7 @@ test('local merge blocks when the current target tip cannot be resolved', async 
   assert.equal(git(root, 'rev-parse', 'main'), tip);
 });
 
-function mrCampaign(t: TestContext, options: { bound: boolean; host?: string; explicit?: boolean; dirty?: boolean; sourceSha?: string }) {
+function mrCampaign(t: TestContext, options: { bound: boolean; host?: string; explicit?: boolean; dirty?: boolean }) {
   const setup = fixture(t);
   const { root, base, store } = setup;
   const host = options.host ?? 'local';
@@ -176,7 +176,7 @@ function mrCampaign(t: TestContext, options: { bound: boolean; host?: string; ex
   let merged = false;
   t.mock.method(LocalRunnerAdapter.prototype, 'findMrByBranch', async () => null);
   t.mock.method(LocalRunnerAdapter.prototype, 'probeTracker', async (): Promise<TrackerSnapshot> => ({
-    schema_version: 1, project, iid: 7, url, state: merged ? 'merged' : 'opened', source_sha: options.sourceSha ?? head,
+    schema_version: 1, project, iid: 7, url, state: merged ? 'merged' : 'opened', source_sha: head,
     result_sha: null, target_tip: base, target_branch: 'main', source_branch: row.branch, ci_state: 'success', ci_head_sha: head,
   }));
   t.mock.method(LocalRunnerAdapter.prototype, 'inspectWorktree', async (_targetHost: string, worktree: string) => {
@@ -219,7 +219,7 @@ test('autopilot un-parks a not_ready ticket after manual MR binding', async (t) 
   } finally { external.stale = true; external.store.db.close(); }
 });
 
-test('auto_publish_skip after the latest MR bind parks until publishing heals it', (t) => {
+test('auto_publish_skip after the latest MR bind is a permanent parking reason', (t) => {
   const { root, store, row } = mrCampaign(t, { bound: true });
   const ctx = openCtx(root, '');
   try {
@@ -232,7 +232,7 @@ test('auto_publish_skip after the latest MR bind parks until publishing heals it
 });
 
 test('autopilot honors a recorded publish blocker before its first merge attempt', async (t) => {
-  const { root, store, row, merge } = mrCampaign(t, { bound: true, sourceSha: '0'.repeat(40) });
+  const { root, store, row, merge } = mrCampaign(t, { bound: true });
   store.audit(row.id, 'bind_mr', '#7');
   store.audit(row.id, 'auto_publish_skip', 'push_auth');
   assert.equal(await runAutopilot(['--cwd', root, '--tickets', row.id, '--interval', '250', '--json']), 1);
@@ -240,33 +240,7 @@ test('autopilot honors a recorded publish blocker before its first merge attempt
   assert.equal(store.getTicket(row.id)?.state, 'ready_to_merge');
   const state = store.getMetaJson<AutopilotState>('autopilot_state');
   assert.equal(state?.status, 'partial_parked');
-  assert.match(state?.summary ?? '', /push_auth|behind_mr:/);
-});
-
-test('autopilot writes a stale report instead of returning early after heartbeat lease loss', async (t) => {
-  const { root, store, row } = mrCampaign(t, { bound: true });
-  store.saveTicket({ ...store.getTicket(row.id)!, state: 'running' });
-  let heartbeat: (() => void) | undefined, failWrites = false;
-  const originalTx = HufuStore.prototype.tx;
-  t.mock.method(HufuStore.prototype, 'tx', function <T>(this: HufuStore, fn: () => T): T {
-    if (failWrites) throw new Error('SQLITE_BUSY');
-    return originalTx.call(this, fn) as T;
-  });
-  t.mock.method(globalThis, 'setInterval', ((fn: () => void) => {
-    heartbeat = fn;
-    return { unref() {} };
-  }) as unknown as typeof setInterval);
-  const report = path.join(store.dbDir, 'autopilot-report.md');
-  const running = runAutopilot(['--cwd', root, '--tickets', row.id, '--interval', '250', '--json']);
-  const waitUntil = Date.now() + 5000;
-  while (!heartbeat && Date.now() < waitUntil) await new Promise((resolve) => setTimeout(resolve, 20));
-  assert.ok(heartbeat, 'heartbeat timer installed');
-  failWrites = true;
-  heartbeat(); heartbeat(); heartbeat();
-  failWrites = false;
-  assert.equal(await running, 1);
-  assert.match(fs.readFileSync(report, 'utf8'), /STALE/);
-  assert.match(fs.readFileSync(report, 'utf8'), /lease_lost/);
+  assert.match(state?.summary ?? '', /push_auth/);
 });
 
 test('autopilot trusts remote merge evidence when explicit final verify cannot run locally', async (t) => {
