@@ -174,7 +174,7 @@ Hufu ships presets for `claude`, `codex`, `gemini`, and `grok`, so you usually *
 
 ### 3. Lossless Upgrade to 0.2.14
 
-Follow `hufu-setup` to sync the 13 delivery files and record a baseline with `node <plugin_dir>/dist/hooks.mjs doctor --cwd <repo> --json`. Replace legacy external quota scripts with `telemetry.command: "builtin"`, move retired wrappers and misplaced repo executors back to native CLIs and `~/.hufu/config.json`. SQLite `schema_version=5` migrates without data loss—**do not delete the database**. Restart `hufu-agy` under Antigravity `Customizations → Installed`, reopen the panel, reload the window, then recheck with `doctor --offline --json`.
+Follow `hufu-setup` to sync the 13 delivery files and record a baseline with `node <plugin_dir>/dist/hooks.mjs doctor --cwd <repo> --json`. Replace legacy external quota scripts with `telemetry.command: "builtin"`, move retired wrappers and misplaced repo executors back to native CLIs and `~/.hufu/config.json`. Audit every existing executor's `review_args`, remove privileged options, and restore the CLI's official read-only review mode; on Windows, use a verified isolated execution environment when filesystem-level read-only isolation is required. SQLite `schema_version=5` migrates without data loss—**do not delete the database**. Restart `hufu-agy` under Antigravity `Customizations → Installed`, reopen the panel, reload the window, then recheck with `doctor --offline --json`.
 
 ### 4. Dispatch & Daily Control
 

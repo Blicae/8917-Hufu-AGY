@@ -49,7 +49,7 @@ ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=8 <ssh_host>
 #### 审查参数必须与编码参数分离
 
 - `args` 用于编码；`review_args` 用于只读审查。不得把编码侧的全权限自动化参数复制到审查侧。
-- Codex 在 macOS / Linux 的只读审查参数为 `['exec', '--sandbox', 'read-only', '--ephemeral', '-']`；Windows 内置预设为 `['exec', '--ephemeral', '-']`，省略该平台不兼容的沙箱参数，**不宣称与 POSIX 具有等价 OS 沙箱**，仍由内联脱敏 diff、异家族审查和进审门禁约束。
+- Codex 在 macOS / Linux 的只读审查参数为 `['exec', '--sandbox', 'read-only', '--ephemeral', '-']`；Windows 内置预设为 `['exec', '--ephemeral', '-']`，省略该平台不兼容的沙箱参数，**不宣称与 POSIX 具有等价 OS 沙箱**，仍由内联脱敏 diff、异家族审查和进审门禁约束。Windows 上需要物理只读隔离时，必须改用经过验证的隔离执行环境承载审查，不能把内联 diff 或提示词约束当作文件系统写保护。
 - Claude 审查使用 `--permission-mode plan`；Grok 审查只开放 `Read,Grep,Glob` 并禁止 `Write,Edit,Bash`。
 - 接入其他原生 CLI 时，先查其官方 `--help`：编码侧配置官方无头参数与 `{prompt_file}` / stdin；审查侧单独配置官方只读模式，只保留读取、搜索和内联 diff 所需能力。不要用退役包装器转调，也不要为省事关闭审查隔离。
 
@@ -71,9 +71,10 @@ node <plugin_dir>/dist/hooks.mjs doctor --cwd <repo> --offline --json
 2. **保留数据**：SQLite `schema_version=5` 会无损自动迁移，无需删库、重建 Plan 或清空 `runs/`；不要删除 `<git-common-dir>/hufu/`。
 3. **切换内置遥测**：把旧外部额度脚本的 `telemetry.command / args` 替换为 `command: "builtin"`、`args: []`，按需补齐通用 `orca_command` 或 `quota_snapshot_path`；自定义脚本不再是默认链路。
 4. **替换退役包装器**：把旧转调执行器迁到对应原生 CLI 的官方无头配置，分别核实 `args` 与只读 `review_args`；不要沿用包装器名称充当执行器预设。
-5. **迁回私有执行配置**：将仓内 `.hufu/config.json` 误写的 `runner.command / executors / ssh_hosts / telemetry.command` 等迁回 `~/.hufu/config.json`；仓内只留声明式配置，本机自动合入授权留在被忽略的 `config.local.json`。
-6. **重载生效**：在 Antigravity `Customizations → Installed` 中关闭再开启 `hufu-agy` 以重启 MCP Server，重开 Hufu 面板，并重载当前窗口；不要沿用旧进程判断新版本能力。
-7. **升级后复检**：运行 `node <plugin_dir>/dist/hooks.mjs doctor --cwd <repo> --offline --json`，再用紧凑看板摘要确认计划、票据、评分与历史战报仍在。异常按输出修复，不以删库作为迁移手段。
+5. **清理所有存量审查权限**：逐项检查用户层、仓库声明层和本机授权层中每个执行器的 `review_args`，包括从未使用包装器的原生 Codex 等内置预设，不得只检查刚替换的执行器。删除任何绕过审批或沙箱、开放工作区写入、自动执行命令或继承编码侧全权限的参数；macOS / Linux 的 Codex 审查重置为 `['exec', '--sandbox', 'read-only', '--ephemeral', '-']`，其他 CLI 按其官方只读模式重配。Windows 的 Codex 内置参数 `['exec', '--ephemeral', '-']` 不提供等价 OS 沙箱；需要物理只读隔离时，选用经过验证的隔离执行环境承载审查，确认审查进程不能写入源码工作树后再恢复派票。
+6. **迁回私有执行配置**：将仓内 `.hufu/config.json` 误写的 `runner.command / executors / ssh_hosts / telemetry.command` 等迁回 `~/.hufu/config.json`；仓内只留声明式配置，本机自动合入授权留在被忽略的 `config.local.json`。
+7. **重载生效**：在 Antigravity `Customizations → Installed` 中关闭再开启 `hufu-agy` 以重启 MCP Server，重开 Hufu 面板，并重载当前窗口；不要沿用旧进程判断新版本能力。
+8. **升级后复检**：运行 `node <plugin_dir>/dist/hooks.mjs doctor --cwd <repo> --offline --json`，再用紧凑看板摘要确认计划、票据、评分与历史战报仍在。异常按输出修复，不以删库作为迁移手段。
 
 ## 三、装完后 60 秒跑通第一张真实工单
 

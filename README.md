@@ -174,7 +174,7 @@ git pull && npm ci && npm run install:plugin
 
 ### 3. 0.2.14 存量无损升级
 
-按 `hufu-setup` 更新 13 个交付文件，运行 `node <plugin_dir>/dist/hooks.mjs doctor --cwd <repo> --json` 留基线；将旧外部额度脚本切到 `telemetry.command: "builtin"`，把退役包装器与仓内误写执行器迁回原生 CLI 和 `~/.hufu/config.json`。SQLite `schema_version=5` 自动无损迁移，**不要删库**。最后在 Antigravity `Customizations → Installed` 中重启 `hufu-agy`、重开面板并重载窗口，再跑 `doctor --offline --json` 复检。
+按 `hufu-setup` 更新 13 个交付文件，运行 `node <plugin_dir>/dist/hooks.mjs doctor --cwd <repo> --json` 留基线；将旧外部额度脚本切到 `telemetry.command: "builtin"`，把退役包装器与仓内误写执行器迁回原生 CLI 和 `~/.hufu/config.json`。逐一清理所有存量执行器 `review_args` 中的高权限参数并重配官方只读审查；Windows 需要物理只读隔离时，使用经过验证的隔离执行环境。SQLite `schema_version=5` 自动无损迁移，**不要删库**。最后在 Antigravity `Customizations → Installed` 中重启 `hufu-agy`、重开面板并重载窗口，再跑 `doctor --offline --json` 复检。
 
 ### 4. 派发与日常控制
 
