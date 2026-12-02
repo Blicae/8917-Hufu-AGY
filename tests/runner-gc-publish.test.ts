@@ -319,6 +319,23 @@ test('a silent pre-push hook refusal stops publication on both execution hosts',
   assert.equal(run('git', ['-C', origin, 'for-each-ref', '--format=%(refname)'], dir), '');
 });
 
+test('remote publish preserves the SSH failure diagnostic and skips the tracker', async (t) => {
+  const { dir, git, base } = repo(t);
+  git('switch', '-c', 'feature');
+  const diagnostic = 'Permission denied (publickey).';
+  const adapter = makeAdapter(dir, async (bin, args, opts) => {
+    assert.notEqual(bin, 'glab');
+    if (!args.includes('publish-branch')) return pythonSsh(bin, args, opts);
+    const req = JSON.parse(fs.readFileSync(args.at(-1)!, 'utf8'));
+    const response = await runSshOp('publish-branch', req, { sshHosts: { remote: {} } }, async () => failed(diagnostic));
+    return { code: response.code, stdout: JSON.stringify(response.out), stderr: '' };
+  });
+  const result = await adapter.publishMr('remote', dir, 'group/project', 'feature', 'main', base, 'Review', 'Body');
+  assert.equal(result.code, 'push_auth');
+  assert.equal(result.error, diagnostic);
+  assert.match(result.guidance ?? '', /doctor.*hufu-setup.*hufu_bind_mr/);
+});
+
 test('controlled publish reports hook, push and tracker auth errors and recovers duplicate PR creation', async (t) => {
   const { dir, git, base, commit } = repo(t);
   git('switch', '-c', 'feature');

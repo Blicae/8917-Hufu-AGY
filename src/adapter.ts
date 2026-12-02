@@ -504,9 +504,9 @@ export class LocalRunnerAdapter implements RunnerAdapter {
     } else {
       if (guard && !guard()) return revoked;
       const r = await this.runner('publish-branch', { host, worktree, branch, expected_sha: expectedSha });
-      const pushed = r.code === 0 && !r.timedOut ? parseJson(r.stdout) : null;
-      if (pushed?.code === 'dirty' || pushed?.code === 'head_mismatch') return { ok: false, code: pushed.code, error: pushed.error };
-      if (pushed?.ok !== true) pushError = String(pushed?.error || r.stderr || (r.timedOut ? 'remote git push timed out' : 'remote git push failed'));
+      const pushed = r.timedOut ? null : parseJson(r.stdout);
+      if (r.code === 0 && (pushed?.code === 'dirty' || pushed?.code === 'head_mismatch')) return { ok: false, code: pushed.code, error: pushed.error };
+      if (r.code !== 0 || pushed?.ok !== true) pushError = String(pushed?.error || r.stderr || (r.timedOut ? 'remote git push timed out' : 'remote git push failed'));
     }
     if (pushError) {
       const error = redactRunnerText(pushError).slice(0, 500);
