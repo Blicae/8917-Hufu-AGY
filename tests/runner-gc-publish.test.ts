@@ -43,6 +43,17 @@ test('a new quoted assignment is redacted even after an unclosed quote in assist
   assert.equal(obs.review?.verdict, 'pass');
 });
 
+test('a wrapped quoted value is redacted from the review artifact and observation', (t) => {
+  const runDir = tmp(t);
+  const data = ['API_KEY="first-fragment', 'second-fragment=="', 'Reviewed both changes.', 'VERDICT: PASS'].join('\n');
+  const stdout = jsonl([{ type: 'text', data }, usageFrame, endFrame]);
+  const obs = finalizeRawResult({ executor: 'grok', role: 'review', exit_code: 0, head_sha: sha, stdout, run_dir: runDir });
+  const expected = 'API_KEY="[REDACTED_SECRET]"\nReviewed both changes.\nVERDICT: PASS';
+  assert.equal(obs.summary, expected);
+  assert.equal(fs.readFileSync(path.join(runDir, 'review-summary.md'), 'utf8'), expected);
+  assert.equal(obs.review?.verdict, 'pass');
+});
+
 test('SSH status saves a recovered raw review on its execution host', async (t) => {
   const runDir = tmp(t), summaryPath = path.join(runDir, 'review-summary.md');
   fs.writeFileSync(summaryPath, 'controller fixture');
@@ -213,20 +224,20 @@ function repo(t: TestContext) {
     return git('rev-parse', 'HEAD');
   };
   git('init', '-b', 'main');
-  fs.writeFileSync(path.join(dir, '.gitignore'), '.coverage\n.eslintcache\n*.tsbuildinfo\n*.keep\n');
+  fs.writeFileSync(path.join(dir, '.gitignore'), '.coverage\n.eslintcache\ndist\n*.tsbuildinfo\n*.keep\n');
   return { dir, git, commit, base: commit('base') };
 }
 
 test('GC accepts allowlisted root files and build caches on both runners', async (t) => {
   const { dir } = repo(t);
-  for (const file of ['.coverage', '.eslintcache', 'tsconfig.tsbuildinfo', 'unknown.keep']) fs.writeFileSync(path.join(dir, file), 'fixture');
+  for (const file of ['.coverage', '.eslintcache', 'dist', 'tsconfig.tsbuildinfo', 'unknown.keep']) fs.writeFileSync(path.join(dir, file), 'fixture');
   const local = await makeAdapter(dir).inspectWorktree('local', dir);
   const remote = await makeAdapter(dir, pythonSsh).inspectWorktree('remote', dir);
   for (const view of [local, remote]) {
     assert.equal(view.clean, true);
     assert.deepEqual(view.extra_ignored, ['unknown.keep']);
   }
-  assert.deepEqual((await makeAdapter(dir).inspectWorktree('local', dir, [])).extra_ignored.sort(), ['.coverage', '.eslintcache', 'tsconfig.tsbuildinfo', 'unknown.keep']);
+  assert.deepEqual((await makeAdapter(dir).inspectWorktree('local', dir, [])).extra_ignored.sort(), ['.coverage', '.eslintcache', 'dist', 'tsconfig.tsbuildinfo', 'unknown.keep']);
 });
 
 const pythonSsh: RunnerExec = async (bin, args, opts) => {

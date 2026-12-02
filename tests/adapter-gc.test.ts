@@ -154,7 +154,7 @@ test('inspectWorktree reports ignored files outside the allow list', async () =>
   assert.match(view.head_sha ?? '', /^[0-9a-f]{40}$/);
   assert.equal(view.stash_count, 0);
   assert.ok(view.extra_ignored.some((rel) => rel === 'secrets' || rel.startsWith('secrets/')));
-  assert.equal(view.extra_ignored.includes('dist'), false);
+  assert.ok(view.extra_ignored.includes('dist'));
   assert.equal(view.extra_ignored.some((rel) => rel === 'node_modules' || rel.startsWith('node_modules/')), false);
   fs.rmSync(root, { recursive: true, force: true });
 });

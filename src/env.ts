@@ -53,9 +53,7 @@ const WRAP_CONT = `(?:\\\\[ \\t]*(?:\\r?\\n${NO_NEWLINE_RE.source})?\\r?\\n[+\\-
 const BEARER_HEAD = `(?:[ \\t]*\\\\[ \\t]*(?:\\r?\\n${NO_NEWLINE_RE.source})?\\r?\\n[+\\- ]?[ \\t]*|[ \\t]+)`;
 const MULTILINE_BEARER_RE = new RegExp(`(?<![A-Za-z0-9_])(?<![^\\r\\n]-)${BEARER_CI}((?:${BEARER_HEAD}[A-Za-z0-9\\-._~+/]{24,}={0,2}|(?:\\r?\\n${NO_NEWLINE_RE.source})?\\r?\\n[+\\- ]?[ \\t]*[A-Za-z0-9\\-._~+/]{24,}={0,2}(?=[ \\t]*(?:\\r?\\n|$)))(?:${WRAP_CONT})*)(?![A-Za-z0-9\\-._~+/=])`, 'g');
 const INLINE_BEARER_RE = new RegExp(`(?<![A-Za-z0-9_])(?<![^\\r\\n]-)${BEARER_CI}((?:${BEARER_HEAD}[A-Za-z0-9\\-._~+/]{8,}={0,2}|(?:\\r?\\n${NO_NEWLINE_RE.source})?\\r?\\n[+\\- ]?[ \\t]*${PURE_LINE_TOK})(?:${WRAP_CONT})*)(?![A-Za-z0-9\\-._~+/=])`, 'g');
-const QUOTED_CONT = `(?:\\r?\\n(?![+-])[ \\t]*[A-Za-z0-9._~+/-]+={0,2})+`;
-const QUOTED_END = `(?=[ \\t]*(?:[,}\\]\\r\\n]|$))`;
-const Q_LINE_VAL = `"(?:\\\\.|[^"\\\\\\r\\n])*(?:${QUOTED_CONT}"${QUOTED_END}|")?|'(?:\\\\.|[^'\\\\\\r\\n])*(?:${QUOTED_CONT}'${QUOTED_END}|')?`;
+const Q_LINE_VAL = `"(?:\\\\.|[^"\\\\\\r\\n])*"?|'(?:\\\\.|[^'\\\\\\r\\n])*'?`;
 const KV_VAL_CORE = `${Q_LINE_VAL}|[^\\s'",}\\]\\\`\\\\]+(?:\\\\(?![ \\t]*\\r?\\n)[^\\s'",}\\]\\\`\\\\]*)*(?:${WRAP_CONT})*`;
 const KV_NEXT_LINE = `(?:\\\\[ \\t]*)?(?:\\r?\\n${NO_NEWLINE_RE.source})?\\r?\\n[+\\- ]?[ \\t]*(?:${Q_LINE_VAL}|${KV_LINE_TOK})(?:${WRAP_CONT})*`;
 const INLINE_KV_RE = new RegExp(`(?<![A-Za-z0-9_])(["']?[A-Za-z0-9_]*(?:${KV_NAMES_CI})["']?[ \\t]*[:=][ \\t]*)(${KV_VAL_CORE}|${KV_NEXT_LINE})`, 'g');

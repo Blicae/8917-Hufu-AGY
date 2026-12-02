@@ -52,7 +52,13 @@ export function quotaFromStderrTail(stderr: string): boolean {
   return kept.some((ln) => CLI_HEAD_RE.test(ln) && QUOTA_RE.test(ln));
 }
 
-export const redactRunnerText = (text: string): string => redactSecrets(redactInlineDiff(text)).text;
+// A wrapped quoted value can continue after the inline redactor has masked its first line.
+const WRAPPED_REDACTION = /(["'])\[REDACTED_SECRET\](?:\r?\n(?![+-])[ \t]*[A-Za-z0-9._~+/-]+={0,2})+\1(?=[ \t]*(?:[,}\]\r\n]|$))/g;
+
+export function redactRunnerText(text: string): string {
+  const joined = redactInlineDiff(text).replace(WRAPPED_REDACTION, '$1[REDACTED_SECRET]$1');
+  return redactSecrets(joined).text;
+}
 
 // Keep the key for CLI usage detection while excluding opaque signatures from the parse budget.
 export const compactRunnerSignatures = (text: string): string =>
