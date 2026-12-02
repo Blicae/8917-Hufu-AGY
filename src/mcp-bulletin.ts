@@ -59,8 +59,15 @@ function actorFlow(event: string, summary: string, executor?: string, target?: s
   if (event === 'decide_card') return ['指挥官', '虎符引擎'];
   return event === 'merged' || event.startsWith('reconcile_') ? ['虎符引擎', target || 'main'] : ['虎符引擎', '工作流'];
 }
+function configuredExecIds(c: Ctx): Set<string> {
+  const ids = new Set<string>([...c.cfg.runner.coding_executors, ...c.engine.reviewPool, ...Object.keys(c.cfg.runner.executors ?? {})]);
+  for (const host of Object.values(c.cfg.runner.ssh_hosts ?? {})) for (const id of Object.keys(host.executors ?? {})) ids.add(id);
+  return ids;
+}
 export function bulletinOf(c: Ctx, tickets: TicketRecord[]): BulletinEntry[] {
   const byId = new Map(tickets.map((t) => [t.id, t]));
+  const knownExec = configuredExecIds(c);
+  const latestImpl = new Map((c.store.db.prepare(`SELECT ticket_id, executor FROM dispatches WHERE role='impl' AND rowid IN (SELECT MAX(rowid) FROM dispatches WHERE role='impl' GROUP BY ticket_id)`).all() as Array<{ ticket_id: string; executor: string }>).map((r) => [r.ticket_id, r.executor]));
   const picked = c.store.recentAudit(200, NOISE_LIST);
   return picked.map((a) => {
     const t = byId.get(a.ticket_id), d = a.dispatch_id ? c.store.dispatch(a.dispatch_id) : undefined;
@@ -75,8 +82,10 @@ export function bulletinOf(c: Ctx, tickets: TicketRecord[]): BulletinEntry[] {
     else if (a.event_type === 'gc') fallback = a.summary === 'done' ? '工作树已安全清理' : `${label}（${reason || safeSum}）`;
     else if (reason && a.summary !== 'ask' && !reason.includes(':')) fallback = `${label}（${reason}）`;
     const text = oneLine(human || fallback), detail = (rawFull || text).slice(0, 800);
+    const famOk = t?.author_family && knownExec.has(t.author_family) ? t.author_family : '';
+    const executor = d?.executor || (d ? famOk : (latestImpl.get(a.ticket_id) || famOk));
     const [actor_from, actor_to] = actorFlow(a.event_type, a.summary, d?.executor, t?.target_branch);
-    return { seq: a.seq, ts: a.created_at, ticket_id: a.ticket_id, title: t?.title || a.ticket_id, label, host: d?.host || t?.host || '', executor: d?.executor || t?.author_family || '', model_version: d?.model_version ?? null, thinking: d?.thinking ?? null, dispatch_id: a.dispatch_id ?? null, role: d?.role ?? null, duration_ms: d?.duration_ms ?? null, input_tokens: d?.input_tokens ?? null, output_tokens: d?.output_tokens ?? null, cache_read_tokens: d?.cache_read_tokens ?? null, wave: t?.wave ?? null, mr_iid: t?.mr_iid ?? null, stream_id: t?.stream_id ?? null, actor_from: redactViewText(actor_from), actor_to: redactViewText(actor_to), level: bLevel(a.event_type, a.summary), text, ...(detail !== text ? { detail } : {}) };
+    return { seq: a.seq, ts: a.created_at, ticket_id: a.ticket_id, title: t?.title || a.ticket_id, label, host: d?.host || t?.host || '', executor, model_version: d?.model_version ?? null, thinking: d?.thinking ?? null, dispatch_id: a.dispatch_id ?? null, role: d?.role ?? null, duration_ms: d?.duration_ms ?? null, input_tokens: d?.input_tokens ?? null, output_tokens: d?.output_tokens ?? null, cache_read_tokens: d?.cache_read_tokens ?? null, wave: t?.wave ?? null, mr_iid: t?.mr_iid ?? null, stream_id: t?.stream_id ?? null, actor_from: redactViewText(actor_from), actor_to: redactViewText(actor_to), level: bLevel(a.event_type, a.summary), text, ...(detail !== text ? { detail } : {}) };
   });
 }
 

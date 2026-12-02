@@ -195,6 +195,7 @@ function poolFor(id: string, tel: Telemetry | null, poolMap?: Record<string, str
   }
   return null;
 }
+export const canonExecBadge = (exec: string): string => exec.trim();
 export const execPill = (exec: string, mv?: string | null, th?: string | null): string => {
   const base = mv || exec || '未分配';
   return th ? `${base} · ${th}` : base;
@@ -501,10 +502,11 @@ export function overviewHTML(s: Snap, rows: Row[], opts: OverviewOptions): strin
 
     const cliCounts = new Map<string, number>();
     for (const r of scopedRows.filter((x) => FLYING_EXEC.has(x.state))) {
-      if (!r.executor) continue;
-      cliCounts.set(r.executor, (cliCounts.get(r.executor) ?? 0) + 1);
+      const badge = canonExecBadge(r.executor);
+      if (!badge) continue;
+      cliCounts.set(badge, (cliCounts.get(badge) ?? 0) + 1);
     }
-    const cliChips = [...cliCounts.entries()].slice(0, 3).map(([ex, n]) => `<span class="grp-cli">${mark(ex)}${esc(ex)}${n > 1 ? ` ×${n}` : ''}</span>`).join('');
+    const cliChips = [...cliCounts.entries()].map(([badge, n]) => `<span class="grp-cli">${mark(badge)}${esc(badge)}${n > 1 ? ` ×${n}` : ''}</span>`).join('');
     const vActive = visibleRows.filter((r) => ACTIVE.has(r.state)).length;
     const vReady = visibleRows.filter((r) => r.state === 'ready_to_merge').length;
     const vHold = visibleRows.filter((r) => HOLD.has(r.state)).length;
@@ -521,7 +523,8 @@ export function overviewHTML(s: Snap, rows: Row[], opts: OverviewOptions): strin
 
     const rowsHtml = visibleRows.map((r) => {
       const open = openTasks.has(r.id);
-      const cliTag = r.executor ? `<span class="cli-chip">${mark(r.executor)}<span>${esc(execPill(r.executor, r.mv, r.th))}</span></span>` : '';
+      const badge = canonExecBadge(r.executor);
+      const cliTag = badge ? `<span class="cli-chip">${mark(badge)}<span>${esc(badge)}</span></span>` : '';
       const ageSec = r.updatedAt ? Math.max(0, Math.floor((nowMs - Date.parse(r.updatedAt)) / 1000)) : null;
       const validTs = Boolean(r.updatedAt && Number.isFinite(Date.parse(r.updatedAt)));
       const lagHint = ageSec != null && (r.state === 'failed' || ((r.state === 'ready_to_merge' || HOLD.has(r.state)) && ageSec >= 7200)) ? ` (${fmtAgo(ageSec)})` : '';
