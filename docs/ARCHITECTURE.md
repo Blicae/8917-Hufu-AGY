@@ -77,7 +77,7 @@ flowchart LR
 
 ## 四大纯函数算法底座
 
-`tests/patent-algorithms.test.ts` 直接 import 当前导出，使用固定输入核验下列行为；这些测试是算法契约核验，不代表额外的未实现运行时特性。
+`tests/patent-algorithms.test.ts` 直接 import 当前模块，使用固定输入核验下列纯函数与既有 `EngineGates.parkOnGateCap()` 状态机分支；这些测试是算法契约核验，不代表额外的未实现运行时特性。
 
 | 编号 | 模块 | 当前实现的核验点 |
 |---|---|---|

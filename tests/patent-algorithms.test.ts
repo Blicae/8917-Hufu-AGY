@@ -11,7 +11,8 @@ import { computeBayesianScore, computePassK3 } from '../src/scorecard.ts';
 import { computeFolderMerkleSnapshot } from '../src/snapshot-provider.ts';
 import { compileSlotWave } from '../src/slots.ts';
 import { DEF_ROUTING } from '../src/routing.ts';
-import { parkOnGateCap, parseTestAssertionInvariant } from '../src/verify-gate.ts';
+import type { TicketRecord } from '../src/types.ts';
+import { EngineGates, parseTestAssertionInvariant } from '../src/verify-gate.ts';
 
 const NOW = new Date('2026-12-02T00:00:00.000Z');
 
@@ -25,16 +26,46 @@ function capsule(id: string, lastVerifiedAt = '2026-12-01T00:00:00.000Z'): Capsu
   };
 }
 
-test('P-01: assertion-count invariant rejects fake green and gate cap allows exactly two rework rounds', () => {
+test('P-01: assertion-count invariant rejects fake green and gate cap allows exactly two rework rounds', (t) => {
   assert.deepEqual(parseTestAssertionInvariant(['node', '--test', 'tests/unit.test.ts'], 'ℹ tests 3\nℹ pass 3\nℹ fail 0\nℹ skipped 0\nℹ todo 0\n'), { run: 3, skipped: 0, fail: null });
   assert.match(parseTestAssertionInvariant(['node', '--test', 'tests/unit.test.ts'], 'ℹ tests 0\nℹ pass 0\nℹ fail 0\n')!.fail!, /executed 0 tests/);
   assert.match(parseTestAssertionInvariant(['npm', 'test'], 'build complete\n')!.fail!, /without any test summary/);
   assert.equal(parseTestAssertionInvariant(['npm', 'run', 'build'], ''), null);
 
-  assert.equal(parkOnGateCap(new Set([1])), false, 'the first failed attempt triggers rework');
-  assert.equal(parkOnGateCap(new Set([1, 2])), false, 'the second failed attempt is still within two rework rounds');
-  assert.equal(parkOnGateCap(new Set([1, 2, 3])), true, 'the next failure parks instead of starting another round');
-  assert.equal(parkOnGateCap(new Set([1, 1, 2])), false, 'duplicate audit hops do not consume extra rounds');
+  type GateCapContext = {
+    gateFailedHopSet: () => Set<number>;
+    store: { saveTicket: (ticket: TicketRecord) => void; db: { prepare: (sql: string) => { run: (...args: unknown[]) => void } } };
+    engine: { project: string };
+  };
+  const parkOnGateCap = (EngineGates.prototype as unknown as {
+    parkOnGateCap: (this: GateCapContext, ticket: TicketRecord, revision: number, title: string, detail: string) => boolean;
+  }).parkOnGateCap;
+  let failedHops = new Set<number>();
+  const saved: TicketRecord[] = [], cards: unknown[][] = [], microtasks: Array<() => void> = [];
+  t.mock.method(globalThis, 'queueMicrotask', (callback: () => void) => { microtasks.push(callback); });
+  const context: GateCapContext = {
+    gateFailedHopSet: () => failedHops,
+    store: {
+      saveTicket: (ticket) => saved.push({ ...ticket }),
+      db: { prepare: (sql) => { assert.match(sql, /INSERT OR IGNORE INTO cards/); return { run: (...args) => { cards.push(args); } }; } },
+    },
+    engine: { project: 'demo' },
+  };
+  const ticket = { id: 'P-01', revision: 1, hops: 1, state: 'queued' } as TicketRecord;
+  const attempt = (auditHops: number[], currentHop: number) => {
+    failedHops = new Set(auditHops);
+    ticket.hops = currentHop;
+    ticket.state = 'queued';
+    return parkOnGateCap.call(context, ticket, 1, 'gate cap', 'verification failed');
+  };
+  assert.equal(attempt([1], 1), false, 'the first failed attempt triggers rework');
+  assert.equal(attempt([1], 2), false, 'the second failed attempt is still within two rework rounds');
+  assert.equal(attempt([1, 2], 3), true, 'the next failure parks instead of starting another round');
+  assert.equal(ticket.state, 'waiting_human');
+  assert.equal(saved.at(-1)?.state, 'waiting_human');
+  assert.equal(cards.length, 1);
+  assert.equal(microtasks.length, 1);
+  assert.equal(attempt([1, 1, 2], 2), false, 'duplicate audit hops do not consume extra rounds');
 });
 
 test('P-02: Bayesian smoothing, Pass^3 and deterministic routing use the same evidence', () => {

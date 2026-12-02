@@ -78,7 +78,7 @@ Open either the left global plugin sidebar or the project-locked side panel for 
 | **Merge & worktree safety** | Manual cleanup or raw `rm -rf` | **`7` merge gates** + **`8` worktree GC safety gates** |
 | **Dashboard & worker trust boundary** | Mutating UI / full host env passthrough | **Strictly read-only 4-tab panel** + **zero-trust env stripping** + `shell: false` + **`4`-layer config isolation** |
 
-> **Built by dogfooding Hufu**: `hufu-AGY` itself is hardened through multi-wave dispatches and cross-family reviews. Real command fixtures plus direct export tests pin the four algorithm contracts: assertion invariants, deterministic routing, signed capsules, and deterministic snapshots.
+> **Built by dogfooding Hufu**: `hufu-AGY` itself is hardened through multi-wave dispatches and cross-family reviews. Real command fixtures plus direct module tests pin the four algorithm contracts: assertion invariants, deterministic routing, signed capsules, and deterministic snapshots.
 
 <details>
 <summary>Expand full capability matrix &amp; 5-dimension engineering comparison</summary>
@@ -156,7 +156,7 @@ Hufu ships presets for `claude`, `codex`, `gemini`, and `grok`, so you usually *
 | Topology | Who it's for | Template (`~/.hufu/config.json`) | Prerequisites |
 |---|---|---|---|
 | **Scenario A: Local Machine Only** | Parallel worktree coding & cross-family review directly on your desktop/laptop | [user-config-local.example.json](./examples/user-config-local.example.json) (`target_host: "local"` + `worktrees_root`) | Node >= 24, writable `worktrees_root`, and >=2 signed-in cross-family CLIs |
-| **Scenario B: Local Advisor + Own Linux SSH Box** | Antigravity UI on macOS/Windows, workers executing headless on your Linux workstation/GPU server | [user-config-remote-ssh.example.json](./examples/user-config-remote-ssh.example.json) (`target_host: "gpu-box"` + `ssh_hosts`) | Key-based `ssh -o BatchMode=yes` + `known_hosts`; remote `node >= 24`, `python3`, `git`, signed-in CLIs, and non-login `PATH` in `ssh_hosts.<host>.env` |
+| **Scenario B: Local Advisor + Own Linux SSH Box** | Antigravity UI on macOS/Windows, workers executing headless on your Linux workstation/GPU server | [user-config-remote-ssh.example.json](./examples/user-config-remote-ssh.example.json) (`target_host: "remote-linux"` + `ssh_hosts`) | Key-based `ssh -o BatchMode=yes` + `known_hosts`; remote `node >= 24`, `python3`, `git`, signed-in CLIs, and non-login `PATH` in `ssh_hosts.<host>.env` |
 
 1. **Trusted User Layer** (`~/.hufu/config.json`, also see [examples/user-config.example.json](./examples/user-config.example.json)): holds `profiles`, `workspace_bindings`, `tracker`, `runner.command` / `executors` / `ssh_hosts`, allowed `hosts`, and optional `telemetry.command` probes. Put shared remote variables on `ssh_hosts.<host>.env` once, plus `worktrees_root`. `admission` is optional and uses safe built-in defaults when omitted.
 2. **Repo Declarative Layer** (`<repo>/.hufu/config.json`, see [examples/config.example.json](./examples/config.example.json)): holds shareable `workflow.review_mode`, `budgets`, and `hooks` settings. Omit `gc.allowed_ignored_dirs` and `hooks.handoff.max_bytes` to inherit the current plugin defaults; add directories with `gc.extra_allowed_ignored_dirs`. Unless listed in `trusted_workspaces`, executable commands, `tracker`, `gc.allowed_ignored_dirs`, and silent `auto_merge` / `gc.auto_delete` inside that repo file are stripped. Local grants go in an untracked `.hufu/config.local.json` (add `.hufu/` to `.gitignore` first):

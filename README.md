@@ -78,7 +78,7 @@
 | **合入与清理防炸树** | 人工手动收尾，或直接 `rm -rf` | **`7` 道合入门禁** + **`8` 道 Worktree 安全清理门禁**（防误删未提交/错分支/Stash） |
 | **面板与环境安全边界** | 面板带写按钮 / 完整透传宿主环境变量 | **纯只读四页签面板** + **Worker 凭据零信任剥离** + `shell: false` + **`4` 层配置信任隔离** |
 
-> **吃自己的狗粮（Dogfooding）**：`hufu-AGY` 自身的大量并发重构与硬化补丁，通过虎符拆波次、跨模型家族互相审查收口；真实命令样本与四大核心算法导出核验单测持续守住断言计数、确定性路由、经验胶囊和快照边界。
+> **吃自己的狗粮（Dogfooding）**：`hufu-AGY` 自身的大量并发重构与硬化补丁，通过虎符拆波次、跨模型家族互相审查收口；真实命令样本与四大核心算法直接核验单测持续守住断言计数、确定性路由、经验胶囊和快照边界。
 
 <details>
 <summary>展开查看完整能力矩阵与 5 维工程对比</summary>
@@ -156,7 +156,7 @@ git pull && npm ci && npm run install:plugin
 | 场景 | 适用人群 | 核心配置 (`~/.hufu/config.json`) | 上手关键点 |
 |---|---|---|---|
 | **场景 A：纯本机开发** | 仅在本机跑多 worktree 并行编码 + 异家族审查 | 参考 [本机示例](./examples/user-config-local.example.json)（`target_host: "local"` + `worktrees_root`） | 本机安装并登录 ≥2 个不同家族 CLI，保证 `node >= 24` 与可写 `worktrees_root` |
-| **场景 B：本机控盘 + 自有 Linux SSH 算力机** | Windows/macOS 本机运行 Antigravity，编码与大并发跑在远端 Linux 工作站/GPU 机 | 参考 [远端 SSH 示例](./examples/user-config-remote-ssh.example.json)（`target_host: "gpu-box"` + `ssh_hosts`） | 本机与算力机事先配通 SSH 免密 + `known_hosts`；远端需 `node >= 24`、`python3`、`git` 与已登录 CLI；把非登录 `PATH`/`CODEX_HOME` 等填进 `ssh_hosts.<host>.env` |
+| **场景 B：本机控盘 + 自有 Linux SSH 算力机** | Windows/macOS 本机运行 Antigravity，编码与大并发跑在远端 Linux 工作站/GPU 机 | 参考 [远端 SSH 示例](./examples/user-config-remote-ssh.example.json)（`target_host: "remote-linux"` + `ssh_hosts`） | 本机与算力机事先配通 SSH 免密 + `known_hosts`；远端需 `node >= 24`、`python3`、`git` 与已登录 CLI；把非登录 `PATH`/`CODEX_HOME` 等填进 `ssh_hosts.<host>.env` |
 
 1. **受信任用户层**（`~/.hufu/config.json`，另见完整字段参考 [user-config.example.json](./examples/user-config.example.json)）：存放个人 `profiles`、`workspace_bindings`、`tracker`、`runner.command` / `executors` / `ssh_hosts`、主机允许列表及可选 `telemetry.command` 探针。远端共用环境写在 `ssh_hosts.<host>.env`（不要按执行器复制），并写上 `worktrees_root`。`admission` 可省略，省略即自动使用安全默认。
 2. **仓库声明层**（`<repo>/.hufu/config.json`，见 [examples/config.example.json](./examples/config.example.json)）：存放可共享的 `workflow.review_mode`、`budgets`、`hooks`。省略 `gc.allowed_ignored_dirs` 与 `hooks.handoff.max_bytes` 即跟随插件当前默认；只需追加忽略目录时写 `gc.extra_allowed_ignored_dirs`。未列入 `trusted_workspaces` 时，仓内可执行命令、`tracker`、`gc.allowed_ignored_dirs` 及静默 `auto_merge` / `gc.auto_delete` 会被剥离。本机授权写入未跟踪的 `.hufu/config.local.json`（建议先将 `.hufu/` 加入 `.gitignore`）：
