@@ -42,7 +42,7 @@ export function extractReviewSeverity(text: string | null | undefined): ReviewSe
     const r = SEV_RANK[tag];
     if (r > rank) { rank = r; max = tag; }
   }
-  return { max_severity: max, has_blocker };
+  return { max_severity: max, has_blocker: has_blocker || /\b(?:P0|P1|BLOCK)\b|阻断|(?<!无)(?<!非)阻塞|必须修/i.test(String(text ?? '')) };
 }
 
 const DUAL_WORKFLOW: WorkflowConfig = { review_mode: 'dual', review_executors: [], auto_detect_skills: false, enabled_skills: [], extra_instructions: [] };
@@ -219,9 +219,10 @@ export class HufuEngine {
     if (!t || t.state !== 'reviewing' || t.head_sha !== head || !revFam || this.routes.implAuthorFamilies(t).has(revFam)) return { ok: false };
     const rev = t.revision, roundHandle = String(this.store.lastPayload(id, 'review_bound')?.round_handle ?? head);
     const insp = await this.adapter.inspectWorktree(t.host, t.worktree), dirty = !insp.clean || insp.head_sha !== head;
-    let siblings: Array<{ dispatch_id: string; host: string; receipt_path: string }> = [], superseded = false, failsBefore = 0;
+    let siblings: Array<{ dispatch_id: string; host: string; receipt_path: string }> = [], superseded = false, failsBefore = 0, escalationExecutor = '';
     // 摘要文件只认本次派发运行目录内的 review-summary.md（解析软链后仍在目录内），读文件放在事务外。
     const feedback = verdict === 'fail' ? extractReviewBlockers(note ?? head.slice(0, 8), trustedSummaryPath(summaryPath, dispatchId ? this.store.dispatch(dispatchId)?.receipt_path : null)) : '';
+    const capDiff = verdict === 'fail' && t.review_fails + 1 >= this.maxReview ? this.routes.reviewCapDiffStat(t) : '';
     const matched = this.store.tx(() => {
       const cur = this.store.getTicket(id);
       if (!cur || cur.revision !== rev || cur.state !== 'reviewing' || cur.head_sha !== head) return false;
@@ -236,8 +237,8 @@ export class HufuEngine {
       }
       if (dirty) { cur.state = 'queued'; this.store.saveTicket(cur); this.audit(id, 'review_void', executor, row.dispatch_id, { head }); return true; }
       failsBefore = cur.review_fails;
-      const fullRevNote = verdict === 'fail' && note ? redactAuditText(note).replace(/\s+/g, ' ').trim().slice(0, FULL_SUMMARY_MAX) : '';
-      const sev = extractReviewSeverity(note);
+      const fullRevNote = verdict === 'fail' ? redactAuditText(feedback).replace(/\s+/g, ' ').trim().slice(0, FULL_SUMMARY_MAX) : '';
+      const sev = extractReviewSeverity(verdict === 'fail' ? feedback : note);
       this.audit(id, 'review_verdict', `${executor}:${verdict}`, row.dispatch_id, pay({ head, family: this.routes.fam(executor, cur.host), verdict_invalid: verdictInvalid === true, max_severity: sev.max_severity, has_blocker: sev.has_blocker, ...(fullRevNote ? { full_summary: fullRevNote } : {}) }, note));
       if (verdict === 'fail') {
         const arr = JSON.parse(cur.pending_input_json || '[]') as string[];
@@ -245,13 +246,7 @@ export class HufuEngine {
         cur.pending_input_json = JSON.stringify(arr);
         cur.review_fails += 1;
         if (cur.review_fails >= this.maxReview) {
-          cur.state = 'waiting_human';
-          const hist = this.store.why(id).filter((e) => e.event_type === 'review_verdict' && e.summary.includes(':fail')).slice(-3).map((e) => {
-            try { const s = (JSON.parse(e.payload_json) as { summary?: string }).summary; return `- ${e.summary}${s ? `：${s}` : ''}`; } catch { return `- ${e.summary}`; }
-          });
-          const capLead = `${hist.join('\n') || `${executor} 连续 ${cur.review_fails} 轮复核未通过。`}\n\n已达 ${this.maxReview} 轮复核上限，不再自动复审。`;
-          const capBody = this.routes.takeoverCardBody(cur, capLead, 'approve_override 拍板放行；retry_impl 携带审后意见退回编码再修一轮；retry_review 仅追加 1 轮返修复核；stop 终止。');
-          this.store.putCard({ id: `card:${id}:review_cap:${rev}`, ticket_id: id, expected_revision: rev, kind: 'ask', title: '连续复核未通过，请裁决', body: capBody, options_json: JSON.stringify(['approve_override', 'retry_impl', 'retry_review', 'stop']), decision: null, decided_at: null });
+          escalationExecutor = this.routes.reviewCap(cur, executor, capDiff) ?? '';
         } else {
           cur.state = 'queued';
         }
@@ -262,6 +257,8 @@ export class HufuEngine {
     if (superseded) return { ok: false, voided: true };
     if (!matched) return { ok: false };
     for (const s of siblings) await this.cancelDispatch(s);
+    if (escalationExecutor.startsWith('arbitrate:')) await this.routes.arbitrate(id);
+    else if (escalationExecutor) await this.kick(id, escalationExecutor);
     // 返修后首次过审（review_fails > 0 后 PASS）：事务已提交，此处同步落盘候选兵书残页草稿；失败只吞不影响主链路。
     if (!dirty && verdict === 'pass' && failsBefore > 0) { try { distillCapsuleDraft(collectFixPass(this.store.db, { id, revision: rev, title: t.title, tags: this.routes.ticketTags(t), repo_id: this.project, worktree: t.worktree })); } catch { /* 蒸馏失败不影响主链路 */ } }
     if (!dirty && verdict === 'pass') await this.maybeReady(id, head, rev, roundHandle);

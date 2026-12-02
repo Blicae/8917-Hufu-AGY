@@ -1,13 +1,17 @@
 import { execFileSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { redactCommandArgv, redactInlineDiff, redactSecrets } from './env.ts';
 import { implDispatchArmed, isExternalAutopilotLive, quotaFreezeUntilMs, reviewTriggerReady, syncInflight } from './mcp-reconcile.ts';
 import { type Ctx, DONE, admissionFor, autoMergeEvidenceOk, depsOf, getKickPending, liveAuthorizedConfig, oneLine, openCtx, probeCached } from './mcp-snapshot.ts';
-import { isSha40, normalizeVerifyCommands, type AutopilotState, type AutopilotStatus, type CampaignPlan, type SessionPolicy, type TicketRecord } from './types.ts';
+import { effectiveExecutors, isSha40, normalizeVerifyCommands, resolveExecutorFamily, type AutopilotState, type AutopilotStatus, type CampaignPlan, type SessionPolicy, type TicketRecord } from './types.ts';
 import { resolveNotifyMode } from './watch.ts';
-import { runVerifyCommand } from './verify-gate.ts';
+import { decideCardAction, verifyApproveOverride } from './mcp-cards.ts';
+import { buildEscalationChart, extractIncidentPaths, extractRunbookCandidates, formatRunbookCandidateSection, hasExplicitNonBlockerEvidence, isHardRedlineBlocked, matchRunbookRule, parseRunbookRules, pendingEscalationArbitrations, resolveDisplayTerms, runbookAutoCounts, runbookTriggerForCard, syncEscalationArbitrations } from './runbook.ts';
+import type { AuditRecord, CardRecord, RunbookRule, Sha40 } from './types.ts';
+import { pendingLines, runVerifyCommand } from './verify-gate.ts';
 
 const LEASE_TTL_MS = 30_000, LEASE_RENEW_MS = 5_000;
 const PERM_MERGE_SKIPS = new Set(['review_evidence', 'merge_base', 'head', 'source_sha', 'target_branch', 'mr_state', 'not_ready', 'auth_revoked', 'mergeLocal_unsupported', 'mergeMr_unsupported', 'missing']);
@@ -102,7 +106,7 @@ export function classifyPlanScope(c: Ctx, ids: readonly string[], opts?: { deadl
     }
   }
   const scopeSet = new Set(ids);
-  let active = c.store.inflight().filter((d) => scopeSet.has(d.ticket_id)).length;
+  let active = c.store.inflight().filter((d) => scopeSet.has(d.ticket_id)).length + pendingEscalationArbitrations(c.store, ids);
   let runnable = 0, merged = 0, stopped = 0, chainWaiting = 0, maxNotBefore = 0;
   for (const [id, t] of byId) {
     if (t.state === 'merged') { merged += 1; continue; }
@@ -141,12 +145,113 @@ async function remoteMergesConfirmed(c: Ctx, tickets: TicketRecord[], verifyDir:
   return true;
 }
 
+function readRunbookRules(): RunbookRule[] {
+  const file = process.env.HUFU_RUNBOOK_PATH || path.join(os.homedir(), '.hufu', 'runbook.json');
+  try {
+    if (!fs.lstatSync(file).isFile() || fs.statSync(file).size > 262144) return [];
+    return parseRunbookRules(JSON.parse(fs.readFileSync(file, 'utf8')) as unknown);
+  } catch { return []; }
+}
+
+function auditPayload(record: AuditRecord): Record<string, unknown> {
+  try { const value = JSON.parse(record.payload_json) as unknown; return value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {}; }
+  catch { return {}; }
+}
+function runbookEvidence(card: CardRecord, reason: string, logs: readonly AuditRecord[]) {
+  const cardText = [reason, card.title, card.body].join('\n'), trigger = runbookTriggerForCard(card.id, cardText);
+  const relevant = logs.filter((e) => e.event_type === 'review_verdict' || ['gate_reject', 'verify_failed', 'scope_violation'].includes(e.event_type));
+  const details = relevant.map((e) => {
+    const p = auditPayload(e);
+    return [e.summary, p.full_summary, p.summary, p.reason].filter((x): x is string => typeof x === 'string').join('\n');
+  });
+  const reviews = logs.filter((e) => e.event_type === 'review_verdict' && e.summary.endsWith(':fail')).map((e) => {
+    const p = auditPayload(e); return String(p.full_summary ?? p.summary ?? e.summary);
+  });
+  const gates = logs.filter((e) => ['gate_reject', 'verify_failed', 'scope_violation'].includes(e.event_type)).map((e) => {
+    const p = auditPayload(e); return String(p.full_summary ?? p.summary ?? p.reason ?? e.summary);
+  });
+  return { text: [cardText, ...details].join('\n'), trigger, paths: extractIncidentPaths(logs, trigger), nonBlocker: hasExplicitNonBlockerEvidence(logs), reviews, gates };
+}
+function durableRunbookCounts(c: Ctx): Record<string, number> {
+  return runbookAutoCounts(c.store.db.prepare(`SELECT * FROM audit_log WHERE event_type='runbook_auto'`).all() as unknown as AuditRecord[]);
+}
+function runbookExpert(c: Ctx, t: TicketRecord, logs: readonly AuditRecord[]): string | undefined {
+  if ((c.engine.workflow.escalation_rounds ?? 1) < 1 || logs.some((e) => e.event_type === 'escalation_dispatch')) return undefined;
+  const opts = { host: t.host, executors: c.engine.executors, families: c.engine.families, sshHosts: c.engine.sshHosts };
+  const author = resolveExecutorFamily(t.author_family, opts);
+  return Object.entries(effectiveExecutors(c.engine.executors, c.engine.sshHosts, t.host)).sort(([a], [b]) => a.localeCompare(b)).find(([name, spec]) =>
+    spec.coding_tier === 'escalation' && (!spec.roles || spec.roles.includes('impl')) && resolveExecutorFamily(name, opts) && resolveExecutorFamily(name, opts) !== author)?.[0];
+}
+function ticketTags(t: TicketRecord): string[] {
+  try { const raw = JSON.parse(t.tags_json || '[]') as unknown; return Array.isArray(raw) ? raw.filter((x): x is string => typeof x === 'string') : []; } catch { return []; }
+}
+function escalationDiffStat(t: TicketRecord): string {
+  if (t.host !== 'local' || !isSha40(t.base_sha) || !isSha40(t.head_sha)) return '';
+  try { return execFileSync('git', ['-C', t.worktree, 'diff', '--stat', `${t.base_sha}..${t.head_sha}`], { encoding: 'utf8', shell: false, windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'], timeout: 5000 }).trim().slice(0, 5000); } catch { return ''; }
+}
+
+export async function applyRunbookRules(c: Ctx, scope: { byId: ReadonlyMap<string, TicketRecord>; dead: ReadonlyMap<string, string> }, rules: readonly RunbookRule[]): Promise<boolean> {
+  if (!rules.length || !scope.dead.size) return false;
+  const cards = c.store.listOpenCards();
+  let changed = false;
+  for (const [id, reason] of scope.dead) {
+    const t = scope.byId.get(id), card = cards.find((x) => x.ticket_id === id);
+    if (!t || !card) continue;
+    const logs = c.store.why(id), evidence = runbookEvidence(card, reason, logs), trigger = evidence.trigger;
+    if (!trigger || isHardRedlineBlocked(evidence.text).blocked || (trigger === 'review_cap_non_blocker' && !evidence.nonBlocker)) continue;
+    const expert = runbookExpert(c, t, logs);
+    const eligible = rules.filter((rule) => rule.action !== 'escalate' || (trigger === 'review_cap_non_blocker' && Boolean(expert)));
+    const matchCtx = { trigger, text: evidence.text, paths: evidence.paths, tags: ticketTags(t) };
+    const rule = matchRunbookRule(eligible, { ...matchCtx, counts: durableRunbookCounts(c) });
+    if (!rule) continue;
+    let verifiedHead: Sha40 | undefined;
+    if (rule.action === 'approve_override') {
+      const verified = await verifyApproveOverride(c, card.id, rule.action);
+      if (verified.err) continue;
+      verifiedHead = verified.verifiedHead;
+    }
+    const prev = rule.action === 'escalate' ? c.store.db.prepare(`SELECT executor,family FROM dispatches WHERE ticket_id=? AND role='impl' ORDER BY rowid DESC LIMIT 1`).get(id) as { executor: string; family: string } | undefined : undefined;
+    const chart = rule.action === 'escalate' ? buildEscalationChart({ ticket_id: id, objective: t.title, allowed_files: t.allowed_files, previous_executor: prev?.executor ?? t.author_family ?? 'unknown', previous_family: prev?.family ?? t.author_family ?? 'unknown', diff_stat: escalationDiffStat(t), gate_failures: evidence.gates, blocking_reviews: evidence.reviews }) : '';
+    const result = c.store.tx(() => {
+      const current = matchRunbookRule(eligible, { ...matchCtx, counts: durableRunbookCounts(c) });
+      if (current?.id !== rule.id) return { ok: false };
+      const decided = decideCardAction(c.store, card.id, rule.action === 'escalate' ? 'retry_impl' : rule.action, undefined, c.engine.maxHops, c.engine.maxReview, verifiedHead);
+      if (decided.ok && rule.action === 'escalate' && expert) {
+        const cur = c.store.getTicket(id)!;
+        cur.pending_input_json = JSON.stringify([...pendingLines(cur.pending_input_json), `escalation_chart:${chart}`]);
+        c.store.saveTicket(cur);
+        c.store.audit(id, 'escalation_dispatch', expert, null, { executor: expert, family: resolveExecutorFamily(expert, { host: t.host, executors: c.engine.executors, families: c.engine.families, sshHosts: c.engine.sshHosts }), from_family: t.author_family, revision: cur.revision, chart, source: 'runbook' });
+      }
+      if (decided.ok) c.store.audit(id, 'runbook_auto', `${rule.id}:${rule.action}`, null, { rule_id: rule.id, card_id: card.id, action: rule.action, trigger, paths: evidence.paths, revision: c.store.getTicket(id)?.revision });
+      return decided;
+    });
+    if (!result.ok) continue;
+    if (rule.action === 'escalate' && expert) await c.engine.kick(id, expert);
+    changed = true;
+  }
+  return changed;
+}
+
+function runbookCandidateRecords(c: Ctx, ticketIds: readonly string[], startedAt: string): ReturnType<typeof extractRunbookCandidates> {
+  const ids = new Set(ticketIds);
+  const cards = c.store.db.prepare(`SELECT * FROM cards WHERE decision IS NOT NULL AND decided_at>=?`).all(startedAt) as unknown as CardRecord[];
+  const automated = new Set((c.store.db.prepare(`SELECT payload_json FROM audit_log WHERE event_type='runbook_auto'`).all() as Array<{ payload_json: string }>).map((row) => {
+    try { return String((JSON.parse(row.payload_json) as { card_id?: unknown }).card_id ?? ''); } catch { return ''; }
+  }));
+  return extractRunbookCandidates(cards.filter((card) => ids.has(card.ticket_id) && card.decision && !automated.has(card.id)).map((card) => {
+    const t = c.store.getTicket(card.ticket_id)!, evidence = runbookEvidence(card, 'human_decision', c.store.why(card.ticket_id));
+    return { event_type: 'decide_card', summary: card.decision!, created_at: card.decided_at ?? undefined,
+      payload_json: JSON.stringify({ id: card.id, title: card.title, body: card.body, evidence_text: evidence.text, non_blocker: evidence.nonBlocker, paths: evidence.paths, tags: ticketTags(t) }) };
+  }));
+}
+
 export async function runAutopilot(argv: string[]): Promise<number> {
   const cwd = path.resolve(argVal(argv, '--cwd', process.cwd()));
   const intervalMs = Math.max(250, Number(argVal(argv, '--interval', '3000')) || 3000);
   const maxMin = Math.max(1, Number(argVal(argv, '--max-minutes', '360')) || 360);
   const jsonOnly = argv.includes('--json'), rawTickets = argVal(argv, '--tickets', '');
   const c = openCtx(cwd, '');
+  const terms = resolveDisplayTerms(c.cfg.display?.terms, process.env.HUFU_LOCALE ?? 'zh');
   // The final report is itself a milestone: `milestone` keeps the one-line summary plus a compact
   // machine line, `verbose` keeps the legacy payload with the full parked map, `quiet` prints the
   // machine line only. `--notify-mode` overrides `hooks.notify_mode`.
@@ -196,9 +301,11 @@ export async function runAutopilot(argv: string[]): Promise<number> {
     while (Date.now() < deadline) {
       if (leaseLost || !saveState({})) { c.stale = true; process.stderr.write('[hufu] autopilot lease_lost\n'); return 1; }
       await syncInflight(c, 'autopilot');
+      await syncEscalationArbitrations(c.store, c.adapter, ticketIds);
       if (leaseLost) { c.stale = true; process.stderr.write('[hufu] autopilot lease_lost\n'); return 1; }
       if (Date.now() >= deadline) { outcome = 'timeout'; break; }
-      const cls = classifyPlanScope(c, ticketIds, { deadlineMs: deadline, mergeTries });
+      let cls = classifyPlanScope(c, ticketIds, { deadlineMs: deadline, mergeTries });
+      if (cls.dead.size && await applyRunbookRules(c, cls, readRunbookRules())) cls = classifyPlanScope(c, ticketIds, { deadlineMs: deadline, mergeTries });
       c.autopilotParked = new Set(cls.dead.keys());
       const maxSeq = ((c.store.db.prepare(`SELECT COALESCE(MAX(seq), 0) AS s FROM audit_log`).get() as { s: number } | undefined)?.s ?? 0);
       const quietNeedMs = Math.max(intervalMs * 2, admissionFor(c, 'impl', c.targetHost || 'local').paceMs || 0);
@@ -272,11 +379,15 @@ export async function runAutopilot(argv: string[]): Promise<number> {
     const effTotal = Math.max(0, ticketIds.length - finalCls.stopped), parkedEntries = [...finalCls.dead.entries()].map(([id, r]) => `${id}(${r})`);
     const sumLine = cleanNote(`${outcome.toUpperCase()} · 已合 ${finalCls.merged}/${effTotal}${parkedEntries.length ? ` · 泊车 ${parkedEntries.slice(0, 6).join(', ')}` : ''}${detailNote ? ` · ${detailNote}` : ''}`, 220);
     const dispStats = c.store.db.prepare(`SELECT COUNT(*) AS runs, COALESCE(SUM(input_tokens),0) AS in_tok, COALESCE(SUM(output_tokens),0) AS out_tok FROM dispatches WHERE ticket_id IN (${ticketIds.map(() => '?').join(',')})`).get(...ticketIds) as { runs: number; in_tok: number; out_tok: number };
+    const runbookEvents = c.store.recentAudit(1000).filter((e) => ticketIds.includes(e.ticket_id) && e.created_at >= startedAt && (e.event_type === 'runbook_auto' || e.event_type === 'escalation_arbitrate' || e.event_type === 'escalation_arbitrate_result'));
+    const candidates = runbookCandidateRecords(c, ticketIds, startedAt);
     const reportMd = redactSecrets(redactInlineDiff([
-      `# 虎符无人值守晨报 (${path.basename(c.cwd)})`, `- 结论: **${outcome.toUpperCase()}**`, `- 起止: ${startedAt} → ${new Date().toISOString()}`,
+      `# 虎符${terms.autopilot}${terms.report} (${path.basename(c.cwd)})`, `- 结论: **${outcome.toUpperCase()}**`, `- 起止: ${startedAt} → ${new Date().toISOString()}`,
       `- 推进: 已合入 ${finalCls.merged}/${effTotal}（本轮新合 ${mergedNow.length}） · 泊车/受阻 ${finalCls.dead.size} · 已停止 ${finalCls.stopped}`,
       `- 调用账本: 共 ${dispStats.runs} 次派发 · Token 入 ${dispStats.in_tok} / 出 ${dispStats.out_tok}`,
       parkedEntries.length ? `- 泊车明细: ${parkedEntries.join('；')}` : '- 泊车明细: 无', detailNote ? `- 附注: ${detailNote}` : '',
+      ...runbookEvents.map((e) => `- ${e.event_type === 'runbook_auto' ? `${terms.runbook}自动处置` : '只读会审仲裁'}: ${e.ticket_id} · ${e.summary}`),
+      formatRunbookCandidateSection(candidates, terms.runbook),
     ].filter(Boolean).join('\n') + '\n')).text;
     if (!saveState({ status: outcome, merged_count: finalCls.merged, parked_count: finalCls.dead.size, chain_waiting: 0, summary: sumLine })) { process.stderr.write('[hufu] autopilot lease_lost\n'); return 1; }
     const tmp = `${reportPath}.tmp.${process.pid}`;

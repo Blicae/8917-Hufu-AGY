@@ -2,7 +2,7 @@ import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { DEFAULT_ALLOWED_IGNORED_DIRS, isValidTrackerProject, normalizeFamilyName, normalizeVerifyCommands, type AdmissionConfig, type CodingTierMap, type ExecutorSpec, type HandoffConfig, type HufuConfig, type NotifyMode, type ReviewMode, type ReviewTierMap, type SshHostSpec, type TelemetryConfig, type TrackerKind } from './types.ts';
+import { DEFAULT_ALLOWED_IGNORED_DIRS, isValidTrackerProject, normalizeFamilyName, normalizeVerifyCommands, type AdmissionConfig, type CodingTierMap, type DisplayTerms, type ExecutorSpec, type HandoffConfig, type HufuConfig, type NotifyMode, type ReviewMode, type ReviewTierMap, type SshHostSpec, type TelemetryConfig, type TrackerKind } from './types.ts';
 import { normFsPath, remoteHost, resolveWorkspace } from './workspace.ts';
 
 export const DEFAULT_HANDOFF: HandoffConfig = {
@@ -117,6 +117,22 @@ const execMap = (v: unknown, allowPartial = false): Record<string, ExecutorSpec>
   return Object.keys(out).length ? out : undefined;
 };
 const finiteNum = (v: unknown): number | undefined => typeof v === 'number' && Number.isFinite(v) ? v : undefined;
+function parseDisplayTerms(v: unknown): Partial<DisplayTerms> | undefined {
+  if (!isObj(v)) return undefined;
+  const out: Partial<DisplayTerms> = {};
+  for (const key of ['autopilot', 'report', 'capsules', 'sparks', 'counsel', 'runbook'] as const) {
+    const raw = v[key];
+    if (typeof raw !== 'string') continue;
+    const label = raw.trim();
+    if (label && [...label].length <= 32 && !/[\x00-\x1f\x7f<>]/.test(label)) out[key] = label;
+  }
+  return Object.keys(out).length ? out : undefined;
+}
+function escalationRounds(v: unknown): 0 | 1 | 2 {
+  if (typeof v !== 'number' && typeof v !== 'string') return 1;
+  const n = Number(v);
+  return !Number.isFinite(n) ? 1 : n <= 0 ? 0 : n >= 2 ? 2 : 1;
+}
 /** Absolute on either platform. Relative paths and NUL bytes are rejected. */
 function absDir(v: unknown): string | undefined {
   if (typeof v !== 'string' || v.includes('\0')) return undefined;
@@ -302,7 +318,7 @@ function stripUntrusted(src: Record<string, any>, allowAuto: boolean, ignored: s
   const drop = (obj: Record<string, any> | undefined, key: string, label: string) => {
     if (obj && Object.hasOwn(obj, key) && obj[key] !== undefined) { delete obj[key]; ignored.push(label); }
   };
-  for (const sec of ['runner', 'telemetry', 'tracker', 'workflow', 'gc', 'hooks', 'budgets', 'routing']) {
+  for (const sec of ['runner', 'telemetry', 'tracker', 'workflow', 'gc', 'hooks', 'budgets', 'routing', 'display']) {
     if (Object.hasOwn(out, sec) && out[sec] !== undefined && !isObj(out[sec])) {
       delete out[sec];
       ignored.push(sec);
@@ -515,6 +531,7 @@ function readConfig(cwd: string) {
   const revExecs = strArr(merged.runner?.review_executors) ?? DEF_REV;
   const revPool = strArr(merged.workflow?.review_executors) ?? revExecs;
   const rtRaw = isObj(merged.routing) ? merged.routing : {};
+  const displayTerms = parseDisplayTerms(merged.display?.terms);
 
   const contextTokenThreshold = layers.map((layer) => explicitContextThreshold(layer?.hooks?.handoff))
     .findLast((value) => value !== undefined);
@@ -539,6 +556,7 @@ function readConfig(cwd: string) {
         enabled_skills: strArr(merged.workflow?.enabled_skills) ?? [], extra_instructions: strArr(merged.workflow?.extra_instructions) ?? [],
         auto_merge: merged.workflow?.auto_merge === true,
         auto_publish_mr: Boolean(merged.workflow?.auto_publish_mr),
+        escalation_rounds: escalationRounds(merged.workflow?.escalation_rounds),
         ...(normalizeVerifyCommands(merged.workflow?.final_verify_commands).length ? { final_verify_commands: normalizeVerifyCommands(merged.workflow?.final_verify_commands) } : {}),
       },
       routing: {
@@ -550,6 +568,7 @@ function readConfig(cwd: string) {
         ...(typeof rtRaw.epsilon === 'number' && Number.isFinite(rtRaw.epsilon) && rtRaw.epsilon >= 0 && rtRaw.epsilon <= 0.5 ? { epsilon: rtRaw.epsilon } : {}),
       },
       ...(telemetry ? { telemetry } : {}),
+      ...(displayTerms ? { display: { terms: displayTerms } } : {}),
       budgets: {
         max_start_fails: Math.max(1, Math.min(3, Number(merged.budgets?.max_start_fails) || 3)),
         max_review_fails: Math.max(1, Math.min(2, Number(merged.budgets?.max_review_fails) || 2)),
