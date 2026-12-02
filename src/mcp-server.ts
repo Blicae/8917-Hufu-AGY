@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { listUserWorkspaceHints, loadConfig, type WorkspaceSummary } from './types.ts';
-import { isSelfPluginDir, normFsPath, pathHash, resolveWorkspace } from './workspace.ts';
+import { isSelfPluginDir, normFsPath, pathHash, readRecentWorkspaces, resolveWorkspace } from './workspace.ts';
 import { resolveDbPath } from './store.ts';
 import { verifyApproveOverride, verifyCancelDead, decideCardAction } from './mcp-cards.ts';
 import { bindMr, isExternalAutopilotLive, runCloseTicket, runGcPrune, runReconcile, runSubmitTicket, runSubmitWave, syncInflight } from './mcp-reconcile.ts';
@@ -121,6 +121,12 @@ async function main(): Promise<void> {
       idToRoot.set(pathHash(norm), norm);
       out.push(norm);
     };
+    if (!pinnedRoot) {
+      for (const entry of readRecentWorkspaces()) {
+        const resolved = resolveRepoDir(entry.root);
+        if (resolved) push(resolved);
+      }
+    }
     for (const [k, ctx] of ctxPool.entries()) if (!ctx.stale && !isSelfPluginDir(ctx.cwd)) push(k);
     for (const r of hostRoots) push(r);
     if (!pinnedRoot) {
@@ -229,8 +235,8 @@ async function main(): Promise<void> {
       } else {
         if (rootsWait) await rootsWait;
         await bindTail;
-        if (APP_ONLY.has(name) && typeof args.workspace === 'string' && args.workspace.trim()) {
-          const wsId = args.workspace.trim();
+        const wsId = typeof args.workspace === 'string' ? args.workspace.trim() : '';
+        if (APP_ONLY.has(name) && wsId) {
           if (!idToRoot.has(wsId)) discoverKnownRoots();
           const wsRoot = idToRoot.get(wsId);
           if (wsRoot && (!pinnedRoot || normFsPath(wsRoot) === normFsPath(pinnedRoot))) {
@@ -247,6 +253,13 @@ async function main(): Promise<void> {
         }
         if (!bound && !pinnedRoot && isSelfPluginDir(holder.cur.cwd) && hostRoots[0]) {
           bound = await getOrOpenCtx(hostRoots[0], { setDefault: true });
+        }
+        if (name === 'hufu_ui_poll' && !wsId && !bound && !pinnedRoot && isSelfPluginDir(holder.cur.cwd)) {
+          const recent = readRecentWorkspaces(12 * 3600_000);
+          const hot = recent.filter((x) => Date.now() - Date.parse(x.updated_at) <= 30 * 60_000);
+          if (hot.length === 1 || (hot.length === 0 && recent.length === 1)) {
+            bound = await getOrOpenCtx((hot[0] ?? recent[0])!.root);
+          }
         }
       }
     } catch (e) { return errRes((e as Error).message); }
@@ -349,7 +362,7 @@ async function main(): Promise<void> {
       if (isInit && rootsState !== 'pending') return;
       try {
         const rawRoots = (Array.isArray(msg.result?.roots) ? msg.result.roots : []) as Array<{ uri?: unknown }>;
-        const dirs: string[] = [...new Set<string>(rawRoots.map((r) => uriToDir(r?.uri)).map((u) => u ? resolveRepoDir(u, true) : null).filter((d): d is string => Boolean(d)).map(normFsPath))];
+        const dirs: string[] = [...new Set<string>(rawRoots.map((r) => uriToDir(r?.uri)).map((u) => u ? resolveRepoDir(u, false) : null).filter((d): d is string => Boolean(d)).map(normFsPath))];
         hostRoots = dirs;
         if (!pinnedRoot && dirs[0]) {
           await getOrOpenCtx(dirs[0], isInit ? { onlyIfPlaceholder: true, setDefault: true, guard: () => rootsState === 'pending' && isSelfPluginDir(holder.cur.cwd) } : { setDefault: true });
