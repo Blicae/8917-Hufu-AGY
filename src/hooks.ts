@@ -9,7 +9,7 @@ import { redactSecrets } from './env.ts';
 import { bindSessionHealthReader, formatHandoffIndex, inspectHandoff, maybeHandoffPrompt, readFencedHandoff, shortConv, syncHandoffMtime } from './handoff.ts';
 import type { HandoffConfig, HufuConfig } from './types.ts';
 import { runWatch } from './watch.ts';
-import { clipUtf8, inspectSafeFile, isInsideReal, isSelfPluginDir, resolveWorkspace } from './workspace.ts';
+import { clipUtf8, inspectSafeFile, isInsideReal, isSelfPluginDir, recordRecentWorkspace, resolveWorkspace } from './workspace.ts';
 
 export { clipUtf8, inspectHandoff };
 
@@ -528,6 +528,9 @@ function warnPrompt(cur: Cursor, cfg: ReturnType<typeof safeHooksCfg>, curConv: 
 export function runHook(event: string, cwd: string, transcriptPath?: string, conversationId?: string, extra?: HookExtra): string {
   if (process.env.HUFU_DISABLE_HOOKS === '1' || process.env.HUFU_WORKER === '1' || extra?.isSubagent === true) return '';
   const ws = resolveWorkspace(cwd), anchorRoot = ws.worktreeRoot;
+  if ((event === 'SessionStart' || event === 'PreInvocation') && !isSelfPluginDir(anchorRoot)) {
+    recordRecentWorkspace(anchorRoot, conversationId);
+  }
   const cfg = safeHooksCfg(anchorRoot);
   const prev = readCursor(anchorRoot, conversationId);
   const tx = scanTranscript(transcriptPath, prev);

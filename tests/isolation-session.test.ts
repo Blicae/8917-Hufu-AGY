@@ -3,9 +3,31 @@ import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import test from 'node:test';
+import test, { type TestContext } from 'node:test';
 import { readSessionHealth, runHook } from '../src/hooks.ts';
 import { HufuStore, resolveDbPath } from '../src/store.ts';
+import * as workspace from '../src/workspace.ts';
+
+test('workspace: parses HTTPS and SSH origins for GitHub and GitLab', () => {
+  const cases = [
+    ['https://github.com/Blicae/hufu-AGY.git', { kind: 'github', host: 'github.com', project: 'Blicae/hufu-AGY' }],
+    ['https://gitlab.example.com/group/sub/repo.git/', { kind: 'gitlab', host: 'gitlab.example.com', project: 'group/sub/repo' }],
+    ['git@github.com:owner/repo.git', { kind: 'github', host: 'github.com', project: 'owner/repo' }],
+    ['ssh://git@gitlab.example.org/a/b.git', { kind: 'gitlab', host: 'gitlab.example.org', project: 'a/b' }],
+    ['https://example.com/owner/repo.git', { kind: 'local', host: 'example.com', project: '' }],
+    ['/gitlab/local/repo.git', { kind: 'local', host: '', project: '' }],
+  ] as const;
+  for (const [url, expected] of cases) assert.deepEqual(workspace.parseOriginTracker(url), expected, url);
+});
+
+function useRecentFile(t: TestContext, file: string): void {
+  const previous = process.env.HUFU_RECENT_WORKSPACES;
+  process.env.HUFU_RECENT_WORKSPACES = file;
+  t.after(() => {
+    if (previous === undefined) delete process.env.HUFU_RECENT_WORKSPACES;
+    else process.env.HUFU_RECENT_WORKSPACES = previous;
+  });
+}
 
 function git(cwd: string, args: string[]): string {
   const r = spawnSync('git', args, { cwd, encoding: 'utf8', shell: false, windowsHide: true });
@@ -82,8 +104,9 @@ class SrcMcpClient {
   }
 }
 
-test('hooks: brand-new conversation without STATE.md immediately binds active_conv=0 compactions and resists late Stop from old window', () => {
+test('hooks: brand-new conversation without STATE.md immediately binds active_conv=0 compactions and resists late Stop from old window', (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'hufu-iso-hook-'));
+  useRecentFile(t, path.join(root, 'recent.json'));
   try {
     initRepo(root, 'hook-iso');
     const oldTx = path.join(root, '.old-tx.jsonl');
@@ -129,8 +152,9 @@ test('hooks: brand-new conversation without STATE.md immediately binds active_co
   }
 });
 
-test('mcp: plugin-dir launch never hijacks to workspace_bindings[0], promotes explicit cwd when hostRoots is empty, and blocks ambiguous cross-repo writes', async () => {
+test('mcp: plugin-dir launch never hijacks to workspace_bindings[0], promotes explicit cwd when hostRoots is empty, and blocks ambiguous cross-repo writes', async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'hufu-iso-mcp-'));
+  useRecentFile(t, path.join(root, 'hook-recent.json'));
   const pluginDir = path.join(root, 'plugin');
   const repoOther = path.join(root, 'other-bound-proj');
   const repoCur = path.join(root, 'current-clean-proj');
@@ -170,7 +194,7 @@ test('mcp: plugin-dir launch never hijacks to workspace_bindings[0], promotes ex
   const commonRaw = git(process.cwd(), ['rev-parse', '--git-common-dir']);
   const mainRepoHtml = path.join(path.dirname(path.resolve(process.cwd(), commonRaw)), 'dist', 'app.html');
   const appHtml = fs.existsSync(localHtml) ? localHtml : mainRepoHtml;
-  const env: NodeJS.ProcessEnv = { ...process.env, HUFU_USER_CONFIG: userCfgPath, HUFU_APP_HTML: appHtml, HUFU_SKIP_BOOT_RECONCILE: '1' };
+  const env: NodeJS.ProcessEnv = { ...process.env, HUFU_USER_CONFIG: userCfgPath, HUFU_RECENT_WORKSPACES: path.join(root, 'mcp-recent.json'), HUFU_APP_HTML: appHtml, HUFU_SKIP_BOOT_RECONCILE: '1' };
   delete env.HUFU_CWD;
   delete env.HUFU_DB_PATH;
   delete env.HUFU_CONFIG;
@@ -233,6 +257,52 @@ test('mcp: plugin-dir launch never hijacks to workspace_bindings[0], promotes ex
     await client.close();
     await new Promise((r) => setTimeout(r, 120));
     try { fs.rmSync(root, { recursive: true, force: true, maxRetries: 8, retryDelay: 80 }); } catch {}
+  }
+});
+
+test('mcp: recent hooks let an unbound panel preview one repo while two active repos require a choice', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'hufu-iso-recent-'));
+  const pluginDir = path.join(root, 'plugin');
+  const repoOne = path.join(root, 'recent-first');
+  const repoTwo = path.join(root, 'recent-second');
+  const recentFile = path.join(root, 'recent.json');
+  useRecentFile(t, recentFile);
+  let client: SrcMcpClient | undefined;
+  try {
+    fs.mkdirSync(pluginDir);
+    fs.writeFileSync(path.join(pluginDir, 'plugin.json'), '{"name":"hufu-agy"}');
+    initRepo(repoOne, 'first');
+    initRepo(repoTwo, 'second');
+    runHook('SessionStart', repoOne, undefined, 'recent-one');
+
+    const env: NodeJS.ProcessEnv = {
+      ...process.env, HUFU_USER_CONFIG: path.join(root, 'user.json'),
+      HUFU_APP_HTML: path.join(process.cwd(), 'dist', 'app.html'), HUFU_SKIP_BOOT_RECONCILE: '1',
+    };
+    delete env.HUFU_CWD;
+    delete env.HUFU_DB_PATH;
+    delete env.HUFU_CONFIG;
+    client = new SrcMcpClient(env, { cwd: pluginDir });
+    await client.request('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'iso-test', version: '1.0' } });
+    const html = (await client.request('resources/read', { uri: 'ui://hufu/panel' })).result.contents[0].text as string;
+    const uiToken = html.match(/__HUFU_UI_TOKEN__="([0-9a-f]+)"/)![1]!;
+    const poll = { name: 'hufu_ui_poll', arguments: {}, _meta: { ui_token: uiToken } };
+
+    const single = (await client.request('tools/call', poll)).result.structuredContent;
+    assert.notEqual(single.unbound, true);
+    assert.equal(single.repo, 'recent-first');
+    assert.equal(single.workspaces[0].name, 'recent-first');
+    const write = (await client.request('tools/call', { name: 'hufu_set_campaign', arguments: { plan: { goal: 'should not leak' } } })).result;
+    assert.equal(write.isError, true);
+    assert.match(write.content[0].text as string, /unbound_workspace/);
+
+    runHook('PreInvocation', repoTwo, undefined, 'recent-two');
+    const multiple = (await client.request('tools/call', poll)).result.structuredContent;
+    assert.equal(multiple.unbound, true);
+    assert.deepEqual(multiple.workspaces.map((w: { name: string }) => w.name), ['recent-second', 'recent-first']);
+  } finally {
+    await client?.close();
+    fs.rmSync(root, { recursive: true, force: true, maxRetries: 8, retryDelay: 80 });
   }
 });
 

@@ -43,6 +43,26 @@ export function remoteHost(url: string): string {
   return host ? (rest ? `${host}/${rest}` : host) : '';
 }
 
+export function parseOriginTracker(url: string): { kind: 'github' | 'gitlab' | 'local'; host: string; project: string } {
+  const raw = url.trim();
+  const scp = raw.includes('://') ? null : raw.match(/^([^@:/\\\s]+@)?([a-z0-9.-]+):(.+)$/i);
+  let host = '', pathname = '';
+  if (scp && (scp[1] || scp[2]!.includes('.'))) {
+    host = scp[2]!.toLowerCase();
+    pathname = scp[3]!;
+  } else {
+    try {
+      const parsed = new URL(raw);
+      host = parsed.hostname.toLowerCase();
+      if (['https:', 'http:', 'ssh:'].includes(parsed.protocol)) pathname = parsed.pathname;
+    } catch {}
+  }
+  const project = pathname.replace(/^\/+|\/+$/g, '').replace(/\.git$/i, '').replace(/\/+$/, '');
+  if (project && /\bgithub\b/.test(host)) return { kind: 'github', host, project };
+  if (project && /\bgitlab\b/.test(host)) return { kind: 'gitlab', host, project };
+  return { kind: 'local', host, project: '' };
+}
+
 export const pathHash = (p: string): string => crypto.createHash('sha256').update(normFsPath(p)).digest('hex').slice(0, 16);
 
 const PLUGIN_SELF_ROOT = (() => {
@@ -95,6 +115,51 @@ export function resolveWorkspace(cwd: string): WorkspaceInfo {
     if (hasHufuAnchor(d)) { nonGitRoot = d; break; }
   }
   return { normCwd, worktreeRoot: nonGitRoot, gitMainRoot: null, gitCommonDir: null, isLinkedWorktree: false, worktreeKey: pathHash(nonGitRoot), isGit: false };
+}
+
+type RecentWorkspace = { root: string; updated_at: string; conv?: string };
+
+function recentWorkspacesPath(): string {
+  if (process.env.HUFU_RECENT_WORKSPACES) return process.env.HUFU_RECENT_WORKSPACES;
+  const userConfig = process.env.HUFU_USER_CONFIG;
+  return userConfig
+    ? path.join(path.dirname(userConfig), `${path.basename(userConfig)}.recent-workspaces.json`)
+    : path.join(os.homedir(), '.hufu', 'recent-workspaces.json');
+}
+
+function isRecentWorkspaceDir(root: string): boolean {
+  try { return fs.statSync(root).isDirectory() && !isSelfPluginDir(root); } catch { return false; }
+}
+
+export function readRecentWorkspaces(maxAgeMs = 43_200_000): RecentWorkspace[] {
+  try {
+    const raw: unknown = JSON.parse(fs.readFileSync(recentWorkspacesPath(), 'utf8'));
+    if (!Array.isArray(raw)) return [];
+    const now = Date.now();
+    return (raw as Array<Partial<RecentWorkspace> | null>).filter((entry): entry is RecentWorkspace => {
+      if (!entry || typeof entry.root !== 'string' || typeof entry.updated_at !== 'string') return false;
+      if (entry.conv !== undefined && typeof entry.conv !== 'string') return false;
+      const updated = Date.parse(entry.updated_at);
+      return Number.isFinite(updated) && now - updated <= maxAgeMs && isRecentWorkspaceDir(entry.root);
+    }).sort((a, b) => Date.parse(b.updated_at) - Date.parse(a.updated_at));
+  } catch { return []; }
+}
+
+export function recordRecentWorkspace(cwd: string, convId?: string): void {
+  let tmp: string | undefined;
+  try {
+    const ws = resolveWorkspace(cwd), root = ws.gitMainRoot || ws.worktreeRoot;
+    if (!isRecentWorkspaceDir(root)) return;
+    const file = recentWorkspacesPath();
+    const recent = readRecentWorkspaces(Infinity).filter((entry) => entry.root !== root);
+    recent.unshift({ root, updated_at: new Date().toISOString(), conv: convId });
+    fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+    tmp = `${file}.${crypto.randomUUID()}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify(recent.slice(0, 12)), { mode: 0o600, flag: 'wx' });
+    fs.renameSync(tmp, file);
+    tmp = undefined;
+  } catch { /* 工作区记录失败不阻断会话 */ }
+  finally { if (tmp) try { fs.rmSync(tmp, { force: true }); } catch {} }
 }
 
 export function clipUtf8(buf: Buffer, max = 2048, over = buf.length > max, note = '\n…[已截断：STATE.md 超过 2KB]'): string {
