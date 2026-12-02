@@ -6,7 +6,7 @@ import { performance } from 'node:perf_hooks';
 import { StringDecoder } from 'node:string_decoder';
 import { fileURLToPath } from 'node:url';
 import { buildWorkerEnv, redactInlineDiff, redactSecrets } from './env.ts';
-import { addModelFlag, diffCap, dispatchCommandMark, envJson, executorPreset, formatInlinePrompt, hasDispatchMark, launchedModel, parseVerdict, quotaFromStderrTail, readJson, readPidFile, readProcessCommand, redactRunnerText, resolvedThinking, runnerResultSummary, textField, thinkingFromArgs, writeJsonAtomic } from './runner-shared.ts';
+import { addModelFlag, compactRunnerJsonLine, diffCap, dispatchCommandMark, envJson, executorPreset, formatInlinePrompt, hasDispatchMark, launchedModel, parseVerdict, quotaFromStderrTail, readJson, readPidFile, readProcessCommand, redactRunnerText, resolvedThinking, runnerResultSummary, textField, thinkingFromArgs, writeJsonAtomic } from './runner-shared.ts';
 import { extractCliUsage } from './token-ledger.ts';
 import { isSha40, normalizeFamilyName, type DispatchObservation, type DispatchRequest, type ExecutorSpec } from './types.ts';
 
@@ -357,7 +357,7 @@ async function handleWorker(statePath: string): Promise<number> {
         const trimmed = line.trim();
         if (seesEndMarker(trimmed, req.role) && !markerArmed && !done && !killReason) { markerArmed = true; settleTimer = setTimeout(() => finishKill('settle'), tailGraceMs); }
         if (seesProtocolError(trimmed)) sawProtocolError = true;
-        if (trimmed.startsWith('{') && trimmed.endsWith('}')) onJsonLine(trimmed);
+        if (trimmed.startsWith('{') && trimmed.endsWith('}')) onJsonLine(compactRunnerJsonLine(trimmed));
         const { step, keep, base64 } = liveStep(line, rawWindow, prevBase64);
         prevBase64 = base64;
         if (keep) { rawWindow.push(keep); if (rawWindow.length > LIVE_CONTEXT_LINES) rawWindow.splice(0, rawWindow.length - LIVE_CONTEXT_LINES); }

@@ -77,7 +77,7 @@ test('SSH finalization surfaces stderr when a failed stream has no assistant tex
 test('SSH worker retains the review before a long stream of signed frames', (t) => {
   const { dir, base } = repo(t);
   const runDir = tmp(t), state = path.join(runDir, 'state.json'), replay = path.join(runDir, 'replay.jsonl');
-  fs.writeFileSync(replay, jsonl([reviewStart, reviewEnd, ...Array(50).fill(usageFrame), endFrame]));
+  fs.writeFileSync(replay, jsonl([reviewStart, reviewEnd, ...Array(400).fill(usageFrame), endFrame]));
   fs.writeFileSync(state, JSON.stringify({
     req: { dispatch_id: 'd-long', worktree: dir, head_sha: base, executor: 'grok', role: 'review' },
     launch: { argv: [process.execPath, '-e', 'require("node:fs").createReadStream(process.argv[1]).pipe(process.stdout)', replay], prompt_mode: 'file' },
@@ -96,7 +96,7 @@ test('local runner preserves the whole review when signature frames exceed the r
   const runDir = tmp(t), cli = path.join(runDir, 'replay.mjs'), receipt = path.join(runDir, 'receipt.json');
   const prompt = path.join(runDir, 'prompt.md');
   fs.writeFileSync(prompt, 'Review the fixture.');
-  const replay = jsonl([reviewStart, ...Array(24).fill(usageFrame), reviewEnd, endFrame]);
+  const replay = jsonl([reviewStart, ...Array(400).fill(usageFrame), reviewEnd, endFrame]);
   fs.writeFileSync(cli, `process.stdin.resume(); process.stdin.on('end', () => console.log(${JSON.stringify(replay)}));`);
   const req: DispatchRequest = {
     schema_version: 1, ticket_id: 'T1', dispatch_id: 'd1', revision: 1, role: 'review', executor: 'grok', host: 'local',

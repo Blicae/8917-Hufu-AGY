@@ -54,6 +54,10 @@ export function quotaFromStderrTail(stderr: string): boolean {
 
 export const redactRunnerText = (text: string): string => redactSecrets(redactInlineDiff(text)).text;
 
+// Keep the key for CLI usage detection while excluding opaque signatures from the parse budget.
+export const compactRunnerJsonLine = (line: string): string =>
+  line.replace(/("(?:signature|thinkingSignature)"\s*:\s*)"[A-Za-z0-9+/_=-]{256,}"/g, '$1""');
+
 export function tailSummary(text: string, redact: (text: string) => string = redactRunnerText): string {
   let slice = text.length > 8192 ? text.slice(-8192) : text;
   if (text.length > 8192) { const nl = slice.indexOf('\n'); slice = nl >= 0 && nl < 4096 ? slice.slice(nl + 1) : text.slice(-4096); }

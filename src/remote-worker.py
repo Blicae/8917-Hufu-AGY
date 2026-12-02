@@ -4,6 +4,8 @@ from pathlib import Path
 DISPATCH_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,255}$")
 SHA40_RE = re.compile(r"^[0-9a-f]{40}$")
 ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+SIGNATURE_VALUE_RE = re.compile(r'("(?:signature|thinkingSignature)"\s*:\s*)"[A-Za-z0-9+/_=-]{256,}"')
+STDOUT_PARSE_MAX = 4 * 1024 * 1024
 HARD_GIT_BLOCK = re.compile(r"^(?:GITLAB_TOKEN|GLAB_TOKEN|GH_TOKEN|GITHUB_TOKEN|CI_JOB_TOKEN|GIT_ASKPASS|GITLAB_PRIVATE_TOKEN|GL_TOKEN|GITHUB_PAT|GH_ENTERPRISE_TOKEN|GIT_CONFIG_COUNT|GIT_CONFIG_KEY_\d+|GIT_CONFIG_VALUE_\d+|GIT_CONFIG_PARAMETERS)$", re.I)
 HOST_NEST = re.compile(r"^(?:CLAUDECODE|CLAUDE_CODE_(?!OAUTH_TOKEN$).*|CODEX_(?!HOME$).*|ANTIGRAVITY_.*|AGENT_AUTOLOOP_.*|HUFU_RUNNER_.*)$", re.I)
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
@@ -354,19 +356,25 @@ def run_worker(state_file: Path) -> int:
             fd = stream.fileno()
             decode = codecs.getincrementaldecoder("utf-8")(errors="replace").decode
             full_size = 0
+            pending = ""
             while True:
                 buf = os.read(fd, 4096)
                 txt = decode(buf, final=not buf)
+                if full is not None:
+                    block = pending + txt
+                    if buf:
+                        complete, sep, pending = block.rpartition("\n")
+                        block = complete + sep
+                    compact = SIGNATURE_VALUE_RE.sub(r'\1""', block)
+                    full_size += len(compact)
+                    if full_size > STDOUT_PARSE_MAX or len(pending) > STDOUT_PARSE_MAX:
+                        full.clear()
+                        full = None
+                    elif compact:
+                        full.append(compact)
                 if not txt and not buf:
                     break
                 with lock:
-                    if full is not None:
-                        full_size += len(txt)
-                        if full_size <= 4 * 1024 * 1024:
-                            full.append(txt)
-                        else:
-                            full.clear()
-                            full = None
                     bucket.append(txt)
                     if sum(len(x) for x in bucket) > 524288:
                         joined = "".join(bucket)[-262144:]
@@ -453,7 +461,7 @@ def run_worker(state_file: Path) -> int:
         "schema_version": 1,
         "dispatch_id": did,
         "stdout": out_txt,
-        **({"stdout_full": full_out_txt} if len(full_out_txt) > len(out_txt) else {}),
+        **({"stdout_full": full_out_txt} if full_out_txt and full_out_txt != out_txt else {}),
         "stderr": err_txt,
         "combined": combined,
         "head_sha": after_head,
