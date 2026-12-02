@@ -432,13 +432,13 @@ test('v0.2.4 ssh-runner builds short BatchMode stdin bootstrap, enforces safety,
 
     // Unregistered hosts are refused before any ssh spawn. A registered host whose target starts with '-' is still rejected.
     const rMystery = await runSshOp('status', { dispatch_id: 'd9', host: 'mystery-box' }, envCfg, mockExec);
-    assert.equal((rMystery.out as { error_code: string }).error_code, 'SPAWN_FAIL');
+    assert.equal((rMystery.out as { remote: string }).remote, 'unknown');
     assert.match(String((rMystery.out as { summary?: string }).summary), /unregistered ssh host/);
     const rDash = await runSshOp('status', { dispatch_id: 'd2b', host: 'evil-box' }, { sshHosts: { 'evil-box': { ssh_host: '-oProxyCommand=evil' } } }, mockExec);
-    assert.equal((rDash.out as { error_code: string }).error_code, 'SPAWN_FAIL');
+    assert.equal((rDash.out as { remote: string }).remote, 'unknown');
     assert.match(String((rDash.out as { summary?: string }).summary), /invalid ssh target/);
     const rBad = await runSshOp('status', { dispatch_id: 'd2', host: '-oProxyCommand=evil' }, {}, mockExec);
-    assert.equal((rBad.out as { error_code: string }).error_code, 'SPAWN_FAIL');
+    assert.equal((rBad.out as { remote: string }).remote, 'unknown');
     const rLoc = await runSshOp('start', { dispatch_id: 'd3', host: 'local' }, {}, mockExec);
     assert.equal((rLoc.out as { error_code: string }).error_code, 'UNSUPPORTED');
   } finally {

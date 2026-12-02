@@ -6,6 +6,7 @@ SHA40_RE = re.compile(r"^[0-9a-f]{40}$")
 ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 HARD_GIT_BLOCK = re.compile(r"^(?:GITLAB_TOKEN|GLAB_TOKEN|GH_TOKEN|GITHUB_TOKEN|CI_JOB_TOKEN|GIT_ASKPASS|GITLAB_PRIVATE_TOKEN|GL_TOKEN|GITHUB_PAT|GH_ENTERPRISE_TOKEN|GIT_CONFIG_COUNT|GIT_CONFIG_KEY_\d+|GIT_CONFIG_VALUE_\d+|GIT_CONFIG_PARAMETERS)$", re.I)
 HOST_NEST = re.compile(r"^(?:CLAUDECODE|CLAUDE_CODE_(?!OAUTH_TOKEN$).*|CODEX_(?!HOME$).*|ANTIGRAVITY_.*|AGENT_AUTOLOOP_.*|HUFU_RUNNER_.*)$", re.I)
+NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
 def _mode(p: Path, mode: int) -> None:
     try:
@@ -168,7 +169,7 @@ def _git(args, **kwargs):
     if isinstance(extra, dict):
         env.update({str(k): str(v) for k, v in extra.items()})
     env["GIT_TERMINAL_PROMPT"] = "0"
-    return subprocess.run(args, env=env, **kwargs)
+    return subprocess.run(args, env=env, shell=False, creationflags=NO_WINDOW, **kwargs)
 
 def git_head(wt: str):
     r = _git(["git", "-C", wt, "rev-parse", "HEAD"], capture_output=True, text=True)
@@ -223,7 +224,7 @@ def handle_diff(payload: dict) -> dict:
     results = {}
     def run_one(name: str, extra: list) -> None:
         try:
-            results[name] = subprocess.run([*prefix, *extra], capture_output=True, text=True, timeout=DIFF_CMD_TIMEOUT_S, env=git_env)
+            results[name] = subprocess.run([*prefix, *extra], capture_output=True, text=True, timeout=DIFF_CMD_TIMEOUT_S, env=git_env, shell=False, creationflags=NO_WINDOW)
         except Exception as exc:
             results[name] = exc
     threads = [threading.Thread(target=run_one, args=(name, extra)) for name, extra in commands.items()]
@@ -256,7 +257,7 @@ def _finalize_raw(rdir: Path) -> str:
     if not node:
         return "node not found"
     try:
-        proc = subprocess.run([node, str(script), "--finalize-raw", str(raw_path)], capture_output=True, text=True, timeout=90)
+        proc = subprocess.run([node, str(script), "--finalize-raw", str(raw_path)], capture_output=True, text=True, timeout=90, shell=False, creationflags=NO_WINDOW)
     except Exception as exc:
         return str(exc)[:300]
     if proc.returncode == 0:
@@ -326,7 +327,7 @@ def run_worker(state_file: Path) -> int:
         "command": argv[0],
     }
     try:
-        proc = subprocess.Popen(argv, cwd=req["worktree"], env=env, stdin=subprocess.PIPE if stdin_text is not None else subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
+        proc = subprocess.Popen(argv, cwd=req["worktree"], env=env, stdin=subprocess.PIPE if stdin_text is not None else subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True, shell=False, creationflags=NO_WINDOW)
     except OSError as exc:
         _write_raw(rdir, {"hufu_raw_result": True, "schema_version": 1, "dispatch_id": did, "stdout": "", "stderr": "", "combined": "", "head_sha": None, "cancelled": False, "timed_out": False, "still_alive": False, "spawn_error": str(exc), "exit_code": None, "worker_duration_ms": max(0, int(time.time() * 1000) - started_ms), "timeout_s": timeout_s, **meta})
         return 0
@@ -432,13 +433,6 @@ def run_worker(state_file: Path) -> int:
     except Exception:
         pass
     after_head = git_head(req["worktree"])
-    if (not cancelled) and (not timed_out) and proc.returncode == 0 and req.get("role") == "review":
-        sum_path = rdir / "review-summary.md"
-        try:
-            sum_path.write_text(out_txt or combined or "empty review output", encoding="utf-8")
-            _mode(sum_path, 0o600)
-        except Exception:
-            pass
     still = False
     if timed_out:
         still = is_alive(proc.pid) or is_pg_alive(proc.pid)
@@ -549,7 +543,7 @@ def handle_start(payload: dict) -> dict:
         worker_env["HUFU_NODE"] = node_bin
     if merged_env:
         worker_env["HUFU_SPEC_ENV_JSON"] = json.dumps(merged_env, ensure_ascii=False)
-    child = subprocess.Popen(argv_worker, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True, env=worker_env)
+    child = subprocess.Popen(argv_worker, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True, env=worker_env, shell=False, creationflags=NO_WINDOW)
     (rdir / "worker.pid").write_text(str(child.pid), encoding="utf-8")
     return started
 
@@ -612,6 +606,8 @@ def main() -> int:
         "is-ancestor": handle_is_ancestor,
         "merge-base": handle_merge_base,
         "merge-local": handle_merge_local,
+        "diff-overlap": handle_diff_overlap,
+        "publish-branch": handle_publish_branch,
         "gc": handle_gc,
         "host-probe": handle_host_probe,
         "resolve-ref": handle_resolve_ref,
@@ -650,8 +646,9 @@ def handle_cancel(payload: dict) -> dict:
         atomic_write(r_path, {"schema_version": 1, "dispatch_id": did, "remote": "dead", "kind": "error", "summary": "cancelled"})
     return {"schema_version": 1, "dispatch_id": did, "remote": rem}
 
-def extra_ignored(nul_out: str, allow: list, root: Path) -> list:
+def extra_ignored(nul_out: str, allow: list) -> list:
     found = []
+    allow_build_info = any(name in allow for name in ("dist", "build", ".cache"))
     for rec in nul_out.split("\0"):
         if not rec.startswith("!! "):
             continue
@@ -659,10 +656,8 @@ def extra_ignored(nul_out: str, allow: list, root: Path) -> list:
         clean = raw.rstrip("/")
         if not clean:
             continue
-        is_dir = raw.endswith("/") or (root / clean).is_dir()
         parts = [p for p in clean.split("/") if p]
-        dirs = parts if is_dir else parts[:-1]
-        if not any(p in allow for p in dirs):
+        if not (any(p in allow for p in parts) or (allow_build_info and raw.endswith(".tsbuildinfo"))):
             found.append(clean)
     return found
 
@@ -678,11 +673,51 @@ def inspect_wt(wt: str, allow: list) -> dict:
     ok = st.returncode == 0 and hd.returncode == 0 and sh.returncode == 0 and ig.returncode == 0
     s_lines = [ln for ln in sh.stdout.splitlines() if ln.strip()] if sh.returncode == 0 else []
     sc = -1 if sh.returncode != 0 else (len([ln for ln in s_lines if ln.startswith(f"On {cur_br}:") or ln.startswith(f"WIP on {cur_br}:")]) if cur_br and cur_br != "HEAD" else len(s_lines))
-    return {"clean": bool(ok and st.stdout.strip() == ""), "head_sha": h if SHA40_RE.fullmatch(h) else None, "stash_count": sc, "extra_ignored": extra_ignored(ig.stdout, allow, wtp) if ig.returncode == 0 else [], "status_text": st.stdout}
+    return {"clean": bool(ok and st.stdout.strip() == ""), "head_sha": h if SHA40_RE.fullmatch(h) else None, "stash_count": sc, "extra_ignored": extra_ignored(ig.stdout, allow) if ig.returncode == 0 else [], "status_text": st.stdout}
 
 def handle_inspect(payload: dict) -> dict:
     req = payload["req"]
     return inspect_wt(req["worktree"], list(req.get("allowed_ignored_dirs") or []))
+
+def handle_diff_overlap(payload: dict) -> dict:
+    req = payload["req"]
+    base, head_a, head_b = (req.get(k) for k in ("base_sha", "head_a", "head_b"))
+    if not all(isinstance(sha, str) and SHA40_RE.fullmatch(sha) for sha in (base, head_a, head_b)):
+        return {"overlap": None}
+    paths = []
+    for head in (head_a, head_b):
+        r = _git(["git", "-C", req["worktree"], "diff", "--no-renames", "--name-only", "-z", f"{base}..{head}", "--"], capture_output=True)
+        if r.returncode != 0:
+            return {"overlap": None}
+        paths.append(set(r.stdout.split(b"\0")) - {b""})
+    return {"overlap": bool(paths[0] & paths[1])}
+
+def handle_publish_branch(payload: dict) -> dict:
+    req = payload["req"]
+    wt, branch, expected = (req.get(k) for k in ("worktree", "branch", "expected_sha"))
+    if not isinstance(wt, str) or not wt or not isinstance(branch, str) or not branch or branch.startswith("-") or not isinstance(expected, str) or not SHA40_RE.fullmatch(expected):
+        return {"ok": False, "code": "failed", "error": "invalid worktree, branch or expected_sha"}
+    ref = f"refs/heads/{branch}"
+    git = ["git", "-C", wt]
+    if _git(["git", "check-ref-format", ref], capture_output=True).returncode != 0:
+        return {"ok": False, "code": "failed", "error": "invalid branch"}
+    view = inspect_wt(wt, [])
+    if not view["clean"]:
+        return {"ok": False, "code": "dirty", "error": "worktree is not clean"}
+    source = _git([*git, "rev-parse", "--verify", ref], capture_output=True, text=True)
+    if view["head_sha"] != expected or git_head(wt) != expected or source.returncode != 0 or source.stdout.strip() != expected:
+        return {"ok": False, "code": "head_mismatch", "error": "worktree HEAD or branch differs from reviewed SHA"}
+    env = {**os.environ, "GIT_TERMINAL_PROMPT": "0"}
+    env.pop("HUFU_WORKER", None)
+    env.pop("HUFU_DISABLE_HOOKS", None)
+    try:
+        r = subprocess.run([*git, "push", "-u", "origin", f"{ref}:{ref}"], env=env, shell=False,
+                           creationflags=NO_WINDOW, capture_output=True, text=True, errors="replace", timeout=120)
+    except subprocess.TimeoutExpired:
+        return {"ok": False, "error": "git push timed out"}
+    except OSError as exc:
+        return {"ok": False, "error": str(exc)}
+    return {"ok": True} if r.returncode == 0 else {"ok": False, "error": (r.stderr or r.stdout).strip() or "git push failed"}
 
 def handle_is_ancestor(payload: dict) -> dict:
     req = payload["req"]

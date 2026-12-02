@@ -52,7 +52,9 @@ export function quotaFromStderrTail(stderr: string): boolean {
   return kept.some((ln) => CLI_HEAD_RE.test(ln) && QUOTA_RE.test(ln));
 }
 
-export function tailSummary(text: string, redact: (text: string) => string = (s) => redactInlineDiff(redactSecrets(s).text)): string {
+export const redactRunnerText = (text: string): string => redactSecrets(redactInlineDiff(text)).text;
+
+export function tailSummary(text: string, redact: (text: string) => string = redactRunnerText): string {
   let slice = text.length > 8192 ? text.slice(-8192) : text;
   if (text.length > 8192) { const nl = slice.indexOf('\n'); slice = nl >= 0 && nl < 4096 ? slice.slice(nl + 1) : text.slice(-4096); }
   const clean = redact(slice).trim();
