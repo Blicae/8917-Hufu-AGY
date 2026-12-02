@@ -488,7 +488,18 @@ export function snapshot(c: Ctx, workspaces: WorkspaceSummary[] = []) {
   refreshHostHealth(c, c.targetHost || 'local');
   const plan = c.store.getMetaJson<CampaignPlan>('campaign_plan');
   const tickets = c.store.listTickets(), cards = c.store.listOpenCards(), gc_queue = c.store.listGc(), gcMap = new Map(gc_queue.map((g) => [g.ticket_id, g])), known = new Map(tickets.map((t) => [t.id, t.state]));
-  const lastImpl = (t: TicketRecord) => c.store.db.prepare(`SELECT executor, model_version, thinking FROM dispatches WHERE ticket_id=? AND revision=? AND role='impl' ORDER BY created_at DESC LIMIT 1`).get(t.id, t.revision) as { executor: string; model_version: string | null; thinking: string | null } | undefined;
+  type ImplHit = { ticket_id: string; executor: string; model_version: string | null; thinking: string | null };
+  const implByTicket = new Map((c.store.db.prepare(`SELECT ticket_id, executor, model_version, thinking FROM dispatches WHERE role='impl' AND rowid IN (SELECT MAX(rowid) FROM dispatches WHERE role='impl' GROUP BY ticket_id)`).all() as ImplHit[]).map((r) => [r.ticket_id, r]));
+  const knownExecIds = new Set<string>([...c.cfg.runner.coding_executors, ...c.engine.reviewPool, ...Object.keys(c.cfg.runner.executors ?? {})]);
+  for (const host of Object.values(c.cfg.runner.ssh_hosts ?? {})) for (const id of Object.keys(host.executors ?? {})) knownExecIds.add(id);
+  const mergedExecs = { ...(c.cfg.runner.executors ?? {}), ...(c.targetHost && c.targetHost !== 'local' ? (c.cfg.runner.ssh_hosts?.[c.targetHost]?.executors ?? {}) : {}) };
+  const execView = (t: TicketRecord) => {
+    const impl = implByTicket.get(t.id);
+    const hostExecs = { ...(c.cfg.runner.executors ?? {}), ...(t.host && t.host !== 'local' ? (c.cfg.runner.ssh_hosts?.[t.host]?.executors ?? {}) : {}) };
+    const spec = impl?.executor ? hostExecs[impl.executor] : undefined;
+    const executor = impl?.executor ?? (t.author_family && knownExecIds.has(t.author_family) ? t.author_family : null);
+    return { executor, model_version: impl?.model_version ?? (impl?.executor ? (spec?.model ?? null) : null), thinking: impl?.thinking ?? (impl?.executor ? (spec?.thinking ?? null) : null) };
+  };
   const groups = new Map<string, TicketRecord[]>();
   for (const t of tickets) {
     const key = trackKeyOf(t), list = groups.get(key) ?? [];
@@ -497,8 +508,8 @@ export function snapshot(c: Ctx, workspaces: WorkspaceSummary[] = []) {
   const tracks = [];
   for (const [key, list] of groups.entries()) {
     const sorted = [...list].sort((a, b) => (TRACK_RANK[b.state] ?? 0) - (TRACK_RANK[a.state] ?? 0) || b.updated_at.localeCompare(a.updated_at) || b.id.localeCompare(a.id));
-    const best = sorted[0]!, impl = lastImpl(best);
-    tracks.push({ key, wave: best.wave ?? 1, stream_id: best.stream_id ?? null, title: best.title, state: best.state, active_id: best.id, attempts: list.length, mr_iid: best.mr_iid, mr_url: best.mr_url, branch: best.branch, target_branch: best.target_branch, executor: impl?.executor ?? best.author_family, model_version: impl?.model_version ?? null, thinking: impl?.thinking ?? null, progress_pct: PCT[best.state] ?? 0, merge_gate: best.state === 'ready_to_merge' ? computeMergeGate(c, best) : null, history: sorted.slice(1).map((x) => ({ id: x.id, state: x.state, title: x.title })) });
+    const best = sorted[0]!, ev = execView(best);
+    tracks.push({ key, wave: best.wave ?? 1, stream_id: best.stream_id ?? null, title: best.title, state: best.state, active_id: best.id, attempts: list.length, mr_iid: best.mr_iid, mr_url: best.mr_url, branch: best.branch, target_branch: best.target_branch, executor: ev.executor, model_version: ev.model_version, thinking: ev.thinking, progress_pct: PCT[best.state] ?? 0, merge_gate: best.state === 'ready_to_merge' ? computeMergeGate(c, best) : null, history: sorted.slice(1).map((x) => ({ id: x.id, state: x.state, title: x.title })) });
   }
   const waveMap = new Map<number, WaveSummary>();
   for (const tr of tracks) {
@@ -510,16 +521,16 @@ export function snapshot(c: Ctx, workspaces: WorkspaceSummary[] = []) {
   const revs = (t: TicketRecord) => c.store.db.prepare(`SELECT executor, state FROM dispatches WHERE ticket_id=? AND revision=? AND role='review'`).all(t.id, t.revision) as unknown as { executor: string; state: string }[];
   const row = (t: TicketRecord, extra: Record<string, unknown>): Record<string, any> => {
     const d = c.store.db.prepare(`SELECT role, created_at, live_activity FROM dispatches WHERE ticket_id=? ORDER BY rowid DESC LIMIT 1`).get(t.id) as { role: string; created_at: string; live_activity: string | null } | undefined;
-    const depends_on = depsOf(t), started_at = d?.created_at ?? null, impl = lastImpl(t);
+    const depends_on = depsOf(t), started_at = d?.created_at ?? null, ev = execView(t);
     const liveAct = d?.live_activity ? redactViewText(d.live_activity) : null;
-    return { id: t.id, title: t.title, state: t.state, branch: t.branch, target_branch: t.target_branch, host: t.host, executor: impl?.executor ?? t.author_family, model_version: impl?.model_version ?? null, thinking: impl?.thinking ?? null, role: d?.role ?? null, live_activity: liveAct, started_at, updated_at: t.updated_at, elapsed_s: started_at ? Math.max(0, Math.floor((Date.now() - Date.parse(started_at)) / 1000)) : null, wave: t.wave ?? 1, stream_id: t.stream_id ?? null, depends_on, blocked_by: depends_on.filter((id) => known.get(id) !== 'merged'), mr_iid: t.mr_iid, mr_url: t.mr_url, tracker_kind: c.cfg.tracker.kind, progress_pct: PCT[t.state] ?? 0, ...extra };
+    return { id: t.id, title: t.title, state: t.state, branch: t.branch, target_branch: t.target_branch, host: t.host, executor: ev.executor, model_version: ev.model_version, thinking: ev.thinking, role: d?.role ?? null, live_activity: liveAct, started_at, updated_at: t.updated_at, elapsed_s: started_at ? Math.max(0, Math.floor((Date.now() - Date.parse(started_at)) / 1000)) : null, wave: t.wave ?? 1, stream_id: t.stream_id ?? null, depends_on, blocked_by: depends_on.filter((id) => known.get(id) !== 'merged'), mr_iid: t.mr_iid, mr_url: t.mr_url, tracker_kind: c.cfg.tracker.kind, progress_pct: PCT[t.state] ?? 0, ...extra };
   };
   const ready = tickets.filter((t) => t.state === 'ready_to_merge').map((t) => row(t, { revision: t.revision, reviewed_sha: t.reviewed_sha, reviewers: revs(t).filter((r) => r.state === 'pass').map((r) => r.executor), merge_gate: computeMergeGate(c, t) }));
   const flying = tickets.filter((t) => FLYING.has(t.state)).map((t) => row(t, { hops: t.hops, reviewers: revs(t), events: c.store.why(t.id).slice(-4).map((e) => ({ event_type: e.event_type, summary: redactViewText(e.summary) })) }));
   const done = tickets.filter((t) => DONE.has(t.state)).sort((a, b) => b.updated_at.localeCompare(a.updated_at)).slice(0, 200).map((t) => row(t, { updated_at: t.updated_at, gc: gcMap.get(t.id) ?? null }));
   const executor_pools: Record<string, string> = {};
   for (const id of [...c.cfg.runner.coding_executors, ...c.engine.reviewPool]) {
-    const pool = c.cfg.runner.executors?.[id]?.telemetry_pool;
+    const pool = mergedExecs[id]?.telemetry_pool;
     if (pool) executor_pools[id] = pool;
   }
   const bulletins = bulletinOf(c, tickets);

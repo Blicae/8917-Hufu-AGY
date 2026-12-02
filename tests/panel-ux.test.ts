@@ -1,8 +1,12 @@
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { test } from 'node:test';
+import { openCtx, snapshot } from '../src/mcp-snapshot.ts';
+import type { DispatchRecord, TicketRecord } from '../src/types.ts';
 import { overviewControls, panoramaHTML } from '../src/ui/panorama.ts';
-import { boardHTML, isArchivedRow, overviewHTML, rowsOf, translate, visibleBulletinsOf, type Snap } from '../src/ui/views.ts';
+import { boardHTML, canonExecBadge, isArchivedRow, overviewHTML, rowsOf, translate, visibleBulletinsOf, type Snap } from '../src/ui/views.ts';
 
 const t = (key: string) => translate('zh', key);
 const renderOverview = (snap: Snap, streamId: string | null = null, canLink = false) => overviewHTML(snap, rowsOf(snap), {
@@ -96,4 +100,100 @@ test('poll, ticket details and documents remember the workspace and tool input l
   assert.match(src, /if \(s && !s\.unbound && s\.workspace_id && inputHadCwd\) selectedWorkspace = s\.workspace_id/);
   assert.match(src, /accept\(matched \? snap : \{\s*unbound: true/);
   assert.match(src, /const bLen = bulletinTodayOf\(last\)/);
+});
+
+const BASE = 'a'.repeat(40);
+const EXEC = 'pi-minimax';
+const MODEL = 'MiniMax-M3.1-Flash-Preview';
+
+function ticket(overrides: Partial<TicketRecord> = {}): TicketRecord {
+  return {
+    id: 'T-1', title: '测试票据', state: 'running', revision: 1, host: 'local', worktree: '/test/worktree',
+    branch: 'test/domain', target_branch: 'main', base_sha: BASE, head_sha: null, reviewed_sha: null,
+    author_family: 'minimax', mr_iid: null, mr_url: null, start_fails: 0, review_fails: 0, hops: 0,
+    pending_input_json: '[]', updated_at: '2026-12-02T03:00:00.000Z', ...overrides,
+  };
+}
+function dispatch(overrides: Partial<DispatchRecord> = {}): DispatchRecord {
+  return {
+    dispatch_id: 'D-1', ticket_id: 'T-1', revision: 1, role: 'impl', executor: EXEC, family: 'minimax', host: 'local',
+    state: 'done', remote_handle: null, exit_code: 0, error_code: null, retry_after_at: null,
+    receipt_path: '/test/receipt.json', created_at: '2026-12-02T03:00:00.000Z', finished_at: '2026-12-02T03:05:00.000Z',
+    model_version: MODEL, thinking: 'high', ...overrides,
+  };
+}
+function isolate(t: { after: (fn: () => void) => void }) {
+  const dir = mkdtempSync(path.join(os.tmpdir(), 'hufu-badge-'));
+  const dbPath = path.join(dir, 'hufu.sqlite');
+  const env = { HUFU_DB_PATH: dbPath, HUFU_USER_CONFIG: path.join(dir, 'absent-user.json') };
+  for (const [key, value] of Object.entries(env)) {
+    const previous = process.env[key];
+    process.env[key] = value;
+    t.after(() => { if (previous === undefined) delete process.env[key]; else process.env[key] = previous; });
+  }
+  const c = openCtx(dir, 'test');
+  t.after(() => { c.store.db.close(); rmSync(dir, { recursive: true, force: true }); });
+  return c;
+}
+
+test('revision gap keeps the latest impl executor instead of the bare author family', (t) => {
+  const c = isolate(t);
+  c.store.putTicket(ticket({ id: 'T-GAP', revision: 2, state: 'running', branch: 'test/gap' }));
+  c.store.insertDispatch(dispatch({ dispatch_id: 'D-OLD', ticket_id: 'T-GAP', revision: 1, executor: 'other-exec', model_version: 'old' }));
+  c.store.insertDispatch(dispatch({ dispatch_id: 'D-IMPL', ticket_id: 'T-GAP', revision: 1 }));
+  c.store.insertDispatch(dispatch({ dispatch_id: 'D-REV', ticket_id: 'T-GAP', revision: 2, role: 'review', executor: 'codex', model_version: null, thinking: null }));
+  c.store.audit('T-GAP', 'retry_impl', 'gap');
+  const s = snapshot(c);
+  const flying = s.flying.find((row) => row.id === 'T-GAP');
+  const track = s.tracks.find((row) => row.active_id === 'T-GAP');
+  const bulletin = s.bulletin.find((row) => row.ticket_id === 'T-GAP' && row.dispatch_id == null);
+  assert.equal(flying?.executor, EXEC);
+  assert.equal(track?.executor, EXEC);
+  assert.equal(bulletin?.executor, EXEC);
+  assert.notEqual(flying?.executor, 'minimax');
+  assert.equal(flying?.model_version, MODEL);
+  assert.equal(track?.model_version, MODEL);
+});
+
+test('a new ticket does not leak a bare author family into the executor field', (t) => {
+  const c = isolate(t);
+  c.store.putTicket(ticket({ id: 'T-NEW', state: 'queued', branch: 'test/new', author_family: 'minimax' }));
+  c.store.putTicket(ticket({ id: 'T-KNOWN', state: 'queued', branch: 'test/known', author_family: 'codex' }));
+  c.store.audit('T-NEW', 'retry_impl', 'fresh');
+  const s = snapshot(c);
+  assert.equal(s.flying.find((row) => row.id === 'T-NEW')?.executor, null);
+  assert.equal(s.tracks.find((row) => row.active_id === 'T-NEW')?.executor, null);
+  assert.equal(s.bulletin.find((row) => row.ticket_id === 'T-NEW' && row.dispatch_id == null)?.executor, '');
+  assert.equal(s.flying.find((row) => row.id === 'T-KNOWN')?.executor, 'codex');
+});
+
+test('overview chips aggregate one canonical executor across coding and review rows', () => {
+  assert.equal(canonExecBadge(` ${EXEC} `), EXEC);
+  const now = new Date().toISOString();
+  const snap: Snap = { flying: [
+    { id: 'T-RUN', title: '编码中', state: 'running', executor: EXEC, updated_at: now },
+    { id: 'T-REV', title: '审查中', state: 'reviewing', executor: ` ${EXEC} `, model_version: MODEL, thinking: 'high', updated_at: now },
+  ] };
+  const html = renderOverview(snap);
+  assert.match(html, new RegExp(`${EXEC} ×2`));
+  assert.equal((html.match(/class="grp-cli"/g) ?? []).length, 1);
+  assert.equal((html.match(new RegExp(`<span>${EXEC}</span>`, 'g')) ?? []).length, 2);
+  assert.doesNotMatch(html, /MiniMax-M3\.1-Flash-Preview/);
+});
+
+test('ssh host executor telemetry pools reach the snapshot', (t) => {
+  const c = isolate(t);
+  const host = 'box-a';
+  c.targetHost = host;
+  c.cfg.runner.target_host = host;
+  c.cfg.runner.coding_executors = [EXEC];
+  c.cfg.runner.executors = { [EXEC]: { command: 'pi', telemetry_pool: 'local-pool', model: 'local-model', thinking: 'low' } };
+  c.cfg.runner.ssh_hosts = { [host]: { ssh_host: 'compute.example', executors: { [EXEC]: { command: 'pi', telemetry_pool: 'ssh-pool', model: MODEL, thinking: 'high' } } } };
+  c.store.putTicket(ticket({ id: 'T-SSH', host, state: 'running', branch: 'test/ssh', author_family: 'minimax' }));
+  c.store.insertDispatch(dispatch({ dispatch_id: 'D-SSH', ticket_id: 'T-SSH', host, model_version: null, thinking: null }));
+  const s = snapshot(c);
+  assert.equal(s.executors.pools[EXEC], 'ssh-pool');
+  assert.equal(s.flying.find((row) => row.id === 'T-SSH')?.executor, EXEC);
+  assert.equal(s.flying.find((row) => row.id === 'T-SSH')?.model_version, MODEL);
+  assert.equal(s.flying.find((row) => row.id === 'T-SSH')?.thinking, 'high');
 });
