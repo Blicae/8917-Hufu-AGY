@@ -1,6 +1,6 @@
-import type { AutopilotView, BulletinEntry, CampaignPlan as Plan, CapabilityItem as Capability, CardRecord as Card, ConfigMeta, ExecutorLiveStatus as BusyExec, GcRecord as Gc, HandoffCompass, HostHealthSnapshot, MergeGateView, MrDetail, ModelScoreDay as Day, ReleaseState as Release, ReviewMode, RoutingConfig, SessionGuardSnapshot, SessionPolicy as Policy, TelemetryPool as Pool, TelemetrySnapshot as Telemetry, TrackerKind, TrackSummary, WaveSummary, WorkflowConfig, WorkspaceSummary } from '../types.ts';
+import type { AutopilotView, BulletinEntry, CampaignPlan as Plan, CapabilityItem as Capability, CardRecord as Card, ConfigMeta, ExecutorLiveStatus as BusyExec, GcRecord as Gc, HandoffCompass, HostHealthSnapshot, MergeGateView, MrDetail, ModelScoreDay as Day, OrchestrationSlotSpec, ReleaseState as Release, ReviewMode, RoutingConfig, SessionGuardSnapshot, SessionPolicy as Policy, TelemetryPool as Pool, TelemetrySnapshot as Telemetry, TrackerKind, TrackSummary, WaveSummary, WorkflowConfig, WorkspaceSummary } from '../types.ts';
 
-export type Stream = { id: string; label: string; total?: number; merged?: number; active?: number };
+export type Stream = { id: string; label: string; summary?: string; total?: number; merged?: number; active?: number };
 type Bulletin = BulletinEntry & { actor_from?: string | null; actor_to?: string | null };
 type Brand = 'claude' | 'gemini' | 'grok' | 'codex' | 'kimi' | 'glm' | 'minimax';
 type Level = 'info' | 'warn' | 'ok' | 'err';
@@ -23,6 +23,9 @@ export type Snap = {
   policy?: Policy | null; executors?: { coding?: string[]; review?: string[]; pools?: Record<string, string> }; busy_executors?: Record<string, BusyExec>; host_health?: HostHealthSnapshot | null; guard?: Guard | null; scorecard?: Day[]; telemetry?: Telemetry | null;
   auto_merge?: boolean; gc_auto_delete?: boolean;
   bulletin_total?: number; bulletin_today?: number; scorecard_by_host?: Record<string, Day[]>;
+  slots?: Array<Pick<OrchestrationSlotSpec, 'id' | 'label' | 'summary' | 'review_mode' | 'max_parallel' | 'overflow_to_ssh'>>;
+  capsules?: Array<{ capsule_id: string; stack_bucket: string | null; summary: string; bytes: number; updated_at: string }>;
+  state_doc?: { text: string; lines: string[]; bytes: number; truncated: boolean; version: number | null } | null;
 };
 export type Row = {
   id: string; title: string; state: string; wave: number; host: string; executor: string; mv: string | null; th: string | null; liveActivity: string;
@@ -33,12 +36,12 @@ export type Row = {
 
 export const LOGOS: Record<Brand, string> = {
   claude: '<svg viewBox="0 0 24 24"><path fill="#D97757" transform="scale(0.0967741935)" d="M52.4285 162.873L98.7844 136.879L99.5485 134.602L98.7844 133.334H96.4921L88.7237 132.862L62.2346 132.153L39.3113 131.207L17.0249 130.026L11.4214 128.844L6.2 121.873L6.7094 118.447L11.4214 115.257L18.171 115.847L33.0711 116.911L55.485 118.447L71.6586 119.392L95.728 121.873H99.5485L100.058 120.337L98.7844 119.392L97.7656 118.447L74.5877 102.732L49.4995 86.1905L36.3823 76.62L29.3779 71.7757L25.8121 67.2858L24.2839 57.3608L30.6515 50.2716L39.3113 50.8623L41.4763 51.4531L50.2636 58.1879L68.9842 72.7209L93.4357 90.6804L97.0015 93.6343L98.4374 92.6652L98.6571 91.9801L97.0015 89.2625L83.757 65.2772L69.621 40.8192L63.2534 30.6579L61.5978 24.632C60.9565 22.1032 60.579 20.0111 60.579 17.4246L67.8381 7.49965L71.9133 6.19995L81.7193 7.49965L85.7946 11.0443L91.9074 24.9865L101.714 46.8451L116.996 76.62L121.453 85.4816L123.873 93.6343L124.764 96.1155H126.292V94.6976L127.566 77.9197L129.858 57.3608L132.15 30.8942L132.915 23.4505L136.608 14.4708L143.994 9.62643L149.725 12.344L154.437 19.0788L153.8 23.4505L150.998 41.6463L145.522 70.1215L141.957 89.2625H143.994L146.414 86.7813L156.093 74.0206L172.266 53.698L179.398 45.6635L187.803 36.802L193.152 32.5484H203.34L210.726 43.6549L207.415 55.1159L196.972 68.3492L188.312 79.5739L175.896 96.2095L168.191 109.585L168.882 110.689L170.738 110.53L198.755 104.504L213.91 101.787L231.994 98.7149L240.144 102.496L241.036 106.395L237.852 114.311L218.495 119.037L195.826 123.645L162.07 131.592L161.696 131.893L162.137 132.547L177.36 133.925L183.855 134.279H199.774L229.447 136.524L237.215 141.605L241.8 147.867L241.036 152.711L229.065 158.737L213.019 154.956L175.45 145.977L162.587 142.787H160.805V143.85L171.502 154.366L191.242 172.089L215.82 195.011L217.094 200.682L213.91 205.172L210.599 204.699L188.949 188.394L180.544 181.069L161.696 165.118H160.422V166.772L164.752 173.152L187.803 207.771L188.949 218.405L187.294 221.832L181.308 223.959L174.813 222.777L161.187 203.754L147.305 182.486L136.098 163.345L134.745 164.2L128.075 235.42L125.019 239.082L117.887 241.8L111.902 237.31L108.718 229.984L111.902 215.452L115.722 196.547L118.779 181.541L121.58 162.873L123.291 156.636L123.14 156.219L121.773 156.449L107.699 175.752L86.304 204.699L69.3663 222.777L65.291 224.431L58.2867 220.768L58.9235 214.27L62.8713 208.48L86.304 178.705L100.44 160.155L109.551 149.507L109.462 147.967L108.959 147.924L46.6977 188.512L35.6182 189.93L30.7788 185.44L31.4156 178.115L33.7079 175.752L52.4285 162.873Z"/></svg>',
-  gemini: '<svg fill="currentColor" viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg"><path d="M12 1.5c.9 5.3 5.2 9.6 10.5 10.5-5.3.9-9.6 5.2-10.5 10.5C11.1 17.2 6.8 12.9 1.5 12 6.8 11.1 11.1 6.8 12 1.5z"/></svg>',
+  gemini: '<svg viewBox="0 0 296 298"><defs><linearGradient id="hufu-gemini-gradient" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#4285F4"/><stop offset=".52" stop-color="#9B72CB"/><stop offset="1" stop-color="#D96570"/></linearGradient></defs><path fill="url(#hufu-gemini-gradient)" d="M141.201 4.886c2.282-6.17 11.042-6.071 13.184.148l5.985 17.37a184.004 184.004 0 0 0 111.257 113.049l19.304 6.997c6.143 2.227 6.156 10.91.02 13.155l-19.35 7.082a184.001 184.001 0 0 0-109.495 109.385l-7.573 20.629c-2.241 6.105-10.869 6.121-13.133.025l-7.908-21.296a184 184 0 0 0-109.02-108.658l-19.698-7.239c-6.102-2.243-6.118-10.867-.025-13.132l20.083-7.467A183.998 183.998 0 0 0 133.291 26.28l7.91-21.394Z"/></svg>',
   grok: '<svg fill="currentColor" fill-rule="evenodd" viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg"><path d="M9.27 15.29l7.978-5.897c.391-.29.95-.177 1.137.272.98 2.369.542 5.215-1.41 7.169-1.951 1.954-4.667 2.382-7.149 1.406l-2.711 1.257c3.889 2.661 8.611 2.003 11.562-.953 2.341-2.344 3.066-5.539 2.388-8.42l.006.007c-.983-4.232.242-5.924 2.75-9.383.06-.082.12-.164.179-.248l-3.301 3.305v-.01L9.267 15.292M7.623 16.723c-2.792-2.67-2.31-6.801.071-9.184 1.761-1.763 4.647-2.483 7.166-1.425l2.705-1.25a7.808 7.808 0 00-1.829-1A8.975 8.975 0 005.984 5.83c-2.533 2.536-3.33 6.436-1.962 9.764 1.022 2.487-.653 4.246-2.34 6.022-.599.63-1.199 1.259-1.682 1.925l7.62-6.815"/></svg>',
-  codex: '<svg fill="currentColor" fill-rule="evenodd" viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg"><path d="M9.205 8.658v-2.26c0-.19.072-.333.238-.428l4.543-2.616c.619-.357 1.356-.523 2.117-.523 2.854 0 4.662 2.212 4.662 4.566 0 .167 0 .357-.024.547l-4.71-2.759a.797.797 0 00-.856 0l-5.97 3.473zm10.609 8.8V12.06c0-.333-.143-.57-.429-.737l-5.97-3.473 1.95-1.118a.433.433 0 01.476 0l4.543 2.617c1.309.76 2.189 2.378 2.189 3.948 0 1.808-1.07 3.473-2.76 4.163zM7.802 12.703l-1.95-1.142c-.167-.095-.239-.238-.239-.428V5.899c0-2.545 1.95-4.472 4.591-4.472 1 0 1.927.333 2.712.928L8.23 5.067c-.285.166-.428.404-.428.737v6.898zM12 15.128l-2.795-1.57v-3.33L12 8.658l2.795 1.57v3.33L12 15.128zm1.796 7.23c-1 0-1.927-.332-2.712-.927l4.686-2.712c.285-.166.428-.404.428-.737v-6.898l1.974 1.142c.167.095.238.238.238.428v5.233c0 2.545-1.974 4.472-4.614 4.472zm-5.637-5.303l-4.544-2.617c-1.308-.761-2.188-2.378-2.188-3.948A4.482 4.482 0 014.21 6.327v5.423c0 .333.143.571.428.738l5.947 3.449-1.95 1.118a.432.432 0 01-.476 0zm-.262 3.9c-2.688 0-4.662-2.021-4.662-4.519 0-.19.024-.38.047-.57l4.686 2.71c.286.167.571.167.856 0l5.97-3.448v2.26c0 .19-.07.333-.237.428l-4.543 2.616c-.619.357-1.356.523-2.117.523zm5.899 2.83a5.947 5.947 0 005.827-4.756C22.287 18.339 24 15.84 24 13.296c0-1.665-.713-3.282-1.998-4.448.119-.5.19-.999.19-1.498 0-3.401-2.759-5.947-5.946-5.947-.642 0-1.26.095-1.88.31A5.962 5.962 0 0010.205 0a5.947 5.947 0 00-5.827 4.757C1.713 5.447 0 7.945 0 10.49c0 1.666.713 3.283 1.998 4.448-.119.5-.19 1-.19 1.499 0 3.401 2.759 5.946 5.946 5.946.642 0 1.26-.095 1.88-.309a5.96 5.96 0 004.162 1.713z"/></svg>',
+  codex: '<svg fill="#10A37F" fill-rule="evenodd" viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg"><path d="M9.205 8.658v-2.26c0-.19.072-.333.238-.428l4.543-2.616c.619-.357 1.356-.523 2.117-.523 2.854 0 4.662 2.212 4.662 4.566 0 .167 0 .357-.024.547l-4.71-2.759a.797.797 0 00-.856 0l-5.97 3.473zm10.609 8.8V12.06c0-.333-.143-.57-.429-.737l-5.97-3.473 1.95-1.118a.433.433 0 01.476 0l4.543 2.617c1.309.76 2.189 2.378 2.189 3.948 0 1.808-1.07 3.473-2.76 4.163zM7.802 12.703l-1.95-1.142c-.167-.095-.239-.238-.239-.428V5.899c0-2.545 1.95-4.472 4.591-4.472 1 0 1.927.333 2.712.928L8.23 5.067c-.285.166-.428.404-.428.737v6.898zM12 15.128l-2.795-1.57v-3.33L12 8.658l2.795 1.57v3.33L12 15.128zm1.796 7.23c-1 0-1.927-.332-2.712-.927l4.686-2.712c.285-.166.428-.404.428-.737v-6.898l1.974 1.142c.167.095.238.238.238.428v5.233c0 2.545-1.974 4.472-4.614 4.472zm-5.637-5.303l-4.544-2.617c-1.308-.761-2.188-2.378-2.188-3.948A4.482 4.482 0 014.21 6.327v5.423c0 .333.143.571.428.738l5.947 3.449-1.95 1.118a.432.432 0 01-.476 0zm-.262 3.9c-2.688 0-4.662-2.021-4.662-4.519 0-.19.024-.38.047-.57l4.686 2.71c.286.167.571.167.856 0l5.97-3.448v2.26c0 .19-.07.333-.237.428l-4.543 2.616c-.619.357-1.356.523-2.117.523zm5.899 2.83a5.947 5.947 0 005.827-4.756C22.287 18.339 24 15.84 24 13.296c0-1.665-.713-3.282-1.998-4.448.119-.5.19-.999.19-1.498 0-3.401-2.759-5.947-5.946-5.947-.642 0-1.26.095-1.88.31A5.962 5.962 0 0010.205 0a5.947 5.947 0 00-5.827 4.757C1.713 5.447 0 7.945 0 10.49c0 1.666.713 3.283 1.998 4.448-.119.5-.19 1-.19 1.499 0 3.401 2.759 5.946 5.946 5.946.642 0 1.26-.095 1.88-.309a5.96 5.96 0 004.162 1.713z"/></svg>',
   kimi: '<svg fill="currentColor" fill-rule="evenodd" viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg"><path d="M21.846 0a1.923 1.923 0 110 3.846H20.15a.226.226 0 01-.227-.226V1.923C19.923.861 20.784 0 21.846 0z"/><path d="M11.065 11.199l7.257-7.2c.137-.136.06-.41-.116-.41H14.3a.164.164 0 00-.117.051l-7.82 7.756c-.122.12-.302.013-.302-.179V3.82c0-.127-.083-.23-.185-.23H3.186c-.103 0-.186.103-.186.23V19.77c0 .128.083.23.186.23h2.69c.103 0 .186-.102.186-.23v-3.25c0-.069.025-.135.069-.178l2.424-2.406a.158.158 0 01.205-.023l6.484 4.772a7.677 7.677 0 003.453 1.283c.108.012.2-.095.2-.23v-3.06c0-.117-.07-.212-.164-.227a5.028 5.028 0 01-2.027-.807l-5.613-4.064c-.117-.078-.132-.279-.028-.381z"/></svg>',
   glm: '<svg fill="currentColor" fill-rule="evenodd" viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg"><path d="M12.105 2L9.927 4.953H.653L2.83 2h9.276zM23.254 19.048L21.078 22h-9.242l2.174-2.952h9.244zM24 2L9.264 22H0L14.736 2H24z"/></svg>',
-  minimax: '<svg fill="currentColor" fill-rule="evenodd" viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg"><path d="M16.278 2c1.156 0 2.093.927 2.093 2.07v12.501a.74.74 0 00.744.709.74.74 0 00.743-.709V9.099a2.06 2.06 0 012.071-2.049A2.06 2.06 0 0124 9.1v6.561a.649.649 0 01-.652.645.649.649 0 01-.653-.645V9.1a.762.762 0 00-.766-.758.762.762 0 00-.766.758v7.472a2.037 2.037 0 01-2.048 2.026 2.037 2.037 0 01-2.048-2.026v-12.5a.785.785 0 00-.788-.753.785.785 0 00-.789.752l-.001 15.904A2.037 2.037 0 0113.441 22a2.037 2.037 0 01-2.048-2.026V18.04c0-.356.292-.645.652-.645.36 0 .652.289.652.645v1.934c0 .263.142.506.372.638.23.131.514.131.744 0a.734.734 0 00.372-.638V4.07c0-1.143.937-2.07 2.093-2.07zm-5.674 0c1.156 0 2.093.927 2.093 2.07v11.523a.648.648 0 01-.652.645.648.648 0 01-.652-.645V4.07a.785.785 0 00-.789-.78.785.785 0 00-.789.78v14.013a2.06 2.06 0 01-2.07 2.048 2.06 2.06 0 01-2.071-2.048V9.1a.762.762 0 00-.766-.758.762.762 0 00-.766.758v3.8a2.06 2.06 0 01-2.071 2.049A2.06 2.06 0 010 12.9v-1.378c0-.357.292-.646.652-.646.36 0 .653.29.653.646V12.9c0 .418.343.757.766.757s.766-.339.766-.757V9.099a2.06 2.06 0 012.07-2.048 2.06 2.06 0 012.071 2.048v8.984c0 .419.343.758.767.758.423 0 .766-.339.766-.758V4.07c0-1.143.937-2.07 2.093-2.07z"/></svg>',
+  minimax: '<svg fill="#E73562" fill-rule="evenodd" viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg"><path d="M16.278 2c1.156 0 2.093.927 2.093 2.07v12.501a.74.74 0 00.744.709.74.74 0 00.743-.709V9.099a2.06 2.06 0 012.071-2.049A2.06 2.06 0 0124 9.1v6.561a.649.649 0 01-.652.645.649.649 0 01-.653-.645V9.1a.762.762 0 00-.766-.758.762.762 0 00-.766.758v7.472a2.037 2.037 0 01-2.048 2.026 2.037 2.037 0 01-2.048-2.026v-12.5a.785.785 0 00-.788-.753.785.785 0 00-.789.752l-.001 15.904A2.037 2.037 0 0113.441 22a2.037 2.037 0 01-2.048-2.026V18.04c0-.356.292-.645.652-.645.36 0 .652.289.652.645v1.934c0 .263.142.506.372.638.23.131.514.131.744 0a.734.734 0 00.372-.638V4.07c0-1.143.937-2.07 2.093-2.07zm-5.674 0c1.156 0 2.093.927 2.093 2.07v11.523a.648.648 0 01-.652.645.648.648 0 01-.652-.645V4.07a.785.785 0 00-.789-.78.785.785 0 00-.789.78v14.013a2.06 2.06 0 01-2.07 2.048 2.06 2.06 0 01-2.071-2.048V9.1a.762.762 0 00-.766-.758.762.762 0 00-.766.758v3.8a2.06 2.06 0 01-2.071 2.049A2.06 2.06 0 010 12.9v-1.378c0-.357.292-.646.652-.646.36 0 .653.29.653.646V12.9c0 .418.343.757.766.757s.766-.339.766-.757V9.099a2.06 2.06 0 012.07-2.048 2.06 2.06 0 012.071 2.048v8.984c0 .419.343.758.767.758.423 0 .766-.339.766-.758V4.07c0-1.143.937-2.07 2.093-2.07z"/></svg>',
 };
 
 const ST: Record<string, string> = { queued: '排队中', launching: '启动中', running: '编码中', reviewing: '复核中', merging: '合入中', waiting_human: '待裁决', cancel_uncertain: '待确认', ready_to_merge: '待合入', merged: '已合入', stopped: '已取消', failed: '异常' };
@@ -81,8 +84,8 @@ export type Translate = (key: string) => string;
 export const translate = (lang: Lang, key: string): string => DICT[lang][key] ?? DICT.zh[key] ?? key;
 export const stLabel = (state: string | null | undefined, lang: Lang): string =>
   state ? ((lang === 'en' ? ST_EN[state] : ST[state]) ?? state) : '';
-const TRACK: Record<TrackerKind, string> = { auto: '自动自适应', gitlab: 'GitLab (glab)', github: 'GitHub (gh)', local: '纯本地 Git' };
-const MODE: Record<ReviewMode, string> = { standard: '标准双轴异族复核', matt: '标准双轴异族复核', single: '单路异族复核', dual: '双路并行复核', none: '跳过复核' };
+export const TRACK: Record<TrackerKind, string> = { auto: '自动自适应', gitlab: 'GitLab (glab)', github: 'GitHub (gh)', local: '纯本地 Git' };
+export const MODE: Record<ReviewMode, string> = { standard: '标准双轴异族复核', matt: '标准双轴异族复核', single: '单路异族复核', dual: '双路并行复核', none: '跳过复核' };
 const PCT: Record<string, number> = { queued: 10, launching: 22, running: 48, reviewing: 72, merging: 88, waiting_human: 60, cancel_uncertain: 60, ready_to_merge: 92, merged: 100, stopped: 100, failed: 100 };
 export const ACTIVE = new Set(['queued', 'launching', 'running', 'reviewing', 'merging']);
 const FLYING_EXEC = new Set(['launching', 'running', 'reviewing']);
@@ -128,7 +131,7 @@ export const isArchivedRow = (r: Row, nowMs = Date.now()): boolean => {
   if (Date.parse(r.updatedAt ?? '') >= localTodayStartMs(nowMs)) return false;
   return true;
 };
-const resetTxt = (hours?: number | null): string => (hours == null || !Number.isFinite(hours) || hours < 0 ? '' : hours < 24 ? `${Math.max(1, Math.round(hours))} 小时后重置` : `${Math.max(1, Math.round(hours / 24))} 天后重置`);
+export const resetTxt = (hours?: number | null): string => (hours == null || !Number.isFinite(hours) || hours < 0 ? '' : hours < 24 ? `${Math.max(1, Math.round(hours))} 小时后重置` : `${Math.max(1, Math.round(hours / 24))} 天后重置`);
 function brandOf(name: string): Brand | null {
   const s = name.toLowerCase();
   if (s.includes('claude') || s.includes('anthropic')) return 'claude';
@@ -141,6 +144,17 @@ export const mark = (name: string): string => {
   const trimmed = name.trim(), b = trimmed ? brandOf(trimmed) : null;
   return b ? `<span class="mark mark-${b}" aria-hidden="true">${LOGOS[b]}</span>` : (trimmed ? `<span class="mark mark-fb">${esc(trimmed.slice(0, 1).toUpperCase())}</span>` : '');
 };
+export function taskVisualClass(r: Row): string {
+  if (r.state === 'merged') return 'anim-merged';
+  if (r.state === 'reviewing') return 'anim-reviewing';
+  if (HOLD.has(r.state) || r.state === 'failed' || r.state === 'ready_to_merge') return 'anim-gate';
+  return HOT.has(r.state) ? `anim-coding-${r.host === 'local' ? 'local' : 'remote'}` : '';
+}
+export function taskEffectsHTML(r: Row): string {
+  if (r.state === 'merged') return '<span class="seal-he" aria-hidden="true">合</span>';
+  if (r.state === 'reviewing') return '<span class="review-scanner" aria-hidden="true"></span>';
+  return HOT.has(r.state) ? `<span class="coding-beam ${r.host === 'local' ? 'is-local-beam' : ''}" aria-hidden="true"></span>` : '';
+}
 export const safeHttpUrl = (raw: string | null | undefined): string | null => {
   if (!raw || typeof raw !== 'string') return null;
   try { const u = new URL(raw); return u.protocol === 'https:' || u.protocol === 'http:' ? u.href : null; } catch { return null; }
@@ -185,7 +199,7 @@ function tracksOf(s: Snap, rows: Row[]): TrackView[] {
   }
   return out;
 }
-function poolFor(id: string, tel: Telemetry | null, poolMap?: Record<string, string>): Pool | null {
+export function poolFor(id: string, tel: Telemetry | null, poolMap?: Record<string, string>): Pool | null {
   if (!tel?.pools) return null;
   const target = poolMap?.[id] ?? id;
   if (tel.pools[target]) return tel.pools[target]!;
@@ -413,7 +427,7 @@ function matrixProgressHTML(scopeRows: Row[], label: string, archivedN: number, 
 type OverviewOptions = {
   lang: Lang; t: Translate; showDone: boolean; guardPinned: boolean | null; debtOpen: boolean;
   briefOpen: boolean; showRel: boolean; openTasks: ReadonlySet<string>; connLost?: boolean; canLink?: boolean;
-  docButtons: string; todayLabel: string; controls: string; panorama: string | null;
+  docButtons: string; todayLabel: string; controls: string; panorama: string | null; runtime?: string;
   streamId: string | null; taskDetailHTML: (r: Row) => string;
 };
 export function overviewHTML(s: Snap, rows: Row[], opts: OverviewOptions): string {
@@ -498,7 +512,7 @@ export function overviewHTML(s: Snap, rows: Row[], opts: OverviewOptions): strin
     const showingArchive = showDone || finishedStream;
     const visibleRows = (showingArchive ? scopedRows : currentRows)
       .sort((a, b) => (taskOrder(a.state) - taskOrder(b.state)) || ((Date.parse(b.updatedAt || '') || 0) - (Date.parse(a.updatedAt || '') || 0)) || a.id.localeCompare(b.id));
-    const matrixHtml = matrixProgressHTML(visibleRows, showingArchive ? '全盘进度（含历史）' : '活跃与今日进度', finishedStream ? 0 : archivedN, showingArchive, lang);
+    const matrixHtml = opts.runtime ? '' : matrixProgressHTML(visibleRows, showingArchive ? '全盘进度（含历史）' : '活跃与今日进度', finishedStream ? 0 : archivedN, showingArchive, lang);
 
     const cliCounts = new Map<string, number>();
     for (const r of scopedRows.filter((x) => ACTIVE.has(x.state))) {
@@ -531,7 +545,7 @@ export function overviewHTML(s: Snap, rows: Row[], opts: OverviewOptions): strin
       const timeHint = validTs ? ` · ${clock(r.updatedAt!)}${lagHint}` : (lagHint ? ` · ${lagHint.slice(2, -1)}` : '');
       const chainWait = r.state === 'queued' && /review_group_(?:chain_)?wait/.test(r.events) ? ' · 串审排队' : '';
       const stTxt = `${r.state === 'ready_to_merge' && r.gate ? r.gate.substate : stLabel(r.state, lang)}${chainWait}${timeHint}`;
-      return `<div class="task-row" data-task-id="${esc(r.id)}"><button type="button" class="task-btn" data-act="detail" data-id="${esc(r.id)}" aria-expanded="${open ? 'true' : 'false'}"><span class="task-main"><code class="tk-id">${esc(r.id)}</code><span class="task-name">${clean(rawTitle(r.title))}</span></span><span class="task-status">${cliTag}<span>${esc(stTxt)}</span><span class="dot ${dotClsFor(r.state)}"></span></span></button><div class="acc ${open ? 'open' : ''}"><div class="acc-in">${open ? taskDetailHTML(r) : ''}</div></div></div>`;
+      return `<div class="task-row ${taskVisualClass(r)}" data-task-id="${esc(r.id)}"><button type="button" class="task-btn" data-act="detail" data-id="${esc(r.id)}" aria-expanded="${open ? 'true' : 'false'}">${taskEffectsHTML(r)}<span class="task-main"><code class="tk-id">${esc(r.id)}</code><span class="task-name">${clean(rawTitle(r.title))}</span></span><span class="task-status">${cliTag}<span>${esc(stTxt)}</span><span class="dot ${dotClsFor(r.state)}"></span></span></button><div class="acc ${open ? 'open' : ''}"><div class="acc-in">${open ? taskDetailHTML(r) : ''}</div></div></div>`;
     }).join('') || `<p class="empty">${archivedN > 0 ? `${esc(t('noActive'))} ${archivedN} ${esc(t('histTail'))}` : esc(t('emptyTickets'))}</p>`;
 
     const hiddenHint = !showingArchive && archivedN > 0 && visibleRows.length > 0 ? ` · 已折叠完结 ${archivedN}` : '';
@@ -561,9 +575,10 @@ export function overviewHTML(s: Snap, rows: Row[], opts: OverviewOptions): strin
     return `<div class="ap-strip tone-${tone}"><span class="ap-l"><span class="dot ${tone}"></span><b>${esc(label)}</b></span><span class="ap-r">${esc(right)}</span></div>`;
   })() : '';
 
-  return `<div class="ov-id"><b>${esc(s.repo || t('repoFallback'))}</b>${s.target_branch ? `<span class="ov-branch">${esc(s.target_branch)}</span>` : ''}${convShort ? `<span class="ov-branch" title="当前绑定的主会话短 ID">会话 ${esc(convShort)}</span>` : ''}${trackerBindingHTML(s, lang, opts.canLink)}</div>
-${todayWorkloadHTML(s, rows, lang)}${apBar}<p class="editorial-lead">${lead}</p>
-<div class="nums-row"><div class="num-item"><span class="num-val accent">${activeTracks}</span><span class="num-lbl">${esc(t('parallel'))}</span></div><div class="num-item"><span class="num-val">${readyTracks}</span><span class="num-lbl">${esc(t('readyMerge'))}</span></div><div class="num-item" title="${esc(`${t('cum')} ${totalN}`)}"><span class="num-val">${todayN}</span><span class="num-lbl">${esc(opts.todayLabel)}</span></div><div class="num-item"><span class="num-val ${band.level === 'critical' ? 'err' : band.level === 'warn' ? 'warn' : ''}">${comp} ${esc(t('times'))}</span><span class="num-lbl">${esc(t('compacts'))}</span></div></div>
+  const head = `<div class="ov-id"><b>${esc(s.repo || t('repoFallback'))}</b>${s.target_branch ? `<span class="ov-branch">${esc(s.target_branch)}</span>` : ''}${convShort ? `<span class="ov-branch" title="当前绑定的主会话短 ID">会话 ${esc(convShort)}</span>` : ''}${trackerBindingHTML(s, lang, opts.canLink)}</div>
+${todayWorkloadHTML(s, rows, lang)}${apBar}<p class="editorial-lead">${lead}</p>`;
+  if (opts.runtime) return `${head}${opts.runtime}${decisionCard}${releaseHTML(s.release, showRel)}<section class="waves-sec">${opts.controls}${bodyWaves}</section>`;
+  return `${head}<div class="nums-row"><div class="num-item"><span class="num-val accent">${activeTracks}</span><span class="num-lbl">${esc(t('parallel'))}</span></div><div class="num-item"><span class="num-val">${readyTracks}</span><span class="num-lbl">${esc(t('readyMerge'))}</span></div><div class="num-item" title="${esc(`${t('cum')} ${totalN}`)}"><span class="num-val">${todayN}</span><span class="num-lbl">${esc(opts.todayLabel)}</span></div><div class="num-item"><span class="num-val ${band.level === 'critical' ? 'err' : band.level === 'warn' ? 'warn' : ''}">${comp} ${esc(t('times'))}</span><span class="num-lbl">${esc(t('compacts'))}</span></div></div>
 ${guardShell}${decisionCard}${releaseHTML(s.release, showRel)}
 <section class="waves-sec">${opts.controls}${bodyWaves}</section>`;
 }
@@ -608,8 +623,9 @@ type BoardOptions = {
   emptyDigestMsg: string; feed: ReturnType<typeof visibleBulletinsOf>;
 };
 function flowHTML(b: Bulletin): string {
-  const { actor_from, actor_to } = b;
-  return actor_from && actor_to ? `<span class="flow-pill">${esc(actor_from)} → ${esc(actor_to)}</span>` : '';
+  const from = b.actor_from || (b.role === 'impl' || b.role === 'review' ? b.executor || hostTxt(b.host) : '虎符引擎');
+  const to = b.actor_to || (b.role === 'impl' || b.role === 'review' ? '主会话' : hostTxt(b.host));
+  return `<span class="flow-pill">[${esc(from)} ──▶ ${esc(to)}]</span>`;
 }
 export function boardHTML(s: Snap, rows: Row[], opts: BoardOptions): string {
   const { lang, t, boardTicket, boardView, boardFilter, boardLimit, showDone, openMs, openStream, emptyDigestMsg } = opts;
@@ -672,51 +688,10 @@ export function boardHTML(s: Snap, rows: Row[], opts: BoardOptions): string {
     const tok = tokenPair(b.input_tokens, b.output_tokens);
     const brief = [b.duration_ms != null ? `耗时 ${durMs(b.duration_ms)}` : '', tok || (b.label || '引擎动作')].filter(Boolean).join(' · ');
     const ledger = ledgerBoxHTML({ role: b.role, isEngine: !isModel, actionType: b.label, durMs: b.duration_ms, inT: b.input_tokens, outT: b.output_tokens, cacheT: b.cache_read_tokens, trace: `${b.ticket_id} · ${execPill(b.executor, b.model_version, b.thinking)}`, receipt: b.detail || b.text });
-    return `<article class="diary-item"><div class="diary-eyebrow"><span class="st-pill ${sp.cls}">${esc(b.label || sp.text)}</span><span>#${seq} · ${esc(clock(b.ts))} · <code class="tk-id">${esc(b.ticket_id)}</code> · ${esc(hostTxt(b.host))}</span>${flowHTML(b)}</div><div class="diary-headline">${clean(rawTitle(b.title || b.ticket_id))}</div><div class="diary-summary">${clean(b.text)}</div><div class="diary-foot"><button type="button" data-act="tl" data-seq="${seq}">${open ? '收起账本' : `${esc(brief)} · 展开账本`}</button><button type="button" data-act="ftk" data-id="${esc(b.ticket_id)}">${boardTicket === b.ticket_id ? '显示全部' : `仅看 ${esc(b.ticket_id)}`}</button></div><div class="acc ${open ? 'open' : ''}"><div class="acc-in">${open ? ledger : ''}</div></div></article>`;
+    return `<article class="diary-item"><div class="diary-eyebrow"><span class="st-pill ${sp.cls}">${esc(b.label || sp.text)}</span><span>#${seq} · ${esc(clock(b.ts))} · <code class="tk-id">${esc(b.ticket_id)}</code> · ${esc(hostTxt(b.host))}</span>${flowHTML(b)}</div><div class="diary-headline">${clean(rawTitle(b.title || b.ticket_id))}</div><div class="diary-summary">${clean(b.text)}</div><div class="diary-foot"><button type="button" data-act="tl" data-seq="${seq}">${open ? '收起完整回执' : `${esc(brief)} · 展开完整回执`}</button><button type="button" data-act="ftk" data-id="${esc(b.ticket_id)}">${boardTicket === b.ticket_id ? '显示全部' : `仅看 ${esc(b.ticket_id)}`}</button></div><div class="acc ${open ? 'open' : ''}"><div class="acc-in">${open ? ledger : ''}</div></div></article>`;
   }).join('');
   const moreHtml = filtered.length > boardLimit ? `<button type="button" class="more-btn" data-act="bmore">加载更多 (${filtered.length - boardLimit})</button>` : '';
   return `<div><h2 class="sec-title">${esc(t('waterfall'))} · ${visibleB.length}</h2><div class="board-sub" style="margin-top:4px">${esc(subParts || '暂无流水')}</div></div>${switchBar}${stateFilterBar}<div class="diary-list">${listHtml || `<p class="empty">${!showDone && hiddenFeedCount > 0 ? `${esc(t('feedFold'))} ${hiddenFeedCount} ${esc(t('feedFoldTail'))}` : esc(t('feedEmpty'))}</p>`}</div>${moreHtml}`;
-}
-
-export function policyHTML(s: Snap, rawCfgOpen: boolean, t: Translate): string {
-  const p = s.policy ?? {}, tel = s.telemetry ?? null, busyMap = s.busy_executors ?? {}, poolMap = s.executors?.pools;
-  const capPct = num0(s.routing?.soft_cap_pct, 80);
-  const codingList = s.executors?.coding ?? [], reviewList = s.executors?.review ?? [];
-  const sortPool = (base: string[], pin?: string | null) => {
-    const uniq = [...new Set([...(pin ? [pin] : []), ...base])];
-    return uniq.map((id, idx) => {
-      const pool = poolFor(id, tel, poolMap), used = pool?.used_pct ?? null;
-      const capped = Boolean(pool?.soft_warn) || (used != null && used >= capPct);
-      return { id, pin: id === pin, defaultFirst: !pin && idx === 0, pool, used, capped };
-    });
-  };
-  const renderRows = (list: ReturnType<typeof sortPool>, fallbackTag: string) => {
-    if (!list.length) return `<p class="empty">${esc(t('policyEmpty'))}</p>`;
-    return list.map((r, i) => {
-      const live = busyMap[r.id];
-      const tag = r.pin ? '本会话置顶' : (r.defaultFirst ? '来自配置默认' : fallbackTag);
-      const stateEl = live?.busy
-        ? `<span class="rc-state busy"><span class="dot accent"></span>忙 · ${esc(live.ticket_id)} · ${elapsedHtml(live.elapsed_s, true)}</span>`
-        : '<span class="rc-state idle">空闲</span>';
-      const qHtml = r.pool && r.used != null
-        ? `<div class="quota-row"><span>${num(r.used)}%</span><div class="q-track"><div class="q-fill ${r.capped ? 'hot' : r.used >= 60 ? 'warn' : ''}" style="width:${clamp(r.used)}%"></div><span class="q-cap-line"></span></div><span class="q-reset">${esc(resetTxt(r.pool.hours_to_reset) || (r.capped ? '超红线避让' : ''))}</span></div>`
-        : '';
-      return `<div class="rc-row ${r.capped ? 'capped' : ''}"><div class="rc-top"><span class="rc-rank ${i === 0 ? 'first' : ''}">${i + 1}</span><div class="rc-mid">${mark(r.id)}<span class="rc-name">${esc(r.id)}</span><span class="rc-tag">${esc(live ? `${hostTxt(live.host)} · ${tag}` : tag)}</span></div>${stateEl}</div>${qHtml}</div>`;
-    }).join('');
-  };
-
-  const telHint = tel ? `额度来源 ${tel.source}${tel.stale ? ' (缓存)' : ''} · 红线 ${capPct}% 避让` : '按配置与置顶顺序派发';
-  const trackerTxt = TRACK[s.tracker_kind ?? 'auto'] ?? '自动';
-  const capsLine = (s.capabilities ?? []).filter((c) => c.enabled).map((c) => c.label || c.id).join(' · ');
-  const tips = (s.plan?.tips ?? '').split(/\n+/).map((x) => x.trim()).filter(Boolean).join('；');
-  const cm = s.config_meta;
-  const profLine = cm?.active_profile ? `Profile=${cm.active_profile}` : '';
-  const srcLine = cm?.sources?.length ? `来源：${cm.sources.join(' → ')}` : '';
-  const ignLine = cm?.ignored_untrusted?.length ? `已屏蔽不可信仓库字段：${cm.ignored_untrusted.join(', ')}` : '';
-
-  return `<article class="paper-card"><div class="pol-hd"><h3>${esc(t('whoCodes'))}</h3><span class="pol-hint">${esc(telHint)}</span></div><div class="pol-rule">优先使用本会话置顶或配置首选；接有额度遥测且超过 ${capPct}% 时自动切给下一位。</div><div class="route-list">${renderRows(sortPool(codingList, p.coding_pin), '顺位候补')}</div></article>
-<article class="paper-card"><div class="pol-hd"><h3>${esc(t('whoReviews'))}</h3><span class="pol-hint">严禁同族自审</span></div><div class="pol-rule">写代码与做复核必须来自不同模型家族，任意一路打回即触发重修。</div><div class="route-list">${renderRows(sortPool(reviewList, p.review_pin), '异族复核')}</div></article>
-<article class="paper-card"><div class="pol-hd"><h3>${esc(t('policyTitle'))}</h3></div><div class="spec-list"><div class="spec-row"><span class="spec-k">代码仓</span><span class="spec-v">${esc(trackerTxt)}</span></div><div class="spec-row"><span class="spec-k">复核策略</span><span class="spec-v">${esc(MODE[s.workflow?.review_mode ?? 'single'] ?? '单审')}</span></div><div class="spec-row"><span class="spec-k">自动合入</span><span class="spec-v">${s.auto_merge ? '已开启 · 异族复核与检查全绿后自动合入主干' : '关闭 · 等待人工确认合入'}</span></div><div class="spec-row"><span class="spec-k">自动清理</span><span class="spec-v">${s.gc_auto_delete ? '已开启 · 合入后安全回收隔离工作树' : '关闭 · 手动确认清理工作树'}</span></div><div class="spec-row"><span class="spec-k">防偏移护航</span><span class="spec-v">每次上下文压缩自动重锚总目标与前轮未收口欠账，状态持久化于 .hufu/STATE.md</span></div><div class="spec-row"><span class="spec-k">换窗接棒</span><span class="spec-v">转录达到阈值或多次压缩时提醒新开对话窗口，新窗口秒级无缝续接</span></div></div><button type="button" class="dim-toggle" data-act="rawcfg">${rawCfgOpen ? '收起原始配置与能力详情 ▴' : '查看原始配置与能力详情 ▸'}</button><div class="acc ${rawCfgOpen ? 'open' : ''}"><div class="acc-in"><div class="raw-cfg"><div>auto_merge=${String(Boolean(s.auto_merge))} · gc.auto_delete=${String(Boolean(s.gc_auto_delete))} · review_mode=${esc(s.workflow?.review_mode ?? 'single')} · tracker=${esc(s.tracker_kind ?? 'auto')}${profLine ? ` · ${esc(profLine)}` : ''}</div>${srcLine ? `<div>${esc(srcLine)}</div>` : ''}${ignLine ? `<div>${esc(ignLine)}</div>` : ''}${capsLine ? `<div>已启用能力：${esc(capsLine)}</div>` : ''}${tips ? `<div>战役锦囊：${clean(tips)}</div>` : ''}${p.note ? `<div>策略备注：${clean(p.note)}</div>` : ''}</div></div></div></article>`;
 }
 
 

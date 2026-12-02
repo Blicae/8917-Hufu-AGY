@@ -1,13 +1,15 @@
 /// <reference lib="dom" />
 import { App, applyDocumentTheme, applyHostStyleVariables } from '@modelcontextprotocol/ext-apps';
-import type { MergeGateView, ModelScoreDay as Day, ModelScoreItem as Model, MrDetail } from '../types.ts';
+import type { MergeGateView, MrDetail } from '../types.ts';
 import {
-  ACTIVE, HOLD, HOT, boardHTML, bulletinTodayOf, clamp, clean, contextBand, dur, durMs, elapsedHtml, esc, execPill, fmtAgo, gateBannerHTML, hostTxt,
-  isArchivedRow, mark, mrPreviewHTML, num, num0, overviewHTML, policyHTML, rowsOf,
-  safeHttpUrl, stLabel, todayWorkloadHTML, tokenPair, translate, visibleBulletinsOf as filterBulletins,
+  ACTIVE, HOLD, HOT, boardHTML, bulletinTodayOf, clean, contextBand, dur, durMs, elapsedHtml, esc, execPill, fmtAgo, gateBannerHTML, hostTxt,
+  isArchivedRow, mrPreviewHTML, num, num0, overviewHTML, rowsOf,
+  safeHttpUrl, stLabel, tokenPair, translate, visibleBulletinsOf as filterBulletins,
   type Lang, type Row, type Snap, type Ticket,
 } from './views.ts';
 import { createPanorama, overviewControls, panoramaHTML, streamsOf, routeTicket } from './panorama.ts';
+import { guardDockHTML, planHTML, policyHTML, runtimeHTML, scoreHTML } from './views-tabs.ts';
+import { copyLaunchCommand, createWizardState, launchCommand, reduceWizard, wizardHTML } from './wizard.ts';
 
 declare const __HUFU_LOGO_URI__: string | undefined;
 declare const __HUFU_VERSION__: string | undefined;
@@ -20,9 +22,6 @@ let lang: Lang = (() => {
   return (navigator.language || 'zh').toLowerCase().startsWith('zh') ? 'zh' : 'en';
 })();
 const t = (k: string): string => translate(lang, k);
-const DIMS: Array<[string, 'rel' | 'low_rev' | 'quality' | 'eff', number, string]> = [
-  ['可靠度', 'rel', 35, 'dim-rel'], ['少返工', 'low_rev', 25, 'dim-rev'], ['质量分', 'quality', 25, 'dim-qual'], ['效率分', 'eff', 15, 'dim-eff'],
-];
 const mount = document.getElementById('app');
 if (!mount) throw new Error('missing #app');
 const board: HTMLElement = mount;
@@ -50,20 +49,6 @@ function unpack(res: ToolBody): Snap | null {
   }
   return null;
 }
-const daysOf = (s: Snap): Day[] => {
-  const bag = s.scorecard_by_host;
-  if (bag && scoreHost !== 'all' && Array.isArray(bag[scoreHost])) return bag[scoreHost]!;
-  if (bag && Array.isArray(bag.all)) return bag.all;
-  return Array.isArray(s.scorecard) ? s.scorecard : [];
-};
-function liveDay(s: Snap): Day | undefined { const ds = daysOf(s); return ds.find((d) => d.live) ?? ds[ds.length - 1]; }
-function selectedDay(s: Snap): Day | undefined { const ds = daysOf(s); return scoreKey ? (ds.find((d) => d.key === scoreKey) ?? liveDay(s)) : liveDay(s); }
-function dayDelta(s: Snap, day: Day): number | null {
-  if (!day.runs) return null;
-  const ds = daysOf(s), i = ds.findIndex((d) => d.key === day.key);
-  for (let j = i - 1; j >= 0; j -= 1) { const prev = ds[j]; if (prev && prev.runs > 0) return Math.round((day.avg - prev.avg) * 10) / 10; }
-  return null;
-}
 function bulletinMax(s: Snap): number { return (s.bulletin ?? []).reduce((m, b) => Math.max(m, b.seq), 0); }
 let canLink = false, connected = false, pending = false, again = false, refreshing = false, tab = 0;
 let debtOpen = false, briefOpen = false, showRel = false, showDone = false, hostPopOpen = false, wsPopOpen = false;
@@ -74,9 +59,11 @@ let scoreMode: 'version' | 'executor' = 'version', showLegacy = false, scoreKey:
 let guardPinned: boolean | null = null;
 let docSeq = 0;
 let docPreview: { title: string; text: string; err?: string } | null = null;
+let drawerOpen = true, surfacePreference: 'auto' | 'wide' | 'narrow' = 'auto';
+let wizard = createWizardState();
 const openTasks = new Set<string>(), openGates = new Set<string>(), openMrFiles = new Set<string>(), openMs = new Set<string>(), openStream = new Set<number>(), openDims = new Set<string>();
 const detailCache = new Map<string, { data?: DetailBody | null; loading?: boolean; err?: string }>();
-let seenSeq = 0, booted = false, lastViewHtml = '', lastSyncIso = '', timer: ReturnType<typeof setTimeout> | undefined, last: Snap = {};
+let seenSeq = 0, booted = false, lastViewHtml = '', lastCanvasHtml = '', lastWizardHtml = '', lastDocHtml = '', lastSyncIso = '', timer: ReturnType<typeof setTimeout> | undefined, last: Snap = {};
 let connState: 'ok' | 'lost' = 'ok', pollFails = 0;
 const app = new App({ name: 'Hufu', version: PANEL_VERSION }, {});
 type ThemePref = 'auto' | 'light' | 'dark';
@@ -115,15 +102,13 @@ type HostPaint = { theme?: 'light' | 'dark'; styles?: { variables?: Parameters<t
 const brandLogoHtml = typeof __HUFU_LOGO_URI__ === 'string' && __HUFU_LOGO_URI__
   ? `<img class="brand-logo" src="${__HUFU_LOGO_URI__}" alt="虎符" width="26" height="26">`
   : '';
-board.innerHTML = `<div class="hufu"><header class="hdr"><div class="brand">${brandLogoHtml}<h1>虎符</h1><span class="ver-pill" id="ver-pill">v${esc(PANEL_VERSION)}</span><span class="ap-pill" id="ap-pill" hidden></span><span class="repo" id="repo"></span></div><div class="hdr-right"><button type="button" class="host-pill" id="host-pill" data-act="host-health" hidden></button><span class="hdr-meta" id="hdr-meta">连接中</span><span class="sync-live" id="sync-live" hidden></span><span class="sync-ts" id="sync-ts"></span><button type="button" class="refresh-btn" id="refresh-btn" data-act="refresh" title="立即对账刷新" aria-label="刷新">↻</button><button type="button" class="lang-btn" id="lang-btn" data-act="lang" title="中文 / English">中</button><button type="button" class="theme-btn" id="theme-btn" data-act="theme" title="切换主题：跟随宿主/系统 / 暖白 / 暖暗"></button></div></header>
-<div class="host-pop" id="ws-pop" hidden></div>
-<div class="host-pop" id="host-pop" hidden></div>
-<div class="conn-banner hidden" id="conn-banner"></div>
-<p class="link-note" id="link-note"></p>
-<nav class="tabs-bar" id="tabs" role="tablist"><button type="button" class="tab on" data-tab="0" role="tab" aria-selected="true"><span class="tab-label">总览</span></button><button type="button" class="tab" data-tab="1" role="tab" aria-selected="false"><span class="tab-label">战报</span> <span id="tl-badge" class="tab-badge"></span><span id="tl-dot" class="tab-dot hidden"></span></button><button type="button" class="tab" data-tab="2" role="tab" aria-selected="false"><span class="tab-label">评分</span> <span id="sc-num" class="tab-badge"></span></button><button type="button" class="tab" data-tab="3" role="tab" aria-selected="false"><span class="tab-label">策略</span></button></nav>
-<main class="body" id="view" role="tabpanel"></main></div>`;
+board.innerHTML = `<div class="hufu"><header class="hdr"><div class="brand">${brandLogoHtml}<h1>虎符</h1><span class="ver-pill" id="ver-pill">v${esc(PANEL_VERSION)}</span><span class="ap-pill" id="ap-pill" hidden></span><span class="repo" id="repo"></span></div><div class="hdr-right"><button type="button" class="launch-btn" data-act="wizard-open">30 秒发车</button><button type="button" class="surface-btn" id="surface-btn" data-act="surface-toggle">切屏</button><button type="button" class="host-pill" id="host-pill" data-act="host-health" hidden></button><span class="hdr-meta" id="hdr-meta">连接中</span><span class="sync-clock-bar"><span id="now-clock">现在 --:--:--</span><span class="sync-live" id="sync-live" hidden></span><span class="sync-ts" id="sync-ts">上次刷新 --:--:--</span><button type="button" class="refresh-btn" id="refresh-btn" data-act="refresh" title="立即对账刷新" aria-label="刷新">↻</button></span><button type="button" class="lang-btn" id="lang-btn" data-act="lang" title="中文 / English">中</button><button type="button" class="theme-btn" id="theme-btn" data-act="theme" title="切换主题：跟随宿主/系统 / 暖白 / 暖暗"></button></div></header>
+<div class="host-pop" id="ws-pop" hidden></div><div class="host-pop" id="host-pop" hidden></div>
+<div class="conn-banner hidden" id="conn-banner"></div><p class="link-note" id="link-note"></p><div class="guard-dock" id="guard-dock"></div>
+<div class="workspace-shell" id="workspace-shell"><section class="canvas-pane" id="canvas-pane" aria-label="多战线合流无限画板"></section><aside class="side-drawer" id="side-drawer"><nav class="tabs-bar" id="tabs" role="tablist"><button type="button" class="tab on" data-tab="0" role="tab" aria-selected="true"><span class="tab-label">总览</span></button><button type="button" class="tab" data-tab="1" role="tab" aria-selected="false"><span class="tab-label">计划书</span></button><button type="button" class="tab" data-tab="2" role="tab" aria-selected="false"><span class="tab-label">战报</span> <span id="tl-badge" class="tab-badge"></span><span id="tl-dot" class="tab-dot hidden"></span></button><button type="button" class="tab" data-tab="3" role="tab" aria-selected="false"><span class="tab-label">评分</span> <span id="sc-num" class="tab-badge"></span></button><button type="button" class="tab" data-tab="4" role="tab" aria-selected="false"><span class="tab-label">策略</span></button></nav><main class="body" id="view" role="tabpanel"></main></aside><button type="button" class="drawer-ear" id="drawer-ear" data-act="drawer-toggle">收起侧栏</button></div><div id="wizard-root"></div><div id="doc-root"></div></div>`;
 const need = (id: string): HTMLElement => { const n = document.getElementById(id); if (!n) throw new Error(`missing #${id}`); return n; };
-const repoEl = need('repo'), verEl = need('ver-pill'), apEl = need('ap-pill'), hostPillEl = need('host-pill'), hostPopEl = need('host-pop'), wsPopEl = need('ws-pop'), metaEl = need('hdr-meta'), liveEl = need('sync-live'), syncEl = need('sync-ts'), connEl = need('conn-banner'), refreshEl = need('refresh-btn'), langBtn = need('lang-btn'), themeEl = need('theme-btn'), linkEl = need('link-note'), tabsEl = need('tabs'), viewEl = need('view'), tlBadgeEl = need('tl-badge'), dotEl = need('tl-dot'), scEl = need('sc-num');
+const repoEl = need('repo'), verEl = need('ver-pill'), apEl = need('ap-pill'), hostPillEl = need('host-pill'), hostPopEl = need('host-pop'), wsPopEl = need('ws-pop'), metaEl = need('hdr-meta'), liveEl = need('sync-live'), syncEl = need('sync-ts'), nowEl = need('now-clock'), connEl = need('conn-banner'), refreshEl = need('refresh-btn'), langBtn = need('lang-btn'), themeEl = need('theme-btn'), linkEl = need('link-note'), tabsEl = need('tabs'), viewEl = need('view'), tlBadgeEl = need('tl-badge'), dotEl = need('tl-dot'), scEl = need('sc-num');
+const surfaceBtn = need('surface-btn'), guardDockEl = need('guard-dock'), canvasEl = need('canvas-pane'), sideDrawerEl = need('side-drawer'), drawerEarEl = need('drawer-ear'), wizardRootEl = need('wizard-root'), docRootEl = need('doc-root');
 const applyTheme = (): void => {
   const eff = resolvedTheme();
   document.documentElement.setAttribute('data-theme', eff);
@@ -142,7 +127,7 @@ mediaDark?.addEventListener?.('change', () => { if (themePref === 'auto' && !hos
 applyTheme();
 const tabBtns = (): HTMLButtonElement[] => [...tabsEl.querySelectorAll<HTMLButtonElement>(':scope > .tab')];
 const applyLang = (): void => {
-  const labels = [t('navOverview'), t('navFeed'), t('navScore'), t('navPolicy')];
+  const labels = [t('navOverview'), lang === 'zh' ? '计划书' : 'Plan', t('navFeed'), t('navScore'), t('navPolicy')];
   tabBtns().forEach((b, i) => {
     const label = b.querySelector('.tab-label');
     if (label) label.textContent = labels[i] ?? '';
@@ -218,7 +203,7 @@ function syncChrome(rows: Row[]): void {
     hostPopEl.hidden = true;
   }
   const syncLabel = connState === 'ok'
-    ? (last.synced_at || lastSyncIso ? `上次同步 ${clockSec(last.synced_at || lastSyncIso)}` : '')
+    ? (last.synced_at || lastSyncIso ? `上次刷新 ${clockSec(last.synced_at || lastSyncIso)}` : '上次刷新 --:--:--')
     : '已断开';
   syncEl.classList.toggle('disconnected', connState !== 'ok');
   if (syncEl.textContent !== syncLabel) syncEl.textContent = syncLabel;
@@ -255,8 +240,8 @@ function syncChrome(rows: Row[]): void {
   const bLen = bulletinTodayOf(last);
   const bStr = bLen > 0 ? String(bLen) : '';
   if (tlBadgeEl.textContent !== bStr) tlBadgeEl.textContent = bStr;
-  dotEl.classList.toggle('hidden', !(booted && tab !== 1 && visibleB.some((b) => b.seq > seenSeq)));
-  const live = liveDay(last);
+  dotEl.classList.toggle('hidden', !(booted && tab !== 2 && visibleB.some((b) => b.seq > seenSeq)));
+  const live = (last.scorecard_by_host?.all ?? last.scorecard ?? []).find((day) => day.live) ?? (last.scorecard_by_host?.all ?? last.scorecard ?? []).at(-1);
   const scStr = live && live.runs > 0 ? num(live.avg) : '';
   if (scEl.textContent !== scStr) scEl.textContent = scStr;
 }
@@ -272,6 +257,7 @@ function accept(snap: Snap): void {
     detailCache.clear(); openTasks.clear(); openGates.clear(); openMrFiles.clear(); openMs.clear(); openStream.clear(); openDims.clear();
     boardTicket = null; scoreKey = null; hostPopOpen = false; seenSeq = bulletinMax(snap);
     docPreview = null;
+    wizard = createWizardState();
     selectedStream = panoramaTicket = null; camera.reset();
     docSeq += 1;
   }
@@ -298,104 +284,6 @@ function taskDetailHTML(r: Row): string {
     : '';
   return `<div class="task-detail"><div>${actionLine}${cache?.loading && !det ? '（拉取详情…）' : ''}</div>${diagHint}<div class="tech-line"><span>票号 <b>${esc(r.id)}</b></span><span>宿主机 <b>${esc(hostTxt(r.host))}</b></span><span>执行器 <b>${esc(execPill(r.executor, r.mv, r.th))}</b></span><span>耗时 <b>${elapsedHtml(r.elapsed, HOT.has(r.state))}</b></span>${ageTag && ageTag !== '—' ? `<span>更新 <b>${esc(ageTag)}</b></span>` : ''}${r.iid != null ? `<span>关联 <b>#${esc(r.iid)}</b></span>` : ''}</div>${dispNote ? `<div style="font-size:12px;color:var(--muted)">轮次账本：${esc(dispNote)}</div>` : ''}${det?.mr_detail ? mrPreviewHTML(r, det.mr_detail, openMrFiles.has(r.id)) : ''}${gate ? gateBannerHTML(r, gate, openGates.has(r.id), dotTone) : ''}<div class="detail-foot"><span style="font-size:11.5px;color:var(--subtle)">分支 ${esc(r.branch || '—')}</span><span style="display:inline-flex;gap:10px">${extBtn}<button type="button" class="text-link" data-act="jump-ticket" data-id="${esc(r.id)}">查看流水 ↗</button></span></div></div>`;
 }
-function mergeExecModels(models: Model[], prevScoreByExec?: Map<string, number>): Model[] {
-  const byExec = new Map<string, Model[]>();
-  for (const m of models) { const k = m.executor || m.id; const list = byExec.get(k) ?? []; list.push(m); byExec.set(k, list); }
-  const out: Model[] = [], r1 = (v: number) => Math.round(v * 10) / 10;
-  for (const [id, list] of byExec) {
-    const runs = list.reduce((s, x) => s + x.runs, 0), wt = Math.max(1, runs);
-    const wAvg = (fn: (x: Model) => number) => runs ? r1(list.reduce((s, x) => s + fn(x) * x.runs, 0) / wt) : 0;
-    const roles = new Set(list.map((x) => x.role));
-    const role = roles.size > 1 || roles.has('编码 · 复核') ? '编码 · 复核' : list[0]!.role;
-    const rework = list.reduce((s, x) => s + x.rework, 0), intercepts = list.reduce((s, x) => s + (x.intercepts ?? 0), 0), passes = list.reduce((s, x) => s + (x.passes ?? 0), 0), infra_fails = list.reduce((s, x) => s + (x.infra_fails ?? 0), 0);
-    const inf = { timeout: 0, slots: 0, turns: 0, quota: 0 };
-    for (const x of list) if (x.infra_breakdown) { inf.timeout += x.infra_breakdown.timeout; inf.slots += x.infra_breakdown.slots; inf.turns += x.infra_breakdown.turns; inf.quota += x.infra_breakdown.quota; }
-    const vers = [...new Set(list.filter((x) => !x.legacy).map((x) => x.id))];
-    const score = wAvg((x) => x.score);
-    const prev = prevScoreByExec?.get(id);
-    const moved = list.filter((x) => x.runs > 0 && x.delta !== 0);
-    const movedRuns = moved.reduce((s, x) => s + x.runs, 0);
-    const delta = prev != null && runs > 0
-      ? r1(score - prev)
-      : movedRuns > 0 ? r1(moved.reduce((s, x) => s + x.delta * x.runs, 0) / movedRuns) : 0;
-    out.push({ id: vers.length === 1 ? `${id} (${vers[0]})` : id, executor: id, legacy: false, role, score, delta, rel: wAvg((x) => x.rel), low_rev: wAvg((x) => x.low_rev), quality: wAvg((x) => x.quality), eff: wAvg((x) => x.eff), runs, rework, intercepts, passes, avg_dur_s: wAvg((x) => x.avg_dur_s), first_pass_rate: runs ? r1(100 * (runs - rework) / runs) : 0, final_pass_rate: wAvg((x) => x.final_pass_rate ?? 0), infra_fails, infra_rate: r1(100 * infra_fails / Math.max(1, runs + infra_fails)), infra_breakdown: inf });
-  }
-  return out.sort((a, b) => b.score - a.score || a.id.localeCompare(b.id));
-}
-function prevExecScoreMap(s: Snap, day: Day | undefined): Map<string, number> | undefined {
-  if (!day) return undefined;
-  const ds = daysOf(s), i = ds.findIndex((d) => d.key === day.key), map = new Map<string, number>();
-  for (let j = i - 1; j >= 0; j -= 1) {
-    const prev = ds[j];
-    if (!prev || prev.runs <= 0) continue;
-    for (const m of mergeExecModels(prev.models ?? [])) { const id = m.executor || m.id; if (m.runs > 0 && !map.has(id)) map.set(id, m.score); }
-  }
-  return map.size ? map : undefined;
-}
-const topOf = (rows: Model[]): number => rows.reduce((m, x) => (num0(x.runs) > 0 && typeof x.score === 'number' && Number.isFinite(x.score) ? Math.max(m, x.score) : m), 0);
-function modelRowHTML(m: Model, topScore: number, badge = ''): string {
-  const open = openDims.has(m.id), runs = num0(m.runs), intercepts = num0(m.intercepts), passes = num0(m.passes);
-  const fp = m.first_pass_rate ?? (runs ? Math.round((1000 * (runs - num0(m.rework))) / runs) / 10 : 0);
-  const human = runs <= 0
-    ? '当日仅记录基建异常，未计入模型分'
-    : m.role === '独立复核'
-      ? `复核 ${runs} 次，有效拦截 ${intercepts} 次、放行 ${passes} 次，均耗 ${dur(m.avg_dur_s)}`
-      : `完成 ${runs} 次，一次通过率 ${num(fp)}%，均耗 ${dur(m.avg_dur_s)}`;
-  const deltaNum = typeof m.delta === 'number' && Number.isFinite(m.delta) ? m.delta : 0;
-  const dStr = deltaNum > 0 ? `+${num(deltaNum)}` : deltaNum < 0 ? num(deltaNum) : '';
-  const inf = num0(m.infra_fails), br = m.infra_breakdown;
-  const infBits = br ? [num0(br.turns) ? `轮次 ${num0(br.turns)}` : '', num0(br.timeout) ? `超时 ${num0(br.timeout)}` : '', num0(br.slots) ? `满槽 ${num0(br.slots)}` : '', num0(br.quota) ? `限流 ${num0(br.quota)}` : ''].filter(Boolean).join(' · ') : '';
-  const infNote = inf > 0 ? `<div class="infra-note">基建异常 ${inf} 次 (${num(m.infra_rate ?? 0)}% · 不扣模型分)${infBits ? `：${esc(infBits)}` : ''}</div>` : '';
-  const dimsHtml = DIMS.map(([lb, k, max, cls]) => {
-    const val = typeof m[k] === 'number' && Number.isFinite(m[k]) ? m[k] : 0;
-    return `<div class="dim-item"><div class="dim-hd"><span>${lb} (${max})</span><b>${num(val)}</b></div><div class="dim-track"><div class="dim-fill ${cls} ${val >= max && m.score === topScore ? 'top' : ''}" style="width:${Math.min(100, (val / max) * 100)}%"></div></div></div>`;
-  }).join('');
-  return `<article class="score-row"><div class="sc-r1"><div class="sc-left">${mark(m.executor || m.id)}<span class="sc-name">${esc(m.id)}</span><span class="sc-role">${esc(m.role)}${badge ? ` · ${esc(badge)}` : ''}</span></div><div class="sc-right"><span class="sc-num">${runs > 0 ? num(m.score) : '—'}</span>${dStr ? `<span class="sc-delta ${deltaNum >= 0 ? 'up' : 'dn'}">${esc(dStr)}</span>` : ''}</div></div><div class="sc-human">${esc(human)}</div><button type="button" class="dim-toggle" data-act="sdim" data-id="${esc(m.id)}">${open ? '收起 4 维分项 ▴' : '查看 4 维分项 ▸'}</button><div class="acc ${open ? 'open' : ''}"><div class="acc-in"><div class="dim-grid">${dimsHtml}</div>${infNote}</div></div></article>`;
-}
-function scoreHTML(s: Snap, rows: Row[]): string {
-  const ds = daysOf(s), day = selectedDay(s);
-  const rawModels = day?.models ?? [];
-  const dRuns = day ? num0(day.runs) : 0;
-  const lead = day && rawModels.length
-    ? `${day.live ? '今日' : String(day.label ?? '')}综合评分 ${dRuns > 0 ? num(day.avg) : '—'}，样本 ${dRuns} 次，一次通过率 ${num(day.first_pass)}%。`
-    : t('scoreLeadEmpty');
-  const bars = ds.map((d) => {
-    const on = day?.key === d.key, rCnt = num0(d.runs), h = rCnt > 0 ? Math.max(14, Math.round(clamp(d.avg))) : 8;
-    const tierCls = rCnt <= 0 ? 'empty' : d.avg >= 90 ? 'tier-ok' : d.avg >= 75 ? 'tier-warn' : 'tier-err';
-    return `<button type="button" class="day-btn ${on ? 'on' : ''} ${d.live ? 'live' : ''}" data-act="day" data-key="${d.live ? 'live' : esc(d.key)}"><span class="day-val ${tierCls}">${rCnt > 0 ? num(d.avg) : '—'}</span><span class="day-col"><span class="day-fill ${tierCls}" style="height:${h}%"></span></span><span class="day-lbl">${d.live ? '今日' : esc(d.label)}</span></button>`;
-  }).join('');
-  const delta = day ? dayDelta(s, day) : null;
-  const hosts = s.scorecard_by_host
-    ? [{ key: 'all', label: t('hostAll') }, { key: 'local', label: t('hostLocal') }, ...Object.keys(s.scorecard_by_host).filter((k) => k !== 'all' && k !== 'local').map((k) => ({ key: k, label: k }))]
-    : [];
-  const activeHost = hosts.some((h) => h.key === scoreHost) ? scoreHost : 'all';
-  const hostBar = hosts.length
-    ? `<div class="filter-bar"><div class="seg-tabs" role="group" aria-label="主机">${hosts.map((h) => `<button type="button" class="seg-tab ${activeHost === h.key ? 'on' : ''}" data-act="shost" data-host="${esc(h.key)}">${esc(h.label)}</button>`).join('')}</div></div>`
-    : '';
-  let listHtml = `<p class="empty">${esc(t('scoreEmpty'))}</p>`;
-  if (day && rawModels.length) {
-    if (scoreMode === 'executor') {
-      const merged = mergeExecModels(rawModels, prevExecScoreMap(s, day));
-      const topScore = topOf(merged);
-      listHtml = merged.map((m) => modelRowHTML(m, topScore)).join('');
-    } else {
-      const ver = rawModels.filter((m) => !m.legacy), leg = rawModels.filter((m) => m.legacy);
-      const shown = ver.length ? (showLegacy ? [...ver, ...leg] : ver) : rawModels;
-      const topScore = topOf(shown);
-      if (ver.length && leg.length) {
-        listHtml = ver.map((m) => modelRowHTML(m, topScore)).join('')
-          + `<button type="button" class="merged-toggle" data-act="legacy"><span>历史未标版本 (${leg.length} 条)</span><span>${showLegacy ? '收起' : '展开'}</span></button>`
-          + (showLegacy ? leg.map((m) => modelRowHTML(m, topScore, '历史未标版本')).join('') : '');
-      } else {
-        listHtml = rawModels.map((m) => modelRowHTML(m, topScore, m.legacy ? '历史未标版本' : '')).join('');
-      }
-    }
-  }
-  return `${s.unbound ? '' : todayWorkloadHTML(s, rows, lang)}<p class="editorial-lead">${esc(lead)}</p>
-<div><div class="bench-top"><div style="font-size:12.5px;color:var(--muted)">${day ? `${day.live ? '今日实时' : esc(day.label)} · 样本 ${dRuns} 次 · 一次通过 ${num(day.first_pass)}%` : '7 日趋势'}</div><span class="bench-avg">${day && dRuns > 0 ? num(day.avg) : '—'}${delta != null && delta !== 0 ? `<small style="font:12px var(--sans);margin-left:6px;color:${delta > 0 ? 'var(--ok)' : 'var(--err)'}">${delta > 0 ? `+${num(delta)}` : num(delta)}</small>` : ''}</span></div><div class="day-strip">${bars}</div></div>
-${hostBar}<div class="filter-bar"><div class="seg-tabs" role="group" aria-label="评分分组"><button type="button" class="seg-tab ${scoreMode === 'version' ? 'on' : ''}" data-act="smode" data-mode="version">${esc(t('byVersion'))}</button><button type="button" class="seg-tab ${scoreMode === 'executor' ? 'on' : ''}" data-act="smode" data-mode="executor">${esc(t('byExec'))}</button></div><span style="font-size:12px;color:var(--subtle)">复核拦截计正绩</span></div>
-<div class="score-list">${listHtml}</div>`;
-}
 function docPreviewHTML(): string {
   if (!docPreview) return '';
   const note = docPreview.err ? `<p class="doc-err">${esc(docPreview.err)}</p>` : '';
@@ -403,43 +291,57 @@ function docPreviewHTML(): string {
 }
 const camera = createPanorama();
 let overviewMode: 'list' | 'panorama' | null = null, selectedStream: string | null = null, panoramaTicket: string | null = null, panTall = false;
-const currentMode = () => overviewMode ?? (isGlobalSurface ? 'panorama' : 'list');
+const wideSurface = () => surfacePreference === 'wide' || (surfacePreference === 'auto' && (isGlobalSurface || window.innerWidth > 900));
+const currentMode = () => overviewMode ?? (wideSurface() ? 'panorama' : 'list');
+function stateDocButtons(s: Snap): string {
+  const ho = s.guard?.handoff, file = String(ho?.file_path ?? '').replace(/\\/g, '/');
+  const owner = ho?.owner && /^[0-9a-f]{6,24}$/i.test(ho.owner) && file.startsWith('.hufu/handoffs/') ? ho.owner.toLowerCase() : '';
+  return `<button type="button" class="doc-pill" data-act="doc" data-doc="state">STATE.md</button><button type="button" class="doc-pill" data-act="doc" data-doc="handoff"${owner ? ` data-owner="${esc(owner)}"` : ''}>HANDOFF.md</button>`;
+}
+function guardIsOpen(): boolean {
+  const guard = last.guard ?? {}, ctx = typeof guard.context_tokens === 'number' && guard.context_tokens > 0 ? guard.context_tokens : null;
+  return guardPinned === null ? contextBand(guard, num0(guard.compactions), ctx).level === 'critical' : guardPinned;
+}
+function panoramaDetailHTML(active: Row): string {
+  return `<article class="grp-card pan-detail canvas-detail" data-task-id="${esc(active.id)}"><div class="grp-hd"><b><code class="tk-id">${esc(active.id)}</code> ${clean(active.title)}</b><button type="button" class="text-link" data-act="pan-close">${esc(t('close'))}</button></div>${taskDetailHTML(active)}</article>`;
+}
+function canvasHTML(s: Snap, rows: Row[]): string {
+  if (!wideSurface() || s.unbound) return '';
+  const streams = streamsOf(s, rows), streamId = streams.some((stream) => stream.id === selectedStream) ? selectedStream : null;
+  const active = rows.find((row) => row.id === panoramaTicket && (streamId === null || row.streamId === streamId));
+  const detail = active && openTasks.has(active.id) ? panoramaDetailHTML(active) : '';
+  return `${overviewControls('panorama', streams, streamId, lang, panTall)}${panoramaHTML(s, rows, streams, streamId, panoramaTicket ?? undefined, lang, panTall)}${detail}`;
+}
 function overview(s: Snap, rows: Row[]): string {
   const mode = currentMode();
   if (s.unbound) {
     const wsList = s.workspaces ?? [];
     const projects = wsList.length ? `<div class="ws-grid" role="group" aria-label="已登记工作区">${workspaceButtons(wsList)}</div>` : '';
-    const empty = mode === 'panorama' ? panoramaHTML({}, [], [], null, undefined, lang, panTall) : '';
-    return `<div class="ov-id"><b>未绑定项目工作区</b></div><p class="editorial-lead">${projects ? '请选择要观测的项目。' : '请在当前项目会话调用一次虎符工具以绑定工作区。'}</p>${projects}${overviewControls(mode, [], null, lang, panTall)}${empty}`;
+    const empty = mode === 'panorama' && !wideSurface() ? panoramaHTML({}, [], [], null, undefined, lang, panTall) : '';
+    return `<div class="ov-id"><b>未绑定项目工作区</b></div><p class="editorial-lead">${projects ? '请选择要观测的项目。' : '请在当前项目会话调用一次虎符工具以绑定工作区。'}</p>${projects}${wideSurface() ? '' : overviewControls(mode, [], null, lang, panTall)}${empty}`;
   }
-  const ho = s.guard?.handoff;
-  const hoFile = String(ho?.file_path ?? '').replace(/\\/g, '/');
-  const hoOwner = ho?.owner && /^[0-9a-f]{6,24}$/i.test(ho.owner) && hoFile.startsWith('.hufu/handoffs/') ? ho.owner.toLowerCase() : '';
-  const docButtons = `<button type="button" class="doc-pill" data-act="doc" data-doc="state">STATE.md</button><button type="button" class="doc-pill" data-act="doc" data-doc="handoff"${hoOwner ? ` data-owner="${esc(hoOwner)}"` : ''}>HANDOFF.md</button>`;
-  const streams = streamsOf(s, rows);
-  const streamId = streams.some((stream) => stream.id === selectedStream) ? selectedStream : null;
+  const streams = streamsOf(s, rows), streamId = streams.some((stream) => stream.id === selectedStream) ? selectedStream : null;
   const active = rows.find((r) => r.id === panoramaTicket && (streamId === null || r.streamId === streamId));
-  const detail = active && openTasks.has(active.id)
-    ? `<article class="grp-card pan-detail" data-task-id="${esc(active.id)}"><div class="grp-hd"><b><code class="tk-id">${esc(active.id)}</code> ${clean(active.title)}</b><button type="button" class="text-link" data-act="pan-close">${esc(t('close'))}</button></div>${taskDetailHTML(active)}</article>`
-    : '';
+  const detail = active && openTasks.has(active.id) ? panoramaDetailHTML(active) : '';
+  const panorama = !wideSurface() && mode === 'panorama' ? panoramaHTML(s, rows, streams, streamId, active?.id, lang, panTall) + detail : null;
   return overviewHTML(s, rows, {
-    lang, t, showDone, guardPinned, debtOpen, briefOpen, showRel, openTasks, docButtons, streamId, taskDetailHTML,
-    canLink, connLost: connState !== 'ok',
-    todayLabel: lang === 'zh' ? '今日推进' : 'Moved today',
-    controls: overviewControls(mode, streams, streamId, lang, panTall),
-    panorama: mode === 'panorama' ? panoramaHTML(s, rows, streams, streamId, active?.id, lang, panTall) + detail : null,
+    lang, t, showDone, guardPinned, debtOpen, briefOpen, showRel, openTasks, docButtons: stateDocButtons(s), streamId, taskDetailHTML,
+    canLink, connLost: connState !== 'ok', todayLabel: lang === 'zh' ? '今日推进' : 'Moved today',
+    controls: wideSurface() ? '' : overviewControls(mode, streams, streamId, lang, panTall), panorama,
+    runtime: runtimeHTML(s, rows, { lang, openTasks, taskDetailHTML, streamId }),
   });
 }
 function viewHTML(rows: Row[]): string {
   let body: string;
-  if (tab === 1) {
+  if (tab === 2) {
     const feed = visibleBulletinsOf(last, rows);
-    const emptyDigestMsg = !showDone && feed.hiddenFeedCount > 0
-      ? `${esc(t('feedFold'))} ${feed.hiddenFeedCount} ${esc(t('feedFoldTail'))}`
-      : esc(t('digestEmpty'));
+    const emptyDigestMsg = !showDone && feed.hiddenFeedCount > 0 ? `${esc(t('feedFold'))} ${feed.hiddenFeedCount} ${esc(t('feedFoldTail'))}` : esc(t('digestEmpty'));
     body = boardHTML(last, rows, { lang, t, showDone, boardView, boardFilter, boardTicket, boardLimit, openMs, openStream, feed, emptyDigestMsg });
-  } else body = tab === 2 ? scoreHTML(last, rows) : tab === 3 ? policyHTML(last, rawCfgOpen, t) : overview(last, rows);
-  return body + docPreviewHTML();
+  } else if (tab === 1) body = planHTML(last);
+  else if (tab === 3) body = scoreHTML(last, rows, { lang, t, scoreMode, showLegacy, scoreKey, scoreHost, openDims });
+  else if (tab === 4) body = policyHTML(last, rawCfgOpen, t);
+  else body = overview(last, rows);
+  return body;
 }
 function captureFocus(): (() => void) | null {
   const ae = document.activeElement;
@@ -454,16 +356,27 @@ function captureFocus(): (() => void) | null {
 const stripElapsed = (html: string): string => html.replace(/<span class="tick-elapsed" data-elapsed="\d+">[^<]*<\/span>/g, '<span class="tick-elapsed"></span>');
 function render(): void {
   if (connected) readCaps();
-  board.classList.toggle('panorama-wide', isGlobalSurface && tab === 0 && currentMode() === 'panorama');
-  if (booted && tab === 1) seenSeq = Math.max(seenSeq, bulletinMax(last));
+  const wide = wideSurface();
+  board.classList.toggle('surface-wide', wide); board.classList.toggle('surface-narrow', !wide);
+  board.dataset.surface = wide ? 'panorama' : 'sidebar';
+  surfaceBtn.textContent = wide ? '切至 428px 侧栏' : '展开同屏沙盘 ↗';
+  sideDrawerEl.classList.toggle('closed', wide && !drawerOpen);
+  drawerEarEl.textContent = drawerOpen ? '收起侧栏' : '展开侧栏';
+  drawerEarEl.hidden = !wide;
+  if (booted && tab === 2) seenSeq = Math.max(seenSeq, bulletinMax(last));
   const rows = rowsOf(last);
   syncChrome(rows);
-  const nextHtml = viewHTML(rows);
-  if (stripElapsed(nextHtml) !== stripElapsed(lastViewHtml)) {
-    const restoreFocus = captureFocus();
-    lastViewHtml = nextHtml; viewEl.innerHTML = nextHtml;
-    camera.mount(viewEl.querySelector<HTMLElement>('.pan-viewport')); restoreFocus?.();
-  }
+  guardDockEl.innerHTML = guardDockHTML(last, stateDocButtons(last), guardIsOpen());
+  const nextHtml = viewHTML(rows), restoreFocus = captureFocus();
+  if (stripElapsed(nextHtml) !== stripElapsed(lastViewHtml)) { lastViewHtml = nextHtml; viewEl.innerHTML = nextHtml; }
+  const nextCanvas = canvasHTML(last, rows);
+  if (nextCanvas !== lastCanvasHtml) { lastCanvasHtml = nextCanvas; canvasEl.innerHTML = nextCanvas; }
+  camera.mount((wide ? canvasEl : viewEl).querySelector<HTMLElement>('.pan-viewport'));
+  restoreFocus?.();
+  const nextWizard = wizardHTML(last, wizard, rows);
+  if (nextWizard !== lastWizardHtml) { lastWizardHtml = nextWizard; wizardRootEl.innerHTML = nextWizard; }
+  const nextDoc = docPreviewHTML();
+  if (nextDoc !== lastDocHtml) { lastDocHtml = nextDoc; docRootEl.innerHTML = nextDoc; }
   ensureTick();
 }
 async function loadDetail(id: string): Promise<void> {
@@ -523,6 +436,7 @@ let tickTimer: ReturnType<typeof setInterval> | undefined;
 const stopTick = (): void => { if (tickTimer) { clearInterval(tickTimer); tickTimer = undefined; } };
 function tickElapsed(): void {
   if (document.hidden || connState !== 'ok') return;
+  nowEl.textContent = `现在 ${clockSec()}`;
   for (const node of document.querySelectorAll<HTMLElement>('.tick-elapsed')) {
     if (node.offsetParent === null) continue;
     const base = Number(node.dataset.elapsed);
@@ -534,7 +448,8 @@ function tickElapsed(): void {
   }
 }
 function ensureTick(): void {
-  if (!viewEl.querySelector('.tick-elapsed') || document.hidden || connState !== 'ok') { stopTick(); return; }
+  if (document.hidden || connState !== 'ok') { stopTick(); return; }
+  tickElapsed();
   if (!tickTimer) tickTimer = setInterval(tickElapsed, 1000);
 }
 async function poll(force = false): Promise<void> {
@@ -588,6 +503,22 @@ window.addEventListener('focus', (): void => {
     void poll(true);
   }, 500);
 });
+let resizeFrame = 0;
+window.addEventListener('resize', () => {
+  if (surfacePreference !== 'auto') return;
+  cancelAnimationFrame(resizeFrame); resizeFrame = requestAnimationFrame(render);
+});
+board.addEventListener('pointerover', (ev: MouseEvent): void => {
+  const target = ev.target instanceof Element ? ev.target.closest<HTMLElement>('[data-pan-focus], .pan-node') : null;
+  if (!target || (ev.relatedTarget instanceof Node && target.contains(ev.relatedTarget))) return;
+  const id = target.dataset.panFocus ?? target.dataset.stream;
+  if (target.classList.contains('pan-node')) { camera.centerElement(target); camera.spotlight(target.dataset.stream ?? null); }
+  else if (id) { camera.center(`.pan-zone[data-stream="${CSS.escape(id)}"]`); camera.spotlight(id); }
+});
+board.addEventListener('pointerout', (ev: MouseEvent): void => {
+  const target = ev.target instanceof Element ? ev.target.closest<HTMLElement>('[data-pan-focus], .pan-node') : null;
+  if (target && !(ev.relatedTarget instanceof Node && target.contains(ev.relatedTarget))) camera.spotlight(null);
+});
 board.addEventListener('click', (ev: MouseEvent): void => {
   const t = ev.target;
   if (!(t instanceof Element)) return;
@@ -595,10 +526,22 @@ board.addEventListener('click', (ev: MouseEvent): void => {
   if (!(btn instanceof HTMLElement) || !board.contains(btn)) return;
   if (btn.classList.contains('tab')) {
     const idx = Number(btn.dataset.tab);
-    if (Number.isInteger(idx) && idx >= 0 && idx <= 3 && idx !== tab) { tab = idx; render(); }
+    if (Number.isInteger(idx) && idx >= 0 && idx <= 4 && idx !== tab) { tab = idx; render(); }
     return;
   }
   const act = btn.dataset.act ?? '';
+  if (act === 'surface-toggle') { surfacePreference = wideSurface() ? 'narrow' : 'wide'; drawerOpen = true; render(); return; }
+  if (act === 'drawer-toggle') { drawerOpen = !drawerOpen; render(); return; }
+  if (act === 'wizard-copy') {
+    const command = launchCommand(last, wizard);
+    if (!command) { wizard.notice = '请先选择当前快照中的黄金插槽'; render(); return; }
+    wizard.notice = '正在复制…'; render();
+    void copyLaunchCommand(command).then((notice) => { wizard.notice = notice; render(); });
+    return;
+  }
+  if (act.startsWith('wizard-') || act === 'plan-preview' || act === 'plan-close') {
+    wizard = reduceWizard(wizard, act, btn.dataset.id ?? '', last, rowsOf(last)); render(); return;
+  }
   if (act === 'theme') {
     themePref = themePref === 'auto' ? 'light' : themePref === 'light' ? 'dark' : 'auto';
     try { window.localStorage.setItem('hufu.theme', themePref); } catch {}
@@ -647,10 +590,17 @@ board.addEventListener('click', (ev: MouseEvent): void => {
       else render();
     } else render();
     if (selectedStream === null) camera.fit(true);
-    else camera.center('.pan-lane');
+    else camera.center(`.pan-zone[data-stream="${CSS.escape(selectedStream)}"]`);
     return;
   }
   if (act === 'pan-fit') { camera.fit(true); return; }
+  if (act === 'pan-zoom-in') { camera.zoom(1.18); return; }
+  if (act === 'pan-zoom-out') { camera.zoom(1 / 1.18); return; }
+  if (act === 'pan-focus-active') {
+    const row = rowsOf(last).find((item) => HOT.has(item.state)) ?? rowsOf(last)[0];
+    if (row) { panoramaTicket = row.id; camera.center(`[data-act="pan-ticket"][data-id="${CSS.escape(row.id)}"]`); }
+    return;
+  }
   if (act === 'pan-tall') { panTall = !panTall; render(); return; }
   if (act === 'pan-close' && panoramaTicket) {
     openTasks.delete(panoramaTicket); panoramaTicket = null; render(); return;
@@ -660,7 +610,7 @@ board.addEventListener('click', (ev: MouseEvent): void => {
     const r = rowsOf(last).find((row) => row.id === id);
     if (!r) return;
     if (selectedStream !== null && r.streamId !== selectedStream) selectedStream = r.streamId;
-    panoramaTicket = id; openTasks.add(id);
+    panoramaTicket = id; openTasks.add(id); tab = 0;
     if (!detailCache.get(id)?.data && !detailCache.get(id)?.loading) void loadDetail(id);
     else render();
     camera.center(`[data-act="pan-ticket"][data-id="${CSS.escape(id)}"]`);
@@ -697,12 +647,12 @@ board.addEventListener('click', (ev: MouseEvent): void => {
     else { openTasks.add(id); void loadDetail(id); }
     return;
   }
-  if (act === 'jump-feed') { tab = 1; boardView = 'stream'; boardFilter = 'all'; boardTicket = null; boardLimit = 40; render(); return; }
+  if (act === 'jump-feed') { tab = 2; boardView = 'stream'; boardFilter = 'all'; boardTicket = null; boardLimit = 40; render(); return; }
   if (act === 'jump-ticket') {
     const id = btn.dataset.id ?? '';
     const targetRow = id ? rowsOf(last).find((r) => r.id === id) : undefined;
     if (targetRow && isArchivedRow(targetRow)) showDone = true;
-    tab = 1; boardView = 'stream'; boardFilter = 'all'; boardTicket = id || null; boardLimit = 40;
+    tab = 2; boardView = 'stream'; boardFilter = 'all'; boardTicket = id || null; boardLimit = 40;
     if (id) openMs.add(id);
     render();
     return;

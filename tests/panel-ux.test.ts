@@ -7,6 +7,8 @@ import { openCtx, snapshot } from '../src/mcp-snapshot.ts';
 import type { DispatchRecord, TicketRecord } from '../src/types.ts';
 import { overviewControls, panoramaHTML } from '../src/ui/panorama.ts';
 import { boardHTML, canonExecBadge, isArchivedRow, overviewHTML, rowsOf, translate, visibleBulletinsOf, type Snap } from '../src/ui/views.ts';
+import { planHTML, policyHTML, runtimeHTML, scoreHTML } from '../src/ui/views-tabs.ts';
+import { copyLaunchCommand, createWizardState, launchCommand, wizardHTML } from '../src/ui/wizard.ts';
 
 const t = (key: string) => translate('zh', key);
 const renderOverview = (snap: Snap, streamId: string | null = null, canLink = false) => overviewHTML(snap, rowsOf(snap), {
@@ -100,6 +102,161 @@ test('poll, ticket details and documents remember the workspace and tool input l
   assert.match(src, /if \(s && !s\.unbound && s\.workspace_id && inputHadCwd\) selectedWorkspace = s\.workspace_id/);
   assert.match(src, /accept\(matched \? snap : \{\s*unbound: true/);
   assert.match(src, /const bLen = bulletinTodayOf\(last\)/);
+});
+
+test('wide panorama and 428px sidebar share five read-only tabs and a surface switch', () => {
+  const src = readFileSync(new URL('../src/ui/panel.ts', import.meta.url), 'utf8');
+  assert.match(src, /id="canvas-pane"/);
+  assert.match(src, /id="side-drawer"/);
+  assert.match(src, /data-act="surface-toggle"/);
+  assert.match(src, /data-act="drawer-toggle"/);
+  assert.match(src, /id="now-clock"/);
+  for (const tab of [0, 1, 2, 3, 4]) assert.match(src, new RegExp(`data-tab="${tab}"`));
+  for (const label of ['总览', '计划书', '战报', '评分', '策略']) assert.match(src, new RegExp(label));
+});
+
+test('runtime overview uses real ticket cells, COMBO, live monitors, slots and route stages', () => {
+  const snap: Snap = {
+    flying: [{ id: 'T-RUN', title: '本机编码', state: 'running', host: 'local' }, { id: 'T-REV', title: '远端审校', state: 'reviewing', host: 'builder' }],
+    done: [{ id: 'T-OK', title: '已合任务', state: 'merged', host: 'local' }],
+    slots: [{ id: 'std-feature-dual', label: '标准特性双审', summary: '双审', review_mode: 'dual', max_parallel: 4, overflow_to_ssh: true }],
+    telemetry: { source: 'builtin-orca', stale: false, checked_at: '2026-12-02T00:00:00Z', pools: { local: { pool: 'local', decision: 'ok', used_pct: 42, cap_pct: 80, hours_to_reset: 2 } } },
+  };
+  const html = runtimeHTML(snap, rowsOf(snap), { lang: 'zh', openTasks: new Set(), taskDetailHTML: () => '', streamId: null });
+  for (const label of ['战果消除', 'COMBO', '实时在飞监视器', '算力集群', 'Orca', '路线推进']) assert.match(html, new RegExp(label));
+  assert.match(html, /class="dual-grid host-local"/);
+  assert.match(html, /class="dual-grid host-remote"/);
+  assert.match(html, /data-act="detail" data-id="T-RUN"/);
+  assert.match(html, /data-act="ov-stream"/);
+});
+
+test('panorama cards keep absolute wave coordinates and wide details live outside the hideable drawer', () => {
+  const css = readFileSync(new URL('../src/ui/panel.css', import.meta.url), 'utf8');
+  const src = readFileSync(new URL('../src/ui/panel.ts', import.meta.url), 'utf8');
+  assert.match(css, /\.pan-lane, \.pan-node, \.pan-anchor, \.pan-wave, \.pan-empty \{ position: absolute; \}/);
+  assert.match(css, /\.task-row, \.fly-item \{ position: relative; overflow: hidden; \}/);
+  assert.doesNotMatch(css, /\.task-row, \.fly-item, \.pan-node\s*\{[^}]*position:\s*relative/);
+  const canvas = src.match(/function canvasHTML\([^]*?\n\}/)?.[0] ?? '';
+  assert.match(canvas, /panoramaDetailHTML\(active\)/);
+  assert.match(src, /id="doc-root"/);
+  assert.match(src, /docRootEl\.innerHTML = nextDoc/);
+  assert.doesNotMatch(src.match(/function viewHTML\([^]*?\n\}/)?.[0] ?? '', /body \+ docPreviewHTML/);
+});
+
+test('unchanged document previews survive polling renders without DOM replacement', () => {
+  const src = readFileSync(new URL('../src/ui/panel.ts', import.meta.url), 'utf8');
+  const render = src.match(/function render\(\): void \{[^]*?\n\}/)?.[0] ?? '';
+  assert.match(src, /lastDocHtml/);
+  assert.match(render, /const nextDoc = docPreviewHTML\(\)/);
+  assert.match(render, /if \(nextDoc !== lastDocHtml\)/);
+  assert.doesNotMatch(render, /docRootEl\.innerHTML = docPreviewHTML\(\)/);
+});
+
+test('slot cards show configured capacity without copying one busy ticket into every slot', () => {
+  const snap: Snap = {
+    flying: [{ id: 'T-ONE', title: '唯一在飞任务', state: 'running', host: 'local' }],
+    slots: [
+      { id: 'slot-a', label: '插槽甲', summary: '', review_mode: 'dual', max_parallel: 4 },
+      { id: 'slot-b', label: '插槽乙', summary: '', review_mode: 'single', max_parallel: 2 },
+    ],
+  };
+  const html = runtimeHTML(snap, rowsOf(snap), { lang: 'zh', openTasks: new Set(), taskDetailHTML: () => '', streamId: null });
+  assert.equal((html.match(/<article class="capacity-slot"/g) ?? []).length, 2);
+  assert.equal((html.match(/busy-loc/g) ?? []).length, 1);
+  assert.doesNotMatch(html, /1\/4 槽|1\/2 槽/);
+  assert.match(html, /并行上限 4|容量 4 槽/);
+  assert.match(html, /并行上限 2|容量 2 槽/);
+});
+
+test('route policy never infers rescue tiers from list position or a session pin', () => {
+  const html = policyHTML({
+    executors: { coding: ['exec-a', 'exec-b', 'exec-c'], review: [] },
+    policy: { coding_pin: 'exec-b' },
+  }, false, t);
+  const tags = [...html.matchAll(/<span class="rc-tag">([^<]*)<\/span>/g)].map((match) => match[1]);
+  assert.deepEqual(tags, ['黄金插槽 · 会话置顶', '动态路由候选', '动态路由候选']);
+  assert.doesNotMatch(tags.join(''), /主力注水|溢位补位|压轴救场/);
+});
+
+test('executor score aggregation weights net interception across every model version', () => {
+  const model = (id: string, runs: number, net: number | undefined) => ({
+    id, executor: 'shared-exec', role: '编码', score: 80, delta: 0, rel: 28, low_rev: 20, quality: 20, eff: 12,
+    runs, rework: 0, avg_dur_s: 60, first_pass_rate: 100, pass_k3: 100, net_intercept_rate: net,
+  });
+  const snap: Snap = { scorecard: [{ key: 'live', label: '今日', live: true, avg: 80, runs: 4, first_pass: 100, models: [model('v1', 1, 0), model('v2', 3, 100)] }] };
+  const html = scoreHTML(snap, [], { lang: 'zh', t, scoreMode: 'executor', showLegacy: false, scoreKey: null, scoreHost: 'all', openDims: new Set() });
+  assert.match(html, /完成 4 次 · 首过 100% · 净拦截 75%/);
+  assert.doesNotMatch(html, /完成 4 次[^<]*净拦截 —/);
+});
+
+test('30-second wizard is button-only and copies a command derived from slots, capsules and pools', () => {
+  const snap: Snap = {
+    plan: { goal: '完成只读面板', doc: '.hufu/plans/panel.md' },
+    slots: [{ id: 'std-feature-dual', label: '标准特性双审', summary: '常规特性', review_mode: 'dual', max_parallel: 4, overflow_to_ssh: true }],
+    capsules: [{ capsule_id: 'orchestrator-panel', stack_bucket: 'orchestrator', summary: '先划分互不重叠写集', bytes: 32, updated_at: '2026-12-02T00:00:00Z' }],
+  };
+  const state = createWizardState();
+  state.open = true;
+  state.step = 3;
+  state.slotId = 'std-feature-dual';
+  state.capsuleIds = ['orchestrator-panel'];
+  state.pool = 'local';
+  const html = wizardHTML(snap, state);
+  assert.match(html, /30 秒三步发车/);
+  assert.match(html, /① 选业务黄金插槽/);
+  assert.match(html, /② 勾兵书残页/);
+  assert.match(html, /③ 选本机或远端算力池/);
+  assert.match(html, /<button[^>]+data-act="wizard-copy"[^>]*>一键复制立项口令<\/button>/);
+  assert.doesNotMatch(html, /<(?:input|select|textarea)\b/i);
+  const command = launchCommand(snap, state);
+  assert.match(command, /std-feature-dual/);
+  assert.match(command, /orchestrator-panel/);
+  assert.match(command, /本机/);
+  assert.match(planHTML(snap), /data-act="plan-preview"/);
+});
+
+test('wizard refuses stale or missing slots instead of copying fallback orchestration constraints', () => {
+  const state = { ...createWizardState(), open: true, step: 3 as const, pool: 'local' };
+  const unbound: Snap = { unbound: true, slots: [] };
+  assert.equal(launchCommand(unbound, state), '');
+  let html = wizardHTML(unbound, state);
+  assert.match(html, /<button[^>]+data-act="wizard-copy"[^>]+disabled/);
+  assert.doesNotMatch(html, /待选择|最大并行 1|SSH 溢出 关闭/);
+  state.slotId = 'removed-slot';
+  const current: Snap = { slots: [{ id: 'current-slot', label: '当前插槽', summary: '', review_mode: 'single', max_parallel: 2 }] };
+  assert.equal(launchCommand(current, state), '');
+  html = wizardHTML(current, state);
+  assert.match(html, /data-act="wizard-copy"[^>]+disabled/);
+  state.slotId = 'current-slot';
+  assert.match(launchCommand(current, state), /最大并行 2/);
+  assert.doesNotMatch(wizardHTML(current, state), /data-act="wizard-copy"[^>]+disabled/);
+});
+
+test('wizard clipboard writes only the fully validated generated command', async (t) => {
+  const original = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+  let copied = '';
+  Object.defineProperty(globalThis, 'navigator', { configurable: true, value: { clipboard: { writeText: async (text: string) => { copied = text; } } } });
+  t.after(() => { if (original) Object.defineProperty(globalThis, 'navigator', original); else Reflect.deleteProperty(globalThis, 'navigator'); });
+  const state = { ...createWizardState(), slotId: 'slot-a', pool: 'local' };
+  const snap: Snap = { slots: [{ id: 'slot-a', label: '插槽甲', summary: '', review_mode: 'single', max_parallel: 2 }] };
+  assert.match(await copyLaunchCommand(''), /请先选择/);
+  assert.equal(copied, '');
+  const command = launchCommand(snap, state);
+  assert.match(await copyLaunchCommand(command), /已复制/);
+  assert.equal(copied, command);
+  assert.match(copied, /本口令不会由看板自动执行/);
+});
+
+test('V16 UI sources keep static hygiene and never add write tools or simulation controls', () => {
+  const files = ['panel.ts', 'panel.css', 'panorama.ts', 'views.ts', 'views-tabs.ts', 'wizard.ts'];
+  const source = files.map((file) => readFileSync(new URL(`../src/ui/${file}`, import.meta.url), 'utf8')).join('\n');
+  for (const banned of [/backdrop-filter/i, /radial-gradient/i, /\bdrawer-bg\b/i, /<input\b/i, /<select\b/i, /<textarea\b/i, /AudioContext/, /sendMessage/]) {
+    assert.doesNotMatch(source, banned);
+  }
+  const wizard = readFileSync(new URL('../src/ui/wizard.ts', import.meta.url), 'utf8');
+  assert.doesNotMatch(wizard, /callServerTool|hufu_submit|hufu_set_campaign/);
+  const css = readFileSync(new URL('../src/ui/panel.css', import.meta.url), 'utf8');
+  for (const color of ['#131210', '#F4F1EA', '#62A8CE', '#E58E3C', '#A280E0']) assert.match(css, new RegExp(color, 'i'));
 });
 
 const BASE = 'a'.repeat(40);
