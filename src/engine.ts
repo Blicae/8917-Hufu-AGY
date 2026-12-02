@@ -263,7 +263,7 @@ export class HufuEngine {
     if (!matched) return { ok: false };
     for (const s of siblings) await this.cancelDispatch(s);
     // 返修后首次过审（review_fails > 0 后 PASS）：事务已提交，此处同步落盘候选兵书残页草稿；失败只吞不影响主链路。
-    if (!dirty && verdict === 'pass' && failsBefore > 0) { try { distillCapsuleDraft(collectFixPass(this.store.db, { id, revision: rev, title: t.title, tags: this.routes.ticketTags(t) })); } catch { /* 蒸馏失败不影响主链路 */ } }
+    if (!dirty && verdict === 'pass' && failsBefore > 0) { try { distillCapsuleDraft(collectFixPass(this.store.db, { id, revision: rev, title: t.title, tags: this.routes.ticketTags(t), repo_id: this.project, worktree: t.worktree })); } catch { /* 蒸馏失败不影响主链路 */ } }
     if (!dirty && verdict === 'pass') await this.maybeReady(id, head, rev, roundHandle);
     return { ok: !dirty, voided: dirty };
   }

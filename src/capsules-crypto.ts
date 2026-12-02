@@ -61,28 +61,42 @@ export function recomputeEpochScore(raw: RawCounters): ScoreSnapshot {
   const score = Math.round(((saves - alarms) / (saves + alarms + 2)) * 1000) / 1000;
   return { formula_epoch: CAPSULE_FORMULA_EPOCH, score, saves, false_alarms: alarms, injections };
 }
-/** 封签一份战功快照：冻结 `evaluated_at`、`score_snapshot` 与 `raw_counters` 原始底账，返回可直接嵌入残页的 DSSE 信封。 */
-export function attestCapsuleFitness(raw: RawCounters, privateKeyPem: string, evaluatedAt = new Date()): DsseEnvelope {
-  return signCapsulePayload({ evaluated_at: evaluatedAt.toISOString(), score_snapshot: recomputeEpochScore(raw), raw_counters: { ...raw } }, privateKeyPem, capsuleKeyId(crypto.createPublicKey(privateKeyPem).export({ type: 'spki', format: 'pem' }).toString()));
+/** 封签绑定的残页内容指纹：只覆盖可迁移正文（`scope` / `stack_bucket` / `match` / `patch`），不含会演进的 `fitness`、`status` 与信封自身。 */
+export const capsuleContentDigest = (capsule: { scope?: unknown; stack_bucket?: unknown; match?: unknown; patch?: unknown }): string =>
+  crypto.createHash('sha256').update(JSON.stringify([capsule.scope, capsule.stack_bucket, capsule.match, capsule.patch])).digest('hex');
+/** 信封必须与当前残页逐项对应：`capsule_id` 与 `content_sha256` 任一不符即视为「签的不是这一页」。 */
+export function attestationMatches(env: DsseEnvelope, publicKeyPem: string, capsule: { capsule_id: string } & Parameters<typeof capsuleContentDigest>[0]): { ok: true; payload: Record<string, unknown> } | { ok: false; reason: string } {
+  const verified = verifyCapsulePayload(env, publicKeyPem);
+  if (!verified.ok) return verified;
+  const { capsule_id, content_sha256 } = verified.payload;
+  return capsule_id === capsule.capsule_id && content_sha256 === capsuleContentDigest(capsule) ? verified : { ok: false, reason: 'content_mismatch' };
+}
+
+/** 封签一份战功快照：冻结 `evaluated_at`、`score_snapshot` 与 `raw_counters` 原始底账并绑定 `capsule_id` 与内容指纹，返回可直接嵌入残页的 DSSE 信封。 */
+export function attestCapsuleFitness(capsule: { capsule_id: string; scope?: unknown; stack_bucket?: unknown; match?: unknown; patch?: unknown }, raw: RawCounters, privateKeyPem: string, evaluatedAt = new Date()): DsseEnvelope {
+  return signCapsulePayload({ capsule_id: capsule.capsule_id, content_sha256: capsuleContentDigest(capsule), evaluated_at: evaluatedAt.toISOString(), score_snapshot: recomputeEpochScore(raw), raw_counters: { ...raw } }, privateKeyPem, capsuleKeyId(crypto.createPublicKey(privateKeyPem).export({ type: 'spki', format: 'pem' }).toString()));
 }
 
 const REDACTIONS: Array<[string, RegExp, string]> = [
   ['pem', /-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)/g, '[REDACTED-PEM]'],
   ['token', /\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{16,}|\bglpat-[A-Za-z0-9_-]{8,}|\bsk-[A-Za-z0-9_-]{16,}|\bAKIA[0-9A-Z]{16}\b|\bxox[baprs]-[A-Za-z0-9-]{10,}|\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{5,}/g, '[REDACTED-TOKEN]'],
+  // 必须排在 `secret` 之前：`Authorization: Bearer <无已知前缀的凭据>` 会被 `secret` 规则只吃掉 `Bearer` 一词而放过凭据本身。
+  ['bearer', /\b(bearer|basic)\s+[A-Za-z0-9\-._~+/=]{8,}/gi, '$1 [REDACTED]'],
   ['secret', /\b(api[_-]?key|access[_-]?key|secret|password|passwd|authorization|private[_-]?key|token)\s*[:=]\s*["']?[^\s"',;}\]]{6,}/gi, '$1=[REDACTED]'],
   ['rfc1918_ip', /\b(?:10|127)\.\d{1,3}\.\d{1,3}\.\d{1,3}\b|\b172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3}\b|\b192\.168\.\d{1,3}\.\d{1,3}\b/g, '[REDACTED-IP]'],
   ['private_host', /\b[a-z_][a-z0-9_-]*@(?:[a-z0-9-]+\.)+(?:local|internal|lan|home|corp|intranet)\b|\b(?:[a-z0-9-]+\.)+(?:local|internal|lan|home|corp|intranet)\b/gi, '[REDACTED-HOST]'],
   ['home_path', /\/(?:home|Users)\/[^\s/"'`]+|[A-Za-z]:\\Users\\[^\s\\"'`]+/g, '[REDACTED-PATH]'],
 ];
+/** 单字符串脱敏：命中即替换并登记 `path:kind`。供蒸馏在「转义成正则」之前先行调用，避免转义后的 `10\.1\.2\.3` 逃过扫描。 */
+export function redactText(text: string, findings: string[] = [], at = ''): string {
+  for (const [kind, re, replacement] of REDACTIONS) { re.lastIndex = 0; if (re.test(text)) { findings.push(`${at}:${kind}`); text = text.replace(re, replacement); } }
+  return text;
+}
 /** 分享前本地全量脱敏扫描：递归遍历全部字符串叶子，命中即替换并登记 `path:kind`；`ok=false` 表示原件含敏感项，只能分享 `capsule` 这份脱敏副本。 */
 export function scanAndRedactCapsule<T>(capsule: T): { ok: boolean; capsule: T; findings: string[] } {
   const findings: string[] = [];
   const walk = (node: unknown, at: string): unknown => {
-    if (typeof node === 'string') {
-      let text = node;
-      for (const [kind, re, replacement] of REDACTIONS) { re.lastIndex = 0; if (re.test(text)) { findings.push(`${at}:${kind}`); text = text.replace(re, replacement); } }
-      return text;
-    }
+    if (typeof node === 'string') return redactText(node, findings, at);
     if (Array.isArray(node)) return node.map((v, i) => walk(v, `${at}[${i}]`));
     if (node && typeof node === 'object') return Object.fromEntries(Object.entries(node as Record<string, unknown>).map(([k, v]) => [k, walk(v, at ? `${at}.${k}` : k)]));
     return node;

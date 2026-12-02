@@ -1,7 +1,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { attestCapsuleFitness, capsulesRoot, ensureCapsuleKeyPair, recomputeEpochScore, scanAndRedactCapsule, verifyCapsulePayload, type DsseEnvelope } from './capsules-crypto.ts';
+import { attestCapsuleFitness, attestationMatches, capsulesRoot, ensureCapsuleKeyPair, recomputeEpochScore, redactText, scanAndRedactCapsule, type DsseEnvelope } from './capsules-crypto.ts';
 
 /** 兵书残页：跨项目沉淀的「失败 → 修复」经验页。派单前纯代码确定性匹配注入，未命中零 Token 负担。 */
 export type CapsuleScope = 'worker' | 'orchestrator';
@@ -17,8 +17,8 @@ export interface Capsule {
 
 export const MAX_CAPSULES = 3, CAPSULE_BUDGET_BYTES = 600, STALE_AFTER_DAYS = 180, AFFINITY_FLOOR = 0.35;
 export const capsuleLibraryDir = (root = capsulesRoot()): string => root;
-export const capsuleDraftsDir = (root = capsulesRoot()): string => path.join(root, 'drafts');
-const ARCHIVE_DIR = 'archive';
+export const capsuleDraftsDir = (root = capsulesRoot()): string => path.join(root, DRAFTS_DIR);
+const DRAFTS_DIR = 'drafts', ARCHIVE_DIR = 'archive';
 const clip = (s: string | undefined, n: number): string => [...(s ?? '').replace(/\s+/g, ' ').trim()].slice(0, n).join('');
 const escapeRe = (s: string): string => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
@@ -27,7 +27,7 @@ const globHit = (globs: readonly string[], files: readonly string[]): boolean =>
   try { return globRe(g).test(f.replace(/\\/g, '/')); } catch { return false; }
 }));
 
-export interface CapsuleQuery { text: string; scope?: CapsuleScope; engines?: readonly string[]; platforms?: readonly string[]; files?: readonly string[]; stack_bucket?: string; dep_major?: string | null; dir?: string; now?: Date }
+export interface CapsuleQuery { text: string; scope?: CapsuleScope; engines?: readonly string[]; platforms?: readonly string[]; files?: readonly string[]; stack_bucket?: string; dep_major?: string | null; dir?: string; root?: string; now?: Date }
 export interface CapsuleSummary extends Record<string, unknown> { capsule_id: string; scope: CapsuleScope; stack_bucket: string; status: 'active' | 'draft' | 'stale' | 'tripped'; confidence: number; verified_saves: number; false_alarms: number; last_verified_at: string; stale: boolean; tripped: boolean; file: string }
 
 /** 核心依赖主版本漂移，或距 `last_verified_at` 超过 180 天（缺失亦然）即 `Stale`：归档且不再参与注入。 */
@@ -49,39 +49,60 @@ export function evaluateCapsuleAffinity(c: Pick<Capsule, 'fitness'>, opts: { thr
 
 const readJson = (file: string): unknown => { try { return JSON.parse(fs.readFileSync(file, 'utf8')); } catch { return null; } };
 const jsonFiles = (dir: string): string[] => { try { return fs.readdirSync(dir).filter((f) => f.endsWith('.json')).sort().map((f) => path.join(dir, f)); } catch { return []; } };
+const strList = (v: unknown): v is string[] => Array.isArray(v) && v.every((x) => typeof x === 'string');
+/** 逐字段严格校验：共享目录里一份缺字段/类型损坏的残页在入口即判无效，绝不让它带着非数组字段进到匹配循环。 */
 const asCapsule = (v: unknown): Capsule | null => {
-  const c = v as Partial<Capsule> | null;
-  return c && c.schema_version === 1 && typeof c.capsule_id === 'string' && typeof c.stack_bucket === 'string' && c.match && c.patch && c.fitness ? c as Capsule : null;
+  if (!v || typeof v !== 'object') return null;
+  const c = v as Partial<Capsule>, m = c.match, p = c.patch, f = c.fitness;
+  return c.schema_version === 1 && typeof c.capsule_id === 'string' && typeof c.stack_bucket === 'string' && (c.scope === 'worker' || c.scope === 'orchestrator') && (c.status === 'active' || c.status === 'draft')
+    && !!m && strList(m.engines) && strList(m.platforms) && strList(m.file_globs) && strList(m.excludes) && typeof m.error_regex === 'string'
+    && !!p && typeof p.coder_hint === 'string' && typeof p.reviewer_rule === 'string' && typeof p.verify_guard_regex === 'string'
+    && !!f && typeof f.confidence === 'number' && Number.isFinite(f.confidence) && Number.isFinite(f.verified_saves) && Number.isFinite(f.false_alarms) && typeof f.last_verified_at === 'string'
+    && Array.isArray(c.provenance_chain) ? c as Capsule : null;
 };
 export function readCapsule(file: string): Capsule | null { return asCapsule(readJson(file)); }
 
 const safeRegex = (re: string): RegExp | null => { if (!re) return null; try { return new RegExp(re, 'i'); } catch { return null; } };
+/** 核心依赖主版本：取票工作树 `package.json#engines.node` 的主版本；读不到（非 Node 仓 / 远端路径）返回 null，不参与漂移判定。 */
+export function detectDepMajor(worktree: string): string | null {
+  try {
+    const node = (JSON.parse(fs.readFileSync(path.join(worktree, 'package.json'), 'utf8')) as { engines?: { node?: unknown } }).engines?.node;
+    const m = /^\s*(?:>=|>|=|\^|~)?\s*v?(\d+)/.exec(typeof node === 'string' ? node : '');
+    return m ? m[1]! : null;
+  } catch { return null; }
+}
 
-/** 派单前确定性极速匹配：仅纯代码（无 LLM、无网络），过滤 Stale / 熔断 / 排除项后按命中分排序取 Top 1~3，合并正文严格 ≤ 600 UTF-8 字节；未命中返回空串。 */
+/** 派单前确定性极速匹配：仅纯代码（无 LLM、无网络），活跃库优先、草稿箱补位（同 id 以活跃库为准），过滤 Stale / 熔断 / 任一排除项后按命中分排序取 Top 1~3，合并正文严格 ≤ 600 UTF-8 字节；未命中返回空串。单页异常只跳过该页。 */
 export function matchCapsules(q: CapsuleQuery): string {
-  const dir = q.dir ?? capsuleLibraryDir(), text = q.text ?? '', scope = q.scope ?? 'worker';
-  const scored: Array<{ c: Capsule; score: number }> = [];
+  const dir = q.dir ?? q.root ?? capsuleLibraryDir(), text = q.text ?? '', scope = q.scope ?? 'worker';
+  const keyRoot = q.root ?? (q.dir ? null : capsulesRoot());
+  const scored: Array<{ c: Capsule; score: number; rank: number }> = [];
+  const seen = new Set<string>();
   let key: string | null = null;
-  for (const file of jsonFiles(dir)) {
-    const c = asCapsule(readJson(file));
-    if (!c || c.scope !== scope || c.status !== 'active') continue;
-    const excludes = c.match.excludes.map(safeRegex).find(Boolean);
-    if (isCapsuleStale(c, q.now, q.dep_major) || evaluateCapsuleAffinity(c).tripped || (excludes && excludes.test(text))) continue;
-    if (c.attestation) {
-      key ??= ensureCapsuleKeyPair(path.dirname(dir)).public_key;
-      const verified = verifyCapsulePayload(c.attestation, key);
-      if (!verified.ok || verified.payload.capsule_id !== c.capsule_id) continue;
+  for (const [from, status] of [[dir, 'active'], [path.join(dir, DRAFTS_DIR), 'draft']] as const) {
+    for (const file of jsonFiles(from)) {
+      try {
+        const c = asCapsule(readJson(file));
+        if (!c || c.scope !== scope || c.status !== status || seen.has(c.capsule_id)) continue;
+        if (isCapsuleStale(c, q.now, q.dep_major) || evaluateCapsuleAffinity(c).tripped || c.match.excludes.map(safeRegex).some((re) => re?.test(text))) continue;
+        if (c.attestation) {
+          if (!keyRoot) continue;
+          key ??= ensureCapsuleKeyPair(keyRoot).public_key;
+          if (!attestationMatches(c.attestation, key, c).ok) continue;
+        }
+        seen.add(c.capsule_id);
+        const err = safeRegex(c.match.error_regex);
+        let score = 0;
+        if (err?.test(text)) score += 3;
+        if (c.match.engines.some((e) => q.engines?.includes(e))) score += 1;
+        if (c.match.platforms.includes(process.platform) && c.match.platforms.length) score += 1;
+        if (globHit(c.match.file_globs, q.files ?? [])) score += 2;
+        if (q.stack_bucket && c.stack_bucket === q.stack_bucket) score += 1;
+        if (score > 0) scored.push({ c, score, rank: status === 'draft' ? 1 : 0 });
+      } catch { /* 单页损坏隔离：跳过该页，不影响其余残页与派单 */ }
     }
-    const err = safeRegex(c.match.error_regex);
-    let score = 0;
-    if (err?.test(text)) score += 3;
-    if (c.match.engines.some((e) => q.engines?.includes(e))) score += 1;
-    if (c.match.platforms.includes(process.platform) && c.match.platforms.length) score += 1;
-    if (globHit(c.match.file_globs, q.files ?? [])) score += 2;
-    if (q.stack_bucket && c.stack_bucket === q.stack_bucket) score += 1;
-    if (score > 0) scored.push({ c, score });
   }
-  scored.sort((a, b) => b.score - a.score || a.c.capsule_id.localeCompare(b.c.capsule_id));
+  scored.sort((a, b) => b.score - a.score || a.rank - b.rank || a.c.capsule_id.localeCompare(b.c.capsule_id));
   return renderCapsules(scored.slice(0, MAX_CAPSULES).map((x) => x.c));
 }
 
@@ -93,7 +114,7 @@ export function renderCapsules(list: readonly Capsule[], budget = CAPSULE_BUDGET
   const lines: string[] = [head];
   let used = Buffer.byteLength(head, 'utf8');
   for (const c of list) {
-    const item = [`- ${c.capsule_id} [conf ${c.fitness.confidence}]`, c.patch.coder_hint && `  编码: ${clip(c.patch.coder_hint, 160)}`, c.patch.reviewer_rule && `  审查: ${clip(c.patch.reviewer_rule, 120)}`, c.patch.verify_guard_regex && `  守卫: ${clip(c.patch.verify_guard_regex, 80)}`].filter(Boolean).join('\n');
+    const item = [`- ${c.capsule_id}${c.status === 'draft' ? ' [draft]' : ''} [conf ${c.fitness.confidence}]`, c.patch.coder_hint && `  编码: ${clip(c.patch.coder_hint, 160)}`, c.patch.reviewer_rule && `  审查: ${clip(c.patch.reviewer_rule, 120)}`, c.patch.verify_guard_regex && `  守卫: ${clip(c.patch.verify_guard_regex, 80)}`].filter(Boolean).join('\n');
     const need = Buffer.byteLength(item, 'utf8') + 1;
     if (used + need > budget) { if (lines.length === 1) lines.push(clipBytes(item, Math.max(0, budget - used - 2))); break; }
     lines.push(item); used += need;
@@ -104,23 +125,26 @@ export function renderCapsules(list: readonly Capsule[], budget = CAPSULE_BUDGET
 export interface DistillInput {
   ticket_id: string; revision: number; trigger: 'fix_pass' | 'gate_cap' | 'verify_infra';
   title?: string; failure_text?: string; fix_text?: string; stack_bucket?: string; file_globs?: string[]; dep_major?: string | null;
-  scope?: CapsuleScope; infra_failure?: boolean; override?: boolean; now?: Date; dir?: string;
+  scope?: CapsuleScope; infra_failure?: boolean; override?: boolean; now?: Date; dir?: string; root?: string;
+  /** 仓库身份（项目/仓库名）：共享草稿目录按 `repo_id + ticket_id + revision + trigger` 幂等，不同仓库复用同一票号互不吞并。 */
+  repo_id?: string; worktree?: string;
 }
 export type DistillResult = { written: boolean; path: string; capsule_id: string; skipped?: 'infra' | 'override' | 'exists' | 'empty' };
 /** 纯基建失败（额度/超时/沙箱/派发）没有可迁移的工程经验，不蒸馏。 */
 const INFRA_RE = /\b(?:INFRA_TIMEOUT|QUOTA_FREEZE|SPAWN_FAIL|SANDBOX_INIT|rate limit|429)\b/i;
 const ERR_TOKEN_RE = /(error TS\d+|\bE[A-Z]{3,}\b|AssertionError|TypeError|ReferenceError|SyntaxError|ModuleNotFoundError|Cannot find module|Module not found|ImportError|\w+Exception)/;
 
-/** 从失败文本提炼可复用的错误签名（去掉路径、行号与哈希后按字面量转义），用于 `error_regex` 与 `verify_guard_regex`。 */
+/** 从失败文本提炼可复用的错误签名（去掉路径、行号与哈希，先脱敏再按字面量转义；脱敏占位符转成 `\S+` 通配，使签名仍能命中含真实 IP / 内网域名的原文），用于 `error_regex` 与 `verify_guard_regex`。 */
 export const errorSignature = (text: string | undefined): string => {
   const line = (text ?? '').split(/\r?\n/).map((l) => l.trim()).find((l) => ERR_TOKEN_RE.test(l)) ?? '';
-  return escapeRe(clip(line.replace(/\b[0-9a-f]{7,40}\b/g, '#').replace(/:\d+(?::\d+)?\b/g, '').replace(/[A-Za-z]:[\\/][^\s]*|\/[^\s:]+/g, '<path>'), 80));
+  const redacted = redactText(line.replace(/\b[0-9a-f]{7,40}\b/g, '#').replace(/:\d+(?::\d+)?\b/g, '').replace(/[A-Za-z]:[\\/][^\s]*|\S*\/[^\s:]+/g, '<path>')).replace(/\[REDACTED[^\]]*\]/g, '\u0000');
+  return escapeRe(clip(redacted, 80)).replace(/\u0000/g, '\\S+');
 };
 
-/** 自动蒸馏：`fail -> fix -> pass` 通关或门禁 `gate_cap` 熔断时幂等落盘脱敏候选草稿到 `drafts/`；同一 `ticket_id + revision + trigger` 只生成一次。 */
+/** 自动蒸馏：`fail -> fix -> pass` 通关或门禁 `gate_cap` 熔断时幂等落盘脱敏候选草稿到 `drafts/`；同一 `repo_id + ticket_id + revision + trigger` 只生成一次。 */
 export function distillCapsuleDraft(input: DistillInput): DistillResult {
-  const scope = input.scope ?? 'worker', dir = input.dir ?? capsuleDraftsDir();
-  const capsule_id = `cap_${crypto.createHash('sha256').update(`${scope}|${input.ticket_id}|${input.revision}|${input.trigger}`).digest('hex').slice(0, 12)}`;
+  const scope = input.scope ?? 'worker', keyRoot = input.root ?? capsulesRoot(), dir = input.dir ?? capsuleDraftsDir(keyRoot);
+  const capsule_id = `cap_${crypto.createHash('sha256').update(`${scope}|${input.repo_id ?? ''}|${input.ticket_id}|${input.revision}|${input.trigger}`).digest('hex').slice(0, 12)}`;
   const file = path.join(dir, `${capsule_id}.json`);
   const skip = (reason: DistillResult['skipped']): DistillResult => ({ written: false, path: file, capsule_id, skipped: reason });
   if (input.override) return skip('override');
@@ -140,13 +164,17 @@ export function distillCapsuleDraft(input: DistillInput): DistillResult {
     fitness: { confidence: 0.5, verified_saves: 0, false_alarms: 0, last_verified_at: now, dep_major: input.dep_major ?? null },
     provenance_chain: [{ ticket_id: input.ticket_id, revision: input.revision, trigger: input.trigger, at: now }],
   };
-  if (scope === 'orchestrator') draft.attestation = attestCapsuleFitness({ verified_saves: 0, false_alarms: 0, injections: 0 }, ensureCapsuleKeyPair(path.dirname(dir)).private_key, input.now);
-  const { capsule } = scanAndRedactCapsule(draft);
+  let { capsule } = scanAndRedactCapsule(draft);
+  // 封签在脱敏之后计算并绑定落盘正文的内容指纹：入库/导出若再改动 match 或 patch，验签即判 content_mismatch。
+  if (scope === 'orchestrator') capsule = { ...capsule, attestation: attestCapsuleFitness(capsule, { verified_saves: 0, false_alarms: 0, injections: 0 }, ensureCapsuleKeyPair(keyRoot).private_key, input.now) };
   fs.mkdirSync(dir, { recursive: true });
   try { fs.writeFileSync(file, JSON.stringify(capsule, null, 2) + '\n', { flag: 'wx' }); }
   catch (e) { if ((e as NodeJS.ErrnoException).code === 'EEXIST') return skip('exists'); throw e; }
   return { written: true, path: file, capsule_id };
 }
+
+/** 派单侧的安全匹配：残页库整体不可读时按无残页继续，绝不在启动执行器前把异常记成启动失败。 */
+export const safeMatchCapsules = (q: CapsuleQuery): string => { try { return matchCapsules(q); } catch { return ''; } };
 
 /** 门禁熔断 / 校验基建事故的批量蒸馏：worker 残页沉淀修法，orchestrator 残页沉淀编排经验（带 DSSE 封签）；单层失败不影响其余。 */
 export function distillGateIncident(input: DistillInput, scopes: readonly CapsuleScope[] = ['worker', 'orchestrator']): DistillResult[] {
@@ -155,16 +183,18 @@ export function distillGateIncident(input: DistillInput, scopes: readonly Capsul
 
 type AuditDb = { prepare(sql: string): { get(...args: unknown[]): unknown } };
 /** 引擎返修后首次过审时取料：最近一次 FAIL 的审查摘要 + 最近一次实现自测摘要（均在事务外查询）。 */
-export function collectFixPass(db: AuditDb, t: { id: string; revision: number; title: string; tags?: string[] }): DistillInput {
+export function collectFixPass(db: AuditDb, t: { id: string; revision: number; title: string; tags?: string[]; repo_id?: string; worktree?: string }): DistillInput {
   const fail = db.prepare(`SELECT payload_json FROM audit_log WHERE ticket_id=? AND event_type='review_verdict' AND summary LIKE '%:fail' ORDER BY seq DESC LIMIT 1`).get(t.id) as { payload_json: string } | undefined;
   const done = db.prepare(`SELECT payload_json FROM audit_log WHERE ticket_id=? AND event_type='impl_done' ORDER BY seq DESC LIMIT 1`).get(t.id) as { payload_json: string } | undefined;
   const pick = (row: typeof fail, k1: string, k2: string): string => { try { const p = JSON.parse(row?.payload_json ?? '{}') as Record<string, unknown>; return String(p[k1] ?? p[k2] ?? ''); } catch { return ''; } };
-  return { ticket_id: t.id, revision: t.revision, trigger: 'fix_pass', title: t.title, failure_text: pick(fail, 'full_summary', 'summary'), fix_text: pick(done, 'full_summary', 'summary'), stack_bucket: t.tags?.[0] };
+  return { ticket_id: t.id, revision: t.revision, trigger: 'fix_pass', title: t.title, failure_text: pick(fail, 'full_summary', 'summary'), fix_text: pick(done, 'full_summary', 'summary'), stack_bucket: t.tags?.[0], repo_id: t.repo_id, dep_major: t.worktree ? detectDepMajor(t.worktree) : null };
 }
 
 /** 把草稿/外部残页转正入库（落 `<root>/<capsule_id>.json`），入库前全量脱敏。 */
 export function saveCapsule(capsule: Capsule, root = capsulesRoot()): string {
   const { capsule: clean } = scanAndRedactCapsule({ ...capsule, status: 'active' });
+  // 封签必须对应当前正文：脱敏改动了内容或外来信封与本机密钥不符时，降级为无封签残页而不是带着失效封签入库。
+  if (clean.attestation && !attestationMatches(clean.attestation, ensureCapsuleKeyPair(root).public_key, clean).ok) delete clean.attestation;
   fs.mkdirSync(root, { recursive: true });
   const file = path.join(root, `${clean.capsule_id}.json`);
   fs.writeFileSync(file, JSON.stringify(clean, null, 2) + '\n');

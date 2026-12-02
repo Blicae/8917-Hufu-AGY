@@ -3,8 +3,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { archiveStaleCapsules, distillCapsuleDraft, distillGateIncident, evaluateCapsuleAffinity, exportCapsuleAsSkillMd, isCapsuleStale, listCapsuleSummaries, matchCapsules, readCapsule, renderCapsules, saveCapsule, type Capsule } from '../src/capsules.ts';
-import { attestCapsuleFitness, capsulesRoot, dssePae, ensureCapsuleKeyPair, generateCapsuleKeyPair, recomputeEpochScore, scanAndRedactCapsule, signCapsulePayload, verifyCapsulePayload, CAPSULE_PAYLOAD_TYPE } from '../src/capsules-crypto.ts';
+import { archiveStaleCapsules, detectDepMajor, distillCapsuleDraft, distillGateIncident, errorSignature, evaluateCapsuleAffinity, exportCapsuleAsSkillMd, isCapsuleStale, listCapsuleSummaries, matchCapsules, readCapsule, renderCapsules, safeMatchCapsules, saveCapsule, type Capsule } from '../src/capsules.ts';
+import { attestCapsuleFitness, attestationMatches, capsuleContentDigest, capsulesRoot, dssePae, ensureCapsuleKeyPair, generateCapsuleKeyPair, recomputeEpochScore, scanAndRedactCapsule, signCapsulePayload, verifyCapsulePayload, CAPSULE_PAYLOAD_TYPE } from '../src/capsules-crypto.ts';
 import { HufuEngine } from '../src/engine.ts';
 import { isReviewSandboxInitFailure } from '../src/routing.ts';
 import { HufuStore } from '../src/store.ts';
@@ -64,19 +64,39 @@ test('distill is idempotent per ticket+revision+trigger, skips infra failures an
   assert.equal(fs.readdirSync(dir).length, 2);
 });
 
-test('orchestrator-scope drafts carry an Ed25519 DSSE attestation bound to the capsule id', () => {
-  const dir = path.join(tmp(), 'drafts');
-  const res = distillGateIncident({ ticket_id: 'T-orch', revision: 1, trigger: 'gate_cap', title: 'cap', failure_text: 'verify command timed out after 300ms', dir });
+test('orchestrator-scope drafts carry an Ed25519 DSSE attestation bound to the capsule id and its content', () => {
+  const root = tmp(), dir = path.join(root, 'drafts');
+  const res = distillGateIncident({ ticket_id: 'T-orch', revision: 1, trigger: 'gate_cap', title: 'cap', failure_text: 'verify command timed out after 300ms', root, dir });
   assert.deepEqual(res.map((r) => r.written), [true, true]);
   const worker = readCapsule(res[0]!.path)!, orch = readCapsule(res[1]!.path)!;
   assert.equal(worker.scope, 'worker');
   assert.equal(worker.attestation, undefined);
   assert.equal(orch.scope, 'orchestrator');
   assert.ok(orch.attestation);
-  const key = ensureCapsuleKeyPair(path.dirname(dir));
-  const verified = verifyCapsulePayload(orch.attestation, key.public_key);
+  // 封签与验签对齐同一密钥根：验签方只拿残页根目录，不再各算各的
+  const key = ensureCapsuleKeyPair(root);
+  assert.equal(fs.existsSync(path.join(root, 'attestation-key.json')), true);
+  assert.equal(fs.existsSync(path.join(dir, 'attestation-key.json')), false);
+  const verified = attestationMatches(orch.attestation!, key.public_key, orch);
   assert.equal(verified.ok, true);
-  if (verified.ok) assert.equal(verified.payload.capsule_id ?? orch.capsule_id, orch.capsule_id);
+  if (!verified.ok) return;
+  assert.equal(verified.payload.capsule_id, orch.capsule_id, 'payload carries the capsule id (no fallback)');
+  assert.equal(verified.payload.content_sha256, capsuleContentDigest(orch));
+  // 封签对应的必须是当前残页内容：改正文后同一信封即失效
+  const tampered = { ...orch, patch: { ...orch.patch, coder_hint: '被替换的编排守则' } };
+  assert.deepEqual(attestationMatches(orch.attestation!, key.public_key, tampered), { ok: false, reason: 'content_mismatch' });
+  assert.equal(attestationMatches(orch.attestation!, generateCapsuleKeyPair().public_key, orch).ok, false, 'wrong key root fails closed');
+  // 门禁产出的编排残页转正后可被消费：同根入库保留封签，命中查询不被跳过
+  saveCapsule(orch, root);
+  const hit = matchCapsules({ root, scope: 'orchestrator', text: 'gate_cap 熔断' });
+  assert.match(hit, new RegExp(orch.capsule_id));
+  // 正文被改过的带封签残页：入库时降级为无封签（而非带失效封签），带外来封签的残页在匹配时被跳过
+  saveCapsule(tampered, root);
+  assert.equal(readCapsule(path.join(root, `${orch.capsule_id}.json`))!.attestation, undefined);
+  const forged = capsule({ capsule_id: 'cap_forged', scope: 'orchestrator', status: 'draft', attestation: orch.attestation, match: { engines: [], platforms: [], file_globs: [], error_regex: 'gate_cap', excludes: [] } });
+  fs.mkdirSync(path.join(root, 'drafts'), { recursive: true });
+  fs.writeFileSync(path.join(root, 'drafts', 'cap_forged.json'), JSON.stringify(forged));
+  assert.equal(matchCapsules({ root, scope: 'orchestrator', text: 'gate_cap' }).includes('cap_forged'), false);
 });
 
 test('DSSE: PAE encoding, sign/verify roundtrip, tamper and wrong key fail closed', () => {
@@ -107,11 +127,14 @@ test('DSSE: PAE encoding, sign/verify roundtrip, tamper and wrong key fail close
 
 test('cross-epoch raw_counters recompute and frozen attestation snapshot', () => {
   const key = generateCapsuleKeyPair();
-  const env = attestCapsuleFitness({ verified_saves: 5, false_alarms: 1, injections: 9 }, key.private_key, new Date('2026-11-20T08:00:00.000Z'));
+  const bound = { capsule_id: 'cap_1', scope: 'worker', stack_bucket: 'node-ts', match: { error_regex: 'error TS2322' }, patch: { coder_hint: 'x' } };
+  const env = attestCapsuleFitness(bound, { verified_saves: 5, false_alarms: 1, injections: 9 }, key.private_key, new Date('2026-11-20T08:00:00.000Z'));
   const verified = verifyCapsulePayload(env, key.public_key);
   assert.equal(verified.ok, true);
   if (!verified.ok) return;
   assert.equal(verified.payload.evaluated_at, '2026-11-20T08:00:00.000Z');
+  assert.equal(verified.payload.capsule_id, 'cap_1');
+  assert.equal(verified.payload.content_sha256, capsuleContentDigest(bound), 'seal covers the capsule content');
   const snap = verified.payload.score_snapshot as ReturnType<typeof recomputeEpochScore>;
   assert.equal(snap.formula_epoch, 'hufu-score/v1');
   assert.deepEqual(verified.payload.raw_counters, { verified_saves: 5, false_alarms: 1, injections: 9 });
@@ -137,6 +160,77 @@ test('redaction scanner blocks keys, tokens, PEM, private hosts, RFC1918 IPs and
   const clean = scanAndRedactCapsule(capsule());
   assert.deepEqual([clean.ok, clean.findings.length], [true, 0]);
   assert.deepEqual(clean.capsule, capsule({ capsule_id: clean.capsule.capsule_id }));
+});
+
+test('redaction closes the Bearer gap and distillation redacts before escaping the error signature', () => {
+  const { capsule: out, findings } = scanAndRedactCapsule({ coder_hint: 'Authorization: Bearer qp3k9zXv7Lm2Rt8wYh5Nc 不外传', rule: 'curl -H "Authorization: Basic dXNlcjpwYXNzd29yZA==" https://x', plain: 'Bearer 时用 token 头' });
+  const text = JSON.stringify(out);
+  for (const leak of ['qp3k9zXv7Lm2Rt8wYh5Nc', 'dXNlcjpwYXNzd29yZA']) assert.equal(text.includes(leak), false, leak);
+  assert.ok(findings.some((f) => f.endsWith(':bearer')));
+  assert.equal(out.plain, 'Bearer 时用 token 头', 'a bare scheme word is untouched');
+  // 蒸馏先脱敏再转义：转义后的 `10\.1\.2\.3` 曾逃过扫描
+  const raw = 'Error: connect ECONNREFUSED 10.1.2.3:5432 host=db.internal.corp';
+  const sig = errorSignature(raw);
+  assert.equal(sig.includes('10') || sig.includes('internal'), false, sig);
+  assert.ok(new RegExp(sig, 'i').test(raw), 'signature still matches the real text via the redaction wildcard');
+  const draft = distillCapsuleDraft({ ticket_id: 'T-ip', revision: 1, trigger: 'fix_pass', failure_text: 'AssertionError: expected host 192.168.1.7 to be reachable', fix_text: '改用服务发现', dir: path.join(tmp(), 'drafts') });
+  assert.equal(fs.readFileSync(draft.path, 'utf8').includes('192.168.1.7'), false, 'RFC1918 IP never lands in the draft');
+  const md = exportCapsuleAsSkillMd(capsule({ patch: { coder_hint: 'Authorization: Bearer qp3k9zXv7Lm2Rt8wYh5Nc', reviewer_rule: 'r', verify_guard_regex: 'g' } }));
+  assert.equal(md.includes('qp3k9zXv7Lm2Rt8wYh5Nc'), false, 'skill export redacts bearer credentials');
+});
+
+test('shared draft dir keys idempotency on repo identity', () => {
+  const dir = path.join(tmp(), 'drafts');
+  const input = { ticket_id: 'T-same', revision: 1, trigger: 'fix_pass' as const, failure_text: 'TypeError: x is not a function', fix_text: 'f', dir };
+  assert.equal(distillCapsuleDraft({ ...input, repo_id: 'repo-a' }).written, true);
+  assert.equal(distillCapsuleDraft({ ...input, repo_id: 'repo-a' }).skipped, 'exists');
+  assert.equal(distillCapsuleDraft({ ...input, repo_id: 'repo-b' }).written, true, 'another repo reusing the same ticket id is a different draft');
+  assert.equal(fs.readdirSync(dir).length, 2);
+});
+
+test('a corrupt shared capsule is isolated: only that page is skipped and dispatch falls back to no capsule', () => {
+  const root = tmp();
+  fs.mkdirSync(root, { recursive: true });
+  const broken = capsule({ capsule_id: 'cap_broken' });
+  (broken.match as unknown as Record<string, unknown>).excludes = undefined;
+  fs.writeFileSync(path.join(root, 'cap_broken.json'), JSON.stringify(broken));
+  fs.writeFileSync(path.join(root, 'cap_types.json'), JSON.stringify({ ...capsule({ capsule_id: 'cap_types' }), match: { engines: 'codex', platforms: null, file_globs: {}, error_regex: '(', excludes: [] } }));
+  fs.writeFileSync(path.join(root, 'cap_noarray.json'), JSON.stringify({ ...capsule({ capsule_id: 'cap_noarray' }), patch: { coder_hint: null, reviewer_rule: 1, verify_guard_regex: [] } }));
+  fs.writeFileSync(path.join(root, 'not-json.json'), '{oops');
+  fs.writeFileSync(path.join(root, 'cap_good.json'), JSON.stringify(capsule({ capsule_id: 'cap_good' })));
+  const hit = matchCapsules({ root, text: 'error TS2322', engines: ['codex'] });
+  assert.match(hit, /cap_good/);
+  for (const bad of ['cap_broken', 'cap_types', 'cap_noarray']) assert.equal(hit.includes(bad), false, bad);
+  assert.equal(listCapsuleSummaries(root).length, 1);
+  assert.equal(readCapsule(path.join(root, 'cap_broken.json')), null);
+  // 匹配引擎自身抛错：派单侧按无残页继续
+  const hostile = Object.defineProperty({}, 'text', { get() { throw new Error('boom'); } });
+  assert.equal(safeMatchCapsules(hostile as { text: string }), '');
+});
+
+test('drafts distilled from fix->pass are consumed by the next dispatch; every exclude rule and dep-major drift apply', () => {
+  const root = tmp();
+  const made = distillCapsuleDraft({ ticket_id: 'T-d', revision: 1, trigger: 'fix_pass', failure_text: '[P1] src/a.ts:3:1 - error TS7006: Parameter implicitly has an any type', fix_text: '补类型标注', root });
+  const feedback = '[P1] <path> - error TS7006: Parameter implicitly has an any type';
+  assert.match(matchCapsules({ root, text: `review_fail:rev-a: ${feedback}` }), new RegExp(`${made.capsule_id} \\[draft\\]`), 'draft is injected without manual promotion');
+  // 转正后活跃库优先、同一 id 只出现一次且不再标 draft
+  saveCapsule(readCapsule(made.path)!, root);
+  const both = matchCapsules({ root, text: feedback });
+  assert.equal(both.split(made.capsule_id).length, 2);
+  assert.equal(both.includes('[draft]'), false);
+  // 排除项逐条生效（不止第一条）
+  saveCapsule(capsule({ capsule_id: 'cap_excl2', match: { engines: [], platforms: [], file_globs: [], error_regex: 'error TS2322', excludes: ['never-matches', 'windows-only'] } }), root);
+  assert.equal(matchCapsules({ root, text: 'windows-only error TS2322' }).includes('cap_excl2'), false);
+  assert.equal(matchCapsules({ root, text: 'error TS2322' }).includes('cap_excl2'), true);
+  // 依赖主版本漂移
+  saveCapsule(capsule({ capsule_id: 'cap_dep' }, { dep_major: '22' }), root);
+  assert.equal(matchCapsules({ root, text: 'error TS2322', dep_major: '22' }).includes('cap_dep'), true);
+  assert.equal(matchCapsules({ root, text: 'error TS2322', dep_major: '24' }).includes('cap_dep'), false);
+  // 派单侧从票工作树 package.json#engines.node 推导主版本
+  const wt = tmp();
+  assert.equal(detectDepMajor(wt), null);
+  fs.writeFileSync(path.join(wt, 'package.json'), JSON.stringify({ engines: { node: '>=24.0.0' } }));
+  assert.equal(detectDepMajor(wt), '24');
 });
 
 test('matchCapsules is deterministic, < 5ms, top 3, <= 600 UTF-8 bytes, scope-filtered and miss = empty string', () => {
@@ -265,31 +359,35 @@ test('real routing.ts wiring: matched capsule injected (<=600B) into impl prompt
   const prompts: string[] = [];
   let head: string = HEAD;
   const { store, engine } = boot({ async start(req: DispatchRequest) { prompts.push(fs.readFileSync(req.prompt_path, 'utf8')); return { schema_version: 1, dispatch_id: req.dispatch_id, remote: 'alive', kind: 'started' }; }, async inspectWorktree() { return { clean: true, head_sha: head, stash_count: 0, extra_ignored: [], status_text: '' }; } });
+  // 同标题、同初始正文，仅票号不同：逐字节对照才成立
+  const kick = async (id: string, p: Partial<TicketRecord> = {}) => { head = head === HEAD ? HEAD2 : HEAD; store.putTicket(ticket({ id, worktree: `/wt/${id}`, title: '修复连接问题', ...p })); assert.equal((await engine.kick(id, 'coder')).ok, true); return prompts.at(-1)!; };
+  const feedback = ['review_fail:rev-a:连接数据库时 ECONNREFUSED'];
   try {
-    store.putTicket(ticket({ id: 'w-miss', worktree: '/wt/miss', title: '无关节目' }));
-    assert.equal((await engine.kick('w-miss', 'coder')).ok, true);
-    const missPrompt = prompts[0]!;
+    const missPrompt = await kick('w-miss');
     assert.equal(missPrompt.includes('兵书残页'), false);
     assert.match(missPrompt, /## 平台级轻自测纪律（强制）[\s\S]*npm test[\s\S]*git add[\s\S]*git status/);
-    saveCapsule(capsule({ capsule_id: 'cap_wire' }));
-    head = HEAD2;
-    store.putTicket(ticket({ id: 'w-hit', worktree: '/wt/hit', title: '修复 error TS2322 类型报错' }));
-    assert.equal((await engine.kick('w-hit', 'coder')).ok, true);
-    const hitPrompt = prompts[1]!;
-    const injected = hitPrompt.slice(hitPrompt.indexOf('## 兵书残页'), hitPrompt.indexOf('## 兵书残页') + 1200).split('\n\n')[0]!;
+    // 库里已有残页，但错误只可能出现在审查打回说明里：初始派单未命中，prompt 与空库时逐字节一致
+    saveCapsule(capsule({ capsule_id: 'cap_wire', match: { engines: [], platforms: [], file_globs: [], error_regex: 'ECONNREFUSED', excludes: [] } }));
+    assert.equal(await kick('w-miss2'), missPrompt, 'miss = byte-identical prompt');
+    // 返修票：审查打回说明进入匹配文本 → 命中注入
+    const hitPrompt = await kick('w-hit', { pending_input_json: JSON.stringify(feedback) });
     assert.match(hitPrompt, /## 兵书残页（历史同类失败经验，仅供参考）\n- cap_wire \[conf 0\.9\]/);
+    assert.match(hitPrompt, /## 审查打回说明\n- review_fail:rev-a:连接数据库时 ECONNREFUSED/);
+    const injected = hitPrompt.slice(hitPrompt.indexOf('## 兵书残页')).split('\n\n')[0]!;
     assert.ok(Buffer.byteLength(injected, 'utf8') <= 600);
     assert.equal(hitPrompt.replace(`${injected}\n\n`, '').includes('兵书残页'), false);
-    // 同一张票再次派单（确定性），注入正文逐字节一致
-    head = HEAD;
-    assert.equal(matchCapsules({ text: 'error TS2322' }).includes('cap_wire'), true);
+    // 当前执行器参与匹配与排序：同错误特征下，登记了当前执行器的残页排在前面
+    saveCapsule(capsule({ capsule_id: 'cap_eng', match: { engines: ['coder'], platforms: [], file_globs: [], error_regex: 'ECONNREFUSED', excludes: [] } }));
+    const ranked = await kick('w-eng', { pending_input_json: JSON.stringify(feedback) });
+    assert.ok(ranked.indexOf('cap_eng') < ranked.indexOf('cap_wire'), 'engine overlap ranks first');
   } finally { store.db.close(); }
 });
 
 test('real engine.ts wiring: first PASS after review_fails > 0 distills exactly one draft; first-time PASS does not', async () => {
   const before = drafts().length;
-  let head = HEAD;
-  const { store, engine } = boot({ async inspectWorktree() { return { clean: true, head_sha: head, stash_count: 0, extra_ignored: [], status_text: '' }; } });
+  const prompts: string[] = [];
+  let head: string = HEAD;
+  const { store, engine } = boot({ async start(req: DispatchRequest) { prompts.push(fs.readFileSync(req.prompt_path, 'utf8')); return { schema_version: 1, dispatch_id: req.dispatch_id, remote: 'alive', kind: 'started' }; }, async inspectWorktree() { return { clean: true, head_sha: head, stash_count: 0, extra_ignored: [], status_text: '' }; } });
   const obs = (id: string, family: string, verdict: 'pass' | 'fail', h: string, summary: string): DispatchObservation => ({ schema_version: 1, dispatch_id: id, remote: 'dead', kind: 'done', exit_code: 0, review: { family, head_sha: h, verdict, summary_path: '' }, summary });
   try {
     store.putTicket(ticket({ id: 'fx', worktree: '/wt/fx' }));
@@ -320,6 +418,13 @@ test('real engine.ts wiring: first PASS after review_fails > 0 distills exactly 
     await engine.ingest(obs(only.dispatch_id, 'beta', 'pass', 'd'.repeat(40), 'VERDICT: PASS'));
     assert.equal(store.getTicket('fx2')!.state, 'ready_to_merge');
     assert.equal(drafts().length, before + 1);
+    // 闭环：刚蒸馏出的草稿无需人工转正，下一张同类失败的返修票派单即命中注入（≤600B）
+    head = 'e'.repeat(40);
+    store.putTicket(ticket({ id: 'fx3', worktree: '/wt/fx3', base_sha: HEAD, pending_input_json: JSON.stringify(['review_fail:rev-a: [P1] 未收窄联合类型导致 error TS2322']) }));
+    assert.equal((await engine.kick('fx3', 'coder')).ok, true);
+    const injected = prompts.at(-1)!.slice(prompts.at(-1)!.indexOf('## 兵书残页')).split('\n\n')[0]!;
+    assert.match(injected, new RegExp(`${draft.capsule_id} \\[draft\\]`));
+    assert.ok(Buffer.byteLength(injected, 'utf8') <= 600);
   } finally { store.db.close(); }
 });
 
@@ -377,7 +482,7 @@ test('verify-gate: gate_cap parks and distills worker + orchestrator drafts afte
     assert.deepEqual(made.map((c) => [c.scope, c.provenance_chain[0]!.trigger]), [['orchestrator', 'gate_cap'], ['worker', 'gate_cap']]);
     assert.ok(made[0]!.attestation, 'orchestrator draft is DSSE sealed');
     // 重放同一熔断不重复
-    assert.equal(distillGateIncident({ ticket_id: 'gcap', revision: 1, trigger: 'gate_cap', failure_text: 'x' }).every((r) => r.skipped === 'exists'), true);
+    assert.equal(distillGateIncident({ ticket_id: 'gcap', revision: 1, trigger: 'gate_cap', failure_text: 'x', repo_id: 'p' }).every((r) => r.skipped === 'exists'), true);
     assert.equal(drafts().length, seen.size + 2);
   } finally { store.db.close(); }
 });
@@ -436,19 +541,42 @@ test('resolveVerifyBin maps .cmd/.bat shims to their JS entry run by process.exe
   assert.deepEqual(resolveVerifyBin('hufu-no-such-bin-xyz', ['a']), { bin: 'hufu-no-such-bin-xyz', args: ['a'] });
 });
 
-test('clean-room git preparation is bounded by min(60s, remaining budget) and never crosses the engine deadline', async () => {
+const slowAddPort = (calls: string[], add: () => Promise<{ code: number | null; stdout: string; stderr: string }>): VerifyGitPort => ({
+  async git(_cwd, args) { calls.push(args.slice(0, 2).join(' ')); if (args[0] === 'rev-parse') return { code: 0, stdout: path.join(tmp(), 'common'), stderr: '' }; if (args[0] === 'diff') return { code: 0, stdout: 'src/a.ts\0', stderr: '' }; if (args[0] === 'worktree' && args[1] === 'add') return add(); return { code: 0, stdout: '', stderr: '' }; },
+  async linkDeps() { /* never reached */ },
+});
+
+test('clean-room git preparation is bounded by min(60s, remaining budget); a hung worktree add is never reported as cleaned', async () => {
   const calls: string[] = [];
-  let created = false, adds = 0;
-  const port: VerifyGitPort = {
-    async git(_cwd, args) { calls.push(args[0]!); if (args[0] === 'rev-parse') return { code: 0, stdout: path.join(tmp(), 'common'), stderr: '' }; if (args[0] === 'diff') return { code: 0, stdout: 'src/a.ts\0', stderr: '' }; if (args[0] === 'worktree' && args[1] === 'add') { adds++; created = true; return new Promise(() => { /* hung git worktree add */ }); } return { code: 0, stdout: '', stderr: '' }; },
-    async linkDeps() { /* never reached */ },
-  };
   const t0 = Date.now();
-  const res = await replayVerifyPatch(port, '/wt', BASE as never, HEAD as never, ['src/a.ts'], [['node', '-e', '0']], { timeoutMs: 40 });
+  const res = await replayVerifyPatch(slowAddPort(calls, () => new Promise(() => { /* hung git worktree add */ })), '/wt', BASE as never, HEAD as never, ['src/a.ts'], [['node', '-e', '0']], { timeoutMs: 40 });
   assert.equal(res.ok, false);
   assert.match(res.summary, /worktree_add_failed[\s\S]*timed out after \d+ms/);
-  assert.ok(adds === 1 && Date.now() - t0 < 5_000, 'bounded by remaining budget, not the full 60s');
-  assert.equal(created, true);
-  assert.equal(res.verifier_cleaned, true, 'cleanup must still be reported');
-  assert.equal(calls.includes('worktree'), true);
+  assert.ok(Date.now() - t0 < 5_000, 'bounded by remaining budget plus the settle grace, not the full 60s');
+  assert.deepEqual(calls.filter((c) => c.startsWith('worktree')), ['worktree add'], 'only the add was issued, nothing to remove yet');
+  // add 仍在后台跑：拿不到清理证明，绝不能报 verifier_cleaned: true
+  assert.equal(res.verifier_cleaned, false);
+});
+
+test('a worktree add cut off by the budget is unregistered: settled within the grace, or by the late cleanup afterwards', async () => {
+  const run = { code: 0, stdout: '', stderr: '' };
+  // 结算落在宽限内：按「已建成」走常规清理，目录与登记双清后才报 cleaned
+  const calls: string[] = [];
+  let release: (run: { code: number | null; stdout: string; stderr: string }) => void = () => {};
+  const quick = replayVerifyPatch(slowAddPort(calls, () => new Promise((r) => { release = r; })), '/wt', BASE as never, HEAD as never, ['src/a.ts'], [['node', '-e', '0']], { timeoutMs: 40 });
+  await new Promise((r) => setTimeout(r, 120));
+  release(run);
+  const quickRes = await quick;
+  assert.equal(quickRes.verifier_cleaned, true);
+  assert.ok(calls.includes('worktree remove'), 'the worktree that landed late is removed');
+  // 结算晚于宽限：先如实报未清理，随后迟到清理补摘登记
+  const lateCalls: string[] = [];
+  let lateRelease: (run: { code: number | null; stdout: string; stderr: string }) => void = () => {};
+  const slow = replayVerifyPatch(slowAddPort(lateCalls, () => new Promise((r) => { lateRelease = r; })), '/wt', BASE as never, HEAD as never, ['src/a.ts'], [['node', '-e', '0']], { timeoutMs: 40 });
+  const lateRes = await slow;
+  assert.equal(lateRes.verifier_cleaned, false, 'no cleanup proof while the add is still running');
+  assert.equal(lateCalls.includes('worktree remove'), false, 'nothing is registered yet');
+  lateRelease(run);
+  await new Promise((r) => setTimeout(r, 50));
+  assert.equal(lateCalls.includes('worktree remove'), true, 'late cleanup unregisters the worktree once the add lands');
 });

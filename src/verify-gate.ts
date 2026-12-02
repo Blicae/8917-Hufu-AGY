@@ -16,20 +16,10 @@ export const BOOT_ID = crypto.randomBytes(8).toString('hex');
 
 /** 先整段脱敏再截断，避免令牌被 160 字边界切碎后绕过识别，并覆盖 API_KEY 一类键值。 */
 export const redactAuditText = (s: string): string => redactInlineDiff(redactSecrets(s).text);
-export const clipNote = (s?: string): string | undefined => {
-  if (!s) return undefined;
-  const t = redactAuditText(s).replace(/\s+/g, ' ').trim();
-  return t ? [...t].slice(0, 160).join('') : undefined;
-};
-export const pay = (base: Record<string, unknown>, note?: string): Record<string, unknown> => {
-  const summary = clipNote(note);
-  return summary ? { ...base, summary } : base;
-};
+export const clipNote = (s?: string): string | undefined => { if (!s) return undefined; const t = redactAuditText(s).replace(/\s+/g, ' ').trim(); return t ? [...t].slice(0, 160).join('') : undefined; };
+export const pay = (base: Record<string, unknown>, note?: string): Record<string, unknown> => { const summary = clipNote(note); return summary ? { ...base, summary } : base; };
 export function pendingLines(raw: string | null | undefined): string[] {
-  try {
-    const v = JSON.parse(raw || '[]') as unknown;
-    return Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string') : [];
-  } catch { return []; }
+  try { const v = JSON.parse(raw || '[]') as unknown; return Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string') : []; } catch { return []; }
 }
 
 const gitReadEnv = (): NodeJS.ProcessEnv => ({ ...buildWorkerEnv(), GIT_TERMINAL_PROMPT: '0' });
@@ -115,6 +105,8 @@ const runOneVerify = (t: TicketRecord, argv: string[]) => runVerifyCommand(t.wor
 
 const VERIFY_CMD_TIMEOUT_MS = 120_000, SHARED_DEPS = ['node_modules', '.venv'] as const;
 export const VERIFY_GIT_TIMEOUT_MS = 60_000;
+/** 收尾时等待被掐断的 `worktree add` 结算的宽限：超过即挂迟到清理并按未清理上报，不无限等待。 */
+const VERIFY_ADD_GRACE_MS = 1_500;
 /** verify-patch op 的传输上限：8 条命令 × 120s 加 git 准备/清理余量，须大于远端 worker 自身的总预算。 */
 export const VERIFY_PATCH_OP_TIMEOUT_MS = 1_100_000;
 /** verify-patch 只判范围（无校验命令）：一次 git diff 加 ssh 连接余量。 */
@@ -204,11 +196,13 @@ export async function replayVerifyPatch(port: VerifyGitPort, worktree: string, b
   // 净室准备阶段（建裁判树前的 common-dir / worktree add / 重放补丁）的 git 一律受 min(60s, 剩余预算) 约束，不越过引擎 deadline；范围判定的首次 diff 不在此列。
   const timers = new Set<NodeJS.Timeout>();
   let scoped = false;
+  // 被时限掐断的 `git worktree add` 并不会停：留住它的底层 Promise，收尾时据此决定是否还要摘登记。
+  const add: { run: ReturnType<VerifyGitFn> | null } = { run: null };
   const boundedGit: VerifyGitFn = async (cwd, args) => {
     if (!scoped) { scoped = true; return port.git(cwd, args); }
-    const ms = Math.max(1, Math.min(VERIFY_GIT_TIMEOUT_MS, deadline - Date.now()));
-    const timeout = new Promise<{ code: null; stdout: string; stderr: string }>((r) => { timers.add(setTimeout(() => r({ code: null, stdout: '', stderr: `git ${args[0]} timed out after ${ms}ms` }), ms)); });
-    return Promise.race([port.git(cwd, args), timeout]);
+    const run = port.git(cwd, args); if (args[0] === 'worktree' && args[1] === 'add') add.run = run;
+    const timeout = new Promise<{ code: null; stdout: string; stderr: string }>((r) => { const ms = Math.max(1, Math.min(VERIFY_GIT_TIMEOUT_MS, deadline - Date.now())); timers.add(setTimeout(() => r({ code: null, stdout: '', stderr: `git ${args[0]} timed out after ${ms}ms` }), ms)); });
+    return Promise.race([run, timeout]);
   };
   let result: VerifyPatchDetail = verifyPatchFail('verify_patch: diff_read_failed'), created = false;
   const safeGit = async (args: string[]) => { try { return await port.git(worktree, args); } catch { return null; } };
@@ -216,6 +210,11 @@ export async function replayVerifyPatch(port: VerifyGitPort, worktree: string, b
   catch (e) { result = verifyPatchFail(`verify_patch: ${(e as Error).message.slice(0, 300)}`); }
   finally {
     for (const timer of timers) clearTimeout(timer);
+    // add 被掐断时先限时等它结算：成功即按「已建成」走常规清理；逾期仍在跑则挂迟到清理，并如实报未清理（拿不到清理证明绝不报成功）。
+    const grace = new Promise<'pending'>((r) => { timers.add(setTimeout(() => r('pending'), VERIFY_ADD_GRACE_MS)); });
+    const settled = add.run ? await Promise.race([add.run.then((run) => run, () => null), grace]) : null;
+    for (const timer of timers) clearTimeout(timer);
+    if (settled && settled !== 'pending' && settled.code === 0) created = true;
     // Windows 上 git worktree remove 不跟随 junction 却会留下链接骨架：先摘共享依赖软链，再移除登记，最后兜底清目录。
     for (const name of SHARED_DEPS) { try { fs.unlinkSync(path.join(verifier, name)); } catch { try { fs.rmdirSync(path.join(verifier, name)); } catch { /* absent */ } } }
     // 目录被刚掐断的命令进程占着时 remove 会短暂失败：稍候重试，成功后登记与目录一并移除（兜底删目录只会留下登记）。
@@ -224,9 +223,10 @@ export async function replayVerifyPatch(port: VerifyGitPort, worktree: string, b
       if (attempt < 3) await new Promise((resolve) => setTimeout(resolve, 200 * (attempt + 1)));
     }
     try { fs.rmSync(holder, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }); } catch { /* locked file */ }
-    // 目录与 Git 工作树登记须双双移除才算清理干净：remove 失败后兜底删目录会留下登记；登记列表读不到同样按未清理处理，交给门禁阻断进审。
+    if (settled === 'pending') void add.run!.then(async (run) => { if (run.code === 0) { await safeGit(['worktree', 'remove', '--force', verifier]); try { fs.rmSync(holder, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }); } catch { /* locked file */ } } }, () => undefined);
+    // 目录与 Git 工作树登记须双双移除才算清理干净：remove 失败后兜底删目录会留下登记；登记列表读不到、或 add 仍在跑，同样按未清理处理，交给门禁阻断进审。
     const list = created ? await safeGit(['worktree', 'list', '--porcelain']) : null;
-    result = { ...result, verifier_cleaned: !fs.existsSync(verifier) && (!created || (list?.code === 0 && !parseWtEntry(list.stdout, verifier).registered)) };
+    result = { ...result, verifier_cleaned: settled !== 'pending' && !fs.existsSync(verifier) && (!created || (list?.code === 0 && !parseWtEntry(list.stdout, verifier).registered)) };
   }
   return result;
 }
@@ -358,7 +358,7 @@ export class EngineGates {
     if (set.size < 3) return false;
     // 微任务延后到 COMMIT 之后才落盘候选兵书残页：事务内不留任何文件 IO 之外的副作用，蒸馏失败也不影响熔断。
     const { id, revision, title: subject } = cur;
-    queueMicrotask(() => distillGateIncident({ ticket_id: id, revision, trigger: 'gate_cap', title: subject, failure_text: detail }));
+    queueMicrotask(() => distillGateIncident({ ticket_id: id, revision, trigger: 'gate_cap', title: subject, failure_text: detail, repo_id: this.engine.project, worktree: cur.worktree }));
     cur.state = 'waiting_human';
     this.store.saveTicket(cur);
     const body = `${detail}\n\n本轮编码已连续 ${set.size} 次未通过进审门禁（最多允许 2 轮自动返修），已暂停自动重跑以防空转。\n可用动作：retry_impl 继续返修；stop 终止。`;
@@ -461,7 +461,7 @@ export class EngineGates {
       return true;
     });
     // 校验进程 ENOENT / 超时属编排层经验：事务提交后以微任务蒸馏带封签的 orchestrator 残页，供主会话软消费。
-    if (done && /\bENOENT\b|\bETIMEDOUT\b|timed out/i.test(output)) queueMicrotask(() => distillGateIncident({ ticket_id: t.id, revision: rev, trigger: 'verify_infra', title: t.title, failure_text: clipped }, ['orchestrator']));
+    if (done && /\bENOENT\b|\bETIMEDOUT\b|timed out/i.test(output)) queueMicrotask(() => distillGateIncident({ ticket_id: t.id, revision: rev, trigger: 'verify_infra', title: t.title, failure_text: clipped, repo_id: this.engine.project }, ['orchestrator']));
     return done;
   }
   /** 命令全部通过后复核：占位仍归本次、工作树干净且 HEAD 未动、票据仍可进审。 */
