@@ -229,7 +229,7 @@ test('self-hosted GitLab tracker commands use the origin host and repository cwd
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'hufu-glab-host-'));
   try {
     git(root, ['init', '-b', 'main']);
-    git(root, ['remote', 'add', 'origin', 'https://gitlab.example.com/grp/proj.git']);
+    git(root, ['remote', 'add', 'origin', 'https://gitlab.example.com:12345/grp/proj.git']);
     const calls: Array<{ args: string[]; cwd?: string }> = [];
     const exec: RunnerExec = async (_bin, args, opts) => {
       calls.push({ args, cwd: opts.cwd });
@@ -239,8 +239,8 @@ test('self-hosted GitLab tracker commands use the origin host and repository cwd
     const adapter = createAdapter(cfg(), { exec, repoDir: root });
     const snap = await adapter.probeTracker('grp/proj', 4);
     assert.equal(snap.target_tip, TIP);
-    assert.deepEqual(calls[0], { args: ['mr', 'view', '4', '-R', 'gitlab.example.com/grp/proj', '-F', 'json'], cwd: root });
-    assert.deepEqual(calls[1], { args: ['api', 'projects/grp%2Fproj/repository/branches/main', '--hostname', 'gitlab.example.com'], cwd: root });
+    assert.deepEqual(calls[0], { args: ['mr', 'view', '4', '-R', 'gitlab.example.com:12345/grp/proj', '-F', 'json'], cwd: root });
+    assert.deepEqual(calls[1], { args: ['api', 'projects/grp%2Fproj/repository/branches/main', '--hostname', 'gitlab.example.com:12345'], cwd: root });
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
 

@@ -1388,7 +1388,7 @@ def _pm_positionals(args) -> list:
     return out
 
 def _test_command(argv) -> bool:
-    # “明显是测试命令”的判定与 verify-gate.ts 同构：node --test、pytest、unittest、vitest、jest、mocha、playwright test、ava，
+    # “明显是测试命令”的判定与 verify-counts.ts 同构：node --test、pytest、unittest、vitest、jest、mocha、playwright test、ava，
     # 以及 npm / pnpm / yarn / npx 的测试脚本与透传入口（npm test、yarn run test:unit、npx jest）；构建、装包命令不在其列。
     if not argv:
         return False

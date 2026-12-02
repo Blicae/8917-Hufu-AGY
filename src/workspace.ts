@@ -33,7 +33,7 @@ export function remoteHost(url: string): string {
   if (!raw) return '';
   let host = '', rest = '';
   if (raw.includes('://')) {
-    try { const u = new URL(raw); host = u.hostname.toLowerCase(); rest = u.pathname.replace(/^\/+|\/+$/g, ''); } catch { return ''; }
+    try { const u = new URL(raw); host = u.host.toLowerCase(); rest = u.pathname.replace(/^\/+|\/+$/g, ''); } catch { return ''; }
   } else {
     const m = raw.match(/^(?:[^@]+@)?([^:/]+)[:/](.+)$/);
     if (!m?.[1] || !m[2]) return '';
@@ -53,7 +53,7 @@ export function parseOriginTracker(url: string): { kind: 'github' | 'gitlab' | '
   } else {
     try {
       const parsed = new URL(raw);
-      host = parsed.hostname.toLowerCase();
+      host = parsed.host.toLowerCase();
       if (['https:', 'http:', 'ssh:'].includes(parsed.protocol)) pathname = parsed.pathname;
     } catch {}
   }
