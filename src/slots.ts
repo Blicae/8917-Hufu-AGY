@@ -38,10 +38,16 @@ export interface SlotWavePlan {
 }
 export interface SlotWaveConflict { ok: false; error: 'unknown_slot' | 'duplicate_task' | 'dep_cycle' | 'write_set_conflict'; detail: string; conflicts?: Array<[string, string]> }
 
-/** 写集物理重叠：同路径或互为目录前缀；空写集等于全仓，和任何同波任务都重叠。 */
-export function writeSetsOverlap(a: readonly string[], b: readonly string[]): boolean {
+/** 目标工作树的路径大小写语义（对应 git `core.ignorecase`）。缺省按本平台默认文件系统：Windows / macOS 不敏感，Linux 敏感。
+ *  判错方向是安全的：把敏感盘当成不敏感只会多串行一次，反过来才会把指向同一文件的写集编进同一并行波次。 */
+const defaultIgnoreCase = (): boolean => process.platform === 'win32' || process.platform === 'darwin';
+
+/** 写集物理重叠：同路径或互为目录前缀；空写集等于全仓，和任何同波任务都重叠。路径先归一（反斜杠、尾斜杠），
+ *  大小写不敏感的工作树上再折叠大小写：`src/Foo.ts` 与 `src/foo.ts` 是同一个文件。 */
+export function writeSetsOverlap(a: readonly string[], b: readonly string[], ignoreCase = defaultIgnoreCase()): boolean {
   if (!a.length || !b.length) return true;
-  return a.some((x) => b.some((y) => x === y || x.startsWith(`${y}/`) || y.startsWith(`${x}/`)));
+  const fold = (raw: string) => { const p = normalizeRepoPath(raw) ?? raw; return ignoreCase ? p.toLowerCase() : p; }, xs = a.map(fold), ys = b.map(fold);
+  return xs.some((x) => ys.some((y) => x === y || x.startsWith(`${y}/`) || y.startsWith(`${x}/`)));
 }
 
 /** 依赖分层：有依赖的任务排到其前置任务之后；外部依赖视为已满足，成环返回 false。 */
@@ -66,21 +72,21 @@ function levelTasks(tasks: readonly SlotTask[]): Map<string, number> | null {
   return waveOf;
 }
 
-/** 把任务编译成并行波次：校验同波写集物理不相交、按 `port_base + idx * port_stride` 错峰分配端口，并按本机健康区给出溢出主机建议。 */
-export function compileSlotWave(slotId: string, tasks: readonly SlotTask[], opts: { health?: HostHealthSnapshot | null; sshHosts?: readonly string[] } = {}): SlotWavePlan | SlotWaveConflict {
+/** 把任务编译成并行波次：校验同波写集物理不相交（按 `opts.ignoreCase` 给出的目标工作树大小写语义判重）、按 `port_base + idx * port_stride` 错峰分配端口，并按本机健康区给出溢出主机建议。 */
+export function compileSlotWave(slotId: string, tasks: readonly SlotTask[], opts: { health?: HostHealthSnapshot | null; sshHosts?: readonly string[]; ignoreCase?: boolean } = {}): SlotWavePlan | SlotWaveConflict {
   const slot = GOLDEN_SLOTS.find((s) => s.id === slotId);
   if (!slot) return { ok: false, error: 'unknown_slot', detail: `unknown golden slot: ${slotId}` };
   const ids = tasks.map((t) => t.id), dup = ids.find((id, i) => ids.indexOf(id) !== i);
   if (dup !== undefined) return { ok: false, error: 'duplicate_task', detail: `duplicate task id: ${dup}` };
   const waveOf = levelTasks(tasks);
   if (!waveOf) return { ok: false, error: 'dep_cycle', detail: 'dependency cycle among depends_on' };
-  const files = new Map(tasks.map((t) => [t.id, (t.allowed_files ?? []).map((p) => normalizeRepoPath(p) ?? p)]));
+  const ignoreCase = opts.ignoreCase ?? defaultIgnoreCase(), files = new Map(tasks.map((t) => [t.id, t.allowed_files ?? []]));
   const mates = new Map<number, string[]>();
   for (const t of tasks) { const w = waveOf.get(t.id)!; mates.set(w, [...(mates.get(w) ?? []), t.id]); }
   const conflicts: Array<[string, string]> = [];
   for (const group of mates.values()) {
     for (let i = 0; i < group.length; i += 1) for (let j = i + 1; j < group.length; j += 1) {
-      if (writeSetsOverlap(files.get(group[i]!)!, files.get(group[j]!)!)) conflicts.push([group[i]!, group[j]!]);
+      if (writeSetsOverlap(files.get(group[i]!)!, files.get(group[j]!)!, ignoreCase)) conflicts.push([group[i]!, group[j]!]);
     }
   }
   if (conflicts.length) return { ok: false, error: 'write_set_conflict', detail: `allowed_files overlap within a parallel wave: ${conflicts.map(([a, b]) => `${a}×${b}`).join(', ')}`, conflicts };

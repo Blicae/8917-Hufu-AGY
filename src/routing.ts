@@ -3,10 +3,11 @@ import path from 'node:path';
 import type { HufuEngine } from './engine.ts';
 import { buildReviewPrompt, guidance, lastFailedReview, skillList, takeoverCardBody as renderTakeoverCard, type PromptHost, type ReviewSiblingHint } from './review-prompt.ts';
 import { parseTicketThinkingTag, rankCandidates, type RankContext } from './route-rank.ts';
+import { SANDBOX_INIT, bayesHistory, scorecardHistory } from './scorecard.ts';
 import { effectiveExecutors, isSha40, normalizeFamilyName, resolveExecutorFamily, type DispatchRecord, type DispatchObservation, type RoutingConfig, type SessionPolicy, type Sha40, type TicketRecord } from './types.ts';
 import { pendingLines, redactAuditText, type EngineAudit, type EngineGates } from './verify-gate.ts';
 export { DEF_REV_POOL, familyOf, reviewExecutors } from './types.ts';
-export { FULL_SUMMARY_MAX, extractReviewBlockers } from './review-prompt.ts';
+export { FULL_SUMMARY_MAX, extractReviewBlockers, trustedSummaryPath } from './review-prompt.ts';
 export type { ReviewSiblingHint } from './review-prompt.ts';
 
 export function executorFreezeKey(executor: string, host?: string): string {
@@ -29,6 +30,9 @@ export function isReviewSandboxInitFailure(obs: Pick<DispatchObservation, 'kind'
   const text = [obs.summary, obs.ask?.text, obs.ask?.title].filter((s): s is string => typeof s === 'string').join('\n').trim();
   return text.length > 0 && text.length <= 600 && !SUBSTANTIVE_RE.test(text) && SANDBOX_RE.test(text);
 }
+/** 审查收口落库的 error_code：runner 结构化码优先；文本型沙箱初始化故障记 `SANDBOX_INIT`，评分按基建故障豁免，不算审查器的业务失败。 */
+export const reviewErrorCode = (obs: Pick<DispatchObservation, 'error_code' | 'kind' | 'summary' | 'ask' | 'review'>): string =>
+  obs.error_code ?? (isReviewSandboxInitFailure(obs) ? SANDBOX_INIT : 'review_error');
 
 /** 票级超时覆盖：换算成毫秒后优先于执行器/主机默认超时。 */
 const ticketTimeoutReq = (t: Pick<TicketRecord, 'timeout_seconds'>): { timeout_ms?: number } => {
@@ -48,6 +52,7 @@ export function writeRunFile(file: string, text: string): string {
   return file;
 }
 
+const BAYES_HISTORY_DAYS = 7;
 type RoutingHost = Pick<HufuEngine,
   'store' | 'adapter' | 'project' | 'workflow' | 'maxReview' | 'maxStart' | 'maxHops' | 'trackerKind' |
   'executors' | 'sshHosts' | 'families' | 'routing' | 'telemetryMode' | 'getTelemetry' | 'policyKey' |
@@ -97,7 +102,7 @@ export class EngineRouting {
     const cap = effectiveExecutors(this.engine.executors, this.engine.sshHosts, host)[ex]?.max_concurrency;
     return typeof cap === 'number' && Number.isInteger(cap) && cap >= 1 ? cap : null;
   }
-  private routeSignals(ticketId: string | undefined, role: 'impl' | 'review', host?: string): Pick<RankContext, 'inFlight' | 'ticketTimedOut' | 'hostTimeouts'> {
+  private routeSignals(ticketId: string | undefined, role: 'impl' | 'review', host?: string): Pick<RankContext, 'inFlight' | 'ticketTimedOut' | 'hostTimeouts' | 'bayes' | 'priorMean'> {
     const inFlight: Record<string, number> = {}, ticketTimedOut = new Set<string>();
     const hostTimeouts: Record<string, { n: number; lastTimeoutAt?: string | null; lastSuccessAt?: string | null }> = {};
     if (host) {
@@ -126,7 +131,8 @@ export class EngineRouting {
       const timed = this.store.db.prepare(`SELECT DISTINCT executor FROM dispatches WHERE ticket_id=? AND role=? AND error_code='INFRA_TIMEOUT'`).all(ticketId, role) as Array<{ executor: string }>;
       for (const r of timed) ticketTimedOut.add(r.executor);
     }
-    return { inFlight, ticketTimedOut, hostTimeouts };
+    // P-02：主机级信号再带一份近 7 天评分卡折成的贝叶斯历史，编码与复核入口共用；没有历史时 priorMean 为 0，乘子恒为 1。
+    return { inFlight, ticketTimedOut, hostTimeouts, ...(host ? bayesHistory(scorecardHistory(this.store.db, BAYES_HISTORY_DAYS, new Date(), { host })) : {}) };
   }
   private rankCandidates(role: 'impl' | 'review', rawPool: readonly string[], ctx: RankContext & { ignoreTelemetry?: boolean }, ticket?: Pick<TicketRecord, 'id' | 'start_fails' | 'review_fails'>) {
     const { routing, telemetryMode } = this.engine;
@@ -583,10 +589,11 @@ export class EngineRouting {
     const reviewRound = typeof bound?.review_round === 'number' && Number.isFinite(bound.review_round) ? bound.review_round : (t.review_fails + 1);
     return { reviewBase: isSha40(bound?.diff_base) ? String(bound!.diff_base) : fallbackBase, mergeBase, reviewRound, isIncremental: bound?.is_incremental === true, prevFail: reviewRound >= 2 ? lastFailedReview(this.prompts, t.id) : null };
   }
-  /** 备选审查器：沿用既有审查排序，只叠加硬约束——排除本轮已在座/已失败的执行器、作者家族与同族重复。 */
+  /** 备选审查器：沿用既有审查排序，只叠加硬约束——`excludeExecutors` 里本轮已落库或已绑定的席位（含故障席位）连同其家族全部排除，再加作者家族与同族去重。 */
   pickFallbackReviewExecutor(ticket: TicketRecord, excludeExecutors: readonly string[]): string | undefined {
     const picked = this.reviewSelection(this.implAuthorFamilies(ticket), false, ticket.host, this.ticketTags(ticket), false, ticket);
-    return picked.eligible.find((ex) => !excludeExecutors.includes(ex));
+    const banned = new Set(excludeExecutors.map((ex) => this.fam(ex, ticket.host)));
+    return picked.eligible.find((ex) => !excludeExecutors.includes(ex) && !banned.has(this.fam(ex, ticket.host)));
   }
   /** 沙箱初始化故障顺延：同轮同 head 原地改派备选异族审查器并顶替其审查席位，不消耗 review_fails；无备选交回 finishStuckReview 挂卡。 */
   async reviewFallback(dispatchId: string, obs: DispatchObservation, ledger?: Parameters<RoutingHost['store']['finishDispatch']>[5]): Promise<boolean> {
@@ -597,11 +604,14 @@ export class EngineRouting {
       const bound = this.store.lastPayload(t.id, 'review_bound'), handle = cur.remote_handle ?? '';
       if (!bound || !Array.isArray(bound.executors)) return null;
       const seated = (this.store.db.prepare(`SELECT executor FROM dispatches WHERE ticket_id=? AND revision=? AND role='review' AND IFNULL(remote_handle,'')=?`).all(t.id, t.revision, handle) as Array<{ executor: string }>).map((r) => r.executor);
+      // 分批双审时其余席位可能已绑定但尚未派发（没有 dispatch 行）：只看已落库派发会把 [A, B] 改成 [B, B]，所以已绑定席位及其家族同样排除。
+      const boundSeats = bound.round_handle === handle && Array.isArray(bound.executors) ? (bound.executors as unknown[]).filter((ex): ex is string => typeof ex === 'string') : [];
+      const taken = [...new Set([...boundSeats, ...seated])];
       const done = Number((this.store.db.prepare(`SELECT COUNT(*) AS c FROM audit_log a JOIN dispatches rd ON rd.dispatch_id=a.dispatch_id WHERE a.ticket_id=? AND a.event_type='review_fallback' AND IFNULL(rd.remote_handle,'')=?`).get(t.id, handle) as { c: number }).c);
       if (done >= this.engine.reviewPool.length) return null;
-      const next = this.pickFallbackReviewExecutor(t, seated);
+      const next = this.pickFallbackReviewExecutor(t, taken);
       if (!next) return null;
-      this.store.finishDispatch(cur.dispatch_id, 'error', obs.error_code ?? 'SANDBOX_INIT', obs.exit_code ?? 1, null, ledger);
+      this.store.finishDispatch(cur.dispatch_id, 'error', obs.error_code ?? SANDBOX_INIT, obs.exit_code ?? 1, null, ledger);
       const nd = this.engine.blank(t, 'review', next, this.fam(next, t.host), handle);
       this.store.insertDispatch(nd);
       this.audit(t.id, 'review_fallback', `沙箱故障顺延 ${cur.executor}→${next}`, cur.dispatch_id, { from: cur.executor, to: next, round_handle: handle });

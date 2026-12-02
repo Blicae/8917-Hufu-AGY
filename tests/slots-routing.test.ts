@@ -4,14 +4,14 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { HufuEngine } from '../src/engine.ts';
-import { FULL_SUMMARY_MAX, extractReviewBlockers } from '../src/review-prompt.ts';
+import { FULL_SUMMARY_MAX, extractReviewBlockers, trustedSummaryPath } from '../src/review-prompt.ts';
 import { applyBayesianFactor, rankCandidates } from '../src/route-rank.ts';
-import { DEF_ROUTING, isReviewSandboxInitFailure } from '../src/routing.ts';
+import { DEF_ROUTING, isReviewSandboxInitFailure, reviewErrorCode } from '../src/routing.ts';
 import { RAW_TAIL_MAX, RUNNER_SUMMARY_MAX, runnerResultSummary } from '../src/runner-shared.ts';
-import { computeAvgCostUsd, computeBayesianScore, computeNetInterceptRate, computePassK3 } from '../src/scorecard.ts';
+import { bayesHistory, computeAvgCostUsd, computeBayesianScore, computeNetInterceptRate, computePassK3, infraFailureKind } from '../src/scorecard.ts';
 import { compileSlotWave, getGoldenSlot, listGoldenSlots, writeSetsOverlap, type SlotWaveConflict, type SlotWavePlan } from '../src/slots.ts';
 import { HufuStore } from '../src/store.ts';
-import type { DispatchObservation, DispatchRecord, ExecutorSpec, HostHealthSnapshot, RunnerAdapter, TelemetrySnapshot, TicketRecord } from '../src/types.ts';
+import type { DispatchObservation, DispatchRecord, ExecutorSpec, HostHealthSnapshot, ModelScoreDay, ModelScoreItem, RunnerAdapter, TelemetrySnapshot, TicketRecord } from '../src/types.ts';
 
 const BASE = '1'.repeat(40), HEAD = 'b'.repeat(40), TIP = '3'.repeat(40);
 const SLOT_IDS = ['std-feature-dual', 'safe-refactor-guard', 'parallel-test-fill', 'triage-race-3x'];
@@ -111,6 +111,25 @@ test('write-set conflicts inside one parallel wave are intercepted, serialized w
   assert.equal(conflict('std-feature-dual', [{ id: 'open' }, { id: 'file', allowed_files: ['src/b.ts'] }]).conflicts?.length, 1);
   const serialized = plan('std-feature-dual', [{ id: 'first', allowed_files: ['src/x.ts'] }, { id: 'second', allowed_files: ['src/x.ts'], depends_on: ['first'] }]);
   assert.deepEqual(serialized.waves.map((w) => w.task_ids), [['first'], ['second']]);
+});
+
+test('write sets that differ only by case collide on a case-insensitive worktree', () => {
+  assert.equal(writeSetsOverlap(['src/Foo.ts'], ['src/foo.ts'], true), true);
+  assert.equal(writeSetsOverlap(['src/Foo/'], ['src/foo/bar.ts'], true), true);
+  assert.equal(writeSetsOverlap(['SRC/a.ts'], ['src/b.ts'], true), false);
+  assert.equal(writeSetsOverlap(['src/Foo.ts'], ['src/foo.ts'], false), false);
+  assert.equal(writeSetsOverlap([], ['src/Foo.ts'], true), true);
+  // 反斜杠先归一再折叠大小写；冲突明细保留各自原始写法
+  const clash = conflict('std-feature-dual', [{ id: 'a', allowed_files: ['src/Foo.ts'] }, { id: 'b', allowed_files: ['src\\foo.ts'] }], { ignoreCase: true });
+  assert.equal(clash.error, 'write_set_conflict');
+  assert.deepEqual(clash.conflicts, [['a', 'b']]);
+  assert.equal(plan('std-feature-dual', [{ id: 'a', allowed_files: ['src/Foo.ts'] }, { id: 'b', allowed_files: ['src/foo.ts'] }], { ignoreCase: false }).ok, true);
+  // 目录前缀同样折叠：Foo/ 与 foo/x.ts 是同一棵目录树
+  assert.equal(conflict('std-feature-dual', [{ id: 'dir', allowed_files: ['Src/Foo/'] }, { id: 'file', allowed_files: ['src/foo/x.ts'] }], { ignoreCase: true }).error, 'write_set_conflict');
+  // 缺省跟随本平台默认文件系统语义：Windows / macOS 判重，Linux 放行
+  const insensitive = process.platform === 'win32' || process.platform === 'darwin';
+  assert.equal(writeSetsOverlap(['src/Foo.ts'], ['src/foo.ts']), insensitive);
+  assert.equal(compileSlotWave('std-feature-dual', [{ id: 'a', allowed_files: ['src/Foo.ts'] }, { id: 'b', allowed_files: ['src/foo.ts'] }]).ok, !insensitive);
 });
 
 test('yellow and red local zones overflow spare seats onto available ssh hosts', () => {
@@ -240,6 +259,10 @@ test('bayesian factor is deterministic at epsilon 0 and injected epsilon only ex
   // 探索扰动与贝叶斯乘子都只在同梯队内比较，梯队与 pin 不被跨越
   assert.deepEqual(rank(['c', 'a'], { host: 'lab', epsilon: 0.5, rng: seq([1, 0]) }, execs, snapshot, fam).ordered, ['a', 'c']);
   assert.deepEqual(rank(['b', 'a'], { host: 'lab', pin: 'b', epsilon: 0.5, rng: seq([0, 1]) }, execs, snapshot, fam).ordered, ['b', 'a']);
+  // 没有遥测时注水压力恒为 0：乘子作为压力相平时的决胜项，历史更好的执行器仍会排前；没有历史时保持池顺序
+  assert.deepEqual(rank(['b', 'a'], { host: 'lab', bayes, priorMean: 0.6 }, execs, null, fam).ordered, ['a', 'b']);
+  assert.deepEqual(rank(['b', 'a'], { host: 'lab' }, execs, null, fam).ordered, ['b', 'a']);
+  assert.deepEqual(rank(['c', 'b', 'a'], { host: 'lab', bayes, priorMean: 0.6 }, execs, null, fam).ordered, ['a', 'b', 'c']);
 });
 
 const SANDBOX_ERROR = 'bwrap: Failed to create new namespace: Operation not permitted (EPERM)';
@@ -334,6 +357,8 @@ test('sandbox init failures fall back to another cross-family reviewer without c
     exhausted.store.putTicket(ticket({ id: 'loop', worktree: '/wt/loop' }));
     await exhausted.engine.beginReviews('loop');
     assert.equal(exhausted.store.why('loop').filter((e) => e.event_type === 'review_fallback').length, exhausted.engine.reviewPool.length - 1);
+    // 文本型故障没有 runner 结构化码：顺延成功的与最终无备选收口的都统一记 SANDBOX_INIT
+    assert.deepEqual((exhausted.store.db.prepare(`SELECT error_code FROM dispatches WHERE ticket_id='loop' AND role='review' ORDER BY rowid`).all() as Array<{ error_code: string }>).map((r) => r.error_code), Array(3).fill('SANDBOX_INIT'));
     assert.equal(exhausted.store.getTicket('loop')!.state, 'waiting_human');
     assert.equal(exhausted.store.getTicket('loop')!.review_fails, 0);
     assert.ok(exhausted.store.listOpenCards().some((c) => c.id === 'card:loop:review_stuck:1'));
@@ -412,6 +437,133 @@ test('dual review replaces only the sandbox-failed seat and the round still comp
   } finally { store.db.close(); }
 });
 
+const reviewPass = (d: DispatchRecord): DispatchObservation => ({ schema_version: 1, dispatch_id: d.dispatch_id, remote: 'dead', kind: 'done', exit_code: 0, review: { family: d.family, head_sha: HEAD, verdict: 'pass', summary_path: '' }, summary: 'VERDICT: PASS' });
+/** rev-a 启动即返回沙箱报错、没有 VERDICT 的异常 ASK；带回执 head_sha，便于计分侧按席位归集。 */
+const sandboxAskStart: RunnerAdapter['start'] = async (req) => req.role === 'review' && req.executor === 'rev-a'
+  ? { schema_version: 1, dispatch_id: req.dispatch_id, remote: 'dead', kind: 'done', exit_code: 0, head_sha: HEAD, summary: 'sandbox EPERM: cannot initialize', review: { family: 'beta', head_sha: HEAD, verdict: 'ask', verdict_invalid: true, summary_path: '' } }
+  : alive(req);
+
+test('batched dual review never rebinds a seat that is bound but not started; a sandbox ASK without fallback parks as review_stuck', async () => {
+  // maxParallel=1：只先启动 A，B 已绑定但尚未派发（没有 dispatch 行）。A 沙箱故障后备选必须跳过 B 及其家族，否则 [A, B] 会被改成 [B, B]。
+  const started: string[] = [];
+  const start: RunnerAdapter['start'] = async (req) => { started.push(`${req.role}:${req.executor}`); return alive(req); };
+  const store = new HufuStore(path.join(tmp(), 'hufu.sqlite'));
+  const engine = new HufuEngine(store, adapter({ start }), {
+    project: 'p', codingExecutors: ['coder'], reviewExecutors: ['rev-a', 'rev-b', 'rev-c'], executors: REVIEWERS,
+    families: { coder: 'alpha', 'rev-a': 'beta', 'rev-b': 'gamma', 'rev-c': 'delta' },
+  });
+  try {
+    store.putTicket(ticket({ id: 'batch', worktree: '/wt/batch' }));
+    assert.deepEqual(await engine.beginReviews('batch', 1), { ok: true, executors: ['rev-a'] });
+    const bound = store.lastPayload('batch', 'review_bound')!;
+    assert.deepEqual(bound.executors, ['rev-a', 'rev-b']);
+    assert.deepEqual(started, ['review:rev-a']);
+    await engine.ingest({ schema_version: 1, dispatch_id: store.inflight()[0]!.dispatch_id, remote: 'dead', kind: 'error', exit_code: 1, summary: SANDBOX_ERROR });
+    const seats = store.db.prepare(`SELECT executor, state, error_code, remote_handle FROM dispatches WHERE ticket_id='batch' ORDER BY rowid`).all() as Array<{ executor: string; state: string; error_code: string; remote_handle: string }>;
+    assert.deepEqual(seats.map((s) => [s.executor, s.state]), [['rev-a', 'error'], ['rev-c', 'inflight']]);
+    assert.equal(seats[0]!.error_code, 'SANDBOX_INIT');
+    assert.ok(seats.every((s) => s.remote_handle === bound.round_handle));
+    assert.deepEqual(store.lastPayload('batch', 'review_bound')!.executors, ['rev-c', 'rev-b']);
+    assert.deepEqual(started, ['review:rev-a', 'review:rev-c']);
+    assert.equal(store.getTicket('batch')!.state, 'reviewing');
+    assert.deepEqual(store.listOpenCards(), []);
+    // 顶替席位先通过时 B 仍未审，留在 reviewing；B 补跑并通过后两个异族席位齐全，票进入待合入
+    await engine.ingest(reviewPass(store.inflight()[0]!));
+    assert.equal(store.getTicket('batch')!.state, 'reviewing');
+    assert.deepEqual(await engine.continueReviewRound('batch'), { ok: true, executors: ['rev-b'], startedCount: 1 });
+    assert.deepEqual(started, ['review:rev-a', 'review:rev-c', 'review:rev-b']);
+    await engine.ingest(reviewPass(store.inflight()[0]!));
+    assert.equal(store.getTicket('batch')!.state, 'ready_to_merge');
+    assert.equal(store.getTicket('batch')!.reviewed_sha, HEAD);
+  } finally { store.db.close(); }
+
+  // 异常 ASK 且没有合格备选（只剩同族）：按审查异常挂 review_stuck 卡，不进普通问询卡
+  const parked = boot(sandboxAskStart, ['rev-a', 'rev-a2']);
+  parked.engine.executors = { ...REVIEWERS, 'rev-a2': { command: 'rev-a2', family: 'beta', roles: ['review'] } };
+  try {
+    parked.store.putTicket(ticket({ id: 'parked-ask', worktree: '/wt/parked-ask' }));
+    assert.equal((await parked.engine.beginReviews('parked-ask')).ok, true);
+    assert.equal(parked.store.getTicket('parked-ask')!.state, 'waiting_human');
+    assert.equal(parked.store.getTicket('parked-ask')!.review_fails, 0);
+    assert.deepEqual(parked.store.listOpenCards().map((c) => [c.id, c.options_json]), [['card:parked-ask:review_stuck:1', JSON.stringify(['retry_review', 'stop'])]]);
+    assert.equal(parked.store.why('parked-ask').some((e) => e.event_type === 'review_fallback'), false);
+    assert.equal((parked.store.db.prepare(`SELECT state, error_code FROM dispatches WHERE ticket_id='parked-ask'`).get() as { state: string; error_code: string }).error_code, 'SANDBOX_INIT');
+    assert.equal(parked.store.inflight().length, 0);
+  } finally { parked.store.db.close(); }
+});
+
+test('a handed-off sandbox failure is infra for scoring: no business runs for the reviewer, no lost quality for the coder', async () => {
+  assert.equal(infraFailureKind('SANDBOX_INIT'), 'spawn');
+  assert.equal(infraFailureKind('SPAWN_FAIL'), 'spawn');
+  assert.equal(infraFailureKind('INFRA_SLOTS_FULL'), 'slots');
+  assert.equal(infraFailureKind('INFRA_MAX_TURNS'), null);
+  assert.equal(infraFailureKind(null, 'quota'), 'quota');
+  assert.equal(infraFailureKind(null, 'error'), null);
+  assert.equal(reviewErrorCode({ kind: 'error', summary: SANDBOX_ERROR }), 'SANDBOX_INIT');
+  assert.equal(reviewErrorCode({ kind: 'error', error_code: 'INFRA_TIMEOUT', summary: SANDBOX_ERROR }), 'INFRA_TIMEOUT');
+  assert.equal(reviewErrorCode({ kind: 'error', summary: 'worktree HEAD changed during review' }), 'review_error');
+
+  const { store, engine } = boot(sandboxAskStart);
+  try {
+    store.putTicket(ticket({ id: 'scored', worktree: '/wt/scored' }));
+    store.insertDispatch(row({ dispatch_id: 'scored-impl', ticket_id: 'scored', executor: 'seat-coder', role: 'impl', head_sha: HEAD, duration_ms: 300_000 }));
+    await engine.beginReviews('scored');
+    await engine.ingest(reviewPass(store.inflight()[0]!));
+    assert.equal(store.getTicket('scored')!.state, 'ready_to_merge');
+    const models = store.scorecardHistory(1, new Date(), { tzOffsetMin: 0 }).flatMap((d) => d.models);
+    const byId = (executor: string) => { const m = models.find((x) => x.executor === executor); assert.ok(m, executor); return m; };
+    // 故障席位：不进业务分母（runs 0），只计一次基建异常
+    const failed = byId('rev-a');
+    assert.deepEqual([failed.runs, failed.rework, failed.score, failed.pass_k3, failed.net_intercept_rate], [0, 0, 0, 0, 0]);
+    assert.deepEqual([failed.infra_fails, failed.infra_breakdown], [1, { timeout: 0, slots: 0, turns: 0, quota: 0, spawn: 1 }]);
+    // 顶替席位照常计分；编码派发不因审查席位的沙箱故障被拖成「多席未恢复」
+    const relief = byId('rev-b');
+    assert.deepEqual([relief.runs, relief.infra_fails, relief.pass_k3], [1, 0, 100]);
+    assert.deepEqual([byId('seat-coder').quality, byId('seat-coder').score], [25, 98.5]);
+  } finally { store.db.close(); }
+});
+
+test('real dispatch ranks both coding and review executors by scorecard history', async () => {
+  const model = (executor: string, score: number, runs: number): ModelScoreItem => ({ id: executor, executor, role: '编码', score, delta: 0, rel: 0, low_rev: 0, quality: 0, eff: 0, runs, rework: 0, avg_dur_s: 0 });
+  const day = (models: ModelScoreItem[]): ModelScoreDay => ({ key: '2026-12-02', label: '12-02', live: false, avg: 0, runs: 0, first_pass: 0, models });
+  assert.deepEqual(bayesHistory([]), { bayes: {}, priorMean: 0 });
+  assert.deepEqual(bayesHistory([day([model('zero', 0, 0)])]), { bayes: {}, priorMean: 0 });
+  // 跨天按轮次加权折成 0–1 原始分；零计分轮次的行不参与
+  assert.deepEqual(bayesHistory([day([model('a', 100, 3), model('b', 40, 1), model('zero', 0, 0)]), day([model('b', 80, 1)])]), { bayes: { a: { raw: 1, runs: 3 }, b: { raw: 0.6, runs: 2 } }, priorMean: 0.84 });
+
+  const pool: Record<string, ExecutorSpec> = {
+    'coder-a': { command: 'ca', family: 'alpha', roles: ['impl'] }, 'coder-b': { command: 'cb', family: 'delta', roles: ['impl'] },
+    'rev-a': { command: 'ra', family: 'beta', roles: ['review'] }, 'rev-b': { command: 'rb', family: 'gamma', roles: ['review'] },
+  };
+  const opts = {
+    project: 'p', codingExecutors: ['coder-a', 'coder-b'], reviewExecutors: ['rev-a', 'rev-b'], executors: pool,
+    families: { 'coder-a': 'alpha', 'coder-b': 'delta', 'rev-a': 'beta', 'rev-b': 'gamma' },
+    workflow: { review_mode: 'single' as const, review_executors: [], auto_detect_skills: false, enabled_skills: [], extra_instructions: [] },
+  };
+  const store = new HufuStore(path.join(tmp(), 'hufu.sqlite'));
+  // 池顺序把弱者排在前面；近 7 天的真实派发历史里 a 系连续出错、b 系全部通过
+  const history = [['rev-a', 'review', 'error'], ['rev-a', 'review', 'error'], ['rev-b', 'review', 'pass'], ['rev-b', 'review', 'pass'], ['coder-a', 'impl', 'error'], ['coder-a', 'impl', 'error'], ['coder-b', 'impl', 'done'], ['coder-b', 'impl', 'done']] as const;
+  history.forEach(([executor, role, state], i) => store.insertDispatch(row({ dispatch_id: `hist-${i}`, executor, role, state, duration_ms: 120_000 })));
+  const started: string[] = [];
+  const engine = new HufuEngine(store, adapter({ async start(req) { started.push(`${req.role}:${req.executor}`); return alive(req); } }), opts);
+  try {
+    // 复核入口：beginReviews 走的就是这条选人链路
+    assert.deepEqual(engine.selectReviewers('alpha', false, 'local'), ['rev-b']);
+    // 编码入口：没有遥测、没有 pin，历史评分决定同梯队内的先后
+    store.putTicket(ticket({ id: 'routed', worktree: '/wt/routed', author_family: 'alpha' }));
+    assert.equal((await engine.kick('routed')).ok, true);
+    assert.deepEqual(started, ['impl:coder-b']);
+  } finally { store.db.close(); }
+  // 没有历史时乘子恒为 1，保持池顺序
+  const fresh = new HufuEngine(new HufuStore(path.join(tmp(), 'hufu.sqlite')), adapter(), opts);
+  try {
+    assert.deepEqual(fresh.selectReviewers('alpha', false, 'local'), ['rev-a']);
+    fresh.store.putTicket(ticket({ id: 'fresh', worktree: '/wt/fresh', author_family: 'alpha' }));
+    assert.equal((await fresh.kick('fresh')).ok, true);
+    assert.equal(fresh.store.inflight()[0]!.executor, 'coder-a');
+  } finally { fresh.store.db.close(); }
+});
+
 test('review_fail feedback keeps the executor prefix and carries at least 2000 chars of redacted blockers', async () => {
   const secret = 'sk-' + 'abcdefghijklmnopqrstuvwxyz123456';
   const dir = tmp(), summaryPath = path.join(dir, 'review-summary.md');
@@ -420,10 +572,13 @@ test('review_fail feedback keeps the executor prefix and carries at least 2000 c
   fs.writeFileSync(summaryPath, [`审查结论先行。token ${secret}`, ...blockers, '## 其他建议', body, 'VERDICT: FAIL'].join('\n'));
   const hint = `（完整审查摘要：${summaryPath}）`;
   const feedback = extractReviewBlockers('fix edge case', summaryPath);
-  assert.ok(feedback.startsWith('fix edge case [P0] src/pay.ts:42'), feedback.slice(0, 80));
+  // 摘要文件可读时以文件为准：完整阻塞段排最前，其余正文按原文顺序补足预算；回执摘要只是同一份审查的尾部，排在最后
+  assert.ok(feedback.startsWith('[P0] src/pay.ts:42'), feedback.slice(0, 80));
   assert.equal(feedback.includes(secret), false);
   assert.ok(feedback.includes('[REDACTED_SECRET]'));
   for (const line of blockers) assert.ok(feedback.includes(line), line);
+  const order = blockers.map((l) => feedback.indexOf(l));
+  assert.ok(order.every((v, i) => v >= 0 && (i === 0 || v > order[i - 1]!)), `blockers out of order: ${order}`);
   assert.ok(feedback.endsWith(hint));
   assert.equal(feedback.includes('VERDICT: FAIL'), false);
   const core = [...feedback].length - [...hint].length;
@@ -432,6 +587,7 @@ test('review_fail feedback keeps the executor prefix and carries at least 2000 c
   assert.equal(extractReviewBlockers('fix edge case', path.join(dir, 'missing.md')), 'fix edge case');
   assert.equal(extractReviewBlockers('', null), '未提供审查摘要');
   assert.ok(extractReviewBlockers('', summaryPath).startsWith('[P0] src/pay.ts:42'));
+  assert.equal(extractReviewBlockers('甲\n乙\n丙', null, 3), '甲 乙');
   assert.equal([...extractReviewBlockers('x'.repeat(5000), null)].length, FULL_SUMMARY_MAX);
   assert.equal([...extractReviewBlockers('x'.repeat(5000), null, 300)].length, 300);
 
@@ -452,7 +608,7 @@ test('review_fail feedback keeps the executor prefix and carries at least 2000 c
     assert.deepEqual(await engine.submitReview('rf', 'rev-a', 'fail', HEAD, 'rf-review', 'fix edge case', undefined, false, summaryPath), { ok: true, voided: false });
     const pending = JSON.parse(store.getTicket('rf')!.pending_input_json) as string[];
     assert.equal(pending.length, 1);
-    assert.ok(pending[0]!.startsWith('review_fail:rev-a:fix edge case [P0] src/pay.ts:42'));
+    assert.ok(pending[0]!.startsWith('review_fail:rev-a:[P0] src/pay.ts:42'), pending[0]!.slice(0, 80));
     assert.ok(pending[0]!.endsWith(hint));
     assert.ok([...pending[0]!].length <= FULL_SUMMARY_MAX + 'review_fail:rev-a:'.length);
     // 运行目录之外的摘要路径不读，只回灌回执摘要本身
@@ -461,14 +617,12 @@ test('review_fail feedback keeps the executor prefix and carries at least 2000 c
     seed('rf-outside');
     assert.equal((await engine.submitReview('rf-outside', 'rev-a', 'fail', HEAD, 'rf-outside-review', 'fix edge case', undefined, false, elsewhere)).ok, true);
     assert.equal(JSON.parse(store.getTicket('rf-outside')!.pending_input_json)[0], 'review_fail:rev-a:fix edge case');
-    // mcp-e2e 的 runner 把审查提示词当 summary_path 回传（与回执同目录）：`review_fail:<executor>:<摘要>` 前缀契约依旧成立
+    // mcp-e2e 的 runner 把审查提示词当 summary_path 回传（与回执同目录）：不是预期的摘要文件就不读，`review_fail:<executor>:<回执摘要>` 契约依旧成立
     const e2ePrompt = path.join(dir, 'review-prompt.md');
     fs.writeFileSync(e2ePrompt, ['# 只读审查 t (rev-a) · 第 1/2 轮', '', '- branch: feat', '## 原始需求', '实现功能', 'VERDICT: FAIL'].join('\n'));
     seed('rf-e2e');
     assert.equal((await engine.submitReview('rf-e2e', 'rev-a', 'fail', HEAD, 'rf-e2e-review', 'fix edge case', undefined, false, e2ePrompt)).ok, true);
-    const e2ePending = JSON.parse(store.getTicket('rf-e2e')!.pending_input_json)[0] as string;
-    assert.ok(e2ePending.startsWith('review_fail:rev-a:fix edge case # 只读审查 t (rev-a)'), e2ePending.slice(0, 120));
-    assert.equal(e2ePending.includes('VERDICT: FAIL'), false);
+    assert.equal(JSON.parse(store.getTicket('rf-e2e')!.pending_input_json)[0], 'review_fail:rev-a:fix edge case');
     seed('rf-long');
     assert.equal((await engine.submitReview('rf-long', 'rev-a', 'fail', HEAD, 'rf-long-review', '审'.repeat(2300))).ok, true);
     assert.equal(store.lastPayload('rf-long', 'review_verdict')!.full_summary, '审'.repeat(2300));
@@ -477,4 +631,87 @@ test('review_fail feedback keeps the executor prefix and carries at least 2000 c
     assert.equal((await engine.submitReview('rf-cap', 'rev-a', 'fail', HEAD, 'rf-cap-review', '审'.repeat(2600))).ok, true);
     assert.equal(store.lastPayload('rf-cap', 'review_verdict')!.full_summary, '审'.repeat(2400));
   } finally { store.db.close(); }
+});
+
+test('a long runner tail no longer crowds the blockers of the summary file out of the feedback', () => {
+  const dir = tmp(), summaryPath = path.join(dir, 'review-summary.md'), hint = `（完整审查摘要：${summaryPath}）`;
+  const p0 = '[P0] src/pay.ts:42 金额为负时仍放行扣款，必须先钳到 0', p1 = '[P1] src/pay.ts:77 汇率取整用 Math.floor 导致少算一分钱';
+  const tail = Array.from({ length: 60 }, (_, i) => `建议 ${i + 1}：${'补充说明文字'.repeat(10)}`).join('\n');
+  fs.writeFileSync(summaryPath, [p0, p1, '## 其他建议', tail, 'VERDICT: FAIL'].join('\n'));
+  // runner 只回传最后 2400 字：尾部摘要里早就没有开头的两条阻塞项
+  const receipt = runnerResultSummary([p0, p1, '## 其他建议', tail].join('\n'), '', '', 0);
+  assert.equal([...receipt].length, RUNNER_SUMMARY_MAX);
+  assert.equal(receipt.includes(p0) || receipt.includes(p1), false);
+  const feedback = extractReviewBlockers(receipt, summaryPath);
+  assert.ok(feedback.startsWith(`${p0} ${p1}`), feedback.slice(0, 120));
+  assert.equal(feedback.includes('VERDICT: FAIL'), false);
+  assert.ok([...feedback].length <= FULL_SUMMARY_MAX, `total ${[...feedback].length}`);
+  assert.ok(feedback.endsWith(hint));
+  // 审查器按编号列阻塞项、没有 [P0] 标记时：文件开头的前序正文优先于回执尾部；回执里文件已有的行（含首行半句）不再重复回灌
+  const items = Array.from({ length: 6 }, (_, i) => `${i + 1}. **第 ${i + 1} 项合并阻塞。** ${'触发路径说明'.repeat(30)}`);
+  fs.writeFileSync(summaryPath, ['初审发现 6 项合并阻塞', ...items, 'VERDICT: FAIL'].join('\n'));
+  const numbered = extractReviewBlockers(runnerResultSummary(items.slice(1).join('\n'), '', '', 0), summaryPath);
+  assert.equal(numbered, ['初审发现 6 项合并阻塞', ...items].join(' ') + hint);
+});
+
+test('only review-summary.md that really lives inside the dispatch run dir is trusted', async (t) => {
+  const outside = tmp(), runDir = path.join(tmp(), 'run');
+  fs.mkdirSync(runDir);
+  const marker = 'OUTSIDE-MARKER [P0] 目录外的正文不得进入返修提示词';
+  fs.writeFileSync(path.join(outside, 'review-summary.md'), `VERDICT: ASK\n${marker}`);
+  const receipt = path.join(runDir, 'receipt.json');
+  fs.writeFileSync(receipt, '{}');
+  // 运行目录内的链接指向目录外：按解析后的真实路径判包含，必须拒绝。
+  // 旧的字符串比较漏掉的是「run/review-summary.md 本身是软链、指向目录外文件」；建不了文件软链的主机（Windows 无特权）
+  // 退而用子目录 junction 走同一条 realpath 判包含链路。
+  const linked = path.join(runDir, 'sub');
+  fs.symlinkSync(outside, linked, process.platform === 'win32' ? 'junction' : 'dir');
+  const escape = path.join(linked, 'review-summary.md');
+  assert.equal(trustedSummaryPath(escape, receipt), null);
+  const fileLink = path.join(runDir, 'review-summary.md');
+  try { fs.symlinkSync(path.join(outside, 'review-summary.md'), fileLink, 'file'); }
+  catch (e) {
+    if ((e as NodeJS.ErrnoException).code !== 'EPERM') throw e;
+    t.diagnostic('file symlink needs privilege on this host; the junction escape above exercises the same realpath containment');
+  }
+  if (fs.existsSync(fileLink) && fs.lstatSync(fileLink).isSymbolicLink()) assert.equal(trustedSummaryPath(fileLink, receipt), null);
+  fs.rmSync(fileLink, { force: true });
+
+  const store = new HufuStore(path.join(tmp(), 'hufu.sqlite'));
+  try {
+    const engine = new HufuEngine(store, adapter(), { project: 'p', families: { 'rev-a': 'beta', alpha: 'alpha' } });
+    const seed = (id: string) => {
+      store.putTicket(ticket({ id, state: 'reviewing', head_sha: HEAD }));
+      store.insertDispatch(row({ dispatch_id: `${id}-review`, ticket_id: id, executor: 'rev-a', role: 'review', family: 'beta', state: 'inflight', remote_handle: HEAD, finished_at: null, receipt_path: receipt }));
+    };
+    // 逃逸路径不读：返修提示词里只有回执摘要，目录外正文一个字都不进来
+    seed('escape');
+    assert.equal((await engine.submitReview('escape', 'rev-a', 'fail', HEAD, 'escape-review', 'fix edge case', undefined, false, escape)).ok, true);
+    assert.equal(JSON.parse(store.getTicket('escape')!.pending_input_json)[0], 'review_fail:rev-a:fix edge case');
+    // 异常 ASK 的「是否显式提问」同样只认可信摘要文件：目录外的 VERDICT: ASK 不算数，目录内的才算
+    const askObs = (id: string, summaryPath: string): DispatchObservation => ({ schema_version: 1, dispatch_id: `${id}-review`, remote: 'dead', kind: 'done', exit_code: 0, summary: 'completed', review: { family: 'beta', head_sha: HEAD, verdict: 'ask', summary_path: summaryPath } });
+    seed('ask-escape');
+    await engine.ingest(askObs('ask-escape', escape));
+    assert.equal(store.lastPayload('ask-escape', 'review_verdict')!.verdict_invalid, true);
+    fs.writeFileSync(fileLink, 'VERDICT: ASK\n是否兼容旧接口？');
+    seed('ask-trusted');
+    await engine.ingest(askObs('ask-trusted', fileLink));
+    assert.equal(store.lastPayload('ask-trusted', 'review_verdict')!.verdict_invalid, false);
+  } finally { store.db.close(); }
+  fs.rmSync(linked, { recursive: true, force: true });
+
+  // 只认预期文件名，且必须是真实存在于运行目录下的普通文件
+  fs.writeFileSync(path.join(runDir, 'review-prompt.md'), '# 只读审查');
+  assert.equal(trustedSummaryPath(path.join(runDir, 'review-prompt.md'), receipt), null);
+  assert.equal(trustedSummaryPath(path.join(runDir, 'missing', 'review-summary.md'), receipt), null);
+  assert.equal(trustedSummaryPath(path.join(outside, 'review-summary.md'), receipt), null);
+  assert.equal(trustedSummaryPath('', receipt), null);
+  assert.equal(trustedSummaryPath(fileLink, ''), null);
+  // 同名目录不是普通文件
+  fs.rmSync(fileLink, { force: true });
+  fs.mkdirSync(fileLink);
+  assert.equal(trustedSummaryPath(fileLink, receipt), null);
+  fs.rmdirSync(fileLink);
+  fs.writeFileSync(fileLink, '[P0] 运行目录内的真实摘要');
+  assert.equal(trustedSummaryPath(fileLink, receipt), fs.realpathSync(fileLink));
 });

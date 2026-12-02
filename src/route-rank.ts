@@ -74,7 +74,7 @@ function hostPenalty(ex: string, ctx: RankContext, now: number): { pen: number; 
   const cool = now - lastT < COOLDOWN_MS;
   return { pen: row.n, cool, untilMs: cool ? lastT + COOLDOWN_MS : null };
 }
-type Cand = { ex: string; idx: number; prio: number; tagHits: number; effPressure: number; pressure: number; effTier: number; base: number; timedOut: boolean; cool: boolean; untilMs: number | null };
+type Cand = { ex: string; idx: number; prio: number; tagHits: number; effPressure: number; pressure: number; bayes: number; effTier: number; base: number; timedOut: boolean; cool: boolean; untilMs: number | null };
 
 /** 纯排序：梯队、注水压力、并发上限、同票超时与主机冷却。调用方负责查库。 */
 export function rankCandidates(role: 'impl' | 'review', rawPool: readonly string[], ctx: RankContext, executors: Record<string, ExecutorSpec> | undefined, routing: RoutingConfig, tel: TelemetrySnapshot | null, family: (ex: string) => string, isFrozen: (ex: string) => boolean): RankResult {
@@ -112,7 +112,7 @@ export function rankCandidates(role: 'impl' | 'review', rawPool: readonly string
     const effPressure = raw > 0 ? (raw / (1 + 0.35 * inFlight)) / (1 + pen) : raw;
     const prio = ex === ctx.pin ? 3 : (!timedOut && ex === ctx.boost ? 2 : 0);
     const tagHits = (spec?.tags ?? []).reduce((n, tg) => n + (tagSet.has(tg.toLowerCase()) ? 1 : 0), 0);
-    rows.push({ ex, idx, prio, tagHits, effPressure, pressure: effPressure, effTier: (timedOut ? 10 : base) + (pen > 0 ? 1 : 0), base, timedOut, cool, untilMs });
+    rows.push({ ex, idx, prio, tagHits, effPressure, pressure: effPressure, bayes: 1, effTier: (timedOut ? 10 : base) + (pen > 0 ? 1 : 0), base, timedOut, cool, untilMs });
   });
   const cooling = ctx.ignoreCooldown ? [] : rows.filter((r) => r.cool && r.ex !== ctx.pin);
   const cooldownUntil = cooling.length
@@ -141,7 +141,8 @@ export function rankCandidates(role: 'impl' | 'review', rawPool: readonly string
     return true;
   });
   // P-02 乘子只缩放同梯队内的注水压力，不跨梯队、不碰 pin/boost；先按稳定顺序逐个取随机数再排序，保证比较器一致。
-  for (const r of eligible) r.pressure = r.effPressure * applyBayesianFactor(ctx.bayes?.[r.ex]?.raw ?? 0, ctx.bayes?.[r.ex]?.runs ?? 0, ctx.priorMean ?? 0, ctx.epsilon ?? 0, ctx.rng ?? Math.random);
-  eligible.sort((a, b) => (b.prio - a.prio) || (a.effTier - b.effTier) || (b.tagHits - a.tagHits) || (b.pressure - a.pressure) || (a.idx - b.idx));
+  // 没有遥测时压力恒为 0，乘子再作为压力相平时的决胜项，历史评分才会真正影响排序；无历史且 epsilon 为 0 时全员为 1，等价于原排序。
+  for (const r of eligible) { r.bayes = applyBayesianFactor(ctx.bayes?.[r.ex]?.raw ?? 0, ctx.bayes?.[r.ex]?.runs ?? 0, ctx.priorMean ?? 0, ctx.epsilon ?? 0, ctx.rng ?? Math.random); r.pressure = r.effPressure * r.bayes; }
+  eligible.sort((a, b) => (b.prio - a.prio) || (a.effTier - b.effTier) || (b.tagHits - a.tagHits) || (b.pressure - a.pressure) || (b.bayes - a.bayes) || (a.idx - b.idx));
   return { ordered: eligible.map((x) => x.ex), telCapped, frozen, skips, concurrencyCapped, cooldownUntil };
 }

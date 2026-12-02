@@ -3,15 +3,16 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { toObs } from './adapter.ts';
 import { redactSecrets } from './env.ts';
+import { SANDBOX_INIT } from './scorecard.ts';
 import { HufuStore } from './store.ts';
 import { DEFAULT_ALLOWED_IGNORED_DIRS, isSha40, normalizeFamilyName, type CardRecord, type DispatchObservation, type DispatchRecord, type ExecutorSpec, type GcRecord, type ReviewSeverity, type ReviewSeverityInfo, type RoutingConfig, type RunnerAdapter, type Sha40, type SshHostSpec, type TelemetrySnapshot, type TicketRecord, type TrackerKind, type WorkflowConfig } from './types.ts';
 import { normWtKey } from './workspace.ts';
-import { DEF_CODE_POOL, DEF_REV_POOL, DEF_ROUTING, EngineRouting, executorFreezeKey, FULL_SUMMARY_MAX, extractReviewBlockers, writeRunFile, type ReviewSiblingHint } from './routing.ts';
+import { DEF_CODE_POOL, DEF_REV_POOL, DEF_ROUTING, EngineRouting, executorFreezeKey, FULL_SUMMARY_MAX, extractReviewBlockers, isReviewSandboxInitFailure, reviewErrorCode, trustedSummaryPath, writeRunFile, type ReviewSiblingHint } from './routing.ts';
 import { BOOT_ID, EngineGates, clipNote, pay, redactAuditText } from './verify-gate.ts';
 
 export { executorFreezeKey, familyOf, reviewExecutors, type ReviewSiblingHint } from './routing.ts';
 
-const explicitReviewAsk = (summary?: string, summaryPath?: string): boolean => {
+const explicitReviewAsk = (summary?: string, summaryPath?: string | null): boolean => {
   const chunks = [summary ?? ''];
   if (summaryPath) {
     try { if (fs.existsSync(summaryPath)) chunks.push(fs.readFileSync(summaryPath, 'utf8')); } catch { /* 摘要文件不可读则只看回执摘要 */ }
@@ -218,6 +219,8 @@ export class HufuEngine {
     const rev = t.revision, roundHandle = String(this.store.lastPayload(id, 'review_bound')?.round_handle ?? head);
     const insp = await this.adapter.inspectWorktree(t.host, t.worktree), dirty = !insp.clean || insp.head_sha !== head;
     let siblings: Array<{ dispatch_id: string; host: string; receipt_path: string }> = [], superseded = false;
+    // 摘要文件只认本次派发运行目录内的 review-summary.md（解析软链后仍在目录内），读文件放在事务外。
+    const feedback = verdict === 'fail' ? extractReviewBlockers(note ?? head.slice(0, 8), trustedSummaryPath(summaryPath, dispatchId ? this.store.dispatch(dispatchId)?.receipt_path : null)) : '';
     const matched = this.store.tx(() => {
       const cur = this.store.getTicket(id);
       if (!cur || cur.revision !== rev || cur.state !== 'reviewing' || cur.head_sha !== head) return false;
@@ -236,10 +239,7 @@ export class HufuEngine {
       this.audit(id, 'review_verdict', `${executor}:${verdict}`, row.dispatch_id, pay({ head, family: this.routes.fam(executor, cur.host), verdict_invalid: verdictInvalid === true, max_severity: sev.max_severity, has_blocker: sev.has_blocker, ...(fullRevNote ? { full_summary: fullRevNote } : {}) }, note));
       if (verdict === 'fail') {
         const arr = JSON.parse(cur.pending_input_json || '[]') as string[];
-        // 回执给的摘要路径只认本次派发运行目录内的文件（runner 把 review-summary.md 写在 receipt.json 旁），不读任意路径。
-        const rd = this.store.dispatch(row.dispatch_id);
-        const summaryFile = summaryPath && rd && path.dirname(summaryPath) === path.dirname(rd.receipt_path) ? summaryPath : null;
-        arr.push(`review_fail:${executor}:${extractReviewBlockers(note ?? head.slice(0, 8), summaryFile)}`);
+        arr.push(`review_fail:${executor}:${feedback}`);
         cur.pending_input_json = JSON.stringify(arr);
         cur.review_fails += 1;
         if (cur.review_fails >= this.maxReview) {
@@ -366,8 +366,13 @@ export class HufuEngine {
       if (!obsFam || !expFam || obsFam !== expFam) { await this.finishStuckReview(d0.dispatch_id, 'family_mismatch', obs); return; }
       const verdictInvalid = typeof obs.review.verdict_invalid === 'boolean'
         ? obs.review.verdict_invalid
-        : (obs.review.verdict === 'ask' && !explicitReviewAsk(obs.summary, obs.review.summary_path));
-      if (obs.review.verdict === 'ask' && await this.routes.reviewFallback(d0.dispatch_id, obs, ledger)) return;
+        : (obs.review.verdict === 'ask' && !explicitReviewAsk(obs.summary, trustedSummaryPath(obs.review.summary_path, d0.receipt_path)));
+      // 沙箱初始化故障导致的异常 ASK：有合格备选就原地顺延；没有就按审查异常挂 review_stuck 卡，不进普通问询卡。
+      if (obs.review.verdict === 'ask' && isReviewSandboxInitFailure(obs)) {
+        if (await this.routes.reviewFallback(d0.dispatch_id, obs, ledger)) return;
+        await this.finishStuckReview(d0.dispatch_id, SANDBOX_INIT, obs);
+        return;
+      }
       const ok = await this.submitReview(d0.ticket_id, d0.executor, obs.review.verdict, obs.review.head_sha, d0.dispatch_id, obs.summary, ledger, verdictInvalid, obs.review.summary_path);
       if (!ok.ok && !ok.voided) await this.finishStuckReview(d0.dispatch_id, 'review_mismatch', obs);
       return;
@@ -401,7 +406,7 @@ export class HufuEngine {
       });
       return;
     }
-    if (d0.role === 'review') { await this.finishStuckReview(d0.dispatch_id, obs.error_code ?? 'review_error', obs); return; }
+    if (d0.role === 'review') { await this.finishStuckReview(d0.dispatch_id, reviewErrorCode(obs), obs); return; }
     let quotaExecutor: string | undefined;
     const scopeAfter: { id?: string; head: string | null } = { head: null };
     this.store.tx(() => {

@@ -43,7 +43,34 @@ export function computeAvgCostUsd(usage: readonly TokenUsage[], pricing?: TokenP
   return Math.round((total / usage.length) * 10_000) / 10_000;
 }
 
-/** 按本地自然日聚合。权重保持可靠 35、低返工 25、复核质量 25、效率 15。基建只认结构化 error_code。 */
+/** 审查沙箱初始化故障顺延时落库的 error_code（文本型故障没有 runner 结构化码）。 */
+export const SANDBOX_INIT = 'SANDBOX_INIT';
+export type InfraFailureKind = 'timeout' | 'slots' | 'quota' | 'spawn';
+/** 基建故障的唯一分类口径：评分豁免与路由落库都只认这里。`SANDBOX_INIT` 与 `SPAWN_FAIL` 同属环境启动失败，不算模型业务失败。 */
+export function infraFailureKind(errorCode: string | null | undefined, state?: string | null): InfraFailureKind | null {
+  if (errorCode === 'QUOTA_FREEZE' || state === 'quota') return 'quota';
+  if (errorCode === 'INFRA_SLOTS_FULL') return 'slots';
+  if (errorCode === 'SPAWN_FAIL' || errorCode === SANDBOX_INIT) return 'spawn';
+  if (errorCode === 'INFRA_TIMEOUT' || errorCode === 'CANCEL_UNKNOWN' || state === 'unknown') return 'timeout';
+  return null;
+}
+
+/** P-02 贝叶斯历史：把评分卡按执行器折成「按轮次加权的原始分（0–1）与轮次」，先验取全体轮次加权均值。零计分轮次的行没有证据，不参与。 */
+export function bayesHistory(days: readonly ModelScoreDay[]): { bayes: Record<string, { raw: number; runs: number }>; priorMean: number } {
+  const sum: Record<string, number> = {}, runs: Record<string, number> = {};
+  let totalRuns = 0, totalSum = 0;
+  for (const day of days) for (const m of day.models) {
+    if (!m.runs || !m.executor) continue;
+    sum[m.executor] = (sum[m.executor] ?? 0) + m.score * m.runs;
+    runs[m.executor] = (runs[m.executor] ?? 0) + m.runs;
+    totalRuns += m.runs; totalSum += m.score * m.runs;
+  }
+  const bayes: Record<string, { raw: number; runs: number }> = {};
+  for (const ex of Object.keys(runs)) bayes[ex] = { raw: sum[ex]! / runs[ex]! / 100, runs: runs[ex]! };
+  return { bayes, priorMean: totalRuns ? totalSum / totalRuns / 100 : 0 };
+}
+
+/** 按本地自然日聚合。权重保持可靠 35、低返工 25、复核质量 25、效率 15。基建故障只认 infraFailureKind 的统一口径。 */
 export function scorecardHistory(db: DatabaseSync, days = 7, nowDate = new Date(), opts?: { host?: string; tzOffsetMin?: number; pricing?: TokenPricing | null }): ModelScoreDay[] {
   const n = Math.max(0, Math.floor(days));
   const off = tzOff(nowDate, opts?.tzOffsetMin);
@@ -117,13 +144,7 @@ export function scorecardHistory(db: DatabaseSync, days = 7, nowDate = new Date(
       if (head && execs.length) boundExecs.set(`${a.ticket_id}:${head}`, execs);
     }
   }
-  const infraOf = (r: { error_code: string | null; state: string }): 'timeout' | 'slots' | 'turns' | 'quota' | 'spawn' | null => {
-    if (r.error_code === 'QUOTA_FREEZE' || r.state === 'quota') return 'quota';
-    if (r.error_code === 'INFRA_SLOTS_FULL') return 'slots';
-    if (r.error_code === 'SPAWN_FAIL') return 'spawn';
-    if (r.error_code === 'INFRA_TIMEOUT' || r.error_code === 'CANCEL_UNKNOWN' || r.state === 'unknown') return 'timeout';
-    return null;
-  };
+  const infraOf = (r: { error_code: string | null; state: string }): InfraFailureKind | null => infraFailureKind(r.error_code, r.state);
   type Seat = { inflight: boolean; latestRid: number; latestState: string | null };
   const seats = new Map<string, Map<string, Seat>>();
   const headSeats = new Map<string, Map<string, Seat>>();
