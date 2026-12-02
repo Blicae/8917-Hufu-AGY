@@ -1970,7 +1970,7 @@ console.log('TAIL_MARKER_LAST_LINE');
       adapter.start({ schema_version: 1, ticket_id: 'T-OBS2', dispatch_id: id, revision: 1, host: 'local', worktree: wt, branch: 'feat/local', prompt_path: promptPath, receipt_path: path.join(root, id, 'receipt.json'), executor, role, ...extra } as DispatchRequest);
     const waitDead = async (id: string, rPath: string) => {
       let obs: DispatchObservation = { schema_version: 1, dispatch_id: id, remote: 'alive' };
-      await waitUntil(async () => { obs = await adapter.status(id, 'local', rPath); return obs.remote === 'dead' || obs.remote === 'unknown'; }, 15000);
+      await waitUntil(async () => { obs = await adapter.status(id, 'local', rPath); return obs.remote === 'dead'; }, 15000);
       return obs;
     };
 
