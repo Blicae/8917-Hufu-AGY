@@ -1,0 +1,115 @@
+import type { ExecutorSpec, RoutingConfig, TelemetryPool, TelemetrySnapshot } from './types.ts';
+
+export interface RankContext {
+  host?: string; tags?: readonly string[]; pin?: string; boost?: string;
+  authorFams?: ReadonlySet<string>; includeFrozen?: boolean;
+  inFlight?: Readonly<Record<string, number>>;
+  ticketTimedOut?: ReadonlySet<string>;
+  hostTimeouts?: Readonly<Record<string, { n: number; lastTimeoutAt?: string | null; lastSuccessAt?: string | null }>>;
+  ticketState?: { start_fails?: number; review_fails?: number };
+  now?: number;
+}
+export interface RankResult {
+  ordered: string[]; telCapped: Array<{ ex: string; used: number }>; frozen: string[]; skips: string[]; concurrencyCapped: string[];
+}
+const CAP_DEC = new Set(['DENY', 'BLOCK', 'FREEZE', 'EXHAUSTED']);
+
+/** 票据标签覆盖 thinking。`thinking:<tier>` 优先于 `complexity:high|low`。 */
+export function parseTicketThinkingTag(tags: readonly string[]): string | undefined {
+  let complexity: string | undefined, thinking: string | undefined;
+  for (const raw of tags) {
+    const s = raw.trim().toLowerCase();
+    const th = /^thinking:(minimal|low|medium|high|xhigh)$/.exec(s)?.[1];
+    if (th) thinking = th;
+    else if (s === 'complexity:high' || s === 'complexity:low') complexity = s.slice('complexity:'.length);
+  }
+  return thinking ?? complexity;
+}
+
+export function lookupPool(ex: string, tel: TelemetrySnapshot | null, executors?: Record<string, ExecutorSpec> | null): TelemetryPool | null {
+  if (!tel?.pools) return null;
+  const poolKey = executors?.[ex]?.telemetry_pool ?? ex;
+  if (tel.pools[poolKey]) return tel.pools[poolKey]!;
+  const low = poolKey.toLowerCase();
+  for (const [k, v] of Object.entries(tel.pools)) if (k.toLowerCase() === low || v.pool.toLowerCase() === low) return v;
+  return null;
+}
+export function poolPressure(pool: TelemetryPool | null, routing: RoutingConfig): number {
+  if (!pool) return -1;
+  if (typeof pool.burn_pressure === 'number' && Number.isFinite(pool.burn_pressure)) return pool.burn_pressure;
+  if (pool.used_pct != null && pool.hours_to_reset != null && pool.hours_to_reset > 0) {
+    const cap = pool.cap_pct ?? routing.soft_cap_pct;
+    return Math.max(0, cap - pool.used_pct) / Math.pow(Math.max(pool.hours_to_reset / 24, 0.25), routing.urgent_weight_exp);
+  }
+  return 0;
+}
+function baseTier(role: 'impl' | 'review', spec?: ExecutorSpec): number {
+  if (role === 'review') return spec?.review_tier === 2 ? 2 : 1;
+  if (spec?.coding_tier === 2) return 2;
+  if (spec?.coding_tier === 'escalation') return 3;
+  return 1;
+}
+function hostPenalty(ex: string, ctx: RankContext, now: number): { pen: number; cool: boolean } {
+  const row = ctx.hostTimeouts?.[ex];
+  if (!row || row.n < 2) return { pen: 0, cool: false };
+  const lastT = row.lastTimeoutAt ? Date.parse(row.lastTimeoutAt) : NaN;
+  const lastS = row.lastSuccessAt ? Date.parse(row.lastSuccessAt) : NaN;
+  if (!Number.isFinite(lastT) || (Number.isFinite(lastS) && lastS >= lastT)) return { pen: 0, cool: false };
+  return { pen: row.n, cool: now - lastT < 600_000 };
+}
+type Cand = { ex: string; idx: number; prio: number; tagHits: number; effPressure: number; effTier: number; base: number; timedOut: boolean; cool: boolean };
+
+/** 纯排序：梯队、注水压力、并发上限、同票超时与主机冷却。调用方负责查库。 */
+export function rankCandidates(role: 'impl' | 'review', rawPool: readonly string[], ctx: RankContext, executors: Record<string, ExecutorSpec> | undefined, routing: RoutingConfig, tel: TelemetrySnapshot | null, family: (ex: string) => string, isFrozen: (ex: string) => boolean): RankResult {
+  const skips: string[] = [], telCapped: Array<{ ex: string; used: number }> = [], frozen: string[] = [], concurrencyCapped: string[] = [], rows: Cand[] = [];
+  const tagSet = new Set((ctx.tags ?? []).map((s) => s.toLowerCase()));
+  const blocked = ctx.authorFams ?? new Set<string>();
+  const now = ctx.now ?? Date.now();
+  [...new Set(rawPool)].forEach((ex, idx) => {
+    const spec = executors?.[ex];
+    const base = baseTier(role, spec);
+    if (spec?.roles?.length && !spec.roles.includes(role)) { skips.push(`${ex}:role`); return; }
+    if (ctx.host && ((spec?.hosts?.length && !spec.hosts.includes(ctx.host)) || (spec?.host && spec.host !== ctx.host))) { skips.push(`${ex}:host`); return; }
+    if (role === 'review') {
+      const fam = family(ex);
+      if (!blocked.size || !fam || blocked.has(fam)) { skips.push(`${ex}:${!blocked.size ? 'unknown_author' : !fam ? 'unknown_family' : 'same_family'}`); return; }
+    }
+    if (!ctx.includeFrozen && isFrozen(ex)) { frozen.push(ex); skips.push(`${ex}:frozen`); return; }
+    const pool = lookupPool(ex, tel, executors);
+    if (tel && pool) {
+      if (tel.stale) { if (routing.stale_policy === 'strict') { skips.push(`${ex}:stale`); return; } }
+      else {
+        const dec = pool.decision.toUpperCase(), cap = pool.cap_pct ?? routing.soft_cap_pct;
+        if (CAP_DEC.has(dec) || pool.soft_warn === true || (pool.used_pct != null && pool.used_pct >= cap)) {
+          telCapped.push({ ex, used: pool.used_pct ?? 999 }); skips.push(`${ex}:cap(${pool.used_pct ?? dec})`); return;
+        }
+      }
+    }
+    const inFlight = ctx.inFlight?.[ex] ?? 0;
+    if (spec?.max_concurrency != null && inFlight >= spec.max_concurrency && ex !== ctx.pin) {
+      concurrencyCapped.push(ex); skips.push(`${ex}:max_concurrency(${inFlight}/${spec.max_concurrency})`); return;
+    }
+    const timedOut = Boolean(ctx.ticketTimedOut?.has(ex) && ex !== ctx.pin);
+    const { pen, cool } = hostPenalty(ex, ctx, now);
+    const raw = tel && !tel.stale ? poolPressure(pool, routing) : 0;
+    const effPressure = raw > 0 ? (raw / (1 + 0.35 * inFlight)) / (1 + pen) : raw;
+    const prio = ex === ctx.pin ? 3 : ex === ctx.boost ? 2 : 0;
+    const tagHits = (spec?.tags ?? []).reduce((n, tg) => n + (tagSet.has(tg.toLowerCase()) ? 1 : 0), 0);
+    rows.push({ ex, idx, prio, tagHits, effPressure, effTier: (timedOut ? 4 : base) + (pen > 0 ? 1 : 0), base, timedOut, cool });
+  });
+  const cooling = rows.filter((r) => r.cool && r.ex !== ctx.pin);
+  const staying = rows.filter((r) => !r.cool || r.ex === ctx.pin);
+  const kept = staying.length ? staying : rows;
+  if (staying.length) for (const r of cooling) skips.push(`${r.ex}:timeout_cooldown`);
+  const fails = ctx.ticketState;
+  const unlockFail = (fails?.start_fails ?? 0) >= 2 || (fails?.review_fails ?? 0) >= 1;
+  const tier12Open = kept.some((r) => r.base < 3 && !r.timedOut);
+  const eligible = kept.filter((r) => {
+    if (role !== 'impl' || r.base !== 3 || r.ex === ctx.pin || unlockFail) return true;
+    if (tier12Open) { skips.push(`${r.ex}:escalation_locked`); return false; }
+    if (!r.timedOut) r.effTier = 3;
+    return true;
+  });
+  eligible.sort((a, b) => (b.prio - a.prio) || (a.effTier - b.effTier) || (b.tagHits - a.tagHits) || (b.effPressure - a.effPressure) || (a.idx - b.idx));
+  return { ordered: eligible.map((x) => x.ex), telCapped, frozen, skips, concurrencyCapped };
+}

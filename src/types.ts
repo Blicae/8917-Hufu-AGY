@@ -214,7 +214,15 @@ export interface ExecutorSpec {
   model?: string; thinking?: string; roles?: Array<'impl' | 'review'>; hosts?: string[]; host?: string; tags?: string[];
   telemetry_pool?: string; timeout_ms?: number; hard_timeout_ms?: number; silence_ms?: number; tail_grace_ms?: number;
   review_diff_mode?: 'inline' | 'worktree'; review_diff_max_bytes?: number; env_passthrough?: string[]; env?: Record<string, string>;
+  /** 编码梯队。缺省为 Tier 1。`escalation` 为 Tier 3 压轴兜底。 */
+  coding_tier?: 1 | 2 | 'escalation';
+  /** 审查梯队。缺省为 Tier 1，优先于 Tier 2。 */
+  review_tier?: 1 | 2;
+  /** 该执行器在单台宿主机上的在飞并发上限。 */
+  max_concurrency?: number;
 }
+export interface CodingTierMap { tier1?: string[]; tier2?: string[]; escalation?: string[] }
+export interface ReviewTierMap { tier1?: string[]; tier2?: string[] }
 export interface AdmissionConfig {
   enabled?: boolean; mem_reserve_gib?: number; est_mem_per_ticket_gib?: number; est_mem_per_review_gib?: number;
   burst_step?: number; pace_interval_ms?: number; max_concurrency?: number | null; max_review_concurrency?: number | null;
@@ -239,7 +247,7 @@ export interface GcConfig { auto_delete: boolean; allowed_ignored_dirs: string[]
 export interface WorkspaceSummary { id: string; name: string; target_branch?: string; active: number; attention: number; ready: number; current: boolean }
 export interface HufuConfig {
   schema_version: 1; tracker: { kind: TrackerKind; cli: string; project: string; target_branch: string };
-  runner: { command: string; args: string[]; target_host: string; hosts?: string[]; local_fallback?: boolean; worktrees_root?: string; coding_executors: string[]; review_executors: string[]; executors?: Record<string, ExecutorSpec>; ssh_hosts?: Record<string, SshHostSpec>; families?: Record<string, string>; admission?: AdmissionConfig };
+  runner: { command: string; args: string[]; target_host: string; hosts?: string[]; local_fallback?: boolean; worktrees_root?: string; coding_executors: string[]; review_executors: string[]; executors?: Record<string, ExecutorSpec>; ssh_hosts?: Record<string, SshHostSpec>; families?: Record<string, string>; admission?: AdmissionConfig; coding_tiers?: CodingTierMap; review_tiers?: ReviewTierMap };
   workflow?: WorkflowConfig; routing?: RoutingConfig; telemetry?: TelemetryConfig;
   budgets: { max_start_fails: number; max_review_fails: number; max_hops: number };
   hooks: { state_md_max_bytes: number; transcript_warn_bytes: number; compaction_warn_count?: number; handoff?: HandoffConfig };
@@ -314,6 +322,17 @@ export function resolveExecutorFamily(
     if (fromCmd) return fromCmd;
   }
   return normalizeFamilyName(trimmed);
+}
+
+/** 同名浅合并：主机覆写盖过全局。`local` 或该主机无 executors 时只返回全局副本。 */
+export function effectiveExecutors(executors?: Record<string, ExecutorSpec>, sshHosts?: Record<string, SshHostSpec>, host?: string): Record<string, ExecutorSpec> {
+  const base = { ...(executors ?? {}) };
+  if (!host || host === 'local') return base;
+  const over = sshHosts?.[host]?.executors;
+  if (!over) return base;
+  const out: Record<string, ExecutorSpec> = { ...base };
+  for (const [name, spec] of Object.entries(over)) out[name] = { ...(base[name] ?? {}), ...spec };
+  return out;
 }
 
 export function isValidTrackerProject(raw: unknown): raw is string {

@@ -6,7 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { PLUGIN_FILES } from './install-plugin.ts';
-import { loadConfigWithSig, type ExecutorSpec, type HufuConfig, type SshHostSpec } from '../src/types.ts';
+import { effectiveExecutors, loadConfigWithSig, type ExecutorSpec, type HufuConfig, type SshHostSpec } from '../src/types.ts';
 import { parseOriginTracker, resolveWorkspace } from '../src/workspace.ts';
 
 export type DoctorStatus = 'ok' | 'warn' | 'fail';
@@ -243,8 +243,8 @@ function explicitPath(command: string): boolean {
   return path.isAbsolute(command) || command.includes('/') || command.includes('\\');
 }
 
-export function commandForExecutor(name: string, executors?: Record<string, ExecutorSpec>): string {
-  const spec = executors?.[name];
+export function commandForExecutor(name: string, executors?: Record<string, ExecutorSpec>, sshHosts?: Record<string, SshHostSpec>, host?: string): string {
+  const spec = effectiveExecutors(executors, sshHosts, host)[name];
   if (spec?.command) return spec.command;
   return PRESET_COMMANDS[name.toLowerCase()] ?? name;
 }
@@ -470,7 +470,7 @@ function executorCheck(cfg: HufuConfig, exec: DoctorExec, platform: string, home
   }
   const hits = [
     ...extra.map((item) => probeCommand(item.name, item.command, exec, platform, homeDir, true)),
-    ...names.map((name) => probeCommand(name, commandForExecutor(name, cfg.runner.executors), exec, platform, homeDir, false)),
+    ...names.map((name) => probeCommand(name, commandForExecutor(name, cfg.runner.executors, cfg.runner.ssh_hosts, cfg.runner.target_host), exec, platform, homeDir, false)),
   ];
   let status: DoctorStatus = 'ok';
   for (const hit of hits) {
@@ -559,11 +559,12 @@ function sshCheck(cfg: HufuConfig): DoctorCheck {
 }
 
 function telemetryCheck(cfg: HufuConfig): DoctorCheck {
-  const names = new Set([...cfg.runner.coding_executors, ...engineReviewPool(cfg)]);
-  const missing = [...names].filter((name) => !cfg.runner.executors?.[name]?.telemetry_pool);
-  return missing.length
-    ? { id: 'telemetry', status: 'warn', summary: 'active executors missing telemetry_pool', detail: `Configure executors[name].telemetry_pool for ${missing.join(', ')}.` }
-    : { id: 'telemetry', status: 'ok', summary: 'active executors have telemetry pools' };
+  const names = [...new Set([...cfg.runner.coding_executors, ...engineReviewPool(cfg)])];
+  const execs = effectiveExecutors(cfg.runner.executors, cfg.runner.ssh_hosts, cfg.runner.target_host);
+  const missing = names.filter((name) => !execs[name]?.telemetry_pool);
+  if (missing.length) return { id: 'telemetry', status: 'warn', summary: 'active executors missing telemetry_pool', detail: `Configure executors[name].telemetry_pool for ${missing.join(', ')}.` };
+  const mapped = names.map((name) => `${name}=${execs[name]?.telemetry_pool ?? ''}`).filter((item) => !item.endsWith('=')).join(', ');
+  return { id: 'telemetry', status: 'ok', summary: 'active executors have telemetry pools', ...(mapped ? { detail: mapped } : {}) };
 }
 
 function trackerAuthCheck(cfg: HufuConfig, cwd: string, exec: DoctorExec, offline: boolean): DoctorCheck | null {

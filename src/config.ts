@@ -2,7 +2,7 @@ import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { DEFAULT_ALLOWED_IGNORED_DIRS, isValidTrackerProject, normalizeVerifyCommands, type AdmissionConfig, type ExecutorSpec, type HandoffConfig, type HufuConfig, type ReviewMode, type SshHostSpec, type TelemetryConfig, type TrackerKind } from './types.ts';
+import { DEFAULT_ALLOWED_IGNORED_DIRS, isValidTrackerProject, normalizeVerifyCommands, type AdmissionConfig, type CodingTierMap, type ExecutorSpec, type HandoffConfig, type HufuConfig, type ReviewMode, type ReviewTierMap, type SshHostSpec, type TelemetryConfig, type TrackerKind } from './types.ts';
 import { normFsPath, remoteHost, resolveWorkspace } from './workspace.ts';
 
 export const DEFAULT_HANDOFF: HandoffConfig = {
@@ -30,6 +30,32 @@ const strRec = (v: unknown): Record<string, string> | undefined => {
   for (const [k, val] of Object.entries(v)) if (typeof val === 'string' && val.trim()) out[k] = val.trim();
   return Object.keys(out).length ? out : undefined;
 };
+const codingTier = (v: unknown): ExecutorSpec['coding_tier'] | undefined => v === 1 || v === 2 || v === 'escalation' ? v : undefined;
+const reviewTier = (v: unknown): ExecutorSpec['review_tier'] | undefined => v === 1 || v === 2 ? v : undefined;
+const maxConc = (v: unknown): number | undefined => typeof v === 'number' && Number.isInteger(v) && v >= 1 ? v : undefined;
+const tierMap = (v: unknown, keys: readonly string[]): Record<string, string[]> | undefined => {
+  if (!isObj(v)) return undefined;
+  const out: Record<string, string[]> = {};
+  for (const key of keys) {
+    const arr = strArr(v[key]);
+    if (arr?.length) out[key] = [...new Set(arr)];
+  }
+  return Object.keys(out).length ? out : undefined;
+};
+function applyExecutorTiers(executors: Record<string, ExecutorSpec> | undefined, coding?: CodingTierMap, review?: ReviewTierMap): void {
+  if (!executors) return;
+  const fill = (names: string[] | undefined, has: (spec: ExecutorSpec) => boolean, set: (spec: ExecutorSpec) => void) => {
+    for (const name of names ?? []) {
+      const spec = executors[name];
+      if (spec && !has(spec)) set(spec);
+    }
+  };
+  fill(coding?.tier1, (s) => s.coding_tier != null, (s) => { s.coding_tier = 1; });
+  fill(coding?.tier2, (s) => s.coding_tier != null, (s) => { s.coding_tier = 2; });
+  fill(coding?.escalation, (s) => s.coding_tier != null, (s) => { s.coding_tier = 'escalation'; });
+  fill(review?.tier1, (s) => s.review_tier != null, (s) => { s.review_tier = 1; });
+  fill(review?.tier2, (s) => s.review_tier != null, (s) => { s.review_tier = 2; });
+}
 const execMap = (v: unknown): Record<string, ExecutorSpec> | undefined => {
   if (!isObj(v)) return undefined;
   const out: Record<string, ExecutorSpec> = {};
@@ -38,6 +64,7 @@ const execMap = (v: unknown): Record<string, ExecutorSpec> | undefined => {
     if (!isObj(val) || typeof val.command !== 'string' || !val.command.trim()) continue;
     const roles = Array.isArray(val.roles) ? val.roles.filter((r: unknown): r is 'impl' | 'review' => rolesSet.has(String(r))) : undefined;
     const env = strRec(val.env);
+    const ct = codingTier(val.coding_tier), rt = reviewTier(val.review_tier), mc = maxConc(val.max_concurrency);
     out[k] = {
       command: val.command.trim(),
       ...(Array.isArray(val.args) ? { args: val.args.filter((x: unknown): x is string => typeof x === 'string') } : {}),
@@ -59,6 +86,9 @@ const execMap = (v: unknown): Record<string, ExecutorSpec> | undefined => {
       ...(typeof val.review_diff_max_bytes === 'number' && val.review_diff_max_bytes >= 1024 ? { review_diff_max_bytes: Math.min(524288, Math.floor(val.review_diff_max_bytes)) } : {}),
       ...(strArr(val.env_passthrough)?.length ? { env_passthrough: strArr(val.env_passthrough) } : {}),
       ...(env ? { env } : {}),
+      ...(ct !== undefined ? { coding_tier: ct } : {}),
+      ...(rt !== undefined ? { review_tier: rt } : {}),
+      ...(mc !== undefined ? { max_concurrency: mc } : {}),
     };
   }
   return Object.keys(out).length ? out : undefined;
@@ -370,6 +400,7 @@ function readConfig(cwd: string) {
   }
   const profDoc = profName && isObj(uDoc.profiles) && isObj(uDoc.profiles[profName]) ? uDoc.profiles[profName] : {};
   let merged = deepMerge(uBase, profDoc);
+  const userCoding = strArr(merged.runner?.coding_executors);
   const baseTrackerKind: TrackerKind = TRACKERS.has(merged.tracker?.kind) ? merged.tracker.kind : 'auto';
   const repoLayer = repoDoc ? (repoTrusted ? repoDoc : stripUntrusted(repoDoc, false, ignored, remoteUrl, baseTrackerKind)) : null;
   let localLayer: Record<string, any> | null = null;
@@ -407,6 +438,16 @@ function readConfig(cwd: string) {
   } : undefined;
 
   const executors = execMap(merged.runner?.executors), sshHosts = sshHostsMap(merged.runner?.ssh_hosts), rawFams = strRec(merged.runner?.families);
+  const codingTiers = tierMap(merged.runner?.coding_tiers, ['tier1', 'tier2', 'escalation']) as CodingTierMap | undefined;
+  const reviewTiers = tierMap(merged.runner?.review_tiers, ['tier1', 'tier2']) as ReviewTierMap | undefined;
+  applyExecutorTiers(executors, codingTiers, reviewTiers);
+  if (sshHosts) for (const hostSpec of Object.values(sshHosts)) applyExecutorTiers(hostSpec.executors, codingTiers, reviewTiers);
+  const effectiveCoding = strArr(merged.runner?.coding_executors) ?? DEF_CODE;
+  if ((Array.isArray(repoLayer?.runner?.coding_executors) || Array.isArray(localLayer?.runner?.coding_executors)) && userCoding?.length) {
+    const have = new Set(effectiveCoding);
+    const dropped = userCoding.filter((name) => !have.has(name));
+    if (dropped.length) warnings.push(`coding_executors_shadowed:dropped=${dropped.join(',')};effective=${effectiveCoding.join(',')}`);
+  }
   const worktreesRoot = absDir(merged.runner?.worktrees_root);
   const admission = parseAdmission(merged.runner?.admission);
   const autoFams: Record<string, string> = {};
@@ -441,8 +482,9 @@ function readConfig(cwd: string) {
         command: cmd, args: Array.isArray(merged.runner?.args) ? merged.runner.args : [], target_host: targetHost,
         ...(hosts ? { hosts } : {}), ...(merged.runner?.local_fallback === true ? { local_fallback: true } : {}),
         ...(worktreesRoot ? { worktrees_root: worktreesRoot } : {}),
-        coding_executors: strArr(merged.runner?.coding_executors) ?? DEF_CODE, review_executors: revExecs,
+        coding_executors: effectiveCoding, review_executors: revExecs,
         ...(executors ? { executors } : {}), ...(sshHosts ? { ssh_hosts: sshHosts } : {}),
+        ...(codingTiers ? { coding_tiers: codingTiers } : {}), ...(reviewTiers ? { review_tiers: reviewTiers } : {}),
         ...(families ? { families } : {}), ...(admission ? { admission } : {}),
       },
       workflow: {
