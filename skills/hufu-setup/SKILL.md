@@ -47,7 +47,7 @@ ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=8 <ssh_host>
 - **内置额度遥测**：优先 `telemetry.command: "builtin"`。本机自动尝试 Orca；远端主机可按需配置通用 `runner.ssh_hosts.<host>.orca_command`（默认 `orca`）或 `quota_snapshot_path`（预脱敏快照的绝对路径）。只有自定义探针才需符合 `docs/RUNNER-PROTOCOL.md` 的 JSON 契约。
 - 省略 `admission`、`gc.allowed_ignored_dirs` 与 `hooks.handoff.max_bytes` 即继承安全默认；追加忽略目录使用 `gc.extra_allowed_ignored_dirs`。
 - `hooks.notify_mode: "milestone"` 让平时保持 0 字节静默，仅注入里程碑与真裁决，过程留在看板。
-- **参谋与显示偏好**：`display.counsel_active` 显式控制虎符参谋；`display.terms` 用 `autopilot / bulletin / capsules / sparks / counsel / runbook` 六个键覆盖默认称呼。`workflow.escalation_rounds` 默认 `1`，可配 `0/1/2`，由 `loadConfig` 归一化，分别引导参谋在对话中不追加、建议追加 1 轮或最多 2 轮异族专家急诊 / 会审仲裁；它不是引擎自动增派专家的开关。
+- **参谋与显示偏好**：`display.counsel_active` 显式控制虎符参谋；`display.terms` 用 `autopilot / bulletin / capsules / sparks / counsel / runbook` 六个键覆盖默认称呼。`workflow.escalation_rounds` 默认 `1`，可配 `0/1/2`，分别表示不追加、追加 1 轮或最多 2 轮异族专家急诊 / 会审仲裁。
 - **零填表值守手册**：无需初始化表单；战报复盘时，只有用户对成熟、非高危习惯明确点头，才把它增量沉淀到本机私有的 `~/.hufu/runbook.json`。
 
 #### 审查参数必须与编码参数分离
