@@ -69,7 +69,7 @@ export function writeRunFile(file: string, text: string): string {
 const BAYES_HISTORY_DAYS = 7;
 type RoutingHost = Pick<HufuEngine,
   'store' | 'adapter' | 'project' | 'workflow' | 'maxReview' | 'maxStart' | 'maxHops' | 'trackerKind' |
-  'executors' | 'sshHosts' | 'families' | 'routing' | 'telemetryMode' | 'getTelemetry' | 'policyKey' |
+  'executors' | 'sshHosts' | 'families' | 'routing' | 'telemetryMode' | 'getTelemetry' | 'policyKey' | 'codingTiers' | 'reviewTiers' |
   'codingPool' | 'reviewPool' | 'starting' | 'unstarted' |
   'fail' | 'blank' | 'ticketPromptPath' | 'isStopIntentLive' | 'ingest' | 'maybeReady'>;
 
@@ -152,7 +152,7 @@ export class EngineRouting {
     const { routing, telemetryMode } = this.engine;
     const tel = !ctx.ignoreTelemetry && routing.strategy === 'telemetry_aware' && telemetryMode === 'gate' ? (this.engine.getTelemetry?.() ?? null) : null;
     const signals = this.routeSignals(ticket?.id, role, ctx.host);
-    return rankCandidates(role, rawPool, { ...signals, ...ctx, epsilon: ctx.epsilon ?? routing.epsilon ?? 0, ticketState: ctx.ticketState ?? (ticket ? { start_fails: ticket.start_fails, review_fails: ticket.review_fails } : undefined) }, effectiveExecutors(this.engine.executors, this.engine.sshHosts, ctx.host), routing, tel, (ex) => this.fam(ex, ctx.host), (ex) => Boolean(this.isFrozen(ex, ctx.host)));
+    return rankCandidates(role, rawPool, { ...signals, ...ctx, epsilon: ctx.epsilon ?? routing.epsilon ?? 0, ticketState: ctx.ticketState ?? (ticket ? { start_fails: ticket.start_fails, review_fails: ticket.review_fails } : undefined) }, effectiveExecutors(this.engine.executors, this.engine.sshHosts, ctx.host), routing, tel, (ex) => this.fam(ex, ctx.host), (ex) => Boolean(this.isFrozen(ex, ctx.host)), { coding_tiers: this.engine.codingTiers, review_tiers: this.engine.reviewTiers });
   }
   private quotaFreezeStillActive(id: string): boolean {
     if (this.store.lastEvent(id) !== 'quota_freeze') return false;
@@ -299,8 +299,13 @@ export class EngineRouting {
     } catch { return ''; }
   }
   private escalationExpert(t: TicketRecord): string | undefined {
-    const specs = effectiveExecutors(this.engine.executors, this.engine.sshHosts, t.host), author = this.normAuthorFam(t.author_family, t.host);
-    const pool = Object.entries(specs).filter(([name, s]) => s.coding_tier === 'escalation' && (!s.roles || s.roles.includes('impl')) && this.fam(name, t.host) && this.fam(name, t.host) !== author).map(([name]) => name);
+    const tiers = this.engine.codingTiers, specs = effectiveExecutors(this.engine.executors, this.engine.sshHosts, t.host), author = this.normAuthorFam(t.author_family, t.host);
+    const names = new Set([...Object.keys(specs), ...(tiers?.escalation ?? [])]);
+    const pool = [...names].filter((name) => {
+      const spec = specs[name], family = this.fam(name, t.host);
+      const mapped = spec?.coding_tier == null && !tiers?.tier1?.includes(name) && !tiers?.tier2?.includes(name) && tiers?.escalation?.includes(name);
+      return (spec?.coding_tier === 'escalation' || mapped) && (!spec?.roles || spec.roles.includes('impl')) && family && family !== author;
+    });
     return pool.length ? this.rankCandidates('impl', pool, { host: t.host, tags: this.ticketTags(t) }, t).ordered[0] : undefined;
   }
   /** 首次满轮优先一次异族外科救场；第二阶在事务外执行只读仲裁并回填意见。无合格通道时保持原人工卡。 */
