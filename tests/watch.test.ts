@@ -6,7 +6,7 @@ import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { detectWatchEvents, readWatchSnapshot, type WatchEvent, type WatchSnapshot } from '../src/watch.ts';
+import { detectWatchEvents, readWatchSnapshot, resolveNotifyMode, type WatchEvent, type WatchSnapshot } from '../src/watch.ts';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
 const hooksEntry = fileURLToPath(new URL('../src/hooks.ts', import.meta.url));
@@ -68,6 +68,8 @@ function childEnv(readyFile?: string): NodeJS.ProcessEnv {
   delete env.HUFU_WATCH_READY_FILE;
   for (const key of GIT_PINS) delete env[key];
   if (readyFile) env.HUFU_WATCH_READY_FILE = readyFile;
+  // The developer's own ~/.hufu/config.json must not flip the mode under test.
+  env.HUFU_USER_CONFIG = path.join(os.tmpdir(), 'hufu-watch-absent-user-config.json');
   return env;
 }
 
@@ -207,13 +209,14 @@ test('readWatchSnapshot survives an exclusive WAL lock and then reads the commit
   rm(dir);
 });
 
-test('--ignore-existing skips the baseline and a later card wakes the script', { timeout: 20_000 }, async () => {
+test('verbose: --ignore-existing skips the baseline and a later card wakes the script', { timeout: 20_000 }, async () => {
   const { dir, dbPath } = gitDb();
   const db = new DatabaseSync(dbPath);
   db.prepare('INSERT INTO tickets(id, state) VALUES (?, ?)').run('T-ready', 'ready_to_merge');
   db.prepare('INSERT INTO cards(id, ticket_id, title, decision) VALUES (?, ?, ?, NULL)').run('C-old', 'T-ready', 'already open');
   db.close();
-  const immediate = startWatch(scriptEntry, ['--cwd', dir, '--interval', '1000', '--timeout', '30'], childEnv());
+  // 0.2.14 defaults to milestone; the ready_to_merge baseline wake is the explicit verbose contract.
+  const immediate = startWatch(scriptEntry, ['--cwd', dir, '--notify-mode', 'verbose', '--interval', '1000', '--timeout', '30'], childEnv());
   try {
     const now = await waitDone(immediate.child, immediate.done, 10000);
     assert.equal(now.code, 0, `${now.stderr}\n${now.stdout}`);
@@ -223,7 +226,7 @@ test('--ignore-existing skips the baseline and a later card wakes the script', {
     assert.deepEqual(body.cards, ['C-old']);
     assert.deepEqual(body.ready_to_merge, ['T-ready']);
 
-    const jsonChild = startWatch(hooksEntry, ['watch', '--cwd', dir, '--json', '--interval', '1000', '--timeout', '30'], childEnv());
+    const jsonChild = startWatch(hooksEntry, ['watch', '--cwd', dir, '--notify-mode', 'verbose', '--json', '--interval', '1000', '--timeout', '30'], childEnv());
     try {
       const jsonRun = await waitDone(jsonChild.child, jsonChild.done, 10000);
       assert.equal(jsonRun.code, 0, `${jsonRun.stderr}\n${jsonRun.stdout}`);
@@ -234,7 +237,7 @@ test('--ignore-existing skips the baseline and a later card wakes the script', {
     }
 
     const readyFile = path.join(dir, 'ready');
-    const held = startWatch(scriptEntry, ['--cwd', dir, '--ignore-existing', '--interval', '1000', '--timeout', '30'], childEnv(readyFile));
+    const held = startWatch(scriptEntry, ['--cwd', dir, '--notify-mode', 'verbose', '--ignore-existing', '--interval', '1000', '--timeout', '30'], childEnv(readyFile));
     try {
       await waitForReady(readyFile, held.child);
       assert.equal(held.child.exitCode, null);
@@ -258,13 +261,13 @@ test('--ignore-existing skips the baseline and a later card wakes the script', {
   }
 });
 
-test('runWatch child exits on state_change and prints the wake summary', { timeout: 20_000 }, async () => {
+test('verbose: runWatch child exits on state_change and prints the wake summary with the raw JSON line', { timeout: 20_000 }, async () => {
   const { dir, dbPath } = gitDb();
   const db = new DatabaseSync(dbPath);
   db.prepare('INSERT INTO tickets(id, state) VALUES (?, ?)').run('T-1', 'running');
   db.close();
   const readyFile = path.join(dir, 'ready');
-  const { child, done } = startWatch(hooksEntry, ['watch', '--cwd', dir, '--interval', '1000', '--timeout', '30'], childEnv(readyFile));
+  const { child, done } = startWatch(hooksEntry, ['watch', '--cwd', dir, '--notify-mode', 'verbose', '--interval', '1000', '--timeout', '30'], childEnv(readyFile));
   try {
     await waitForReady(readyFile, child);
     const started = Date.now();
@@ -300,7 +303,23 @@ async function holdQuiet(child: ChildProcess, done: Promise<Run>, dbPath: string
   }
 }
 
-test('quiet polls advance the baseline across failed → queued → running → failed', { timeout: 40_000 }, async () => {
+/** The three milestone lines and nothing else: no raw JSON blob is appended in human mode. */
+function milestoneLines(stdout: string): string[] {
+  const lines = stdout.trimEnd().split(/\r?\n/);
+  assert.equal(lines.length, 3, `expected a 3-line milestone summary, got:\n${stdout}`);
+  assert.doesNotMatch(stdout, /^\s*\{/m, 'human mode must not append raw JSON');
+  assert.match(lines[0] ?? '', /^【虎符 · 里程碑唤醒】\[hufu-watch\] MILESTONE /);
+  assert.match(lines[2] ?? '', /^下一步：调用 hufu_board_summary\(\{ compact: true \}\) 查看详情$/);
+  return lines;
+}
+/** State change written while the watcher polls: the busy timeout absorbs a concurrent read. */
+const setTicket = (dbPath: string, id: string, state: string): void => {
+  const db = new DatabaseSync(dbPath, { timeout: 3000 });
+  db.prepare('INSERT INTO tickets(id, state) VALUES (?, ?) ON CONFLICT(id) DO UPDATE SET state=excluded.state').run(id, state);
+  db.close();
+};
+
+test('milestone (default): quiet polls advance the baseline and a failure wakes with a 3-line summary', { timeout: 40_000 }, async () => {
   const { dir, dbPath } = gitDb();
   const db = new DatabaseSync(dbPath);
   db.prepare('INSERT INTO tickets(id, state) VALUES (?, ?)').run('T-loop', 'failed');
@@ -311,32 +330,151 @@ test('quiet polls advance the baseline across failed → queued → running → 
     await waitForReady(readyFile, child);
     await holdQuiet(child, done, dbPath, 'T-loop', 'queued');
     await holdQuiet(child, done, dbPath, 'T-loop', 'running');
-    const writer = new DatabaseSync(dbPath);
-    writer.prepare('UPDATE tickets SET state=? WHERE id=?').run('failed', 'T-loop');
-    writer.close();
+    setTicket(dbPath, 'T-loop', 'failed');
     const result = await waitDone(child, done, 8000);
     assert.equal(result.code, 0, `${result.stderr}\n${result.stdout}`);
     assert.doesNotMatch(result.stdout, /TIMEOUT/);
-    assert.match(result.stdout, /\[hufu-watch\] WAKEUP .*state_change:T-loop/);
-    const body = jsonLine(result.stdout);
-    const change = body.events?.find((event) => event.type === 'state_change');
-    assert.equal(change?.id, 'T-loop');
-    assert.equal(change?.from, 'running');
-    assert.equal(change?.to, 'failed');
-    assert.ok(body.events?.some((event) => event.type === 'all_idle'));
+    const lines = milestoneLines(result.stdout);
+    assert.match(lines[0]!, /MILESTONE state_change:T-loop all_idle$/);
+    assert.equal(lines[1], '待拍板 0 · 在飞 0 · 失败 1 · 已合 0/1');
   } finally {
     if (child.exitCode === null) child.kill();
     rm(dir);
   }
 });
 
-test('quiet polls advance the baseline so idle → flying → stopped reports all_idle', { timeout: 40_000 }, async () => {
+test('milestone (default): a single ticket merging stays quiet, the last one wakes as wave cleared + campaign done', { timeout: 40_000 }, async () => {
+  const { dir, dbPath } = gitDb();
+  const db = new DatabaseSync(dbPath);
+  db.prepare('INSERT INTO tickets(id, state) VALUES (?, ?)').run('T-a', 'running');
+  db.prepare('INSERT INTO tickets(id, state) VALUES (?, ?)').run('T-b', 'running');
+  db.close();
+  const readyFile = path.join(dir, 'ready');
+  const { child, done } = startWatch(hooksEntry, ['watch', '--cwd', dir, '--interval', '1000', '--timeout', '30'], childEnv(readyFile));
+  try {
+    await waitForReady(readyFile, child);
+    await holdQuiet(child, done, dbPath, 'T-a', 'ready_to_merge');
+    await holdQuiet(child, done, dbPath, 'T-a', 'merged');
+    setTicket(dbPath, 'T-b', 'merged');
+    const result = await waitDone(child, done, 8000);
+    assert.equal(result.code, 0, `${result.stderr}\n${result.stdout}`);
+    const lines = milestoneLines(result.stdout);
+    assert.equal(lines[0], '【虎符 · 里程碑唤醒】[hufu-watch] MILESTONE all_idle campaign_done:2');
+    assert.equal(lines[1], '待拍板 0 · 在飞 0 · 失败 0 · 已合 2/2');
+  } finally {
+    if (child.exitCode === null) child.kill();
+    rm(dir);
+  }
+});
+
+test('milestone + --json is the complete machine feed: routine merges still wake with the legacy payload', { timeout: 30_000 }, async () => {
+  const { dir, dbPath } = gitDb();
+  const db = new DatabaseSync(dbPath);
+  db.prepare('INSERT INTO tickets(id, state) VALUES (?, ?)').run('T-wait', 'ready_to_merge');
+  db.close();
+  // A ticket that already waits for its merge is reported at startup (legacy `existing` shape, no human line).
+  const immediate = startWatch(hooksEntry, ['watch', '--cwd', dir, '--json', '--interval', '1000', '--timeout', '30'], childEnv());
+  const readyFile = path.join(dir, 'ready');
+  const held = startWatch(hooksEntry, ['watch', '--cwd', dir, '--json', '--ignore-existing', '--interval', '1000', '--timeout', '30'], childEnv(readyFile));
+  try {
+    const now = await waitDone(immediate.child, immediate.done, 10000);
+    assert.equal(now.code, 0, `${now.stderr}\n${now.stdout}`);
+    assert.equal(now.stdout.trimEnd().split(/\r?\n/).length, 1, '--json prints exactly one machine line');
+    assert.doesNotMatch(now.stdout, /【虎符|hufu-watch】/);
+    const existing = JSON.parse(now.stdout.trim()) as { event: string; cards: string[]; ready_to_merge: string[] };
+    assert.equal(existing.event, 'existing');
+    assert.deepEqual(existing.cards, []);
+    assert.deepEqual(existing.ready_to_merge, ['T-wait']);
+    // ...and a later single-ticket merge still wakes the feed, which never hides a transition from a program.
+    await waitForReady(readyFile, held.child);
+    setTicket(dbPath, 'T-wait', 'merged');
+    const woke = await waitDone(held.child, held.done, 8000);
+    assert.equal(woke.code, 0, `${woke.stderr}\n${woke.stdout}`);
+    const body = JSON.parse(woke.stdout.trim()) as { event: string; events: Array<{ type: string; id: string; to: string }> };
+    assert.equal(body.event, 'transition');
+    assert.ok(body.events?.some((event) => event.type === 'state_change' && event.id === 'T-wait' && event.to === 'merged'));
+  } finally {
+    if (immediate.child.exitCode === null) immediate.child.kill();
+    if (held.child.exitCode === null) held.child.kill();
+    rm(dir);
+  }
+});
+
+test('milestone (default): an open card wakes at once and a pending merge alone does not', { timeout: 30_000 }, async () => {
+  const { dir, dbPath } = gitDb();
+  const db = new DatabaseSync(dbPath);
+  db.prepare('INSERT INTO tickets(id, state) VALUES (?, ?)').run('T-ready', 'ready_to_merge');
+  db.close();
+  // ready_to_merge is progress, not a milestone: the watcher arms and keeps waiting.
+  const armed = startWatch(scriptEntry, ['--cwd', dir, '--interval', '1000', '--timeout', '30'], childEnv(path.join(dir, 'ready')));
+  try {
+    await waitForReady(path.join(dir, 'ready'), armed.child);
+    assert.equal(armed.child.exitCode, null, armed.child.exitCode === null ? '' : (await armed.done).stdout);
+    const cardDb = new DatabaseSync(dbPath);
+    cardDb.prepare('INSERT INTO cards(id, ticket_id, title, decision) VALUES (?, ?, ?, NULL)').run('C-old', 'T-ready', 'already open');
+    cardDb.close();
+    const woke = await waitDone(armed.child, armed.done, 8000);
+    assert.equal(woke.code, 0, `${woke.stderr}\n${woke.stdout}`);
+    const lines = milestoneLines(woke.stdout);
+    assert.equal(lines[0], '【虎符 · 里程碑唤醒】[hufu-watch] MILESTONE new_card:C-old');
+    assert.equal(lines[1], '待拍板 1 · 在飞 1 · 失败 0 · 已合 0/1');
+  } finally {
+    if (armed.child.exitCode === null) armed.child.kill();
+  }
+  try {
+    // A restart with that card still open reports it immediately (the machine feed is covered above).
+    const immediate = startWatch(scriptEntry, ['--cwd', dir, '--interval', '1000', '--timeout', '30'], childEnv());
+    const now = await waitDone(immediate.child, immediate.done, 10000);
+    assert.equal(now.code, 0, `${now.stderr}\n${now.stdout}`);
+    const lines = milestoneLines(now.stdout);
+    assert.equal(lines[0], '【虎符 · 里程碑唤醒】[hufu-watch] MILESTONE existing_cards cards=1');
+    assert.equal(lines[1], '待拍板 1 · 在飞 1 · 失败 0 · 已合 0/1');
+  } finally {
+    rm(dir);
+  }
+});
+
+test('quiet never wakes (flag or config) and --notify-mode overrides hooks.notify_mode', { timeout: 30_000 }, async () => {
+  assert.equal(resolveNotifyMode([], undefined), 'milestone');
+  assert.equal(resolveNotifyMode(['--notify-mode', 'quiet'], 'verbose'), 'quiet');
+  assert.equal(resolveNotifyMode(['--notify-mode', 'bogus'], 'verbose'), 'verbose');
+  assert.equal(resolveNotifyMode(['--cwd', '--notify-mode'], undefined), 'milestone');
+  const { dir, dbPath } = gitDb();
+  try {
+    const db = new DatabaseSync(dbPath);
+    db.prepare('INSERT INTO cards(id, ticket_id, title, decision) VALUES (?, ?, ?, NULL)').run('C-1', 'T-1', 'open card');
+    db.close();
+    // Default milestone would wake at once on the open card; quiet exits without a word.
+    const flagged = startWatch(scriptEntry, ['--cwd', dir, '--notify-mode', 'quiet', '--interval', '1000', '--timeout', '30'], childEnv());
+    const byFlag = await waitDone(flagged.child, flagged.done, 10000);
+    assert.equal(byFlag.code, 0, byFlag.stderr);
+    assert.equal(byFlag.stdout, '');
+    assert.equal(byFlag.stderr, '');
+
+    fs.mkdirSync(path.join(dir, '.hufu'), { recursive: true });
+    fs.writeFileSync(path.join(dir, '.hufu', 'config.json'), JSON.stringify({ hooks: { notify_mode: 'quiet' } }), 'utf8');
+    const byConfig = startWatch(scriptEntry, ['--cwd', dir, '--interval', '1000', '--timeout', '30'], childEnv());
+    const configured = await waitDone(byConfig.child, byConfig.done, 10000);
+    assert.equal(configured.code, 0, configured.stderr);
+    assert.equal(configured.stdout, '');
+
+    // The flag wins over the config: verbose still wakes on the open card with the legacy line.
+    const overridden = startWatch(scriptEntry, ['--cwd', dir, '--notify-mode', 'verbose', '--interval', '1000', '--timeout', '30'], childEnv());
+    const verbose = await waitDone(overridden.child, overridden.done, 10000);
+    assert.equal(verbose.code, 0, `${verbose.stderr}\n${verbose.stdout}`);
+    assert.match(verbose.stdout, /\[hufu-watch\] IMMEDIATE cards=1 ready=0/);
+  } finally {
+    rm(dir);
+  }
+});
+
+test('verbose: quiet polls advance the baseline so idle → flying → stopped reports all_idle', { timeout: 40_000 }, async () => {
   const { dir, dbPath } = gitDb();
   const db = new DatabaseSync(dbPath);
   db.prepare('INSERT INTO tickets(id, state) VALUES (?, ?)').run('T-idle', 'stopped');
   db.close();
   const readyFile = path.join(dir, 'ready');
-  const { child, done } = startWatch(hooksEntry, ['watch', '--cwd', dir, '--interval', '1000', '--timeout', '30'], childEnv(readyFile));
+  const { child, done } = startWatch(hooksEntry, ['watch', '--cwd', dir, '--notify-mode', 'verbose', '--interval', '1000', '--timeout', '30'], childEnv(readyFile));
   try {
     await waitForReady(readyFile, child);
     await holdQuiet(child, done, dbPath, 'T-idle', 'running');

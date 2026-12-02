@@ -238,6 +238,20 @@ function genericTokenUsage(src: Record<string, unknown>): CliTokenUsage | null {
   );
 }
 
+const ASSISTANT_ROLES = new Set(['assistant', 'model']);
+/** Rows tagged with one of these carry tool output or another speaker: never assistant prose. */
+const NON_ASSISTANT_ROLES = new Set(['user', 'system', 'tool', 'function', 'developer']);
+const TOOL_CALL_KEYS = ['tool_call_id', 'tool_use_id', 'toolCallId', 'call_id'];
+
+/** Type-less assistant envelope: `message.role` (or a top-level `role`) must name the assistant. */
+function typelessAssistant(o: Record<string, unknown>): { body: Record<string, unknown>; text: string | null } | null {
+  const msg = isRecord(o.message) ? o.message : o;
+  const role = msg.role;
+  if (typeof role !== 'string' || !ASSISTANT_ROLES.has(role)) return null;
+  if (TOOL_CALL_KEYS.some((k) => hasOwn(o, k) || hasOwn(msg, k))) return null;
+  return { body: msg, text: textFromParts(msg.content) };
+}
+
 function absorbGeneric(o: Record<string, unknown>, bucket: Bucket): boolean {
   if (o.type === 'message' && isRecord(o.message)) {
     bucket.events++;
@@ -249,6 +263,29 @@ function absorbGeneric(o: Record<string, unknown>, bucket: Bucket): boolean {
     return true;
   }
   if (o.type === 'session' && (typeof o.id === 'string' || typeof o.version === 'number')) { bucket.events++; return true; }
+  if (o.type === undefined) {
+    const body = typeof o.output === 'string' ? o.output : typeof o.response === 'string' ? o.response : null;
+    // Type-less assistant message (`{ message: { role: "assistant", content } }` or `{ role: "assistant", content }`).
+    const assistant = typelessAssistant(o);
+    if (assistant) {
+      bucket.events++;
+      const u = isRecord(assistant.body.usage) ? genericTokenUsage(assistant.body.usage) : null;
+      if (u) addUsage(bucket.delta, u);
+      // A flat assistant row without content parts reads its top-level `output` / `response` string.
+      const t = assistant.text ?? (assistant.body === o ? body : null);
+      if (t) pushPiece(bucket.primary, t);
+      return true;
+    }
+    // Bare envelope `{ output | response: "<assistant text>" }`. Tool rows and other speakers are skipped
+    // (and never count as events) so they cannot tip format detection or leak into assistant_text.
+    if (body !== null && !isRecord(o.message) && !(typeof o.role === 'string' && NON_ASSISTANT_ROLES.has(o.role)) && !TOOL_CALL_KEYS.some((k) => hasOwn(o, k))) {
+      bucket.events++;
+      const u = isRecord(o.usage) ? genericTokenUsage(o.usage) : null;
+      if (u) addUsage(bucket.delta, u);
+      pushPiece(bucket.primary, body);
+      return true;
+    }
+  }
   const src = isRecord(o.usage) ? o.usage : o;
   if (!isRecord(o.usage) && !GEN_KEYS.some((k) => hasOwn(o, k))) return false;
   bucket.events++;

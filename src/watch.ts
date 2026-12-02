@@ -3,31 +3,51 @@ import fs from 'node:fs';
 import { createRequire } from 'node:module';
 import path from 'node:path';
 import type { DatabaseSync as SqliteDatabaseSync } from 'node:sqlite';
+import { loadConfig } from './config.ts';
 import { resolveDbPath } from './store.ts';
+import type { NotifyMode } from './types.ts';
 
 let sqliteMod: typeof import('node:sqlite') | undefined;
 const loadSqlite = (): typeof import('node:sqlite') => sqliteMod ?? (sqliteMod = createRequire(import.meta.url)('node:sqlite') as typeof import('node:sqlite'));
 const FLYING = new Set(['queued', 'launching', 'running', 'reviewing', 'ready_to_merge', 'merging']);
 const ALERT_STATES = new Set(['waiting_human', 'ready_to_merge', 'failed', 'merged']);
+/** `milestone`: a single ticket reaching `ready_to_merge`/`merged` is progress, not a reason to wake the main session. */
+const MILESTONE_ALERT_STATES = new Set(['failed']);
+const FINAL_STATES = new Set(['merged', 'stopped']);
 const GIT_PINS = ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_COMMON_DIR', 'GIT_INDEX_FILE', 'GIT_OBJECT_DIRECTORY', 'GIT_NAMESPACE'];
+export const NOTIFY_MODES = new Set<NotifyMode>(['quiet', 'milestone', 'verbose']);
 
 export type WatchCard = { id: string; ticket_id: string; title: string };
-export type WatchSnapshot = { tickets: Map<string, string>; openCards: Set<string>; flying: number; cards: WatchCard[] };
-export type WatchEvent = { type: 'new_card'; id: string } | { type: 'state_change'; id: string; from: string | null; to: string } | { type: 'all_idle'; flying: number };
-export type WatchDetectOpts = { alertStates?: ReadonlySet<string> };
+export type WatchSnapshot = { tickets: Map<string, string>; openCards: Set<string>; flying: number; failed: number; merged: number; done: number; total: number; cards: WatchCard[] };
+export type WatchEvent =
+  | { type: 'new_card'; id: string }
+  | { type: 'state_change'; id: string; from: string | null; to: string }
+  | { type: 'all_idle'; flying: number }
+  | { type: 'campaign_done'; total: number };
+export type WatchDetectOpts = { alertStates?: ReadonlySet<string>; finalStates?: boolean };
 type ExistingWake = { cards: string[]; ready: string[] };
-type WatchRunOpts = { cwd: string; intervalMs: number; timeoutSec: number; ignoreExisting: boolean; jsonOnly: boolean };
+type WatchRunOpts = { cwd: string; intervalMs: number; timeoutSec: number; ignoreExisting: boolean; jsonOnly: boolean; notifyMode: NotifyMode };
 
-const emptySnapshot = (): WatchSnapshot => ({ tickets: new Map(), openCards: new Set(), flying: 0, cards: [] });
+const emptySnapshot = (): WatchSnapshot => ({ tickets: new Map(), openCards: new Set(), flying: 0, failed: 0, merged: 0, done: 0, total: 0, cards: [] });
 const text = (v: unknown): string => (v == null ? '' : String(v));
 const isLockError = (err: unknown): boolean => {
   if (!err || typeof err !== 'object') return false;
   const r = err as { errcode?: unknown; code?: unknown; message?: unknown };
   return r.errcode === 5 || r.errcode === 6 || r.code === 'ERR_SQLITE_BUSY' || r.code === 'ERR_SQLITE_LOCKED' || (typeof r.message === 'string' && /busy|locked/i.test(r.message));
 };
-const arg = (argv: string[], key: string, fb: string): string => {
+const arg = (argv: readonly string[], key: string, fb: string): string => {
   const i = argv.indexOf(key), next = i >= 0 ? argv[i + 1] : undefined;
   return next && !next.startsWith('--') ? next : fb;
+};
+
+/** `--notify-mode` wins, then `hooks.notify_mode` of the workspace config, then the default `milestone`. */
+export function resolveNotifyMode(argv: readonly string[], cfgMode?: NotifyMode): NotifyMode {
+  const flag = arg(argv, '--notify-mode', '');
+  if (NOTIFY_MODES.has(flag as NotifyMode)) return flag as NotifyMode;
+  return NOTIFY_MODES.has(cfgMode as NotifyMode) ? (cfgMode as NotifyMode) : 'milestone';
+}
+const cfgNotifyMode = (cwd: string): NotifyMode | undefined => {
+  try { return loadConfig(cwd).hooks.notify_mode; } catch { return undefined; }
 };
 
 function resolveWatchDb(cwd: string): string | null {
@@ -43,19 +63,22 @@ function resolveWatchDb(cwd: string): string | null {
 }
 
 function readOpen(db: SqliteDatabaseSync): WatchSnapshot {
-  const tickets = new Map<string, string>(), cards: WatchCard[] = [], openCards = new Set<string>();
-  let flying = 0;
+  const snap = emptySnapshot();
   for (const row of db.prepare('SELECT id, state FROM tickets').all()) {
     const id = text(row['id']), state = text(row['state']);
     if (!id) continue;
-    tickets.set(id, state);
-    if (FLYING.has(state)) flying += 1;
+    snap.tickets.set(id, state);
+    snap.total += 1;
+    if (FLYING.has(state)) snap.flying += 1;
+    else if (state === 'failed') snap.failed += 1;
+    if (state === 'merged') snap.merged += 1;
+    if (FINAL_STATES.has(state)) snap.done += 1;
   }
   for (const row of db.prepare('SELECT id, ticket_id, title FROM cards WHERE decision IS NULL').all()) {
     const id = text(row['id']);
-    if (id) { openCards.add(id); cards.push({ id, ticket_id: text(row['ticket_id']), title: text(row['title']) }); }
+    if (id) { snap.openCards.add(id); snap.cards.push({ id, ticket_id: text(row['ticket_id']), title: text(row['title']) }); }
   }
-  return { tickets, openCards, flying, cards };
+  return snap;
 }
 
 export function readWatchSnapshot(dbPath: string): WatchSnapshot | null {
@@ -78,33 +101,66 @@ export function detectWatchEvents(base: WatchSnapshot, cur: WatchSnapshot, opts:
     if (state !== prev && alert.has(state)) events.push({ type: 'state_change', id, from: prev ?? null, to: state });
   }
   if (base.flying > 0 && cur.flying === 0) events.push({ type: 'all_idle', flying: 0 });
+  // 终局: every ticket just landed in a final state (merged / stopped).
+  if (opts.finalStates && cur.total > 0 && cur.done === cur.total && base.done < base.total) events.push({ type: 'campaign_done', total: cur.total });
   return events;
 }
 
-function existingWake(snap: WatchSnapshot): ExistingWake | null {
-  const cards = [...snap.openCards], ready = [...snap.tickets].filter(([, s]) => s === 'ready_to_merge').map(([id]) => id);
+/** Wake reason for tickets that were already waiting when the watcher started. `milestone` only counts open cards. */
+function existingWake(snap: WatchSnapshot, mode: NotifyMode): ExistingWake | null {
+  const cards = [...snap.openCards];
+  const ready = mode === 'verbose' ? [...snap.tickets].filter(([, s]) => s === 'ready_to_merge').map(([id]) => id) : [];
   return cards.length || ready.length ? { cards, ready } : null;
 }
+const detect = (base: WatchSnapshot, cur: WatchSnapshot, mode: NotifyMode): WatchEvent[] =>
+  mode === 'milestone' ? detectWatchEvents(base, cur, { alertStates: MILESTONE_ALERT_STATES, finalStates: true }) : detectWatchEvents(base, cur);
 
 const emit = (human: string, json: unknown, jsonOnly: boolean) => { if (!jsonOnly) console.log(human); console.log(JSON.stringify(json)); };
 const emitExisting = (hit: ExistingWake, jsonOnly: boolean) => emit(`【虎符 · 到态唤醒】[hufu-watch] IMMEDIATE cards=${hit.cards.length} ready=${hit.ready.length}`, { event: 'existing', cards: hit.cards, ready_to_merge: hit.ready }, jsonOnly);
-const emitWake = (events: WatchEvent[], cur: WatchSnapshot, jsonOnly: boolean) => emit(`【虎符 · 到态唤醒】[hufu-watch] WAKEUP ${events.map((e) => (e.type === 'all_idle' ? 'all_idle:' : `${e.type}:${e.id}`)).join(', ')}`, { event: 'transition', events, flying: cur.flying, openCards: [...cur.openCards] }, jsonOnly);
+const emitWake = (events: WatchEvent[], cur: WatchSnapshot, jsonOnly: boolean) => emit(`【虎符 · 到态唤醒】[hufu-watch] WAKEUP ${events.map((e) => (e.type === 'all_idle' ? 'all_idle:' : wakeTag(e))).join(', ')}`, { event: 'transition', events, flying: cur.flying, openCards: [...cur.openCards] }, jsonOnly);
 const emitTimeout = (jsonOnly: boolean) => { console.log(jsonOnly ? JSON.stringify({ event: 'timeout' }) : '[hufu-watch] TIMEOUT'); };
+const wakeTag = (e: WatchEvent): string => (e.type === 'all_idle' ? 'all_idle' : e.type === 'campaign_done' ? `campaign_done:${e.total}` : `${e.type}:${e.id}`);
+
+/**
+ * `milestone` shapes the human wake line: only new cards, cleared waves, failures and the final state
+ * wake the main session, as exactly three short lines with no raw JSON appended. `--json` is the machine
+ * feed (scripts, IDE integrations) and keeps the complete legacy stream — every transition, legacy
+ * payload — so a milestone watcher never hides an event from a program. `verbose` keeps the old output.
+ */
+function emitMilestone(reason: string, cur: WatchSnapshot): void {
+  console.log(`【虎符 · 里程碑唤醒】[hufu-watch] MILESTONE ${reason}`);
+  console.log(`待拍板 ${cur.openCards.size} · 在飞 ${cur.flying} · 失败 ${cur.failed} · 已合 ${cur.merged}/${cur.total}`);
+  console.log('下一步：调用 hufu_board_summary({ compact: true }) 查看详情');
+}
 const signalReady = () => { const f = process.env.HUFU_WATCH_READY_FILE; if (f) { try { fs.writeFileSync(f, 'ready\n'); } catch {} } };
 
 export async function runWatch(argv: string[]): Promise<number> {
   try {
+    const cwd = path.resolve(arg(argv, '--cwd', process.cwd()));
+    const jsonOnly = argv.includes('--json');
+    const requested = resolveNotifyMode(argv, cfgNotifyMode(cwd));
+    if (requested === 'quiet') return 0;
     const opts: WatchRunOpts = {
-      cwd: path.resolve(arg(argv, '--cwd', process.cwd())),
+      cwd,
+      notifyMode: requested === 'milestone' && jsonOnly ? 'verbose' : requested,
       intervalMs: Math.max(1000, Number(arg(argv, '--interval', '3000')) || 3000),
       timeoutSec: Math.max(10, Number(arg(argv, '--timeout', '3600')) || 3600),
       ignoreExisting: argv.includes('--ignore-existing'),
-      jsonOnly: argv.includes('--json'),
+      jsonOnly,
     };
     const dbPath = resolveWatchDb(opts.cwd);
     const read = (): WatchSnapshot | null => (dbPath ? readWatchSnapshot(dbPath) : emptySnapshot());
+    const milestone = opts.notifyMode === 'milestone';
+    const announce = (events: WatchEvent[], cur: WatchSnapshot): void => {
+      if (!milestone) { emitWake(events, cur, opts.jsonOnly); return; }
+      emitMilestone(events.map(wakeTag).join(' '), cur);
+    };
+    const announceExisting = (hit: ExistingWake, snap: WatchSnapshot): void => {
+      if (!milestone) { emitExisting(hit, opts.jsonOnly); return; }
+      emitMilestone(`existing_cards cards=${hit.cards.length}`, snap);
+    };
     let base = read();
-    if (base && !opts.ignoreExisting) { const hit = existingWake(base); if (hit) { emitExisting(hit, opts.jsonOnly); return 0; } }
+    if (base && !opts.ignoreExisting) { const hit = existingWake(base, opts.notifyMode); if (hit) { announceExisting(hit, base); return 0; } }
     let armed = base !== null;
     if (armed) signalReady();
     const deadline = Date.now() + opts.timeoutSec * 1000;
@@ -116,11 +172,11 @@ export async function runWatch(argv: string[]): Promise<number> {
           if (cur) {
             if (!base) {
               base = cur;
-              if (!opts.ignoreExisting) { const hit = existingWake(base); if (hit) { finish(() => emitExisting(hit, opts.jsonOnly)); return; } }
+              if (!opts.ignoreExisting) { const hit = existingWake(base, opts.notifyMode); if (hit) { finish(() => announceExisting(hit, base!)); return; } }
               if (!armed) { armed = true; signalReady(); }
             } else {
-              const events = detectWatchEvents(base, cur);
-              if (events.length) { finish(() => emitWake(events, cur, opts.jsonOnly)); return; }
+              const events = detect(base, cur, opts.notifyMode);
+              if (events.length) { finish(() => announce(events, cur)); return; }
               base = cur;
             }
           }

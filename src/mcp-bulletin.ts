@@ -3,9 +3,10 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { redactInlineDiff, redactTicketForView } from './env.ts';
 import { redactSecrets } from './hooks.ts';
+import { FACTS_FILE, type BoardFacts } from './hooks-notify.ts';
 import type { Ctx, snapshot } from './mcp-snapshot.ts';
 import type { HufuStore } from './store.ts';
-import type { BulletinEntry, TicketRecord, TodayWorkload } from './types.ts';
+import type { BulletinEntry, GcRecord, TicketRecord, TodayWorkload } from './types.ts';
 import { isInsideReal } from './workspace.ts';
 
 export const oneLine = (s: string, n = 120) => [...s.replace(/\s+/g, ' ').trim()].slice(0, n).join('');
@@ -64,7 +65,9 @@ function configuredExecIds(c: Ctx): Set<string> {
   for (const host of Object.values(c.cfg.runner.ssh_hosts ?? {})) for (const id of Object.keys(host.executors ?? {})) ids.add(id);
   return ids;
 }
-export function bulletinOf(c: Ctx, tickets: TicketRecord[], implMap?: ReadonlyMap<string, { executor: string }>, knownExecSet?: ReadonlySet<string>): BulletinEntry[] {
+/** `code` is the raw audit `event_type`: the only bulletin field STATE.md and hooks may repeat. */
+export type BulletinRow = BulletinEntry & { code: string };
+export function bulletinOf(c: Ctx, tickets: TicketRecord[], implMap?: ReadonlyMap<string, { executor: string }>, knownExecSet?: ReadonlySet<string>): BulletinRow[] {
   const byId = new Map(tickets.map((t) => [t.id, t]));
   const knownExec = knownExecSet ?? configuredExecIds(c);
   const latestImpl = implMap
@@ -87,7 +90,7 @@ export function bulletinOf(c: Ctx, tickets: TicketRecord[], implMap?: ReadonlyMa
     const famOk = t?.author_family && knownExec.has(t.author_family) ? t.author_family : '';
     const executor = d?.executor || (d ? famOk : (latestImpl.get(a.ticket_id) || famOk));
     const [actor_from, actor_to] = actorFlow(a.event_type, a.summary, d?.executor, t?.target_branch);
-    return { seq: a.seq, ts: a.created_at, ticket_id: a.ticket_id, title: t?.title || a.ticket_id, label, host: d?.host || t?.host || '', executor, model_version: d?.model_version ?? null, thinking: d?.thinking ?? null, dispatch_id: a.dispatch_id ?? null, role: d?.role ?? null, duration_ms: d?.duration_ms ?? null, input_tokens: d?.input_tokens ?? null, output_tokens: d?.output_tokens ?? null, cache_read_tokens: d?.cache_read_tokens ?? null, wave: t?.wave ?? null, mr_iid: t?.mr_iid ?? null, stream_id: t?.stream_id ?? null, actor_from: redactViewText(actor_from), actor_to: redactViewText(actor_to), level: bLevel(a.event_type, a.summary), text, ...(detail !== text ? { detail } : {}) };
+    return { seq: a.seq, code: a.event_type, ts: a.created_at, ticket_id: a.ticket_id, title: t?.title || a.ticket_id, label, host: d?.host || t?.host || '', executor, model_version: d?.model_version ?? null, thinking: d?.thinking ?? null, dispatch_id: a.dispatch_id ?? null, role: d?.role ?? null, duration_ms: d?.duration_ms ?? null, input_tokens: d?.input_tokens ?? null, output_tokens: d?.output_tokens ?? null, cache_read_tokens: d?.cache_read_tokens ?? null, wave: t?.wave ?? null, mr_iid: t?.mr_iid ?? null, stream_id: t?.stream_id ?? null, actor_from: redactViewText(actor_from), actor_to: redactViewText(actor_to), level: bLevel(a.event_type, a.summary), text, ...(detail !== text ? { detail } : {}) };
   });
 }
 
@@ -102,6 +105,33 @@ function refuseOutside(c: Ctx, p: string, allowMissing = false): void {
   if (st.isSymbolicLink()) throw new Error(`refusing symlink: ${p}`);
   if (!isInsideReal(c.cwd, p)) throw new Error(`refusing path outside workspace: ${p}`);
 }
+/** Human-attention events only: routine progress (impl/review/merge/sync/GC reminders) never reaches STATE.md. */
+const STATE_EVENTS = new Set(['fuse', 'start_fail', 'verify_failed', 'review_error', 'review_void', 'stop', 'manual_close', 'cancel_uncertain']);
+/** Bulletin lines stay `<event code> <ticket id>`: no worker prose, no repeated line. */
+function stateBulletin(rows: BulletinRow[]): string[] {
+  const out: string[] = [];
+  for (const row of rows.slice(-12)) {
+    if (!STATE_EVENTS.has(row.code)) continue;
+    const line = oneLine(`- ${row.code} ${row.ticket_id}`, 80);
+    if (!out.includes(line)) out.push(line);
+    if (out.length >= 4) break;
+  }
+  return out;
+}
+/** Same-kind GC blockers fold into one ticket-id line: no worktree paths, no per-item repetition. */
+function foldGcLines(items: GcRecord[]): string[] {
+  const byState = new Map<string, GcRecord[]>();
+  for (const g of items) byState.set(g.state, [...(byState.get(g.state) ?? []), g]);
+  return [...byState].map(([state, list]) => {
+    const reasons = [...new Set(list.map((g) => g.reason || '').filter(Boolean))];
+    return oneLine(`- [GC ${state}] ${list.map((g) => g.ticket_id).join(', ')}${reasons.length === 1 ? `（${REASON_CN[reasons[0]!] ?? reasons[0]}）` : ''}`, 120);
+  });
+}
+/** The document below stays folded; these are the same snapshot's signals complete, filed beside it for the hook cursor. */
+const boardFacts = (s: ReturnType<typeof snapshot>, v: number): BoardFacts => ({
+  v, cards: s.cards.map((x) => x.id), failed: s.tracks.filter((x) => x.state === 'failed').map((x) => x.active_id),
+  fuse: [...new Set((s.bulletin ?? []).filter((r) => r.code === 'fuse').map((r) => r.ticket_id))], waves: s.waves.map((w) => [w.wave, w.merged, w.total]),
+});
 export function writeStateDocument(c: Ctx, readSnapshot: typeof snapshot): void {
   const tmps: string[] = [];
   try {
@@ -109,7 +139,8 @@ export function writeStateDocument(c: Ctx, readSnapshot: typeof snapshot): void 
     if (s.tracks.length === 0 && s.cards.length === 0 && s.gc_queue.length === 0 && !s.plan && !s.release && !fs.existsSync(target)) return;
     const rawCid = (s.plan as { campaign_id?: unknown } | null)?.campaign_id;
     const cid = typeof rawCid === 'string' && /^[A-Za-z0-9._-]{1,48}$/.test(rawCid.trim()) ? rawCid.trim() : '';
-    const sum = `- 待拍板: ${s.cards.length} | 待合入: ${s.ready.length} | 在飞: ${s.flying.length} | 待清理: ${s.gc_queue.length}`;
+    const gcBlocked = s.gc_queue.filter((g) => g.state !== 'ready');
+    const sum = `- 待拍板: ${s.cards.length} | 待合入: ${s.ready.length} | 在飞: ${s.flying.length} | 待清理: ${s.gc_queue.length}${gcBlocked.length ? ` | 待清理阻塞: ${gcBlocked.length}` : ''}`;
     const goal = s.plan?.goal, ms = s.plan?.milestone, binding = s.plan?.tracker_binding;
     const trMerged = s.tracks.filter((x) => x.state === 'merged').length, trReady = s.tracks.filter((x) => x.state === 'ready_to_merge').length;
     const trHold = s.tracks.filter((x) => x.state === 'waiting_human' || x.state === 'cancel_uncertain').length;
@@ -122,8 +153,9 @@ export function writeStateDocument(c: Ctx, readSnapshot: typeof snapshot): void 
       s.guard.prior_debt > 0 ? oneLine(`- 前轮欠账: ${s.guard.prior_debt} 项未收口（${s.guard.prior_debt_ids.slice(0, 4).join(', ')}）`, 120) : '',
     ].filter(Boolean);
     const activeTracks = s.tracks.filter((x) => !['merged', 'ready_to_merge', 'failed', 'stopped'].includes(x.state));
-    const mid = [...s.cards.slice(0, 4).map((x) => oneLine(`- [CARD ${x.kind}] ${x.ticket_id} (${x.id}): ${x.title}`, 120)), ...s.ready.slice(0, 4).map((r) => oneLine(`- [READY] ${r.id} (${String(r.reviewed_sha ?? '').slice(0, 8)}) ${r.title}`, 120)), ...activeTracks.slice(0, 6).map((f) => oneLine(`- [${f.state}] ${f.active_id} (${f.attempts}轮) ${f.title}`, 120)), ...s.gc_queue.slice(0, 3).map((g) => oneLine(`- [GC ${g.state}] ${g.ticket_id}: ${g.worktree}`, 120))];
-    const tail = ['## Latest Bulletin', ...(s.bulletin ?? []).slice(-4).map((b) => oneLine(`- ${b.text}`, 125))];
+    // Priority order matters: the byte-budget loop below drops from the tail (GC first, cards last).
+    const mid = [...s.cards.slice(0, 4).map((x) => oneLine(`- [CARD ${x.kind}] ${x.ticket_id} (${x.id}): ${x.title}`, 120)), ...s.ready.slice(0, 4).map((r) => oneLine(`- [READY] ${r.id} (${String(r.reviewed_sha ?? '').slice(0, 8)}) ${r.title}`, 120)), ...s.tracks.filter((x) => x.state === 'failed').slice(0, 3).map((f) => oneLine(`- [${f.state}] ${f.active_id} (${f.attempts}轮) ${f.title}`, 120)), ...activeTracks.slice(0, 6).map((f) => oneLine(`- [${f.state}] ${f.active_id} (${f.attempts}轮) ${f.title}`, 120)), ...foldGcLines(gcBlocked)];
+    const tail = ['## Latest Bulletin', ...stateBulletin(s.bulletin ?? [])];
     const header = cid ? `<!-- hufu:v=${c.stateVersion} campaign=${cid} -->` : `<!-- hufu:v=${c.stateVersion} -->`;
     const pack = () => [header, '# Hufu Live State', sum, ...headExtra, ...mid, ...tail].slice(0, 60);
     let lines = pack();
@@ -140,6 +172,10 @@ export function writeStateDocument(c: Ctx, readSnapshot: typeof snapshot): void 
       try { fs.writeFileSync(fd, data, 'utf8'); } finally { fs.closeSync(fd); }
       fs.renameSync(tmp, dest);
     };
+    // Facts first: a hook landing between the two writes then meets facts for the newer document, never the reverse.
+    const factsTarget = path.join(dir, FACTS_FILE);
+    refuseOutside(c, factsTarget, true);
+    writeAtomicSafe(factsTarget, `${JSON.stringify(boardFacts(s, c.stateVersion))}\n`);
     writeAtomicSafe(target, stamped);
     if (cid) {
       const cDir = path.join(dir, 'states'), cTarget = path.join(cDir, `${cid}.md`);
