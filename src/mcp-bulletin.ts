@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { redactInlineDiff, redactTicketForView } from './env.ts';
 import { redactSecrets } from './hooks.ts';
+import { FACTS_FILE, type BoardFacts } from './hooks-notify.ts';
 import type { Ctx, snapshot } from './mcp-snapshot.ts';
 import type { HufuStore } from './store.ts';
 import type { BulletinEntry, GcRecord, TicketRecord, TodayWorkload } from './types.ts';
@@ -126,6 +127,11 @@ function foldGcLines(items: GcRecord[]): string[] {
     return oneLine(`- [GC ${state}] ${list.map((g) => g.ticket_id).join(', ')}${reasons.length === 1 ? `（${REASON_CN[reasons[0]!] ?? reasons[0]}）` : ''}`, 120);
   });
 }
+/** The document below stays folded; these are the same snapshot's signals complete, filed beside it for the hook cursor. */
+const boardFacts = (s: ReturnType<typeof snapshot>, v: number): BoardFacts => ({
+  v, cards: s.cards.map((x) => x.id), failed: s.tracks.filter((x) => x.state === 'failed').map((x) => x.active_id),
+  fuse: [...new Set((s.bulletin ?? []).filter((r) => r.code === 'fuse').map((r) => r.ticket_id))], waves: s.waves.map((w) => [w.wave, w.merged, w.total]),
+});
 export function writeStateDocument(c: Ctx, readSnapshot: typeof snapshot): void {
   const tmps: string[] = [];
   try {
@@ -166,6 +172,10 @@ export function writeStateDocument(c: Ctx, readSnapshot: typeof snapshot): void 
       try { fs.writeFileSync(fd, data, 'utf8'); } finally { fs.closeSync(fd); }
       fs.renameSync(tmp, dest);
     };
+    // Facts first: a hook landing between the two writes then meets facts for the newer document, never the reverse.
+    const factsTarget = path.join(dir, FACTS_FILE);
+    refuseOutside(c, factsTarget, true);
+    writeAtomicSafe(factsTarget, `${JSON.stringify(boardFacts(s, c.stateVersion))}\n`);
     writeAtomicSafe(target, stamped);
     if (cid) {
       const cDir = path.join(dir, 'states'), cTarget = path.join(cDir, `${cid}.md`);

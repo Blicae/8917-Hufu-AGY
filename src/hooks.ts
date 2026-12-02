@@ -7,7 +7,7 @@ import { fileURLToPath } from 'node:url';
 import { DEFAULT_HANDOFF, loadConfig } from './config.ts';
 import { redactSecrets } from './env.ts';
 import { bindSessionHealthReader, formatHandoffIndex, inspectHandoff, maybeHandoffPrompt, readFencedHandoff, shortConv, syncHandoffMtime } from './handoff.ts';
-import { VER, advanceNotify, bulletinDelta, readStateSignals, renderMilestoneNotice, type NotifyCursor } from './hooks-notify.ts';
+import { FACTS_FILE, FACTS_MAX_BYTES, VER, advanceNotify, bulletinDelta, completeSignals, readStateSignals, renderMilestoneNotice, seedSignals, type NotifyCursor } from './hooks-notify.ts';
 import type { HandoffConfig, HufuConfig, NotifyMode } from './types.ts';
 import { runWatch } from './watch.ts';
 import { clipUtf8, inspectSafeFile, isInsideReal, isSelfPluginDir, recordRecentWorkspace, resolveWorkspace } from './workspace.ts';
@@ -95,6 +95,11 @@ function redactThenClip(raw: { buf: Buffer; size: number }, max: number, note = 
 function readSafeFile(cwd: string, file: string, maxRead: number): { buf: Buffer; size: number; mtimeMs: number } | null {
   const res = inspectSafeFile(cwd, file, maxRead);
   return res.kind === 'ok' ? res : null;
+}
+
+/** A file of the board directory `<root>/.hufu`: STATE.md itself or the facts filed next to it. */
+function readBoardFile(root: string, name: string, maxRead: number): { buf: Buffer; size: number; mtimeMs: number } | null {
+  return readSafeFile(root, path.join(root, '.hufu', name), maxRead);
 }
 
 function safeId(id?: string): string {
@@ -568,13 +573,20 @@ export function runHook(event: string, cwd: string, transcriptPath?: string, con
   const promote = event === 'SessionStart' || (event === 'PreInvocation' && (newInput || !prev || (tx?.userTurns ?? 0) > 0));
 
   if (event === 'SessionStart' || event === 'PreInvocation') {
-    const stateRaw = readSafeFile(anchorRoot, path.join(anchorRoot, '.hufu', 'STATE.md'), cfg.state_md_max_bytes + 64)
-      ?? (ws.isLinkedWorktree && ws.gitMainRoot ? readSafeFile(ws.gitMainRoot, path.join(ws.gitMainRoot, '.hufu', 'STATE.md'), cfg.state_md_max_bytes + 64) : null);
+    const mainRoot = ws.isLinkedWorktree ? ws.gitMainRoot : null, stateMax = cfg.state_md_max_bytes + 64;
+    const wtState = readBoardFile(anchorRoot, 'STATE.md', stateMax);
+    const stateRoot = wtState ? anchorRoot : mainRoot;
+    const stateRaw = wtState ?? (mainRoot ? readBoardFile(mainRoot, 'STATE.md', stateMax) : null);
     const hIndex = event === 'SessionStart' ? formatHandoffIndex(anchorRoot, cfg, conversationId) : '';
     const stateText = stateRaw ? redactThenClip(stateRaw, cfg.state_md_max_bytes, NOTE) : '';
     const version = stateText ? (VER.exec(stateText)?.[1] ? Number(VER.exec(stateText)![1]) : 0) : 0;
     const hash = stateText ? crypto.createHash('sha256').update(stateText).digest('hex') : '';
-    if (event === 'SessionStart') advanceNotify(cur, readStateSignals(stateText), 'seed');
+    // The document is folded; the cursor works from the complete facts filed beside it and falls back to
+    // what the document shows when they are missing or stale. A seed counts only what it really injected.
+    const shown = readStateSignals(stateText);
+    const full = completeSignals(stateRaw && stateRoot ? readBoardFile(stateRoot, FACTS_FILE, FACTS_MAX_BYTES) : null, shown, version);
+    const seed = seedSignals(shown, full);
+    if (event === 'SessionStart') advanceNotify(cur, seed, 'seed');
 
     if (event === 'PreInvocation') {
       const mustReanchor = Boolean(cur.pending_reanchor);
@@ -584,7 +596,7 @@ export function runHook(event: string, cwd: string, transcriptPath?: string, con
       // hash: a re-anchor injects the whole document (nothing left to announce), "milestone" announces
       // only what is new to this window, "verbose" keeps the legacy compact delta, "quiet" stays mute
       // (it also skips the rolling-checkpoint nag; re-anchor, explicit 接棒 and health warnings remain).
-      const delta = advanceNotify(cur, readStateSignals(stateText), mustReanchor ? 'seed' : prev ? 'delta' : 'first');
+      const delta = advanceNotify(cur, mustReanchor ? seed : full, mustReanchor ? 'seed' : prev ? 'delta' : 'first');
       const stateChanged = Boolean(stateText) && (!prev || prev.hash !== hash || (version > 0 && prev.version !== version));
       const board = cfg.notify_mode === 'quiet' ? '' : cfg.notify_mode === 'verbose' ? (stateChanged ? bulletinDelta(stateText) : '') : renderMilestoneNotice(delta);
       const checkpointTip = mustReanchor || cfg.notify_mode === 'quiet' ? '' : maybeHandoffPrompt(anchorRoot, ws, cfg, cur, conversationId, tx, Boolean(resumeRes.block), water.level);

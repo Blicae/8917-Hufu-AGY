@@ -1,17 +1,27 @@
+import { redactSecrets } from './env.ts';
 import { clipUtf8 } from './workspace.ts';
 
 /**
  * Milestone notification cursor for PreInvocation (notify_mode = "milestone").
  *
  * The cursor is stored inside the per-conversation hook cursor JSON, so every window keeps its own
- * `notified_*` sets: what window A was told never silences window B. Only structured STATE.md anchors
- * are read (card ids, `[failed]` rows, `波次` progress, `<code> <ticket>` bulletin lines) — never the
- * version stamp, never the content hash, never bulletin prose. A bumping `hufu:v=` is not a signal.
+ * `notified_*` sets: what window A was told never silences window B. Only structured anchors are read
+ * (card ids, `[failed]` rows, `波次` progress, `<code> <ticket>` bulletin lines) — never the version stamp,
+ * never the content hash, never bulletin prose. A bumping `hufu:v=` is not a signal.
+ *
+ * STATE.md is a folded display (four cards, three failed tickets, four bulletin lines, a 120-char wave
+ * line), so its writer files the complete board facts next to it. The cursor reads those and falls back
+ * to the folded anchors only when that file is absent, damaged or older than the document.
  */
 
 export type NotifyCursor = { notified_card_ids?: string[]; notified_milestones?: string[]; notified_failures?: string[] };
 export type StateSignals = { cards: string[]; milestones: string[]; failures: string[] };
 type SignalKind = keyof StateSignals;
+/** Complete board facts filed by writeStateDocument as `.hufu/${FACTS_FILE}`, never cut. `v` is the version of the STATE.md they belong to. */
+export type BoardFacts = { v: number; cards: string[]; failed: string[]; fuse: string[]; waves: Array<[wave: number, merged: number, total: number]> };
+export const FACTS_FILE = 'signals.json';
+/** Room for 200 ids of 96 CJK characters in each list, the most the reader keeps: anything larger is padding and is not parsed. */
+export const FACTS_MAX_BYTES = 262144;
 
 export const VER = /<!-- hufu:v=(\d+)(?:\s+campaign=([A-Za-z0-9._-]{1,48}))? -->/;
 const ID = String.raw`[^()\s]{1,96}`;
@@ -23,8 +33,15 @@ const MAX_KEEP = 200;
 const EMPTY: StateSignals = { cards: [], milestones: [], failures: [] };
 
 const uniq = (xs: string[]): string[] => [...new Set(xs)];
+const waveMilestones = (progress: string): string[] => {
+  const waves = [...progress.matchAll(WAVE_RE)];
+  const done = waves.filter((w) => Number(w[3]) > 0 && Number(w[2]) >= Number(w[3])).map((w) => `wave:W${w[1]}`);
+  // A wave list clipped by the STATE.md line budget cannot prove that the campaign is finished.
+  const whole = [...progress.matchAll(/\bW\d+:/g)].length === waves.length;
+  return done.length && whole && done.length === waves.length ? [...done, 'campaign:done'] : done;
+};
 
-/** Structured facts currently on STATE.md. Free text (titles, bulletin prose) is never parsed. */
+/** Structured facts currently shown on STATE.md. Free text (titles, bulletin prose) is never parsed. */
 export function readStateSignals(text: string): StateSignals {
   if (!text) return { ...EMPTY };
   const cards = uniq([...text.matchAll(CARD_RE)].map((m) => m[1]!));
@@ -32,12 +49,53 @@ export function readStateSignals(text: string): StateSignals {
   for (const m of text.matchAll(FAILED_RE)) failures.add(`failed:${m[1]}`);
   for (const m of text.matchAll(FUSE_RE)) failures.add(`fuse:${m[1]}`);
   const progress = text.split(/\r?\n/).find((line) => line.startsWith('- 方向:') && line.includes('波次:'))?.split('波次:')[1] ?? '';
-  const waves = [...progress.matchAll(WAVE_RE)];
-  const done = waves.filter((w) => Number(w[3]) > 0 && Number(w[2]) >= Number(w[3])).map((w) => `wave:W${w[1]}`);
-  // A wave list clipped by the STATE.md line budget cannot prove that the campaign is finished.
-  const whole = [...progress.matchAll(/\bW\d+:/g)].length === waves.length;
-  return { cards, milestones: done.length && whole && done.length === waves.length ? [...done, 'campaign:done'] : done, failures: [...failures] };
+  return { cards, milestones: waveMilestones(progress), failures: [...failures] };
 }
+
+const ID_ONLY = new RegExp(String.raw`^${ID}$`);
+const count = (n: unknown): n is number => typeof n === 'number' && Number.isSafeInteger(n) && n >= 0;
+const list = (xs: unknown): unknown[] | null => (Array.isArray(xs) ? xs : null);
+const waveOk = (w: unknown): w is BoardFacts['waves'][number] => Array.isArray(w) && w.length === 3 && w.every(count);
+/** Ids only — redacted like the document text, capped so a padded file can neither smuggle prose nor grow the cursor. */
+const ids = (xs: unknown[]): string[] => xs.flatMap((x) => {
+  if (typeof x !== 'string') return [];
+  const id = redactSecrets(x).text;
+  return ID_ONLY.test(id) ? [id] : [];
+}).slice(0, MAX_KEEP);
+
+/**
+ * Reads the facts filed next to STATE.md. Null when absent, oversized, malformed, or older than the
+ * document it claims to complete (a hook may land between the two writes), so the caller then goes
+ * with what the folded document shows. A single bad entry is dropped, never fatal.
+ */
+function readBoardFacts(raw: { buf: Buffer; size: number } | null, stateVersion: number): BoardFacts | null {
+  if (!raw || raw.size > FACTS_MAX_BYTES) return null;
+  try {
+    const o = JSON.parse(raw.buf.toString('utf8')) as Record<string, unknown>;
+    const cards = list(o.cards), failed = list(o.failed), fuse = list(o.fuse), waves = list(o.waves);
+    if (!count(o.v) || !cards || !failed || !fuse || !waves || o.v < stateVersion) return null;
+    return { v: o.v, cards: ids(cards), failed: ids(failed), fuse: ids(fuse), waves: waves.filter(waveOk).slice(0, MAX_KEEP) };
+  } catch { return null; }
+}
+
+/** The same signals off the complete facts: every open card, every failed track, every fuse row of the whole bulletin, every wave. */
+const factsSignals = (f: BoardFacts): StateSignals => {
+  const failures = new Set([...f.failed.map((id) => `failed:${id}`), ...f.fuse.map((id) => `fuse:${id}`)]);
+  return { cards: uniq(f.cards), milestones: waveMilestones(f.waves.map(([w, m, t]) => `W${w}:${m}/${t}`).join(' ')), failures: [...failures] };
+};
+
+/** What the cursor reads: the complete facts when they are usable, otherwise only what the folded document shows. */
+export function completeSignals(raw: { buf: Buffer; size: number } | null, shown: StateSignals, stateVersion: number): StateSignals {
+  const facts = readBoardFacts(raw, stateVersion);
+  return facts ? factsSignals(facts) : shown;
+}
+
+/**
+ * What a seed (SessionStart, a compaction re-anchor) counts as already told. The injected document is
+ * folded: a card or failure it does not show is still news on the next call, while waves finished before
+ * this window existed are history whatever its wave line clipped.
+ */
+export const seedSignals = (shown: StateSignals, full: StateSignals): StateSignals => ({ cards: shown.cards, failures: shown.failures, milestones: full.milestones });
 
 const known = (prev: unknown): string[] => (Array.isArray(prev) ? prev.filter((k): k is string => typeof k === 'string' && k.length <= 128) : []).slice(-MAX_KEEP);
 

@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { advanceNotify, readStateSignals, renderMilestoneNotice } from '../src/hooks-notify.ts';
+import { FACTS_FILE, FACTS_MAX_BYTES, advanceNotify, completeSignals, readStateSignals, renderMilestoneNotice, type BoardFacts } from '../src/hooks-notify.ts';
 import { clipUtf8, hookCursorPath, inspectHandoff, readSessionHealth, redactSecrets, runHook, sessionHealthPath } from '../src/hooks.ts';
 import { writeStateDocument } from '../src/mcp-bulletin.ts';
 import { loadConfig } from '../src/types.ts';
@@ -1299,11 +1299,15 @@ test('v0.2.14 STATE.md folding keeps every anchor, folds GC blockers into the he
     const cursor = {};
     assert.deepEqual(advanceNotify(cursor, signals, 'seed'), { cards: [], failures: [], milestones: [] });
     assert.equal(renderMilestoneNotice(advanceNotify(cursor, signals, 'delta')), '');
+    // The same snapshot is also filed unfolded next to the document, stamped with its version.
+    const factsOf = (): BoardFacts => JSON.parse(fs.readFileSync(path.join(dir, '.hufu', FACTS_FILE), 'utf8')) as BoardFacts;
+    assert.deepEqual(factsOf(), { v: 1, cards: ['card:T9:ask:1'], failed: ['T3'], fuse: ['T3'], waves: [[1, 1, 1], [2, 0, 2]] });
 
     // Idle board: the exact anchors tests/mcp-e2e.test.ts relies on, with no blocker suffix.
     writeStateDocument(ctx, (() => ({ ...snap, plan: null, tracks: [], cards: [], flying: [], gc_queue: [], waves: [], bulletin: [] })) as never);
     const idle = fs.readFileSync(path.join(dir, '.hufu', 'STATE.md'), 'utf8');
     assert.equal(idle, '<!-- hufu:v=2 -->\n# Hufu Live State\n- 待拍板: 0 | 待合入: 0 | 在飞: 0 | 待清理: 0\n## Latest Bulletin\n');
+    assert.deepEqual(factsOf(), { v: 2, cards: [], failed: [], fuse: [], waves: [] });
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
@@ -1319,4 +1323,217 @@ test('readStateSignals reads wave progress from the wave line only and never tru
   assert.deepEqual(readStateSignals('<!-- hufu:v=8 -->\n# Hufu Live State\n- 待拍板: 0 | 待合入: 0 | 在飞: 0 | 待清理: 0\n## Latest Bulletin\n'), { cards: [], milestones: [], failures: [] });
   // Progress-looking text outside the wave line (a card title, bulletin prose) is not a signal.
   assert.deepEqual(readStateSignals('- [CARD ask] T9 (card:T9:ask:1): W1:1/1 done\n## Latest Bulletin\n- merged T9 W2:1/1'), { cards: ['card:T9:ask:1'], milestones: [], failures: [] });
+});
+
+type WaveTriple = [wave: number, merged: number, total: number];
+const trackOf = (id: string, state: string, wave = 1) => ({ key: id, wave, title: `title ${id}`, state, active_id: id, attempts: 1, mr_iid: null, mr_url: null, branch: `feat/${id}`, executor: null, model_version: null, thinking: null, progress_pct: 0, merge_gate: null, history: [] });
+const cardOf = (n: number, title = `needs a decision ${n}`) => ({ id: `card:T${n}:ask:1`, ticket_id: `T${n}`, kind: 'ask', title, expected_revision: 1, body: '', options_json: null, decision: null, decided_at: null });
+const evOf = (seq: number, code: string, ticket_id: string) => ({ seq, code, ts: '', ticket_id, title: ticket_id, label: code, host: '', executor: '', level: 'info', text: '' });
+/** A snapshot in the shape `snapshot()` returns: tracks follow the waves, plus the failed tickets and bulletin rows given. */
+function boardOf(b: { cards?: number[]; cardTitle?: string; failed?: string[]; bulletin?: ReturnType<typeof evOf>[]; waves?: WaveTriple[] }): Record<string, unknown> {
+  const waves = b.waves ?? [[1, 0, 5]];
+  const tracks = waves.flatMap(([wave, merged, total]) => [
+    ...Array.from({ length: merged }, (_, i) => trackOf(`W${wave}-M${i + 1}`, 'merged', wave)),
+    ...Array.from({ length: total - merged }, (_, i) => trackOf(`W${wave}-R${i + 1}`, 'running', wave)),
+  ]);
+  return {
+    guard: { prior_debt: 0, prior_debt_ids: [] }, release: null, plan: { goal: 'ship 0.2.14', campaign_id: 'camp-1' },
+    tracks: [...tracks, ...(b.failed ?? []).map((id) => trackOf(id, 'failed'))],
+    waves: waves.map(([wave, merged, total]) => ({ wave, total, merged, ready: 0, active: total - merged, attention: 0, failed: 0 })),
+    cards: (b.cards ?? []).map((n) => cardOf(n, b.cardTitle)), ready: [], flying: [], gc_queue: [], bulletin: b.bulletin ?? [],
+  };
+}
+/** Drives the real writer: each call publishes one snapshot as the folded STATE.md plus the complete facts filed next to it. */
+function boardPublisher(dir: string, maxBytes = 2048): (s: Record<string, unknown>) => { md: string; facts: BoardFacts } {
+  const ctx = { cwd: dir, maxBytes, stateVersion: 0, store: { getMetaJson: () => 0, setMetaJson: () => {} } } as unknown as Parameters<typeof writeStateDocument>[0];
+  return (s) => {
+    writeStateDocument(ctx, (() => s) as never);
+    return { md: fs.readFileSync(path.join(dir, '.hufu', 'STATE.md'), 'utf8'), facts: JSON.parse(fs.readFileSync(path.join(dir, '.hufu', FACTS_FILE), 'utf8')) as BoardFacts };
+  };
+}
+const prePushes = (dir: string, conv: string, calls = 1): string[] => Array.from({ length: calls }, () => runHook('PreInvocation', dir, undefined, conv)).filter(Boolean).map(messageOf);
+const won = (n: number): WaveTriple[] => Array.from({ length: n }, (_, i) => [i + 1, 2, 2]);
+const TWELVE_WON = won(12);
+/** Eleven finished waves fill the document's 120-char wave line exactly: it then never shows that the twelfth is still open. */
+const OPEN_LAST: WaveTriple[] = [...won(11), [12, 0, 2]];
+const NOTICE = '【虎符 · 里程碑】详情见 hufu_board_summary({ compact: true })';
+
+test('v0.2.14 the writer files the complete board facts next to the still-folded STATE.md', () => {
+  const dir = tempDir();
+  try {
+    fs.mkdirSync(path.join(dir, '.hufu'), { recursive: true });
+    const buried = [evOf(1, 'fuse', 'T-fuse'), ...Array.from({ length: 12 }, (_, i) => evOf(i + 2, 'review_verdict', `W1-R${i + 1}`))];
+    const { md, facts } = boardPublisher(dir)(boardOf({ cards: [1, 2, 3, 4, 5, 6], failed: ['T-f1', 'T-f2', 'T-f3', 'T-f4'], bulletin: buried, waves: OPEN_LAST }));
+    // The document folds exactly as before: four cards, three failed tickets, no line for the buried fuse, a 120-char wave line.
+    assert.match(md, /^<!-- hufu:v=1 campaign=camp-1 -->\n# Hufu Live State\n- 待拍板: 6 \|/m);
+    assert.equal(md.match(/- \[CARD /g)?.length, 4);
+    assert.equal(md.match(/- \[failed\] /g)?.length, 3);
+    assert.doesNotMatch(md, /card:T5:ask:1|card:T6:ask:1|T-f4|fuse T-fuse|W12:/);
+    assert.equal(md.split('## Latest Bulletin\n')[1]?.trim(), '');
+    assert.ok(Buffer.byteLength(md, 'utf8') <= 2048);
+    // Read alone, the cut wave line claims a finished campaign; the facts know the twelfth wave is still open.
+    assert.deepEqual(readStateSignals(md).milestones, [...won(11).map(([w]) => `wave:W${w}`), 'campaign:done']);
+    assert.deepEqual(facts, {
+      v: 1, cards: [1, 2, 3, 4, 5, 6].map((n) => `card:T${n}:ask:1`), failed: ['T-f1', 'T-f2', 'T-f3', 'T-f4'], fuse: ['T-fuse'], waves: OPEN_LAST,
+    });
+    const text = JSON.stringify(facts);
+    assert.deepEqual(completeSignals({ buf: Buffer.from(text), size: Buffer.byteLength(text) }, readStateSignals(md), 1), {
+      cards: facts.cards, milestones: won(11).map(([w]) => `wave:W${w}`),
+      failures: [...facts.failed.map((id) => `failed:${id}`), 'fuse:T-fuse'],
+    });
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('v0.2.14 the cursor reads the complete facts: cards, failures and fuses folded out of STATE.md still push exactly once', () => {
+  const dir = tempDir();
+  const prevUser = process.env.HUFU_USER_CONFIG;
+  process.env.HUFU_USER_CONFIG = path.join(dir, 'absent-user.json');
+  try {
+    fs.mkdirSync(path.join(dir, '.git'), { recursive: true });
+    fs.mkdirSync(path.join(dir, '.hufu'), { recursive: true });
+    const pub = boardPublisher(dir), conv = 'conv-facts';
+    const five = [1, 2, 3, 4, 5], failed = ['T-f1', 'T-f2', 'T-f3', 'T-f4'];
+
+    // Four cards fit the folded document: SessionStart shows them all and nothing is ever pushed.
+    assert.equal(pub(boardOf({ cards: five.slice(0, 4) })).md.match(/- \[CARD /g)?.length, 4);
+    assert.match(runHook('SessionStart', dir, undefined, conv), /Hufu Live State/);
+    assert.deepEqual(prePushes(dir, conv, 3), []);
+
+    // The fifth card never reaches the document — only the header count moves — and still pushes once, by id.
+    const withFive = pub(boardOf({ cards: five }));
+    assert.match(withFive.md, /^- 待拍板: 5 \|/m);
+    assert.doesNotMatch(withFive.md, /card:T5:ask:1/);
+    assert.deepEqual(prePushes(dir, conv, 10), [`${NOTICE}\n- 待拍板 +1：card:T5:ask:1`]);
+    // The byte budget folds the same way (tightened here so long card titles overflow it).
+    const tight = boardPublisher(dir, 700)(boardOf({ cards: [1, 2, 3, 4, 5, 6], cardTitle: '标'.repeat(110) }));
+    assert.ok(!tight.md.includes('card:T6:ask:1') && tight.md.match(/- \[CARD /g)!.length < 6, tight.md);
+    assert.deepEqual(prePushes(dir, conv, 10), [`${NOTICE}\n- 待拍板 +1：card:T6:ask:1`]);
+
+    // The fourth failed ticket is folded out the same way.
+    pub(boardOf({ cards: five, failed: failed.slice(0, 3) }));
+    assert.deepEqual(prePushes(dir, conv, 4), [`${NOTICE}\n- 失败/熔断 3：T-f1, T-f2, T-f3`]);
+    const withFourFailed = pub(boardOf({ cards: five, failed }));
+    assert.equal(withFourFailed.md.match(/- \[failed\] /g)?.length, 3);
+    assert.deepEqual(prePushes(dir, conv, 10), [`${NOTICE}\n- 失败/熔断 1：T-f4`]);
+
+    // A fuse older than the document's bulletin window (its last 12 rows) is invisible there; the facts still carry it.
+    const buried = [evOf(1, 'fuse', 'T-fuse'), ...Array.from({ length: 12 }, (_, i) => evOf(i + 2, 'review_verdict', `W1-R${i + 1}`))];
+    assert.equal(pub(boardOf({ cards: five, failed, bulletin: buried })).md.split('## Latest Bulletin\n')[1]?.trim(), '');
+    assert.deepEqual(prePushes(dir, conv, 10), [`${NOTICE}\n- 失败/熔断 1：T-fuse(熔断)`]);
+    // Five fuses inside the window: the document lists four lines, the fifth still arrives.
+    const fuses = [31, 32, 33, 34, 35].map((n, i) => evOf(i + 1, 'fuse', `T-q${n}`));
+    pub(boardOf({ cards: five, failed, bulletin: fuses.slice(0, 4) }));
+    assert.deepEqual(prePushes(dir, conv, 4), [`${NOTICE}\n- 失败/熔断 4：T-q31(熔断), T-q32(熔断), T-q33(熔断) …+1`]);
+    const fiveFuses = pub(boardOf({ cards: five, failed, bulletin: fuses }));
+    assert.equal(fiveFuses.md.match(/^- fuse /gm)?.length, 4);
+    assert.deepEqual(prePushes(dir, conv, 10), [`${NOTICE}\n- 失败/熔断 1：T-q35(熔断)`]);
+
+    // Eleven finished waves fill the document's wave line, which then reads as a finished campaign while the twelfth
+    // wave is still open: the cursor pushes the eleven waves and no final.
+    const almost = pub(boardOf({ cards: five, failed, bulletin: [fuses[0]!], waves: OPEN_LAST }));
+    assert.ok(readStateSignals(almost.md).milestones.includes('campaign:done'));
+    assert.deepEqual(prePushes(dir, conv, 10), [`${NOTICE}\n- 整波完成：W1, W2, W3 …+8`]);
+    // The twelfth wave lands: wave and campaign final, once each.
+    pub(boardOf({ cards: five, failed, bulletin: [fuses[0]!], waves: TWELVE_WON }));
+    assert.deepEqual(prePushes(dir, conv, 10), [`${NOTICE}\n- 整波完成：W12, 战役终局`]);
+    const cursor = JSON.parse(fs.readFileSync(hookCursorPath(dir, conv), 'utf8')) as Record<string, string[]>;
+    assert.deepEqual(cursor.notified_card_ids, five.map((n) => `card:T${n}:ask:1`));
+    assert.deepEqual(cursor.notified_failures, [...failed.map((id) => `failed:${id}`), 'fuse:T-q31']);
+    assert.deepEqual(cursor.notified_milestones, [...TWELVE_WON.map(([w]) => `wave:W${w}`), 'campaign:done']);
+
+    // A window opened now is shown the folded document: the card it hides is still news, waves finished long ago are not.
+    pub(boardOf({ cards: five, waves: TWELVE_WON }));
+    assert.match(runHook('SessionStart', dir, undefined, 'win-late'), /card:T1:ask:1/);
+    assert.deepEqual(prePushes(dir, 'win-late', 10), [`${NOTICE}\n- 待拍板 +1：card:T5:ask:1`]);
+  } finally {
+    if (prevUser === undefined) delete process.env.HUFU_USER_CONFIG; else process.env.HUFU_USER_CONFIG = prevUser;
+    cleanupCursor(dir, 'conv-facts');
+    cleanupCursor(dir, 'win-late');
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('v0.2.14 a linked worktree reads the facts filed beside whichever STATE.md it reads', () => {
+  const { main, wt } = linkedWorktree();
+  const prevUser = process.env.HUFU_USER_CONFIG;
+  process.env.HUFU_USER_CONFIG = path.join(main, 'absent-user.json');
+  try {
+    const doc = foldedState(3, { cards: ['- [CARD ask] T9 (card:T9:ask:1): shown'] });
+    const facts = JSON.stringify({ v: 3, cards: ['card:T9:ask:1', 'card:T5:ask:1'], failed: [], fuse: [], waves: [] });
+    // No board of its own: the worktree reads the main root's document and the facts beside it.
+    fs.mkdirSync(path.join(main, '.hufu'), { recursive: true });
+    fs.writeFileSync(path.join(main, '.hufu', 'STATE.md'), doc, 'utf8');
+    fs.writeFileSync(path.join(main, '.hufu', FACTS_FILE), facts, 'utf8');
+    assert.deepEqual(prePushes(wt, 'conv-wt-main'), [`${NOTICE}\n- 待拍板 +2：card:T9:ask:1, card:T5:ask:1`]);
+    // Its own document wins, and the main root's facts never complete it.
+    fs.writeFileSync(path.join(wt, '.hufu', 'STATE.md'), doc, 'utf8');
+    assert.deepEqual(prePushes(wt, 'conv-wt-own'), [`${NOTICE}\n- 待拍板 +1：card:T9:ask:1`]);
+    fs.writeFileSync(path.join(wt, '.hufu', FACTS_FILE), facts, 'utf8');
+    assert.deepEqual(prePushes(wt, 'conv-wt-own'), [`${NOTICE}\n- 待拍板 +1：card:T5:ask:1`]);
+  } finally {
+    if (prevUser === undefined) delete process.env.HUFU_USER_CONFIG; else process.env.HUFU_USER_CONFIG = prevUser;
+    cleanupCursor(wt, 'conv-wt-main');
+    cleanupCursor(wt, 'conv-wt-own');
+    fs.rmSync(main, { recursive: true, force: true });
+    fs.rmSync(wt, { recursive: true, force: true });
+  }
+});
+
+test('v0.2.14 a missing, malformed or stale facts file falls back to the folded document and never throws', () => {
+  const dir = tempDir();
+  const prevUser = process.env.HUFU_USER_CONFIG;
+  process.env.HUFU_USER_CONFIG = path.join(dir, 'absent-user.json');
+  const conv = 'conv-stale', factsFile = path.join(dir, '.hufu', FACTS_FILE);
+  const write = (v: number): void => fs.writeFileSync(path.join(dir, '.hufu', 'STATE.md'), foldedState(v, { cards: ['- [CARD ask] T9 (card:T9:ask:1): shown'] }), 'utf8');
+  const file = (data: string): void => fs.writeFileSync(factsFile, data, 'utf8');
+  const facts = (v: number, cards: string[]): string => JSON.stringify({ v, cards, failed: [], fuse: [], waves: [] });
+  try {
+    fs.mkdirSync(path.join(dir, '.git'), { recursive: true });
+    fs.mkdirSync(path.join(dir, '.hufu'), { recursive: true });
+    write(8);
+    assert.match(runHook('SessionStart', dir, undefined, conv), /card:T9:ask:1/);
+    // Absent, empty, broken, mistyped, or past the size cap: the document is all the cursor has.
+    const inStep = facts(8, ['card:T9:ask:1', 'card:T5:ask:1']);
+    for (const bad of ['', '{not json', JSON.stringify({ cards: ['card:T5:ask:1'] }), JSON.stringify({ v: 8, cards: 'card:T5:ask:1', failed: [], fuse: [], waves: [] }), JSON.stringify({ v: 8, cards: [], failed: [], fuse: [], waves: 'W1:1/1' }), `${inStep}${' '.repeat(FACTS_MAX_BYTES)}`]) {
+      file(bad);
+      assert.deepEqual(prePushes(dir, conv), [], bad.slice(0, 48));
+    }
+    // Filed before the document moved on (a hook landing between the two writes): too old to count.
+    file(facts(7, ['card:T9:ask:1', 'card:T5:ask:1']));
+    assert.deepEqual(prePushes(dir, conv), []);
+    // In step with the document, or ahead of it: complete.
+    file(inStep);
+    assert.deepEqual(prePushes(dir, conv, 3), [`${NOTICE}\n- 待拍板 +1：card:T5:ask:1`]);
+    write(9);
+    file(facts(10, ['card:T9:ask:1', 'card:T5:ask:1', 'card:T6:ask:1']));
+    assert.deepEqual(prePushes(dir, conv, 3), [`${NOTICE}\n- 待拍板 +1：card:T6:ask:1`]);
+  } finally {
+    if (prevUser === undefined) delete process.env.HUFU_USER_CONFIG; else process.env.HUFU_USER_CONFIG = prevUser;
+    cleanupCursor(dir, conv);
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('completeSignals trusts only a well-formed facts file that is not older than its document', () => {
+  const shown = readStateSignals(foldedState(7, { cards: ['- [CARD ask] T1 (card:T1:ask:1): shown'] }));
+  const facts: BoardFacts = { v: 7, cards: ['card:T1:ask:1', 'card:T2:ask:1', 'card:T5:ask:1'], failed: ['T7', 'T8'], fuse: ['T8', 'T9'], waves: [[1, 2, 2], [2, 0, 3], [3, 3, 3]] };
+  const file = (data: string, size = Buffer.byteLength(data)) => ({ buf: Buffer.from(data), size });
+  assert.deepEqual(completeSignals(file(JSON.stringify(facts)), shown, 7), {
+    cards: facts.cards, milestones: ['wave:W1', 'wave:W3'], failures: ['failed:T7', 'failed:T8', 'fuse:T8', 'fuse:T9'],
+  });
+  assert.deepEqual(completeSignals(file(JSON.stringify({ ...facts, waves: [[1, 1, 1]] })), shown, 7).milestones, ['wave:W1', 'campaign:done']);
+  // Absent, unreadable, oversized, mistyped or older than the document: exactly what the document shows.
+  for (const bad of [null, file(''), file('{'), file(JSON.stringify(facts), FACTS_MAX_BYTES + 1), file(JSON.stringify({ ...facts, v: 6 })), file(JSON.stringify({ ...facts, v: '7' })), file(JSON.stringify({ ...facts, cards: 'card:T2:ask:1' }))]) {
+    assert.equal(completeSignals(bad, shown, 7), shown);
+  }
+  // Filed ahead of its document (the writer files the facts first): still the truth.
+  assert.deepEqual(completeSignals(file(JSON.stringify({ ...facts, v: 8 })), shown, 7).cards, facts.cards);
+  // Ids only: prose, overlong entries and foreign types are dropped, secret-looking ids are redacted, lists are capped.
+  const many = Array.from({ length: 250 }, (_, i) => `card:c${i}`);
+  const dirty = { v: 7, cards: ['card:ok:1', 'has space', 'x'.repeat(97), 42, `sk-${'a'.repeat(24)}`, ...many], failed: [], fuse: [], waves: [[1, 1, 1], [2, -1, 3], 'W3:0/1', [3, 1], [4, 0, 0]] };
+  assert.deepEqual(completeSignals(file(JSON.stringify(dirty)), shown, 7), {
+    cards: ['card:ok:1', '[REDACTED_SECRET]', ...many.slice(0, 198)], milestones: ['wave:W1'], failures: [],
+  });
 });
