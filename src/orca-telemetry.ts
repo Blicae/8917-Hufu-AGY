@@ -1,5 +1,5 @@
 import { execFile } from 'node:child_process';
-import type { HufuConfig, TelemetryPool, TelemetrySnapshot } from './types.ts';
+import type { HufuConfig, SshHostSpec, TelemetryPool, TelemetrySnapshot } from './types.ts';
 
 /**
  * Built-in, zero-dependency Orca quota collection, shared with `scripts/telemetry-bridge.mjs`
@@ -147,7 +147,10 @@ const SAFE_COMMAND = /^(?!-)(?:\/?[A-Za-z0-9_.-]+\/)*[A-Za-z0-9_-]{1,64}$/, ABS_
 /** `orca_command` runs `account list --json` remotely; `quota_snapshot_path` is only ever `cat`-ed. */
 export function remoteOrcaProbes(cfg: HufuConfig): Array<{ host: string; args: string[] }> {
   const out: Array<{ host: string; args: string[] }> = [];
-  for (const [alias, spec] of Object.entries(cfg.runner.ssh_hosts ?? {})) {
+  const hosts: Partial<Record<string, SshHostSpec | null>> = cfg?.runner?.ssh_hosts ?? {};
+  for (const [alias, spec] of Object.entries(hosts)) {
+    // A malformed entry is skipped on its own; it never takes the sound probes down with it.
+    if (typeof spec !== 'object' || spec === null || Array.isArray(spec)) continue;
     const target = spec.ssh_host?.trim() || alias;
     if (!target || target.startsWith('-') || /[\s\u0000-\u001f\u007f]/.test(target)) continue;
     const orca = spec.orca_command?.trim(), snap = spec.quota_snapshot_path?.trim();
@@ -161,19 +164,25 @@ const parseJson = (text: string): unknown => { try { return JSON.parse(text.repl
 
 /**
  * Local `orca account list --json` plus every configured SSH host, merged on the highest water level per
- * pool. Fails open: no Orca, no ssh client or a broken host simply contributes nothing, and the result is
- * an unmetered `{ source: 'builtin-orca', stale: false, pools: {} }`. Never throws, never blocks business.
+ * pool. Fails open: no Orca, no ssh client, a broken host or a malformed config simply contributes
+ * nothing, and the result is an unmetered `{ source: 'builtin-orca', stale: false, pools: {} }`.
+ * Never throws, never blocks business.
  */
 export async function collectBuiltinOrcaTelemetry(cfg: HufuConfig, deps: OrcaDeps = {}): Promise<TelemetrySnapshot> {
-  const now = clock(deps.now ?? new Date()), run = deps.run ?? defaultRun, pools: Record<string, TelemetryPool> = {};
-  const attempt = (cmd: string, args: readonly string[]): Promise<{ ok: boolean; stdout: string }> => {
-    try { return Promise.resolve(run(cmd, args)).catch(() => ({ ok: false, stdout: '' })); } catch { return Promise.resolve({ ok: false, stdout: '' }); }
-  };
-  const results = await Promise.all([attempt('orca', ['account', 'list', '--json']), ...remoteOrcaProbes(cfg).map((p) => attempt('ssh', p.args))]);
-  for (const res of results) {
-    if (!res?.ok) continue;
-    const raw = parseJson(res.stdout), measured = snapshotPools(raw) ?? normalizeOrcaAccounts(raw, now);
-    for (const row of Object.values(measured)) remember(pools, row);
-  }
+  const pools: Record<string, TelemetryPool> = {};
+  let now = new Date();
+  try {
+    now = clock(deps.now ?? now);
+    const run = deps.run ?? defaultRun;
+    const attempt = (cmd: string, args: readonly string[]): Promise<{ ok: boolean; stdout: string }> => {
+      try { return Promise.resolve(run(cmd, args)).catch(() => ({ ok: false, stdout: '' })); } catch { return Promise.resolve({ ok: false, stdout: '' }); }
+    };
+    const results = await Promise.all([attempt('orca', ['account', 'list', '--json']), ...remoteOrcaProbes(cfg).map((p) => attempt('ssh', p.args))]);
+    for (const res of results) {
+      if (!res?.ok) continue;
+      const raw = parseJson(res.stdout), measured = snapshotPools(raw) ?? normalizeOrcaAccounts(raw, now);
+      for (const row of Object.values(measured)) remember(pools, row);
+    }
+  } catch { /* fails open: whatever was malformed contributes no pool */ }
   return { source: 'builtin-orca', stale: false, checked_at: now.toISOString(), pools };
 }

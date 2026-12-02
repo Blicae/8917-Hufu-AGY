@@ -6,7 +6,7 @@ import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { HufuEngine } from '../src/engine.ts';
-import { collectBuiltinOrcaTelemetry, remoteOrcaProbes, type OrcaRun } from '../src/orca-telemetry.ts';
+import { collectBuiltinOrcaTelemetry, remoteOrcaProbes, type OrcaDeps, type OrcaRun } from '../src/orca-telemetry.ts';
 import type { HufuConfig, TelemetrySnapshot } from '../src/types.ts';
 
 const SECRET_EMAIL = 'person@example.com';
@@ -712,6 +712,13 @@ test('collectBuiltinOrcaTelemetry degrades to an unmetered snapshot and never th
   const live = await collectBuiltinOrcaTelemetry(cfg, { run: async () => ({ ok: false, stdout: '' }) });
   assert.equal(live.source, 'builtin-orca');
   assert.equal(Number.isNaN(Date.parse(live.checked_at)), false);
+  // A malformed config is no reason to throw either: a broken host spec is skipped and the sound probes still run.
+  const seen: string[] = [];
+  const off: OrcaDeps = { now, run: async (command, args) => { seen.push(`${command} ${args.at(-1)}`); return { ok: false, stdout: '' }; } };
+  assert.deepEqual(await collectBuiltinOrcaTelemetry(cfgWithHosts({ bad: null as unknown as HostSpec, ok: { orca_command: 'orca' } }), off), UNMETERED);
+  assert.deepEqual(seen, ['orca --json', 'ssh orca account list --json']);
+  assert.deepEqual(await collectBuiltinOrcaTelemetry({ runner: null } as unknown as HufuConfig, off), UNMETERED);
+  assert.deepEqual(await collectBuiltinOrcaTelemetry(null as unknown as HufuConfig, off), UNMETERED);
 });
 
 test('remoteOrcaProbes only builds read-only probes for sound host specs', () => {
@@ -733,6 +740,11 @@ test('remoteOrcaProbes only builds read-only probes for sound host specs', () =>
     { host: 'snap', args: [...SSH_OPTS, '--', 'snap-box.example', 'cat -- /srv/quota/pools.json'] },
     { host: 'both', args: [...SSH_OPTS, '--', 'both', 'tools/orca account list --json'] },
   ]);
+  // A malformed entry never throws: it is skipped and its sound neighbours keep their probes.
+  assert.deepEqual(remoteOrcaProbes(cfgWithHosts({ bad: null as unknown as HostSpec, ok: { orca_command: 'orca' } })), [{ host: 'ok', args: [...SSH_OPTS, '--', 'ok', 'orca account list --json'] }]);
+  assert.deepEqual(remoteOrcaProbes({ runner: { ssh_hosts: 'box' } } as unknown as HufuConfig), []);
+  assert.deepEqual(remoteOrcaProbes({ runner: null } as unknown as HufuConfig), []);
+  assert.deepEqual(remoteOrcaProbes(null as unknown as HufuConfig), []);
 });
 
 test('the default runner fails open when neither orca nor ssh is resolvable', async () => {
@@ -746,6 +758,10 @@ test('the default runner fails open when neither orca nor ssh is resolvable', as
     assert.equal(snap.stale, false);
     assert.deepEqual(snap.pools, {});
     assert.ok(Math.abs(Date.now() - Date.parse(snap.checked_at)) < 60_000);
+    // Not even a null deps object throws: the real clock is used and nothing is measured.
+    const noDeps = await collectBuiltinOrcaTelemetry(cfgNoHosts(), null as unknown as OrcaDeps);
+    assert.deepEqual([noDeps.source, noDeps.stale, noDeps.pools], ['builtin-orca', false, {}]);
+    assert.ok(Math.abs(Date.now() - Date.parse(noDeps.checked_at)) < 60_000);
   } finally {
     process.env.PATH = prevPath;
     process.env.Path = prevWindowsPath;

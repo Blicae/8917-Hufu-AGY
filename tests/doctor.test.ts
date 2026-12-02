@@ -781,7 +781,7 @@ describe('doctor', { concurrency: false }, () => {
     writeJson(userFile, config(['--mode', 'review']));
     assert.equal(run('win32').checks.some((item) => item.id === 'review_args'), false);
 
-    // Only review_args is inspected: a coding executor is the writer and may bypass its own sandbox.
+    // Only what a review runs with is inspected: a coding executor is the writer and may bypass its own sandbox.
     writeJson(userFile, config(['--mode', 'review'], { executors: { coder: { command: 'coder', args: jailbreak }, reviewer: reviewer(['--mode', 'review']) } }));
     assert.equal(run('linux').checks.some((item) => item.id === 'review_args'), false);
 
@@ -791,8 +791,16 @@ describe('doctor', { concurrency: false }, () => {
       assert.equal(report.ok, false, platform);
       assert.equal(check(report, 'review_args').status, 'fail');
       assert.match(check(report, 'review_args').summary, /^1 reviewer executor\(s\) disable the review sandbox$/);
-      assert.match(check(report, 'review_args').detail ?? '', /^reviewer: review_args carries --dangerously-bypass-approvals-and-sandbox; reviewers must stay read-only/);
+      assert.match(check(report, 'review_args').detail ?? '', /^reviewer: review arguments carry --dangerously-bypass-approvals-and-sandbox; reviewers must stay read-only/);
     }
+
+    // A reviewer without review_args runs on its plain args (the runners' rule), so those are held to the same line.
+    writeJson(userFile, config([], { executors: { coder, reviewer: { command: 'reviewer', args: jailbreak } } }));
+    const inherited = run('linux');
+    assert.equal(inherited.ok, false, 'a jailbreak flag inherited through args fails closed too');
+    assert.match(check(inherited, 'review_args').detail ?? '', /^reviewer: review arguments carry --dangerously-bypass-approvals-and-sandbox/);
+    writeJson(userFile, config([], { executors: { coder, reviewer: { command: 'reviewer', args: posix } } }));
+    assert.match(check(run('win32'), 'review_args').detail ?? '', /^reviewer: --sandbox read-only is POSIX-only/);
 
     writeJson(userFile, config(posix));
     assert.equal(run('linux').checks.some((item) => item.id === 'review_args'), false);
@@ -806,7 +814,7 @@ describe('doctor', { concurrency: false }, () => {
     writeJson(userFile, config([], remote(posix)));
     assert.equal(run('win32').checks.some((item) => item.id === 'review_args'), false);
     writeJson(userFile, config([], remote(jailbreak)));
-    assert.match(check(run('linux'), 'review_args').detail ?? '', /^reviewer \(ssh_hosts\.box\): review_args carries/);
+    assert.match(check(run('linux'), 'review_args').detail ?? '', /^reviewer \(ssh_hosts\.box\): review arguments carry/);
     assert.equal(reviewArgsCheck({ runner: { command: 'builtin', target_host: 'local', coding_executors: [], review_executors: [] } } as unknown as Cfg, 'win32'), null);
     assertNoSsh(calls);
   });

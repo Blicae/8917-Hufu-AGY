@@ -637,14 +637,15 @@ function normForCompare(p: string): string {
 const BYPASS_FLAG = '--dangerously-bypass-approvals-and-sandbox';
 
 /**
- * Reviewers must stay read-only. A jailbreak flag in `review_args` fails closed; a POSIX-only
- * sandbox flag on a reviewer that can run on Windows only warns (it dies with ACL Error 5 there).
+ * Reviewers must stay read-only. A jailbreak flag in the arguments a review runs with fails closed; a
+ * POSIX-only sandbox flag on a reviewer that can run on Windows only warns (it dies with ACL Error 5 there).
  */
 export function reviewArgsCheck(cfg: HufuConfig, platform: string): DoctorCheck | null {
   const pool = engineReviewPool(cfg), bypass: string[] = [], posix: string[] = [];
   const locallyRun = (cfg.runner.target_host || 'local') === 'local' || cfg.runner.local_fallback === true;
   const scan = (label: string, spec: ExecutorSpec | undefined, local: boolean): void => {
-    const args = spec?.review_args ?? [];
+    // The runners' rule: a review runs on review_args, or on the plain args when review_args is not set.
+    const args = Array.isArray(spec?.review_args) ? spec.review_args : (spec?.args ?? []);
     if (args.includes(BYPASS_FLAG)) bypass.push(label);
     if (local && platform === 'win32' && args.some((arg) => arg === '--sandbox' || arg.startsWith('--sandbox='))) posix.push(label);
   };
@@ -660,7 +661,7 @@ export function reviewArgsCheck(cfg: HufuConfig, platform: string): DoctorCheck 
       ? `${bypass.length} reviewer executor(s) disable the review sandbox${posix.length ? ` · ${posix.length} POSIX sandbox warning(s)` : ''}`
       : `${posix.length} reviewer executor(s) carry a POSIX-only sandbox flag on Windows`,
     detail: [
-      ...bypass.map((label) => `${label}: review_args carries ${BYPASS_FLAG}; reviewers must stay read-only — use --sandbox read-only on POSIX hosts, or review_diff_mode: "inline" with read-only tools`),
+      ...bypass.map((label) => `${label}: review arguments carry ${BYPASS_FLAG}; reviewers must stay read-only — use --sandbox read-only on POSIX hosts, or review_diff_mode: "inline" with read-only tools`),
       ...posix.map((label) => `${label}: --sandbox read-only is POSIX-only and fails on Windows; run this reviewer on an SSH host or use review_diff_mode: "inline"`),
     ].join('\n'),
   };

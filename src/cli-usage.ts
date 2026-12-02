@@ -264,18 +264,20 @@ function absorbGeneric(o: Record<string, unknown>, bucket: Bucket): boolean {
   }
   if (o.type === 'session' && (typeof o.id === 'string' || typeof o.version === 'number')) { bucket.events++; return true; }
   if (o.type === undefined) {
+    const body = typeof o.output === 'string' ? o.output : typeof o.response === 'string' ? o.response : null;
     // Type-less assistant message (`{ message: { role: "assistant", content } }` or `{ role: "assistant", content }`).
     const assistant = typelessAssistant(o);
     if (assistant) {
       bucket.events++;
       const u = isRecord(assistant.body.usage) ? genericTokenUsage(assistant.body.usage) : null;
       if (u) addUsage(bucket.delta, u);
-      if (assistant.text) bucket.primary.push(assistant.text);
+      // A flat assistant row without content parts reads its top-level `output` / `response` string.
+      const t = assistant.text ?? (assistant.body === o ? body : null);
+      if (t) pushPiece(bucket.primary, t);
       return true;
     }
     // Bare envelope `{ output | response: "<assistant text>" }`. Tool rows and other speakers are skipped
     // (and never count as events) so they cannot tip format detection or leak into assistant_text.
-    const body = typeof o.output === 'string' ? o.output : typeof o.response === 'string' ? o.response : null;
     if (body !== null && !isRecord(o.message) && !(typeof o.role === 'string' && NON_ASSISTANT_ROLES.has(o.role)) && !TOOL_CALL_KEYS.some((k) => hasOwn(o, k))) {
       bucket.events++;
       const u = isRecord(o.usage) ? genericTokenUsage(o.usage) : null;

@@ -48,6 +48,14 @@ test('top-level output and response strings are assistant text; non-string shape
   const verdict = extractCliUsage(JSON.stringify({ response: 'Reviewed the diff.\n\nVERDICT: PASS', usage: { input_tokens: 9, output_tokens: 2 } }));
   assert.equal(verdict.assistant_text, 'Reviewed the diff.\n\nVERDICT: PASS');
   assert.deepEqual(verdict.usage, usage(9, 2, null));
+
+  // An assistant row without content parts still reads its top-level output.
+  const noContent = extractCliUsage(JSON.stringify({ role: 'assistant', output: 'flat answer', usage: { input_tokens: 6, output_tokens: 3 } }));
+  assert.equal(noContent.assistant_text, 'flat answer');
+  assert.deepEqual(noContent.usage, usage(6, 3, null));
+  // The envelope is only read on a flat assistant row, never beside a nested message; content parts always win.
+  assert.equal(extractCliUsage(JSON.stringify({ message: { role: 'assistant' }, output: 'ENVELOPE_MUST_NOT_LEAK' })).assistant_text, null);
+  assert.equal(extractCliUsage(JSON.stringify({ role: 'assistant', content: 'from content', output: 'ENVELOPE_MUST_NOT_LEAK' })).assistant_text, 'from content');
 });
 
 test('tool output is never read as assistant text and never counts as an event', () => {
