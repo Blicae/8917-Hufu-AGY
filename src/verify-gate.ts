@@ -6,6 +6,7 @@ import path from 'node:path';
 import type { HufuEngine } from './engine.ts';
 import type { RunResult } from './adapter.ts';
 import { buildWorkerEnv, redactCommandArgv, redactInlineDiff, redactSecrets } from './env.ts';
+import { distillGateIncident } from './capsules.ts';
 import { fileMatchesAllowed, isSha40, normalizeRepoPath, type GcRecord, type RemoveWorktreeResult, type Sha40, type TicketRecord, type TrackerSnapshot, type VerifyPatchResult, type WorktreeInspection } from './types.ts';
 import { normWtKey } from './workspace.ts';
 import { parseWtEntry } from './adapter-tracker.ts';
@@ -15,54 +16,53 @@ export const BOOT_ID = crypto.randomBytes(8).toString('hex');
 
 /** 先整段脱敏再截断，避免令牌被 160 字边界切碎后绕过识别，并覆盖 API_KEY 一类键值。 */
 export const redactAuditText = (s: string): string => redactInlineDiff(redactSecrets(s).text);
-export const clipNote = (s?: string): string | undefined => {
-  if (!s) return undefined;
-  const t = redactAuditText(s).replace(/\s+/g, ' ').trim();
-  return t ? [...t].slice(0, 160).join('') : undefined;
-};
-export const pay = (base: Record<string, unknown>, note?: string): Record<string, unknown> => {
-  const summary = clipNote(note);
-  return summary ? { ...base, summary } : base;
-};
+export const clipNote = (s?: string): string | undefined => { if (!s) return undefined; const t = redactAuditText(s).replace(/\s+/g, ' ').trim(); return t ? [...t].slice(0, 160).join('') : undefined; };
+export const pay = (base: Record<string, unknown>, note?: string): Record<string, unknown> => { const summary = clipNote(note); return summary ? { ...base, summary } : base; };
 export function pendingLines(raw: string | null | undefined): string[] {
-  try {
-    const v = JSON.parse(raw || '[]') as unknown;
-    return Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string') : [];
-  } catch { return []; }
+  try { const v = JSON.parse(raw || '[]') as unknown; return Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string') : []; } catch { return []; }
 }
 
-function gitReadEnv(): NodeJS.ProcessEnv {
-  const env = buildWorkerEnv();
-  env.GIT_TERMINAL_PROMPT = '0';
-  return env;
-}
-
-function verifyRunEnv(): NodeJS.ProcessEnv {
-  const env = gitReadEnv();
-  delete env.HUFU_WORKER;
-  delete env.HUFU_DISABLE_HOOKS;
-  return env;
-}
+const gitReadEnv = (): NodeJS.ProcessEnv => ({ ...buildWorkerEnv(), GIT_TERMINAL_PROMPT: '0' });
+const verifyRunEnv = (): NodeJS.ProcessEnv => { const env = gitReadEnv(); delete env.HUFU_WORKER; delete env.HUFU_DISABLE_HOOKS; return env; };
 
 export type VerifyResult = { ok: true; output: string } | { ok: false; argv: string[]; output: string; code: number | null; timedOut?: boolean };
+
+const SHIM_RE = /\.(?:cmd|bat)$/i;
+/** Windows 下 shell:false 无法执行 .cmd/.bat shim（如 `npm run loc` 报 spawn npm ENOENT）：解析 shim 内 `%~dp0` / `%dp0%` 指向的 .js/.cjs/.mjs 入口，
+ * 改由 process.execPath 直接执行；.exe/.com 直连；全程 shell:false，严禁拉起 cmd.exe。纯函数，找不到入口时原样返回。 */
+export function resolveVerifyBin(bin: string, args: readonly string[]): { bin: string; args: string[] } {
+  if (process.platform !== 'win32') return { bin, args: [...args] };
+  const bases = path.isAbsolute(bin) ? [bin] : (process.env.Path ?? process.env.PATH ?? '').split(path.delimiter).filter(Boolean).map((d) => path.join(d, bin));
+  // 无扩展名时先试 PATHEXT（node 目录里混有给 Git Bash 用的同名脚本，裸文件排最后）。
+  const file = bases.flatMap((b) => path.extname(b) ? [b] : [...(process.env.PATHEXT || '.COM;.EXE;.BAT;.CMD').split(';').filter(Boolean).map((x) => b + x), b]).find((c) => { try { return fs.statSync(c).isFile(); } catch { return false; } });
+  const passthrough = (b: string): { bin: string; args: string[] } => ({ bin: b, args: [...args] });
+  if (!file || !SHIM_RE.test(file)) return passthrough(file ?? bin);
+  // npm 11 / npx / 通用 shim：先收集 `SET "VAR=%~dp0\x.js"` 定义，再在带 `%*` 的调用行按出现顺序取第一个已定义入口；退回行内直接引用。
+  const shimDir = path.dirname(file), vars: Record<string, string> = {};
+  const resolveEntry = (rel: string): string => { const p = path.resolve(shimDir, rel); return fs.existsSync(p) ? p : ''; };
+  let entry = '';
+  for (const line of fs.readFileSync(file, 'latin1').split(/\r?\n/)) {
+    const def = /^[ \t]*@?SET "?(\w+)"?=%(?:~dp0|dp0%)[\\/]([^"%]+?\.[cm]?js)"?[ \t]*$/i.exec(line);
+    if (def) vars[def[1]!.toUpperCase()] = resolveEntry(def[2]!);
+    if (entry || !line.includes('%*')) continue;
+    entry = [...line.matchAll(/%(\w+)%/g)].map((m) => vars[m[1]!.toUpperCase()]).find(Boolean) ?? '';
+    entry ||= resolveEntry(/%(?:~dp0|dp0%)[\\/]([^"%]+?\.[cm]?js)["%]/i.exec(line)?.[1] ?? '');
+  }
+  return entry ? { bin: process.execPath, args: [entry, ...args] } : passthrough(file);
+}
 
 export async function runVerifyCommand(cwd: string, argv: string[], timeoutMs = 60_000): Promise<VerifyResult> {
   const bin = argv[0];
   if (!bin) return { ok: false, argv, output: 'empty argv', code: null };
   try {
+    const target = resolveVerifyBin(bin, argv.slice(1));
     return await new Promise<VerifyResult>((resolve) => {
-      const child = spawn(bin, argv.slice(1), {
+      const child = spawn(target.bin, target.args, {
         cwd, shell: false, windowsHide: true, env: verifyRunEnv(), stdio: ['ignore', 'pipe', 'pipe'],
       });
       const maxBuffer = 1024 * 1024;
       let failure = '', timedOut = false;
-      const kill = (reason: string) => {
-        if (failure) return;
-        failure = reason;
-        child.kill('SIGKILL');
-        child.stdout.destroy();
-        child.stderr.destroy();
-      };
+      const kill = (reason: string): void => { if (failure) return; failure = reason; child.kill('SIGKILL'); child.stdout.destroy(); child.stderr.destroy(); };
       const collect = (stream: typeof child.stdout, name: string) => {
         const chunks: Buffer[] = [];
         let size = 0;
@@ -105,6 +105,8 @@ const runOneVerify = (t: TicketRecord, argv: string[]) => runVerifyCommand(t.wor
 
 const VERIFY_CMD_TIMEOUT_MS = 120_000, SHARED_DEPS = ['node_modules', '.venv'] as const;
 export const VERIFY_GIT_TIMEOUT_MS = 60_000;
+/** 收尾时等待被掐断的 `worktree add` 结算的宽限：超过即挂迟到清理并按未清理上报，不无限等待。 */
+const VERIFY_ADD_GRACE_MS = 1_500;
 /** verify-patch op 的传输上限：8 条命令 × 120s 加 git 准备/清理余量，须大于远端 worker 自身的总预算。 */
 export const VERIFY_PATCH_OP_TIMEOUT_MS = 1_100_000;
 /** verify-patch 只判范围（无校验命令）：一次 git diff 加 ssh 连接余量。 */
@@ -191,11 +193,28 @@ async function judgeInCleanRoom(git: VerifyGitFn, port: VerifyGitPort, worktree:
 export async function replayVerifyPatch(port: VerifyGitPort, worktree: string, baseSha: Sha40, headSha: Sha40, allowedFiles: readonly string[], commands: readonly string[][], opts: VerifyBudget = {}): Promise<VerifyPatchDetail> {
   const holder = fs.mkdtempSync(path.join(os.tmpdir(), 'hufu-verify-')), verifier = path.join(holder, 'wt'), patch = path.join(holder, 'patch.diff');
   const deadline = Date.now() + (opts.timeoutMs && opts.timeoutMs > 0 ? Math.floor(opts.timeoutMs) : VERIFY_PATCH_OP_TIMEOUT_MS);
+  // 净室准备阶段（建裁判树前的 common-dir / worktree add / 重放补丁）的 git 一律受 min(60s, 剩余预算) 约束，不越过引擎 deadline；范围判定的首次 diff 不在此列。
+  const timers = new Set<NodeJS.Timeout>();
+  let scoped = false;
+  // 被时限掐断的 `git worktree add` 并不会停：留住它的底层 Promise，收尾时据此决定是否还要摘登记。
+  const add: { run: ReturnType<VerifyGitFn> | null } = { run: null };
+  const boundedGit: VerifyGitFn = async (cwd, args) => {
+    if (!scoped) { scoped = true; return port.git(cwd, args); }
+    const run = port.git(cwd, args); if (args[0] === 'worktree' && args[1] === 'add') add.run = run;
+    const timeout = new Promise<{ code: null; stdout: string; stderr: string }>((r) => { const ms = Math.max(1, Math.min(VERIFY_GIT_TIMEOUT_MS, deadline - Date.now())); timers.add(setTimeout(() => r({ code: null, stdout: '', stderr: `git ${args[0]} timed out after ${ms}ms` }), ms)); });
+    return Promise.race([run, timeout]);
+  };
   let result: VerifyPatchDetail = verifyPatchFail('verify_patch: diff_read_failed'), created = false;
   const safeGit = async (args: string[]) => { try { return await port.git(worktree, args); } catch { return null; } };
-  try { result = await judgeInCleanRoom((cwd, args) => port.git(cwd, args), port, worktree, verifier, patch, baseSha, headSha, allowedFiles, commands, deadline, () => { created = true; }); }
+  try { result = await judgeInCleanRoom(boundedGit, port, worktree, verifier, patch, baseSha, headSha, allowedFiles, commands, deadline, () => { created = true; }); }
   catch (e) { result = verifyPatchFail(`verify_patch: ${(e as Error).message.slice(0, 300)}`); }
   finally {
+    for (const timer of timers) clearTimeout(timer);
+    // add 被掐断时先限时等它结算：成功即按「已建成」走常规清理；逾期仍在跑则挂迟到清理，并如实报未清理（拿不到清理证明绝不报成功）。
+    const grace = new Promise<'pending'>((r) => { timers.add(setTimeout(() => r('pending'), VERIFY_ADD_GRACE_MS)); });
+    const settled = add.run ? await Promise.race([add.run.then((run) => run, () => null), grace]) : null;
+    for (const timer of timers) clearTimeout(timer);
+    if (settled && settled !== 'pending' && settled.code === 0) created = true;
     // Windows 上 git worktree remove 不跟随 junction 却会留下链接骨架：先摘共享依赖软链，再移除登记，最后兜底清目录。
     for (const name of SHARED_DEPS) { try { fs.unlinkSync(path.join(verifier, name)); } catch { try { fs.rmdirSync(path.join(verifier, name)); } catch { /* absent */ } } }
     // 目录被刚掐断的命令进程占着时 remove 会短暂失败：稍候重试，成功后登记与目录一并移除（兜底删目录只会留下登记）。
@@ -204,15 +223,17 @@ export async function replayVerifyPatch(port: VerifyGitPort, worktree: string, b
       if (attempt < 3) await new Promise((resolve) => setTimeout(resolve, 200 * (attempt + 1)));
     }
     try { fs.rmSync(holder, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }); } catch { /* locked file */ }
-    // 目录与 Git 工作树登记须双双移除才算清理干净：remove 失败后兜底删目录会留下登记；登记列表读不到同样按未清理处理，交给门禁阻断进审。
+    if (settled === 'pending') void add.run!.then(async (run) => { if (run.code === 0) { await safeGit(['worktree', 'remove', '--force', verifier]); try { fs.rmSync(holder, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }); } catch { /* locked file */ } } }, () => undefined);
+    // 目录与 Git 工作树登记须双双移除才算清理干净：remove 失败后兜底删目录会留下登记；登记列表读不到、或 add 仍在跑，同样按未清理处理，交给门禁阻断进审。
     const list = created ? await safeGit(['worktree', 'list', '--porcelain']) : null;
-    result = { ...result, verifier_cleaned: !fs.existsSync(verifier) && (!created || (list?.code === 0 && !parseWtEntry(list.stdout, verifier).registered)) };
+    result = { ...result, verifier_cleaned: settled !== 'pending' && !fs.existsSync(verifier) && (!created || (list?.code === 0 && !parseWtEntry(list.stdout, verifier).registered)) };
   }
   return result;
 }
 
 const NODE_SUMMARY_RE = /(?:^|\n)\s*(?:ℹ|#)\s*(tests|pass|fail|cancelled|skipped|todo)\s+(\d+)/g;
 // pytest 终局行：默认带等号边框，`-q` 下没有边框（`3 passed in 0.13s`）；正文须是逗号分隔的状态计数，普通日志 `Compiled in 1.5s` 不算。
+// 无 passed 时 xfailed 不计入执行数：全 `xfail(run=False)` 的套件零断言执行，不得放行。
 const PYTEST_STATUS = String.raw`\d+ (?:passed|failed|skipped|xfailed|xpassed|errors?|warnings?|deselected|rerun)`;
 const PYTEST_SUMMARY_RE = new RegExp(String.raw`^(?:=+ )?(?=\S)((?:${PYTEST_STATUS})(?:, ${PYTEST_STATUS})*|no tests ran) in [\d.]+s(?: \([^)]*\))?(?: =+)?[ \t]*$`, 'm');
 const VITEST_SUMMARY_RE = /^\s*Tests\s+([^\n]+)$/m, JEST_SUMMARY_RE = /^\s*Tests:\s+([^\n]+)$/m;
@@ -234,7 +255,7 @@ export function parseTestRunnerCounts(output: string): { run: number; skipped: n
     return { run: judged ? (node.pass ?? 0) + (node.fail ?? 0) : Math.max(0, node.tests - (node.skipped ?? 0) - (node.todo ?? 0)), skipped: node.skipped ?? 0 };
   }
   const pytest = PYTEST_SUMMARY_RE.exec(output)?.[1];
-  if (pytest !== undefined) { const pairs = countPairs(pytest); return { run: counted(pairs, ['passed', 'failed', 'xfailed', 'xpassed', 'error']), skipped: pairs.skipped ?? 0 }; }
+  if (pytest !== undefined) { const pairs = countPairs(pytest); return { run: counted(pairs, ['passed', 'failed', 'xpassed', 'error']) + (pairs.passed ? pairs.xfailed ?? 0 : 0), skipped: pairs.skipped ?? 0 }; }
   const summary = VITEST_SUMMARY_RE.exec(output)?.[1] ?? JEST_SUMMARY_RE.exec(output)?.[1];
   if (summary !== undefined) { const pairs = countPairs(summary); return { run: counted(pairs, ['passed', 'failed']), skipped: pairs.skipped ?? 0 }; }
   const ran = UNITTEST_SUMMARY_RE.exec(output), status = UNITTEST_STATUS_RE.exec(output);
@@ -250,10 +271,7 @@ export function parseTestRunnerCounts(output: string): { run: number; skipped: n
 const TEST_EXACT_RE = /^--test$/, SCRIPT_LIKE_RE = /[\\/]|\.[cm]?js$|\.ts$/i;
 /** node 自身选项里的 `--test` 才算数：脚本路径之后的参数属于脚本（`node scripts/smoke.js --test` 不是测试命令）；选项值（`--require tsx`）不是脚本。 */
 const nodeRunsTests = (args: readonly string[]): boolean => {
-  for (const a of args) {
-    if (TEST_EXACT_RE.test(a)) return true;
-    if (!a.startsWith('-') && SCRIPT_LIKE_RE.test(a)) return false;
-  }
+  for (const a of args) { if (TEST_EXACT_RE.test(a)) return true; if (!a.startsWith('-') && SCRIPT_LIKE_RE.test(a)) return false; }
   return false;
 };
 const PM_RE = /^(?:npm|pnpm|yarn)(?:\.cmd|\.exe)?$/, NPX_RE = /^npx(?:\.cmd|\.exe)?$/, TEST_SCRIPT_RE = /^(?:t|test)(?::[A-Za-z0-9_.-]+)?$/;
@@ -304,15 +322,9 @@ export class EngineGates {
   private get store() { return this.engine.store; }
   private get adapter() { return this.engine.adapter; }
   private gitRead(worktree: string, args: string[]): string | null {
-    try {
-      const res = spawnSync('git', ['-C', worktree, '-c', 'safe.directory=*', ...args], { encoding: 'utf8', shell: false, windowsHide: true, timeout: 10_000, env: gitReadEnv() });
-      return res.error || res.status !== 0 ? null : (typeof res.stdout === 'string' ? res.stdout : '');
-    } catch { return null; }
+    try { const res = spawnSync('git', ['-C', worktree, '-c', 'safe.directory=*', ...args], { encoding: 'utf8', shell: false, windowsHide: true, timeout: 10_000, env: gitReadEnv() }); return res.error || res.status !== 0 ? null : (typeof res.stdout === 'string' ? res.stdout : ''); } catch { return null; }
   }
-  private readHeadSha(worktree: string): string {
-    const sha = (this.gitRead(worktree, ['rev-parse', 'HEAD']) ?? '').trim().toLowerCase();
-    return isSha40(sha) ? sha : '';
-  }
+  private readHeadSha(worktree: string): string { const sha = (this.gitRead(worktree, ['rev-parse', 'HEAD']) ?? '').trim().toLowerCase(); return isSha40(sha) ? sha : ''; }
   private diffNames(worktree: string, base: string, head: string): string[] | null {
     const out = this.gitRead(worktree, ['diff', '--no-renames', '--name-only', '-z', `${base}..${head}`]);
     return out == null ? null : out.split('\0').filter((s) => s.length > 0);
@@ -336,10 +348,7 @@ export class EngineGates {
     const hops = new Set<number>();
     const rows = this.store.db.prepare(`SELECT payload_json FROM audit_log WHERE ticket_id=? AND event_type IN ('scope_violation','verify_failed')`).all(id) as Array<{ payload_json: string }>;
     for (const r of rows) {
-      try {
-        const p = JSON.parse(r.payload_json) as { revision?: unknown; hop?: unknown };
-        if (p.revision === rev && typeof p.hop === 'number' && p.hop >= 1) hops.add(p.hop);
-      } catch {}
+      try { const p = JSON.parse(r.payload_json) as { revision?: unknown; hop?: unknown }; if (p.revision === rev && typeof p.hop === 'number' && p.hop >= 1) hops.add(p.hop); } catch {}
     }
     return hops;
   }
@@ -347,6 +356,9 @@ export class EngineGates {
     const set = this.gateFailedHopSet(cur.id, rev);
     if (cur.hops >= 1) set.add(cur.hops);
     if (set.size < 3) return false;
+    // 微任务延后到 COMMIT 之后才落盘候选兵书残页：事务内不留任何文件 IO 之外的副作用，蒸馏失败也不影响熔断。
+    const { id, revision, title: subject } = cur;
+    queueMicrotask(() => distillGateIncident({ ticket_id: id, revision, trigger: 'gate_cap', title: subject, failure_text: detail, repo_id: this.engine.project, worktree: cur.worktree }));
     cur.state = 'waiting_human';
     this.store.saveTicket(cur);
     const body = `${detail}\n\n本轮编码已连续 ${set.size} 次未通过进审门禁（最多允许 2 轮自动返修），已暂停自动重跑以防空转。\n可用动作：retry_impl 继续返修；stop 终止。`;
@@ -438,7 +450,7 @@ export class EngineGates {
     const safeCmd = redactCommandArgv(argv);
     const clipped = summarizeVerifyFailure(output);
     const line = redactAuditText(`verify_failed: ${JSON.stringify(safeCmd)} :: ${clipped}`);
-    return this.store.tx(() => {
+    const done: boolean = this.store.tx(() => {
       const cur = this.currentVerifyTicket(t, rev);
       if (!cur) return false;
       const arr = pendingLines(cur.pending_input_json).filter((x) => !x.startsWith('verify_failed:'));
@@ -448,6 +460,9 @@ export class EngineGates {
       if (!this.parkOnGateCap(cur, rev, '校验命令已达返修上限', line)) { cur.state = 'queued'; this.store.saveTicket(cur); }
       return true;
     });
+    // 校验进程 ENOENT / 超时属编排层经验：事务提交后以微任务蒸馏带封签的 orchestrator 残页，供主会话软消费。
+    if (done && /\bENOENT\b|\bETIMEDOUT\b|timed out/i.test(output)) queueMicrotask(() => distillGateIncident({ ticket_id: t.id, revision: rev, trigger: 'verify_infra', title: t.title, failure_text: clipped, repo_id: this.engine.project }, ['orchestrator']));
+    return done;
   }
   /** 命令全部通过后复核：占位仍归本次、工作树干净且 HEAD 未动、票据仍可进审。 */
   private async verifySettled(t: TicketRecord, rev: number, headSha: string, owner: string): Promise<null | 'stale_or_busy'> {
@@ -521,11 +536,8 @@ export class EngineGates {
   private gcOwner(): string { return `${process.pid}:${BOOT_ID}:${new Date().toISOString()}`; }
   private gcLockStale(owner: unknown, now = Date.now(), ticketId?: string): boolean {
     if (typeof owner !== 'string') return true;
-    const m = owner.match(/^(\d+):([0-9a-fA-F]+):(.+)$/);
-    if (!m?.[1] || !m[2] || !m[3]) return true;
-    const pid = Number(m[1]);
-    const ts = Date.parse(m[3]);
-    if (!Number.isInteger(pid) || pid <= 0 || !Number.isFinite(ts)) return true;
+    const m = owner.match(/^(\d+):([0-9a-fA-F]+):(.+)$/), pid = Number(m?.[1]), ts = Date.parse(m?.[3] ?? '');
+    if (!m?.[2] || !Number.isInteger(pid) || pid <= 0 || !Number.isFinite(ts)) return true;
     if (ticketId && pid === process.pid && m[2] === BOOT_ID && this.activeGc.has(ticketId)) return false;
     if (now - ts > 10 * 60 * 1000) return true;
     try { process.kill(pid, 0); return false; } catch (e) { return (e as NodeJS.ErrnoException).code === 'ESRCH'; }
