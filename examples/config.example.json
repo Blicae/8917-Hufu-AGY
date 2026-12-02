@@ -27,6 +27,7 @@
     "max_hops": 8
   },
   "hooks": {
+    "notify_mode": "milestone",
     "state_md_max_bytes": 2048,
     "transcript_warn_bytes": 2097152,
     "compaction_warn_count": 4,

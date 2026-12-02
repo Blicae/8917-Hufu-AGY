@@ -312,6 +312,7 @@ export function parseTestAssertionInvariant(argv: readonly string[], output: str
   return { ...counts, fail: null };
 }
 
+export function parkOnGateCap(failedHops: ReadonlySet<number>): boolean { return failedHops.size >= 3; }
 type GateHost = Pick<HufuEngine, 'store' | 'adapter' | 'project' | 'trackerKind' | 'allowedIgnored' | 'deadlineMs'>;
 
 export class EngineGates {
@@ -355,7 +356,7 @@ export class EngineGates {
   private parkOnGateCap(cur: TicketRecord, rev: number, title: string, detail: string): boolean {
     const set = this.gateFailedHopSet(cur.id, rev);
     if (cur.hops >= 1) set.add(cur.hops);
-    if (set.size < 3) return false;
+    if (!parkOnGateCap(set)) return false;
     // 微任务延后到 COMMIT 之后才落盘候选兵书残页：事务内不留任何文件 IO 之外的副作用，蒸馏失败也不影响熔断。
     const { id, revision, title: subject } = cur;
     queueMicrotask(() => distillGateIncident({ ticket_id: id, revision, trigger: 'gate_cap', title: subject, failure_text: detail, repo_id: this.engine.project, worktree: cur.worktree }));

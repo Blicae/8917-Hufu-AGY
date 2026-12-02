@@ -1,85 +1,130 @@
-# 虎符架构（0.2.11）
+# 虎符架构（0.2.14）
 
-当前代码的控制面与执行面地图。运行时 `dependencies` 为 0，产物由 Node.js 24 直接执行，没有常驻监听端口。本文件描述 0.2.11 的控制面与执行面模块边界。
+本文件描述当前代码的控制面、执行面、持久化与纯函数算法边界。运行时 `dependencies` 为 0，产物由 Node.js 24 直接执行，不启动独立 Daemon，不监听常驻端口。
 
 ```mermaid
 flowchart LR
   chat[Antigravity 主对话] --> mcp[mcp-server.mjs]
-  panel[只读面板 app.html] --> mcp
-  mcp --> engine[Engine]
-  mcp --> admit[Admission]
-  engine --> store[(SQLite WAL)]
-  engine --> adapter[adapter]
-  adapter --> local[local-runner]
-  adapter --> ssh[ssh-runner]
+  panel[纯只读面板 app.html] --> mcp
+  hooks[hooks.mjs 生命周期 Hook] --> notify[milestone 增量通知]
+  watch[hooks.mjs watch / autopilot] --> store[(SQLite WAL)]
+  mcp --> engine[Engine + Gates + Routing]
+  mcp --> admission[Admission]
+  engine --> store
+  engine --> slots[Golden Slots]
+  engine --> capsules[Capsules + DSSE]
+  engine --> score[Scorecard + Route Rank]
+  engine --> adapter[Runner Adapter]
+  adapter --> local[local-runner.mjs]
+  adapter --> ssh[ssh-runner.mjs]
   ssh --> worker[remote-worker.py]
-  worker --> fin[finalizeRawResult]
-  hooks[hooks.mjs] --> state[".hufu/STATE.md"]
-  watch["hooks.mjs watch"] --> store
+  local --> ledger[Token Ledger]
+  worker --> finalize[finalizeRawResult]
+  mcp --> telemetry[Built-in Orca Telemetry]
 ```
 
-## MCP 控制面与只读面板
+## 永久四级领域模型
 
-`src/mcp-server.ts` 构建为 `dist/mcp-server.mjs`。`mcp_config.json` 用 `node` 拉起它，走 stdio，不监听端口。
+虎符以 **`State → Plan → Stream → Ticket`** 为永久领域模型，横向以 **`Wave`** 表示执行节拍，而不是另起一套聊天任务模型：
 
-主对话调用的工具负责写入与推进：`hufu_submit_ticket`、`hufu_submit_wave`、`hufu_append_input`、`hufu_answer_card`、`hufu_reconcile`、`hufu_gc_prune` 等。配置通过 `loadConfigWithSig()` 分层加载，`configSignature()` 变化时热更新。
+| 层级 / 横轴 | 职责 | 当前落地 |
+|---|---|---|
+| **State** | 某一时点的目标、进度、异常与发版事实快照 | `.hufu/STATE.md` 增量锚点、SQLite 快照与只读看板 |
+| **Plan** | 用户已定案的完整目标与范围 | `campaign_plan`、目标分支、发版态势和整盘依赖 |
+| **Stream** | Plan 下的一条计划路线，可对应 Milestone / MR | `stream_id`、`stream:*` 标签与可选远端同步 |
+| **Ticket** | 最小执行单元，绑定写集、验证、审查与提交 | `tickets`、`depends_on`、`allowed_files`、`verify_commands` |
+| **Wave** | Ticket 的先后与并行节拍 | `wave`、DAG 解锁、同波写集冲突检查 |
 
-面板资源是 `ui://hufu/panel`（`src/ui/panel.ts` 打成 `dist/app.html`）。四个页签是总览、战报、评分、策略。面板只调用三个只读工具：
+可执行 Plan 与票据存于 `<git-common-dir>/hufu/hufu.sqlite`（`meta.schema_version=5`），升级自动迁移，无需删库。GitHub / GitLab 首次立项由用户选择 `bound_plan`、`bound_mr` 或 `local_only`；只有明确确认后才执行远端同步。
 
-- `hufu_ui_poll`：按活跃状态节流轮询，隐藏标签页暂停
-- `hufu_ui_ticket_detail`：票据与 MR/CI 详情
-- `hufu_ui_doc_preview`：脱敏预览 `STATE.md` / HANDOFF
+**看板看过程，主会话只收里程碑与真裁决。** `hooks.notify_mode` 默认 `milestone`，普通轮次不注入过程文本；主会话用 `hufu_board_summary({ compact: true })` 做大盘口检，不轮询后台 Worker。
 
-面板不提交、不合入、不删除。右侧面板锁定当前项目；左侧全局看板只读切换项目。每个仓库一个上下文，状态库在 `<git-common-dir>/hufu/hufu.sqlite`。`roots/list_changed` 时跟随工作区。
+## MCP 控制面与纯只读面板
 
-## Engine、Store、Admission、Token Ledger
+`src/mcp-server.ts` 构建为 `dist/mcp-server.mjs`，由 `mcp_config.json` 通过 Node 以 stdio 拉起。控制面按职责拆分为：
 
-`src/engine.ts` 管票据生命周期、波次 DAG、异家族审查、40 位 `HEAD SHA`、起派 / 返修 / 总跳数预算，以及额度冻结。它通过 `src/adapter.ts` 调用本机或 SSH runner，不直接拉起 CLI。
+- `mcp-submit.ts`：单票、整波 DAG、四层计划路线、黄金插槽与补充输入；
+- `mcp-cards.ts`：真问询、复核封顶、冲突与清理异常裁决；
+- `mcp-reconcile.ts`：在途推进、合入、核销、清理与自动发布；
+- `mcp-snapshot.ts` / `mcp-bulletin.ts`：紧凑看板快照、里程碑、评分与脱敏汇总；
+- `workspace.ts` / `tracker-sync.ts`：多工作区隔离、Origin 识别与可选远端绑定。
 
-`src/store.ts` 使用 `node:sqlite` 的 `DatabaseSync`，打开时设置 `journal_mode=WAL`、`busy_timeout=5000`、`synchronous=NORMAL`。写入放在短同步事务里。`meta.schema_version` 现为 `5`。`resolveDbPath()` 拒绝把库放进可删除的 worktree 或插件目录。
+`loadConfigWithSig()` 分层加载配置，`configSignature()` 变化时热更新。票据生命周期由 `engine.ts` 管理，越界、净室校验、合入与清理由 `verify-gate.ts` 等模块执行硬门禁。
 
-`src/admission.ts` 的 `evaluateAdmission()` 由 MCP 服务在新的 start 之前调用。本机用 `host_probe`，远端用 `ssh-runner` 的 `host-probe`。绿区按 Paced Burst 小批放行，黄区只在没有在途任务时滴一单，红区暂停新的 start 且不把票据判失败。省略 `admission` 即用内置默认。额度遥测仍是另一道门。
+面板资源为 `ui://hufu/panel`，由 `src/ui/panel.ts`、`views.ts`、`panorama.ts` 打成单文件 `dist/app.html`。总览、战报、评分、策略四页签均为纯只读；总览可在任务列表与 SVG 水墨合流全景之间切换。面板仅调用 `hufu_ui_poll`、`hufu_ui_ticket_detail`、`hufu_ui_doc_preview`，没有提交、合入或删除按钮。
 
-`src/token-ledger.ts` 的 `extractCliUsage()` 解析 Claude、Codex、Gemini、OpenAI 兼容与 Grok 输出。确认不了的用量保持 `null`。本机 runner 在写回执前调用它；远端则在 `finalizeRawResult()` 里调用。Engine 的 `finishDispatch()` 把 `input_tokens`、`output_tokens`、`cache_read_tokens`、`duration_ms` 写进 `dispatches`。评分页读这些列。`appendLedgerEntry()` 是调用方自备路径的 JSONL 追加账本，只追加、不改旧行，不在引擎热路径上。
+每个仓库使用独立数据库与上下文；右侧面板锁定当前项目，左侧全局看板只读切换工作区。未绑定工作区返回显式 `unbound`；`roots/list_changed` 跟随工作区。`~/.hufu/ui-token` 持久化面板令牌，`token_stale` 时重读资源恢复连接。
 
-## local-runner、ssh-runner、哑执行器与 finalizeRawResult
+## 执行、门禁与证据链
 
-`runner.command` 为 `builtin` 且主机是 `local` 时，适配器执行 `dist/local-runner.mjs`。预设是 `claude`、`codex`、`gemini`、`grok`、`pi`。子进程一律 `shell: false`、`windowsHide: true`。Windows 上的 npm `.cmd` 垫片解析成 `node <entry>`，不经过 `cmd.exe`。Verdict、429 与 Token 在 TypeScript 里收口。
+### Engine、Store 与 Admission
 
-目标主机落在 `runner.ssh_hosts` 时，适配器执行 `dist/ssh-runner.mjs`。SSH 参数固定带 `BatchMode=yes`、`StrictHostKeyChecking=yes`，同样 `shell: false`、`windowsHide: true`。启动载荷走 stdin 上的一段 JSON。`ssh_host`（缺省则用别名）若以 `-` 开头或含 CR/LF/NUL，runner 拒绝连接。`repo_dir` 作为 `git -C` 的一个参数交给哑执行器，路径中间的空格保留。
+`engine.ts` 管票据状态机、波次 DAG、异家族审查、40 位 `HEAD SHA`、起派 / 返修 / 总跳数预算与额度冻结。`store.ts` 使用 Node 24 内置 `node:sqlite`，开启 WAL、`busy_timeout=5000`、`synchronous=NORMAL`；写入使用短同步事务，事务内不执行进程或网络调用。`resolveDbPath()` 拒绝把运行库放进可删除的 worktree 或插件目录。
 
-`src/remote-worker.py` 是哑执行器：按控制面给的 argv 拉起 CLI，采集 stdout、stderr、退出码和 `HEAD`，并执行 `host-probe`、`resolve-ref`、`ensure-worktree`、merge、gc 这些 git 操作。它不解释 Verdict，不算 Token，不把 `env` 写进 `state.json`。原始结果写成 `hufu_raw_result: true`。
+`admission.ts` 在新 start 前执行 `host_probe`：绿区按 Paced Burst 小批放行，黄区限流，红区暂停新派发而不把票据误判为模型失败。`adapter.ts` 是执行底座边界，本机与远端共用检查、取消、合入和清理协议。
 
-`finalizeRawResult()`（`src/ssh-runner.ts`）把这份原始结果收成 `DispatchObservation`：启动失败、取消、超时、stderr 尾部的 429、审查 Verdict 与 40 位 SHA、实现票的 HEAD、以及 `extractCliUsage()` 的用量。远端用随载荷下发的 `finalize.mjs` 执行 `ssh-runner --finalize-raw`；控制面若仍收到 `hufu_raw_result`，会再收口一次。规则只活在 TypeScript 里。
+### 审前净室与两轮封顶
 
-## Hooks 与 `hooks.mjs watch` 零 Token 唤醒
+`verify-gate.ts` 先校验 `allowed_files` 范围，再在基于 `baseSha` 的 detached 工作树重放白名单补丁并运行 `verify_commands`；所有出口核验裁判目录与 Git 登记均已清理。`parseTestAssertionInvariant()` 识别常见测试运行器汇总，拦截零用例、全跳过与无汇总假绿；门禁首次实现加两次返修仍失败时，`parkOnGateCap()` 触发第三轮熔断泊车，不继续空转。
 
-`src/hooks.ts` 构建为 `dist/hooks.mjs`。`hooks.json` 只挂 `SessionStart`、`PreInvocation`、`Stop`，向主对话注入截断后的 `.hufu/STATE.md` 增量。`HUFU_DISABLE_HOOKS=1` 或 `HUFU_WORKER=1` 时直接返回，避免 worker 再套一层钩子。
+异家族审查绑定精确提交；第 2 轮仅核上轮阻塞与修法回归。达到上限生成 `review_cap` 卡，交用户选择覆盖、返修、重审或停止。净室补丁重放和断言计数是当前已实现的运行能力，不宣称未纳入本版的内核挂载或机密计算能力。
 
-发完波次后可以把 `node dist/hooks.mjs watch --cwd <repo>` 挂成后台任务（`src/watch.ts`）。它只读同一份 SQLite：出现新卡片、票据进入提醒态，或在途任务全部闲下来时，打印一行 `[hufu-watch] WAKEUP` 并以 0 退出，把主会话叫醒。默认间隔 3 秒，超时 3600 秒。库锁忙时吞掉错误，等到截止再退出。模型不轮询看板。
+### 本机与 SSH Runner
 
-## 配置分层
+`runner.command: "builtin"` 且目标为 `local` 时，适配器执行 `dist/local-runner.mjs`；远端目标执行 `dist/ssh-runner.mjs`，再由无状态 `remote-worker.py` 采集 stdout、stderr、退出码、HEAD 与 Git 操作结果。子进程一律 `shell: false`、`windowsHide: true`，Windows npm 垫片解析为 `node <entry>`，不经过命令解释器。
 
-`loadConfigWithSig()` 按四层合并，遵循「受信任用户层优先、未授权仓库层强制剥离可执行与静默自动字段」的零信任边界（详见 [src/types.ts](../src/types.ts)）：
+`finalizeRawResult()` 统一收口启动失败、取消、超时、429、审查 Verdict、实现 HEAD 与 Token 用量。共享远端环境只配置一次于 `runner.ssh_hosts.<host>.env`。内置预设与自定义原生 CLI 分开描述编码 `args` 和只读 `review_args`；Windows 与 POSIX 的 Codex 审查参数差异由 `runner-shared.ts` 明确定义。
 
-| 层级 | 来源路径 | 信任等级 | 剥离与隔离策略 |
-|---|---|---|---|
-| **L1 · 用户层** | `~/.hufu/config.json`（或 `HUFU_USER_CONFIG`） | **受信任** | 持有 `profiles`、`workspace_bindings`、`trusted_workspaces`、`runner`、`ssh_hosts`、`telemetry`、`tracker`、`hosts` |
-| **L2 · 仓库层** | `<repo>/.hufu/config.json` | 默认**不可信**（需命中 `trusted_workspaces` 才放行） | 未授权时剥离 `runner.{command,args,executors,ssh_hosts,families,hosts,local_fallback,target_host,worktrees_root,admission}`、`telemetry.{command,args}`、`tracker.cli`、`workflow.{extra_instructions,auto_merge}`、`gc.{allowed_ignored_dirs,extra_allowed_ignored_dirs,exclude_ignored_dirs,auto_delete}`；`tracker.{project,target_branch,kind}` 仅在与 git `origin` 校验匹配时保留 |
-| **L3 · 本机授权层** | `<repo>/.hufu/config.local.json`（未跟踪） | **本机半受信任**（`allowAuto = true`） | 允许本机显式开启 `workflow.auto_merge` 与 `gc.auto_delete`；若仓库未加入 `trusted_workspaces`，仍剥离可执行命令字段及 `profile` |
-| **L4 · 环境覆写层** | `HUFU_CONFIG` | **运行时覆写** | 作为最终层合并进运行时签名 |
+## 四大纯函数算法底座
 
-字段全量契约见 [RUNNER-PROTOCOL.md](./RUNNER-PROTOCOL.md)。
+`tests/patent-algorithms.test.ts` 直接 import 当前导出，使用固定输入核验下列行为；这些测试是算法契约核验，不代表额外的未实现运行时特性。
 
-### Worker 零信任环境变量剥离清单
+| 编号 | 模块 | 当前实现的核验点 |
+|---|---|---|
+| **P-01** | `verify-gate.ts` | 测试断言计数不变量；按不同失败 hop 判定两轮返修后的泊车熔断 |
+| **P-02** | `scorecard.ts`、`route-rank.ts` | 两次观测先验的贝叶斯平滑、Pass³、相对先验乘子与 `epsilon=0` 确定性排序 |
+| **P-03** | `capsules.ts`、`capsules-crypto.ts` | Ed25519 DSSE 签名 / 验签 / 篡改拒绝、跨纪元分数重算、Top 3 与 600 UTF-8 字节匹配预算、180 天 Stale 归档 |
+| **P-04** | `slots.ts`、`snapshot-provider.ts` | 同波写集不相交、依赖分层与错峰端口；目录内容 Merkle 确定性指纹 |
 
-`src/env.ts` 在拉起任意本机无头 Worker、远端 SSH Runner 或额度遥测探针前统一执行确定性清洗，且全程 `shell: false`、`windowsHide: true`：
+### 评分与路由
 
-| 构造器 | 适用目标 | 剥离变量（Strip） | 强制注入（Inject） |
-|---|---|---|---|
-| `buildWorkerEnv()` | 本机无头编码 / 审查 CLI | 托管推送与 Git 认证变量（`GITLAB_TOKEN`、`GLAB_TOKEN`、`GH_TOKEN`、`GITHUB_TOKEN`、`CI_JOB_TOKEN`、`GIT_ASKPASS`、`GIT_CONFIG_*`、`*ASKPASS*` 等）、`SSH_AUTH_SOCK`，以及宿主嵌套标识（`CLAUDECODE`、`CLAUDE_CODE_*` 除 `CLAUDE_CODE_OAUTH_TOKEN`、`CODEX_*` 除 `CODEX_HOME`、`ANTIGRAVITY_*`、`AGENT_AUTOLOOP_*`、`HUFU_RUNNER_*`） | `GIT_TERMINAL_PROMPT=0`、`GIT_SSH_COMMAND=false`、`ForwardAgent=no`、`GIT_CONFIG_PARAMETERS="'core.sshCommand=false' 'ssh.forwardAgent=false'"`、`HUFU_WORKER=1`、`HUFU_DISABLE_HOOKS=1` |
-| `buildRemoteRunnerEnv()` | 远端 SSH Runner & `telemetry.command` 探针 | 同上剥离推送凭据与宿主嵌套标识（按需保留 `SSH_AUTH_SOCK` 以维持 SSH 密钥免密通信） | `GIT_TERMINAL_PROMPT=0`、`HUFU_WORKER=1`、`HUFU_DISABLE_HOOKS=1` |
+`token-ledger.ts` 只记录可确认的真实 Token；`scorecard.ts` 按本地自然日聚合可靠度、低返工、复核质量与效率，基建故障独立豁免，并计算贝叶斯分和 Pass³。`route-rank.ts` 合并主机执行器与历史评分，执行 Tier 1 主力注水、Tier 2 溢位补位、escalation 压轴救场，以及同票超时换人和主机冷却。默认无随机探索，排序可复现。
 
-`npm run doctor`（`scripts/doctor.ts`）读的就是这套四层配置结果，并检查 Node 24、`node:sqlite`、`git`、本机编码池与引擎实际审查池、SSH 字面量与必填字段，以及插件目录一致性。审查池取非空的 `workflow.review_executors`，否则取 `runner.review_executors`。本机命令按 local-runner 的 `shell: false` 规则判断：Windows 上普通 `.cmd`/`.bat` 会 `EINVAL`，只有 `.exe` 和能解开成 `node <entry>` 的 npm `.cmd` 垫片算可达。SSH 目标拒绝前导 `-`、空白和控制字符；`repo_dir` 允许空格，仍拒绝控制字符。JSON 解析失败时诊断只保留文件名、`SyntaxError` 和位置，不回显原文。诊断不调用 `ssh`。
+### 双层兵书残页
 
-> 一期历史设计归档已移至 [./archive/SPEC-v1.3.md](./archive/SPEC-v1.3.md) 与 [./archive/TICKETS-v1.md](./archive/TICKETS-v1.md)。
+`capsules/` 分为 worker 与 orchestrator 两类经验：前者沉淀代码失败与修法，后者沉淀编排事故与处置。派单前以纯代码匹配错误、引擎、平台和文件 glob；Stale、亲和度熔断、排除项或封签不符均不注入。orchestrator 残页可携带 Ed25519 DSSE 封签，绑定内容指纹与原始计分底账。导出前递归脱敏，私有根目录默认为 `~/.hufu/capsules/`。
+
+### 黄金插槽与双快照
+
+`slots.ts` 提供标准特性双审、安全重构、并行补测、三路分诊四种声明式模板，编译依赖波次、检查同波物理写集并分配错峰端口；黄区 / 红区可按模板建议 SSH 溢出。`snapshot-provider.ts` 对 Git 工作区计算 HEAD 树与脏文件内容指纹，对非 Git 目录计算按规范路径排序的内容 Merkle 根。
+
+## Hooks、Watch 与有界 Autopilot
+
+`hooks.json` 只挂 `SessionStart`、`PreInvocation`、`Stop`。`hooks.ts` 与 `hooks-notify.ts` 维护每会话游标、压缩重锚和里程碑通知；`HUFU_DISABLE_HOOKS=1` 或 `HUFU_WORKER=1` 时直接退出，避免 Worker 嵌套钩子。
+
+`node dist/hooks.mjs watch --cwd <repo>` 只读 SQLite，出现新卡片、提醒态或在途任务收敛时打印一次唤醒并退出。`node dist/hooks.mjs autopilot --cwd <repo>` 围绕已定案 Plan 使用 30 秒原子 PID 租约单活推进，支持同 `review_group` 串审、预授权自动合入与清树、冲突泊车及可信终验；收敛后将脱敏晨报写入 `<git-common-dir>/hufu/autopilot-report.md`。两者都不是常驻服务。
+
+## 配置、目录与隐私边界
+
+| 位置 | 用途 | Git 边界 |
+|---|---|---|
+| `~/.hufu/` | 用户全局 `config.json`、面板令牌、跨项目经验胶囊库（含草稿与归档） | 用户私有，绝不进项目 Git |
+| `<repo>/.hufu/` | 可共享 `config.json` 与本机 `config.local.json`、`STATE.md`、`signals.json`、`handoffs/` | 仅建议共享声明式 `config.json`；运行态与个人授权应被忽略 |
+| `<git-common-dir>/hufu/` | `hufu.sqlite`、`runs/`、`worktrees/`、autopilot 报告 | 属本项目但天然不进 Git，不随 worktree 删除 |
+
+配置合并遵循受信任用户层优先、未授权仓库强制剥离可执行与静默自动字段：
+
+| 层级 | 来源 | 信任与剥离策略 |
+|---|---|---|
+| **L1 用户层** | `~/.hufu/config.json` 或 `HUFU_USER_CONFIG` | 持有 profiles、执行器、SSH、遥测、Tracker 与可信工作区 |
+| **L2 仓库层** | `<repo>/.hufu/config.json` | 默认不可信；未授权时剥离执行命令、自动授权与敏感 GC 字段，Tracker 须匹配 Origin |
+| **L3 本机授权层** | `<repo>/.hufu/config.local.json` | 未跟踪；允许本机显式自动合入 / 清理，不提升不可信执行命令权限 |
+| **L4 环境覆写层** | `HUFU_CONFIG` | 运行时最终覆写并进入配置签名 |
+
+`telemetry.command: "builtin"` 使用 `orca-telemetry.ts` 采集本机 Orca `account list --json`，并按 SSH 主机配置读取通用 `orca_command` 或 `quota_snapshot_path`。输出仅保留安全池 ID、数值与枚举；故障 fail-open 为无计量数据，不阻断业务。自定义探针仍遵循 [RUNNER-PROTOCOL.md](./RUNNER-PROTOCOL.md)。
+
+`env.ts` 在 Worker、SSH Runner 与自定义探针启动前剥离推送凭据、宿主嵌套标识和交互认证变量，强制 `GIT_TERMINAL_PROMPT=0`，禁止 Git SSH 推送通道与 Agent 转发。诊断和展示只保留脱敏摘要，不回显配置原文或凭据。
+
+`npm run doctor` 与 `node dist/hooks.mjs doctor` 检查 Node 24、SQLite、Git、四层配置、本机 / SSH 执行器、Windows 启动规则和已安装插件一致性；`--offline` 禁止网络探测。存量升级由 `hufu-setup` 引导，保留 `schema_version=5` 数据库并在重启 MCP Server、重开面板后复检。
+
+> 一期历史设计归档位于 [archive/SPEC-v1.3.md](./archive/SPEC-v1.3.md) 与 [archive/TICKETS-v1.md](./archive/TICKETS-v1.md)，不作为当前行为依据。
