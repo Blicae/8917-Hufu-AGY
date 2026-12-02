@@ -7,6 +7,8 @@ flowchart LR
   chat[Antigravity 主对话] --> mcp[mcp-server.mjs]
   panel[纯只读面板 app.html] --> mcp
   hooks[hooks.mjs 生命周期 Hook] --> notify[milestone 增量通知]
+  hooks --> counsel[hooks.ts 参谋陪伴锚]
+  counsel --> prefs[(私有默契观察)]
   watch[hooks.mjs watch / autopilot] --> store[(SQLite WAL)]
   mcp --> engine[Engine + Gates + Routing]
   mcp --> admission[Admission]
@@ -51,7 +53,7 @@ flowchart LR
 
 `loadConfigWithSig()` 分层加载配置，`configSignature()` 变化时热更新。票据生命周期由 `engine.ts` 管理，越界、净室校验、合入与清理由 `verify-gate.ts` 等模块执行硬门禁。
 
-面板资源为 `ui://hufu/panel`，由 `src/ui/panel.ts`、`views.ts`、`panorama.ts` 打成单文件 `dist/app.html`。总览、战报、评分、策略四页签均为纯只读；总览可在任务列表与 SVG 水墨合流全景之间切换。面板仅调用 `hufu_ui_poll`、`hufu_ui_ticket_detail`、`hufu_ui_doc_preview`，没有提交、合入或删除按钮。
+面板资源为 `ui://hufu/panel`，由 `src/ui/panel.ts`、`views.ts`、`panorama.ts` 打成单文件 `dist/app.html`。V16 纯只读双形态沙盘的总览、战报、评分、策略四页签均为纯只读；总览可在任务列表与 SVG 水墨合流全景之间切换。面板仅调用 `hufu_ui_poll`、`hufu_ui_ticket_detail`、`hufu_ui_doc_preview`，没有提交、合入或删除按钮。
 
 每个仓库使用独立数据库与上下文；右侧面板锁定当前项目，左侧全局看板只读切换工作区。未绑定工作区返回显式 `unbound`；`roots/list_changed` 跟随工作区。`~/.hufu/ui-token` 持久化面板令牌，`token_stale` 时重读资源恢复连接。
 
@@ -100,17 +102,25 @@ flowchart LR
 
 ## Hooks、Watch 与有界 Autopilot
 
-`hooks.json` 只挂 `SessionStart`、`PreInvocation`、`Stop`。`hooks.ts` 与 `hooks-notify.ts` 维护每会话游标、压缩重锚和里程碑通知；`HUFU_DISABLE_HOOKS=1` 或 `HUFU_WORKER=1` 时直接退出，避免 Worker 嵌套钩子。
+`hooks.json` 只挂 `SessionStart`、`PreInvocation`、`Stop`。`hooks.ts` 与 `hooks-notify.ts` 维护每会话游标、压缩重锚和里程碑通知；`HUFU_DISABLE_HOOKS=1` 或 `HUFU_WORKER=1` 时直接退出，避免 Worker 嵌套钩子。参谋开启时，`hooks.ts` 只做薄接线，在压缩重锚或新用户轮次达到 12 轮后触发轻陪伴锚。
 
-`node dist/hooks.mjs watch --cwd <repo>` 只读 SQLite，出现新卡片、提醒态或在途任务收敛时打印一次唤醒并退出。`node dist/hooks.mjs autopilot --cwd <repo>` 围绕已定案 Plan 使用 30 秒原子 PID 租约单活推进，支持同 `review_group` 串审、预授权自动合入与清树、冲突泊车及可信终验；收敛后将脱敏晨报写入 `<git-common-dir>/hufu/autopilot-report.md`。两者都不是常驻服务。
+`src/runbook.ts` 提供开放词表、值守手册匹配与专家急诊 / 会审仲裁纯函数；`src/hooks.ts` 负责陪伴锚和私有默契只读边界。后者安全读取 `~/.hufu/counsel-prefs.jsonl` 的尾部小窗口，逐行核验 `{ ts, kind, scene, takeaway }`，仅取最近 3 条有效观察并以 300 UTF-8 字节封顶；文件缺失、损坏、非普通文件或不可读均静默降级，Hook 绝不写入该文件。进入宿主模型上下文的只有“存在共振 / 摩擦”的固定非原文提示，`scene` 与 `takeaway` 原文始终留在本机。
+
+`node dist/hooks.mjs watch --cwd <repo>` 只读 SQLite，出现新卡片、提醒态或在途任务收敛时打印一次唤醒并退出。`node dist/hooks.mjs autopilot --cwd <repo>` 围绕已定案 Plan 使用 30 秒原子 PID 租约单活推进，支持同 `review_group` 串审、预授权自动合入与清树、冲突泊车及可信终验；收敛后将脱敏战报写入 `<git-common-dir>/hufu/autopilot-report.md`。两者都不是常驻服务。
+
+## 参谋词表、默契与值守手册
+
+`display.counsel_active` 显性开启 `hufu-counsel`，不改变其他 Skill 或人设。`display.terms` 可覆盖六个显示键：`autopilot=夜巡`、`report=战报`、`capsules=兵书残页`、`sparks=灵感匣`、`counsel=虎符参谋`、`runbook=值守手册`。需要异族专家急诊 / 会审仲裁时，`loadConfig` 将 `workflow.escalation_rounds`（默认 `1`，允许 `0/1/2`）归一化并约束追加轮次；实际派发仍须满足值守手册、可信授权与既有门禁，专家意见不替代引擎门禁。
+
+`hufu-counsel` 只在真实协作出现正向共振或负向摩擦时追加一条观察，不索取评价、不讨好、不记录敏感业务正文。项目灵感写 `<git-common-dir>/hufu/sparks/`，跨项目灵感写 `~/.hufu/sparks/`，两级灵感匣均本机私有且天然不进 Git。战报复盘时，只有用户明确点头，成熟且非高危的习惯才增量写入 `~/.hufu/runbook.json`；没有初始化表单，也不借手册自动执行发布、合入、删除或权限变更。
 
 ## 配置、目录与隐私边界
 
 | 位置 | 用途 | Git 边界 |
 |---|---|---|
-| `~/.hufu/` | 用户全局 `config.json`、面板令牌、跨项目经验胶囊库（含草稿与归档） | 用户私有，绝不进项目 Git |
+| `~/.hufu/` | 用户全局 `config.json`、面板令牌、跨项目经验胶囊库、`counsel-prefs.jsonl`、`runbook.json`、全局 `sparks/` | 用户私有，绝不进项目 Git |
 | `<repo>/.hufu/` | 可共享 `config.json` 与本机 `config.local.json`、`STATE.md`、`signals.json`、`handoffs/` | 仅建议共享声明式 `config.json`；运行态与个人授权应被忽略 |
-| `<git-common-dir>/hufu/` | `hufu.sqlite`、`runs/`、`worktrees/`、autopilot 报告 | 属本项目但天然不进 Git，不随 worktree 删除 |
+| `<git-common-dir>/hufu/` | `hufu.sqlite`、`runs/`、`worktrees/`、项目 `sparks/`、autopilot 战报 | 属本项目但天然不进 Git，不随 worktree 删除 |
 
 配置合并遵循受信任用户层优先、未授权仓库强制剥离可执行与静默自动字段：
 
@@ -126,5 +136,26 @@ flowchart LR
 `env.ts` 在 Worker、SSH Runner 与自定义探针启动前剥离推送凭据、宿主嵌套标识和交互认证变量，强制 `GIT_TERMINAL_PROMPT=0`，禁止 Git SSH 推送通道与 Agent 转发。诊断和展示只保留脱敏摘要，不回显配置原文或凭据。
 
 `npm run doctor` 与 `node dist/hooks.mjs doctor` 检查 Node 24、SQLite、Git、四层配置、本机 / SSH 执行器、Windows 启动规则和已安装插件一致性；`--offline` 禁止网络探测。存量升级由 `hufu-setup` 引导，保留 `schema_version=5` 数据库并在重启 MCP Server、重开面板后复检。
+
+## 14 文件交付清单
+
+安装器与 Doctor 共用 `PLUGIN_FILES` 作为唯一清单，逐文件校验 SHA256；`assets/logo-panel.png` 在构建期内联进 `app.html`，不另占交付项。
+
+```text
+plugin.json
+hooks.json
+mcp_config.json
+assets/logo.png
+rules/AGENTS.md
+skills/hufu-setup/SKILL.md
+skills/hufu-handoff/SKILL.md
+skills/hufu-counsel/SKILL.md
+dist/mcp-server.mjs
+dist/hooks.mjs
+dist/local-runner.mjs
+dist/ssh-runner.mjs
+dist/remote-worker.py
+dist/app.html
+```
 
 > 一期历史设计归档位于 [archive/SPEC-v1.3.md](./archive/SPEC-v1.3.md) 与 [archive/TICKETS-v1.md](./archive/TICKETS-v1.md)，不作为当前行为依据。
