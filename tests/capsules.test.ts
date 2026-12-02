@@ -13,6 +13,7 @@ import { parseTestAssertionInvariant, replayVerifyPatch, resolveVerifyBin, runVe
 
 const CAPS = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'hufu-capsules-')));
 process.env.HUFU_CAPSULES_DIR = CAPS;
+const RAW = { verified_saves: 0, false_alarms: 0 };
 const BASE = '1'.repeat(40), HEAD = 'b'.repeat(40), HEAD2 = 'c'.repeat(40), TIP = '3'.repeat(40);
 const tmp = (): string => fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'hufu-cap-')));
 
@@ -90,9 +91,17 @@ test('orchestrator-scope drafts carry an Ed25519 DSSE attestation bound to the c
   saveCapsule(orch, root);
   const hit = matchCapsules({ root, scope: 'orchestrator', text: 'gate_cap 熔断' });
   assert.match(hit, new RegExp(orch.capsule_id));
-  // 正文被改过的带封签残页：入库时降级为无封签（而非带失效封签），带外来封签的残页在匹配时被跳过
-  saveCapsule(tampered, root);
-  assert.equal(readCapsule(path.join(root, `${orch.capsule_id}.json`))!.attestation, undefined);
+  // 正文被改过 / 他机密钥的带封签残页：入库直接拒收，活跃库里同 id 的有效签名版本不被覆盖
+  const activeFile = path.join(root, `${orch.capsule_id}.json`), before = fs.readFileSync(activeFile, 'utf8');
+  assert.throws(() => saveCapsule(tampered, root), /content_mismatch/);
+  assert.throws(() => saveCapsule({ ...orch, attestation: attestCapsuleFitness(orch, RAW, generateCapsuleKeyPair().private_key) }, root), /bad_signature/);
+  assert.equal(fs.readFileSync(activeFile, 'utf8'), before);
+  // 原件验签通过、仅入库脱敏改动了正文：不带失效封签入库
+  const leaky = { ...orch, capsule_id: 'cap_leaky', patch: { ...orch.patch, coder_hint: '看 10.1.2.3 上的构建机' } };
+  saveCapsule({ ...leaky, attestation: attestCapsuleFitness(leaky, RAW, key.private_key) }, root);
+  const cleaned = readCapsule(path.join(root, 'cap_leaky.json'))!;
+  assert.equal(cleaned.attestation, undefined);
+  assert.equal(cleaned.patch.coder_hint.includes('10.1.2.3'), false);
   const forged = capsule({ capsule_id: 'cap_forged', scope: 'orchestrator', status: 'draft', attestation: orch.attestation, match: { engines: [], platforms: [], file_globs: [], error_regex: 'gate_cap', excludes: [] } });
   fs.mkdirSync(path.join(root, 'drafts'), { recursive: true });
   fs.writeFileSync(path.join(root, 'drafts', 'cap_forged.json'), JSON.stringify(forged));
@@ -211,7 +220,8 @@ test('a corrupt shared capsule is isolated: only that page is skipped and dispat
 test('drafts distilled from fix->pass are consumed by the next dispatch; every exclude rule and dep-major drift apply', () => {
   const root = tmp();
   const made = distillCapsuleDraft({ ticket_id: 'T-d', revision: 1, trigger: 'fix_pass', failure_text: '[P1] src/a.ts:3:1 - error TS7006: Parameter implicitly has an any type', fix_text: '补类型标注', root });
-  const feedback = '[P1] <path> - error TS7006: Parameter implicitly has an any type';
+  // 真实派单里的审查反馈带原始路径与行号，不经任何手工改写
+  const feedback = '[P1] src/a.ts:3:1 - error TS7006: Parameter implicitly has an any type';
   assert.match(matchCapsules({ root, text: `review_fail:rev-a: ${feedback}` }), new RegExp(`${made.capsule_id} \\[draft\\]`), 'draft is injected without manual promotion');
   // 转正后活跃库优先、同一 id 只出现一次且不再标 draft
   saveCapsule(readCapsule(made.path)!, root);
@@ -454,6 +464,7 @@ test('verify-gate: gate_cap parks and distills worker + orchestrator drafts afte
   const dir = tmp();
   const repo = path.join(dir, 'repo');
   fs.mkdirSync(repo, { recursive: true });
+  fs.writeFileSync(path.join(repo, 'package.json'), JSON.stringify({ engines: { node: '>=24' } }));
   const store = new HufuStore(path.join(dir, 'hufu.sqlite'));
   let head = HEAD;
   const engine = new HufuEngine(store, {
@@ -481,6 +492,7 @@ test('verify-gate: gate_cap parks and distills worker + orchestrator drafts afte
     const made = added.map((f) => readCapsule(path.join(CAPS, 'drafts', f))!).sort((a, b) => a.scope.localeCompare(b.scope));
     assert.deepEqual(made.map((c) => [c.scope, c.provenance_chain[0]!.trigger]), [['orchestrator', 'gate_cap'], ['worker', 'gate_cap']]);
     assert.ok(made[0]!.attestation, 'orchestrator draft is DSSE sealed');
+    assert.equal(made.every((c) => c.fitness.dep_major === '24'), true, 'gate_cap drafts record the worktree dep major');
     // 重放同一熔断不重复
     assert.equal(distillGateIncident({ ticket_id: 'gcap', revision: 1, trigger: 'gate_cap', failure_text: 'x', repo_id: 'p' }).every((r) => r.skipped === 'exists'), true);
     assert.equal(drafts().length, seen.size + 2);

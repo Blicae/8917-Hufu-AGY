@@ -93,7 +93,7 @@ export function matchCapsules(q: CapsuleQuery): string {
         seen.add(c.capsule_id);
         const err = safeRegex(c.match.error_regex);
         let score = 0;
-        if (err?.test(text)) score += 3;
+        if (err?.test(text) || err?.test(normalizeErrorText(text))) score += 3;
         if (c.match.engines.some((e) => q.engines?.includes(e))) score += 1;
         if (c.match.platforms.includes(process.platform) && c.match.platforms.length) score += 1;
         if (globHit(c.match.file_globs, q.files ?? [])) score += 2;
@@ -134,11 +134,13 @@ export type DistillResult = { written: boolean; path: string; capsule_id: string
 const INFRA_RE = /\b(?:INFRA_TIMEOUT|QUOTA_FREEZE|SPAWN_FAIL|SANDBOX_INIT|rate limit|429)\b/i;
 const ERR_TOKEN_RE = /(error TS\d+|\bE[A-Z]{3,}\b|AssertionError|TypeError|ReferenceError|SyntaxError|ModuleNotFoundError|Cannot find module|Module not found|ImportError|\w+Exception)/;
 
-/** 从失败文本提炼可复用的错误签名（去掉路径、行号与哈希，先脱敏再按字面量转义；脱敏占位符转成 `\S+` 通配，使签名仍能命中含真实 IP / 内网域名的原文），用于 `error_regex` 与 `verify_guard_regex`。 */
+/** 派单查询与蒸馏共用同一套归一：路径、行号与哈希换成占位，敏感项先脱敏。草稿签名里的 `<path>` 才能命中带原始路径（`src/a.ts:3:1`）的真实审查反馈。 */
+export const normalizeErrorText = (text: string): string => redactText(text.replace(/\b[0-9a-f]{7,40}\b/g, '#').replace(/:\d+(?::\d+)?\b/g, '').replace(/[A-Za-z]:[\\/][^\s]*|\S*\/[^\s:]+/g, '<path>'));
+
+/** 从失败文本提炼可复用的错误签名（取首个含错误码的行，归一后按字面量转义；脱敏占位符转成 `\S+` 通配，使签名仍能命中含真实 IP / 内网域名的原文），用于 `error_regex` 与 `verify_guard_regex`。 */
 export const errorSignature = (text: string | undefined): string => {
   const line = (text ?? '').split(/\r?\n/).map((l) => l.trim()).find((l) => ERR_TOKEN_RE.test(l)) ?? '';
-  const redacted = redactText(line.replace(/\b[0-9a-f]{7,40}\b/g, '#').replace(/:\d+(?::\d+)?\b/g, '').replace(/[A-Za-z]:[\\/][^\s]*|\S*\/[^\s:]+/g, '<path>')).replace(/\[REDACTED[^\]]*\]/g, '\u0000');
-  return escapeRe(clip(redacted, 80)).replace(/\u0000/g, '\\S+');
+  return escapeRe(clip(normalizeErrorText(line).replace(/\[REDACTED[^\]]*\]/g, '\u0000'), 80)).replace(/\u0000/g, '\\S+');
 };
 
 /** 自动蒸馏：`fail -> fix -> pass` 通关或门禁 `gate_cap` 熔断时幂等落盘脱敏候选草稿到 `drafts/`；同一 `repo_id + ticket_id + revision + trigger` 只生成一次。 */
@@ -161,7 +163,7 @@ export function distillCapsuleDraft(input: DistillInput): DistillResult {
       reviewer_rule: `复核确认 ${signature || '该门禁失败'} 不再出现`,
       verify_guard_regex: signature,
     },
-    fitness: { confidence: 0.5, verified_saves: 0, false_alarms: 0, last_verified_at: now, dep_major: input.dep_major ?? null },
+    fitness: { confidence: 0.5, verified_saves: 0, false_alarms: 0, last_verified_at: now, dep_major: input.dep_major ?? (input.worktree ? detectDepMajor(input.worktree) : null) },
     provenance_chain: [{ ticket_id: input.ticket_id, revision: input.revision, trigger: input.trigger, at: now }],
   };
   let { capsule } = scanAndRedactCapsule(draft);
@@ -193,8 +195,14 @@ export function collectFixPass(db: AuditDb, t: { id: string; revision: number; t
 /** 把草稿/外部残页转正入库（落 `<root>/<capsule_id>.json`），入库前全量脱敏。 */
 export function saveCapsule(capsule: Capsule, root = capsulesRoot()): string {
   const { capsule: clean } = scanAndRedactCapsule({ ...capsule, status: 'active' });
-  // 封签必须对应当前正文：脱敏改动了内容或外来信封与本机密钥不符时，降级为无封签残页而不是带着失效封签入库。
-  if (clean.attestation && !attestationMatches(clean.attestation, ensureCapsuleKeyPair(root).public_key, clean).ok) delete clean.attestation;
+  // 带封签的残页必须先以原件正文通过本机验签，否则拒收入库：转正不能让被改过正文或他机密钥的残页重新获得注入资格，更不能覆盖同 id 的有效版本。
+  // 原件验签通过、仅因入库脱敏改动正文时，降级为无封签残页（不带失效封签入库）。
+  if (capsule.attestation) {
+    const key = ensureCapsuleKeyPair(root).public_key;
+    const verdict = attestationMatches(capsule.attestation, key, capsule);
+    if (!verdict.ok) throw new Error(`capsule attestation rejected: ${verdict.reason}`);
+    if (!attestationMatches(clean.attestation!, key, clean).ok) delete clean.attestation;
+  }
   fs.mkdirSync(root, { recursive: true });
   const file = path.join(root, `${clean.capsule_id}.json`);
   fs.writeFileSync(file, JSON.stringify(clean, null, 2) + '\n');
