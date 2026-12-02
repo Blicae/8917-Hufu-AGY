@@ -7,6 +7,8 @@ import { openCtx, snapshot } from '../src/mcp-snapshot.ts';
 import type { DispatchRecord, TicketRecord } from '../src/types.ts';
 import { overviewControls, panoramaHTML } from '../src/ui/panorama.ts';
 import { boardHTML, canonExecBadge, isArchivedRow, overviewHTML, rowsOf, translate, visibleBulletinsOf, type Snap } from '../src/ui/views.ts';
+import { planHTML, runtimeHTML } from '../src/ui/views-tabs.ts';
+import { createWizardState, launchCommand, wizardHTML } from '../src/ui/wizard.ts';
 
 const t = (key: string) => translate('zh', key);
 const renderOverview = (snap: Snap, streamId: string | null = null, canLink = false) => overviewHTML(snap, rowsOf(snap), {
@@ -100,6 +102,70 @@ test('poll, ticket details and documents remember the workspace and tool input l
   assert.match(src, /if \(s && !s\.unbound && s\.workspace_id && inputHadCwd\) selectedWorkspace = s\.workspace_id/);
   assert.match(src, /accept\(matched \? snap : \{\s*unbound: true/);
   assert.match(src, /const bLen = bulletinTodayOf\(last\)/);
+});
+
+test('wide panorama and 428px sidebar share five read-only tabs and a surface switch', () => {
+  const src = readFileSync(new URL('../src/ui/panel.ts', import.meta.url), 'utf8');
+  assert.match(src, /id="canvas-pane"/);
+  assert.match(src, /id="side-drawer"/);
+  assert.match(src, /data-act="surface-toggle"/);
+  assert.match(src, /data-act="drawer-toggle"/);
+  assert.match(src, /id="now-clock"/);
+  for (const tab of [0, 1, 2, 3, 4]) assert.match(src, new RegExp(`data-tab="${tab}"`));
+  for (const label of ['总览', '计划书', '战报', '评分', '策略']) assert.match(src, new RegExp(label));
+});
+
+test('runtime overview uses real ticket cells, COMBO, live monitors, slots and route stages', () => {
+  const snap: Snap = {
+    flying: [{ id: 'T-RUN', title: '本机编码', state: 'running', host: 'local' }, { id: 'T-REV', title: '远端审校', state: 'reviewing', host: 'builder' }],
+    done: [{ id: 'T-OK', title: '已合任务', state: 'merged', host: 'local' }],
+    slots: [{ id: 'std-feature-dual', label: '标准特性双审', summary: '双审', review_mode: 'dual', max_parallel: 4, overflow_to_ssh: true }],
+    telemetry: { source: 'builtin-orca', stale: false, checked_at: '2026-12-02T00:00:00Z', pools: { local: { pool: 'local', decision: 'ok', used_pct: 42, cap_pct: 80, hours_to_reset: 2 } } },
+  };
+  const html = runtimeHTML(snap, rowsOf(snap), { lang: 'zh', openTasks: new Set(), taskDetailHTML: () => '', streamId: null });
+  for (const label of ['战果消除', 'COMBO', '实时在飞监视器', '算力集群', 'Orca', '路线推进']) assert.match(html, new RegExp(label));
+  assert.match(html, /class="dual-grid host-local"/);
+  assert.match(html, /class="dual-grid host-remote"/);
+  assert.match(html, /data-act="detail" data-id="T-RUN"/);
+  assert.match(html, /data-act="ov-stream"/);
+});
+
+test('30-second wizard is button-only and copies a command derived from slots, capsules and pools', () => {
+  const snap: Snap = {
+    plan: { goal: '完成只读面板', doc: '.hufu/plans/panel.md' },
+    slots: [{ id: 'std-feature-dual', label: '标准特性双审', summary: '常规特性', review_mode: 'dual', max_parallel: 4, overflow_to_ssh: true }],
+    capsules: [{ capsule_id: 'orchestrator-panel', stack_bucket: 'orchestrator', summary: '先划分互不重叠写集', bytes: 32, updated_at: '2026-12-02T00:00:00Z' }],
+  };
+  const state = createWizardState();
+  state.open = true;
+  state.step = 3;
+  state.slotId = 'std-feature-dual';
+  state.capsuleIds = ['orchestrator-panel'];
+  state.pool = 'local';
+  const html = wizardHTML(snap, state);
+  assert.match(html, /30 秒三步发车/);
+  assert.match(html, /① 选业务黄金插槽/);
+  assert.match(html, /② 勾兵书残页/);
+  assert.match(html, /③ 选本机或远端算力池/);
+  assert.match(html, /<button[^>]+data-act="wizard-copy"[^>]*>一键复制立项口令<\/button>/);
+  assert.doesNotMatch(html, /<(?:input|select|textarea)\b/i);
+  const command = launchCommand(snap, state);
+  assert.match(command, /std-feature-dual/);
+  assert.match(command, /orchestrator-panel/);
+  assert.match(command, /本机/);
+  assert.match(planHTML(snap), /data-act="plan-preview"/);
+});
+
+test('V16 UI sources keep static hygiene and never add write tools or simulation controls', () => {
+  const files = ['panel.ts', 'panel.css', 'panorama.ts', 'views.ts', 'views-tabs.ts', 'wizard.ts'];
+  const source = files.map((file) => readFileSync(new URL(`../src/ui/${file}`, import.meta.url), 'utf8')).join('\n');
+  for (const banned of [/backdrop-filter/i, /radial-gradient/i, /\bdrawer-bg\b/i, /<input\b/i, /<select\b/i, /<textarea\b/i, /AudioContext/, /sendMessage/]) {
+    assert.doesNotMatch(source, banned);
+  }
+  const wizard = readFileSync(new URL('../src/ui/wizard.ts', import.meta.url), 'utf8');
+  assert.doesNotMatch(wizard, /callServerTool|hufu_submit|hufu_set_campaign/);
+  const css = readFileSync(new URL('../src/ui/panel.css', import.meta.url), 'utf8');
+  for (const color of ['#131210', '#F4F1EA', '#62A8CE', '#E58E3C', '#A280E0']) assert.match(css, new RegExp(color, 'i'));
 });
 
 const BASE = 'a'.repeat(40);
