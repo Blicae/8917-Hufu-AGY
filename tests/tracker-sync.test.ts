@@ -76,6 +76,24 @@ test('local tracker overrides and publishing require trusted configuration; revi
   assert.equal(load().runner.admission?.max_review_concurrency, undefined);
 });
 
+test('workflow views expose the publication setting and keep verification commands private', (t) => {
+  const { dir, write } = trackerRepo(t);
+  write('user.json', { workflow: { final_verify_commands: [['git', 'status']] } });
+  const c = openCtx(dir, 'test');
+  try {
+    assert.deepEqual(c.cfg.workflow?.final_verify_commands, [['git', 'status']]);
+    const view = snapshot(c).workflow;
+    assert.equal(view.auto_publish_mr, false);
+    assert.equal('final_verify_commands' in view, false);
+    const response = setCampaign(c, { plan: { goal: 'Ship' } }, { mutated: false });
+    const { workflow } = JSON.parse(response.content[0]!.text);
+    assert.equal(workflow.auto_publish_mr, false);
+    assert.equal('final_verify_commands' in workflow, false);
+    c.cfg.workflow = undefined;
+    assert.equal(snapshot(c).workflow.auto_publish_mr, false);
+  } finally { c.store.db.close(); }
+});
+
 test('a managed ticket worktree shares SQLite without driving other tickets', async (t) => {
   const { dir, git, write } = trackerRepo(t);
   write('user.json', {});

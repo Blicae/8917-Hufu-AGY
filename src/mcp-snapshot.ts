@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { buildRemoteRunnerEnv, redactTicketForView, redactWorkflowForView } from './env.ts';
+import { buildRemoteRunnerEnv, redactTicketForView, redactWorkflowForView as redactWorkflowCommands } from './env.ts';
 import { evaluateAdmission, probeLocalHost, Recent429Tracker } from './admission.ts';
 import { configSignature, isSha40, isStreamId, loadConfigWithSig, normalizeFamilyName, resolveExecutorFamily, type AutopilotState, type AutopilotView, type CampaignPlan, type CapabilityItem, type HostHealthSnapshot, type HufuConfig, type MergeGateCheck, type MergeGateView, type ModelScoreDay, type MrDetail, type RunnerAdapter, type SessionGuardSnapshot, type SessionPolicy, type StreamSummary, type TelemetryPool, type TelemetrySnapshot, type TicketRecord, type TicketState, type TrackerSnapshot, type WaveSummary, type WorkspaceSummary } from './types.ts';
 import { HufuStore, resolveDbPath } from './store.ts';
@@ -16,6 +16,10 @@ import { NOISE_LIST, REASON_CN, boardPresentation, bulletinOf, computeTodayWorkl
 import { detectRepoTracker, isTrackerBinding, syncBoundTrackerIssuesBestEffort, syncPlanTracker, trackerProjectForAdapter } from './tracker-sync.ts';
 
 export { docPreviewRel, formatWhy, okRes, oneLine, presentTicket, readDocPreview, redactEvents } from './mcp-bulletin.ts';
+
+const redactWorkflowForView = (workflow: HufuConfig['workflow']) => ({
+  ...redactWorkflowCommands(workflow), auto_publish_mr: Boolean(workflow?.auto_publish_mr),
+});
 
 declare const __HUFU_VERSION__: string | undefined;
 function bundledVersion(): string {
