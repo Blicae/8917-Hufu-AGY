@@ -1,4 +1,4 @@
-import { isSha40, type Sha40 } from './types.ts';
+import { isSha40, type Sha40, type TicketRecord } from './types.ts';
 import type { HufuStore } from './store.ts';
 import type { Ctx } from './mcp-snapshot.ts';
 import { pendingLines, redactAuditText } from './verify-gate.ts';
@@ -30,7 +30,26 @@ export async function verifyApproveOverride(c: Ctx, cardId: string, decision: st
   return { verifiedHead: t.head_sha };
 }
 
-export function decideCardAction(store: HufuStore, cardId: string, decision: string, verifiedBy?: 'advisor', maxHops = 8, maxReview = 2, verifiedOverrideHead?: Sha40): { ok: boolean; err?: string } {
+export type CardAnnotation = { note?: string; append_text?: string };
+const NOTE_CAP = 8000;
+const clipNote = (v: unknown): string => (typeof v === 'string' ? redactAuditText(v).replace(/\s+/g, ' ').trim().slice(0, NOTE_CAP) : '');
+/** 参谋随裁决一次性加注，与卡片裁决同一事务落库：note 是给编码员的批注，append_text 是原样追加的需求。
+ *  stop 类裁决丢弃加注；同一行已存在则不重放。省得参谋先 append_input 再 answer_card，被 autopilot 轮询抢跑成两轮。
+ *  返回 null 表示没有可写入的加注；回执里的 annotated 只在真正改动 pending_input 时为 true。 */
+const annotate = (pending: string, decision: string, extra?: CardAnnotation): string | null => {
+  const stop = decision === 'stop' || decision === '停止';
+  const note = stop ? '' : clipNote(extra?.note), text = stop ? '' : clipNote(extra?.append_text);
+  if (!note && !text) return null;
+  const lines = pendingLines(pending);
+  let added = false;
+  // 与 appendInput 同规：外部文本不得伪装成引擎的 review_fail 行。
+  for (const line of [note ? `advisor_note: ${note}` : '', text ? (/^\s*review_fail:/i.test(text) ? `external:${text}` : text) : '']) if (line && !lines.includes(line)) { lines.push(line); added = true; }
+  return added ? JSON.stringify(lines) : null;
+};
+export function decideCardAction(store: HufuStore, cardId: string, decision: string, verifiedBy?: 'advisor', maxHops = 8, maxReview = 2, verifiedOverrideHead?: Sha40, extra?: CardAnnotation): { ok: boolean; annotated?: boolean; err?: string } {
+  let annotated = false;
+  // 加注与票据状态在同一事务内一起落库；null 表示无需写入。
+  const withNote = (t: TicketRecord, next: string): string => { const pending = annotate(next, decision, extra); if (pending === null) return next; annotated = true; return pending; };
   const meta = store.db.prepare('SELECT ticket_id, kind FROM cards WHERE id=?').get(cardId) as { ticket_id: string; kind: string } | undefined;
   const cuStop = CANCEL_STOP.has(decision);
   if (meta?.kind === 'cancel_uncertain' && !CANCEL_OK.has(decision) && !cuStop) return { ok: false, err: 'cancel_uncertain requires confirmed_dead or confirmed_dead_stop after verifying remote exited' };
@@ -77,10 +96,14 @@ export function decideCardAction(store: HufuStore, cardId: string, decision: str
         t.reviewed_sha = null;
         const verdict = store.lastPayload(t.id, 'review_verdict');
         const note = [verdict?.full_summary, verdict?.summary].find((s): s is string => typeof s === 'string' && Boolean(s.trim())) ?? '';
-        const cleanNote = [...redactAuditText(note).replace(/\s+/g, ' ').trim()].slice(0, 600).join('');
+        // Wave 1 保留的完整审查阻塞段要真正进入下一轮编码，2400 字才装得下。
+        const cleanNote = [...redactAuditText(note).replace(/\s+/g, ' ').trim()].slice(0, 2400).join('');
         const arr = pendingLines(t.pending_input_json).filter((x) => !x.startsWith('review_fail:'));
         arr.push(`review_fail: ${cleanNote ? `${cleanNote} — ` : ''}请根据上述审查阻塞点修改代码、跑通验证并提交新 commit。`);
-        t.pending_input_json = JSON.stringify(arr);
+        t.pending_input_json = withNote(t, JSON.stringify(arr));
+      } else {
+        // retry_review 也把票据入队：批注同样要跟着进下一轮审查。
+        t.pending_input_json = withNote(t, t.pending_input_json);
       }
       t.state = 'queued'; store.saveTicket(t);
       if (decision === 'retry_impl') store.audit(t.id, 'retry_impl', cardId);
@@ -91,6 +114,7 @@ export function decideCardAction(store: HufuStore, cardId: string, decision: str
       if (Number(revFly) > 0 || t.state !== 'waiting_human') return false;
       t.revision += 1;
       if (decision === 'stop') { t.state = 'stopped'; store.saveTicket(t); store.audit(t.id, 'stop', 'card_stop', null, { card_id: cardId }); return; }
+      t.pending_input_json = withNote(t, t.pending_input_json);
       t.state = 'queued'; store.saveTicket(t); store.audit(t.id, 'retry_review', cardId);
       return;
     }
@@ -105,7 +129,7 @@ export function decideCardAction(store: HufuStore, cardId: string, decision: str
       } else if (!isGateCap && !arr.some((x) => typeof x === 'string' && x.startsWith('clean_commit_nudge:'))) {
         arr.push('clean_commit_nudge: 请检查 git status 并执行 git add / git commit 提交当前改动（如未完成请先补齐并验证）。');
       }
-      t.pending_input_json = JSON.stringify(arr); t.state = 'queued'; store.saveTicket(t); store.audit(t.id, 'retry_impl', cardId);
+      t.pending_input_json = withNote(t, JSON.stringify(arr)); t.state = 'queued'; store.saveTicket(t); store.audit(t.id, 'retry_impl', cardId);
       return;
     }
     if (meta?.kind === 'cancel_uncertain') {
@@ -130,9 +154,10 @@ export function decideCardAction(store: HufuStore, cardId: string, decision: str
     if (sameHead && decision !== 'stop' && decision !== '停止' && !arr.some((x) => x.startsWith('same_head_nudge:'))) {
       arr.push('same_head_nudge: 上轮未产生新提交，请实际修改代码并执行 git add / git commit 生成新 HEAD 后交回。');
     }
-    t.pending_input_json = JSON.stringify(arr);
+    t.pending_input_json = withNote(t, JSON.stringify(arr));
     if (Number(openCu) === 0) t.state = Number(openOther) > 0 ? 'waiting_human' : 'queued';
     store.saveTicket(t);
   });
-  return ok ? { ok: true } : { ok: false, err: 'card already decided, missing, or stale revision' };
+  // 裁决没落地时批注也没落地：不回报 annotated。
+  return ok ? { ok: true, ...(annotated ? { annotated: true } : {}) } : { ok: false, err: 'card already decided, missing, or stale revision' };
 }

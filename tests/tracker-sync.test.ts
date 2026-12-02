@@ -6,17 +6,21 @@ import path from 'node:path';
 import test, { type TestContext } from 'node:test';
 import * as bulletin from '../src/mcp-bulletin.ts';
 import { evaluateAdmission } from '../src/admission.ts';
+import type { TrackerProbe } from '../src/adapter-tracker.ts';
 import { loadConfigWithSig } from '../src/config.ts';
-import { bindMr, syncInflight } from '../src/mcp-reconcile.ts';
+import { syncInflight } from '../src/mcp-reconcile.ts';
+import * as mrAutopublish from '../src/mr-autopublish.ts';
 import { openCtx, setCampaign, snapshot, writeStateMd } from '../src/mcp-snapshot.ts';
+import { runSubmitTicket, runSubmitWave } from '../src/mcp-submit.ts';
 import { HufuStore } from '../src/store.ts';
 import * as trackerSync from '../src/tracker-sync.ts';
 import { detectRepoTracker, syncPlanTracker } from '../src/tracker-sync.ts';
-import type { CampaignPlan, DetectedTracker, DispatchRecord, HufuConfig, TicketRecord } from '../src/types.ts';
+import type { CampaignPlan, DetectedTracker, DispatchRecord, HufuConfig, TicketRecord, TrackerSnapshot } from '../src/types.ts';
 
 function trackerRepo(t: TestContext) {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hufu-tracker-'));
-  assert.ok(path.resolve(dir).startsWith(path.resolve(os.tmpdir()) + path.sep));
+  // macOS 的 os.tmpdir() 是 /var/... 软链，而 git 回报 /private/var/...：取 realpath 保证两边路径一致。
+  const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'hufu-tracker-')));
+  assert.ok(path.resolve(dir).startsWith(fs.realpathSync(os.tmpdir()) + path.sep));
   const userFile = path.join(dir, 'user.json');
   const git = (...args: string[]) => execFileSync('git', ['-C', dir, ...args], { shell: false, windowsHide: true, stdio: 'pipe' });
   git('init', '--quiet');
@@ -254,23 +258,23 @@ test('ready tickets check immediately, auto-publish once per reviewed SHA and pr
     };
     c.adapter.probeTracker = async () => ({ schema_version: 1, project: github.project, kind: 'github', iid: 42, url, state: 'opened', source_sha: reviewedSha, result_sha: null, target_tip: null, ci_state: 'unknown', ci_head_sha: null, source_branch: good.branch, target_branch: 'main' });
     const events: string[] = [];
-    const hooks = { bindMr, expired: () => false, skipAuditDedup: (_c: typeof c, _id: string, _rev: number, event: string, reason: string) => { events.push(`${event}/${reason}`); return true; } };
+    const hooks = { bindMr: mrAutopublish.bindMr, expired: () => false, skipAuditDedup: (_c: typeof c, _id: string, _rev: number, event: string, reason: string) => { events.push(`${event}/${reason}`); return true; } };
     const injection = setCampaign(c, { plan: { goal: 'Ship', workflow: { auto_publish_mr: true } } }, { mutated: false });
     assert.ok('isError' in injection && injection.isError);
     assert.equal(snapshot(c).workflow?.auto_publish_mr, true);
     c.store.putTicket(good);
-    assert.equal(await trackerSync.reconcileReadyTicketMrs(c, hooks), false);
+    assert.equal(await mrAutopublish.reconcileReadyTicketMrs(c, hooks), false);
     c.store.saveTicket({ ...good, state: 'ready_to_merge' });
-    assert.equal(await trackerSync.reconcileReadyTicketMrs(c, hooks), true);
+    assert.equal(await mrAutopublish.reconcileReadyTicketMrs(c, hooks), true);
     assert.equal(c.store.getTicket(good.id)?.mr_iid, 42);
     assert.deepEqual(findCalls, [good.branch, good.branch]);
     assert.ok(c.store.why(good.id).some((entry) => entry.event_type === 'auto_publish_mr' && entry.summary === '#42'));
     c.store.putTicket(denied);
-    assert.equal(await trackerSync.reconcileReadyTicketMrs(c, hooks), true);
+    assert.equal(await mrAutopublish.reconcileReadyTicketMrs(c, hooks), true);
     assert.equal(c.store.getTicket(denied.id)?.state, 'ready_to_merge');
     assert.equal(c.store.getTicket(denied.id)?.mr_iid, null);
     c.mrLookupAt?.clear();
-    assert.equal(await trackerSync.reconcileReadyTicketMrs(c, hooks), false);
+    assert.equal(await mrAutopublish.reconcileReadyTicketMrs(c, hooks), false);
     assert.deepEqual(publishCalls, [good.branch, denied.branch]);
     assert.deepEqual(events, ['auto_publish_skip/push_auth: git push, then hufu_bind_mr']);
   } finally { c.store.db.close(); }
@@ -288,7 +292,7 @@ test('an explicit backend cannot publish to a project inferred from the opposite
     let lookups = 0, publishes = 0;
     c.adapter.findMrByBranch = async () => { lookups++; return null; };
     c.adapter.publishMr = async () => { publishes++; return { ok: false }; };
-    const changed = await trackerSync.reconcileReadyTicketMrs(c, { bindMr, expired: () => false, skipAuditDedup: () => false });
+    const changed = await mrAutopublish.reconcileReadyTicketMrs(c, { bindMr: mrAutopublish.bindMr, expired: () => false, skipAuditDedup: () => false });
     assert.equal(changed, false);
     assert.deepEqual([lookups, publishes, c.engine.project], [0, 0, '']);
   } finally { c.store.db.close(); }
@@ -406,7 +410,7 @@ test('today counts local midnight, includes either dispatch timestamp once and s
 });
 
 test('campaign prompts for remote binding and still uses local merge semantics', (t) => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hufu-tracker-'));
+  const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'hufu-tracker-')));
   const allowedDir = path.resolve(os.tmpdir()) + path.sep;
   assert.ok(path.resolve(dir).startsWith(allowedDir));
   let ctx: ReturnType<typeof openCtx> | undefined;
@@ -448,4 +452,270 @@ test('campaign prompts for remote binding and still uses local merge semantics',
   const fallback = setCampaign(c, { plan, sync_remote: true }, flag);
   assert.equal(JSON.parse(fallback.content[0]!.text).plan.tracker_binding.mode, 'local_only');
   assert.equal(c.store.getMetaJson<CampaignPlan>('campaign_plan')?.tracker_binding?.kind, 'local');
+});
+
+const behindSha = 'c'.repeat(40);
+const boundTicket = (id: string, iid: number) => ticket(id, 'ready_to_merge', { mr_iid: iid, mr_url: `https://github.com/example/Hufu/pull/${iid}` });
+/** 与 mcp-reconcile 同义的审计钩子：同 (事件, 原因, 版本) 只落一次。 */
+function auditingHooks(c: ReturnType<typeof openCtx>) {
+  return {
+    bindMr: mrAutopublish.bindMr, expired: () => false,
+    skipAuditDedup: (_c: unknown, id: string, revision: number, event: string, reason: string) => {
+      const seen = c.store.why(id).some((e) => e.event_type === event && e.summary === reason && (JSON.parse(e.payload_json) as { rev?: number }).rev === revision);
+      if (!seen) c.store.audit(id, event, reason, null, { rev: revision });
+      return true;
+    },
+  };
+}
+async function catchUpFixture(t: TestContext, workflow: Record<string, unknown>, run: (f: { c: ReturnType<typeof openCtx>; pushes: string[]; hooks: ReturnType<typeof auditingHooks>; setOutcome: (next: { ok: true; sync: 'fast_forward' } | { ok: false; code: string; error?: string }) => void; remoteHeads: Map<number, string>; sourceOf: Map<number, Partial<TrackerProbe>>; pushed: Set<string> }) => Promise<void>, config: object = {}) {
+  const { dir, git, write } = trackerRepo(t);
+  git('remote', 'add', 'origin', 'https://github.com/example/Hufu.git');
+  write('user.json', { workflow, ...config });
+  const c = openCtx(dir, 'test');
+  try {
+    const pushes: string[] = [];
+    let outcome: { ok: true; sync: 'fast_forward' } | { ok: false; code: string; error?: string } = { ok: true, sync: 'fast_forward' };
+    // 远端 MR 头：#8 已对齐 reviewed 提交，其余落后；成功的补推会把该分支的 MR 头推到 reviewed 提交。
+    const remoteHeads = new Map<number, string>([[8, reviewedSha]]);
+    // 绑定 MR 的源分支 / fork 标识：默认与同名票据分支一致，各用例按需覆盖。
+    const sourceOf = new Map<number, Partial<TrackerProbe>>([7, 8, 9].map((iid) => { const name = { 7: 'behind', 8: 'aligned', 9: 'diverged' }[iid]!; return [iid, { source_branch: `hufu/T-${name}` }]; }));
+    const pushed = new Set<string>();
+    c.adapter.probeTracker = async (_project: string, iid: number) => ({
+      schema_version: 1, project: github.project, kind: 'github', iid, url: `https://github.com/${github.project}/pull/${iid}`, forked: false,
+      state: 'opened', source_sha: [...pushed].includes(sourceOf.get(iid)?.source_branch ?? '') ? reviewedSha : (remoteHeads.get(iid) ?? behindSha), result_sha: null, target_tip: null, ci_state: 'unknown', ci_head_sha: null,
+      target_branch: 'main', ...sourceOf.get(iid),
+    });
+    // pushMrBranch 由 TrackerOps 提供（RunnerAdapter 接口之外），这里只替换实现。
+    Object.assign(c.adapter, { pushMrBranch: async (_host: string, _worktree: string, branch: string, sha: string, guard?: () => boolean) => { pushes.push(`${branch}@${sha.slice(0, 8)}:${guard?.()}`); if (outcome.ok) pushed.add(branch); return outcome; } });
+    await run({ c, pushes, hooks: auditingHooks(c), setOutcome: (next) => { outcome = next; }, remoteHeads, sourceOf, pushed });
+  } finally { c.store.db.close(); }
+}
+
+test('a bound MR behind the reviewed SHA is fast-forwarded once under auto_publish_mr; an aligned MR is left alone and divergence parks the ticket', async (t) => {
+  await catchUpFixture(t, { auto_publish_mr: true, auto_merge: true }, async ({ c, pushes, hooks, setOutcome }) => {
+    c.store.putTicket(boundTicket('T-aligned', 8));
+    assert.equal(await mrAutopublish.reconcileReadyTicketMrs(c, hooks), false);
+    assert.deepEqual(pushes, []);
+    c.store.putTicket(boundTicket('T-behind', 7));
+    assert.equal(await mrAutopublish.reconcileReadyTicketMrs(c, hooks), true);
+    assert.equal(await mrAutopublish.reconcileReadyTicketMrs(c, hooks), false);
+    assert.deepEqual(pushes, ['hufu/T-behind@aaaaaaaa:true']);
+    assert.ok(c.store.why('T-behind').some((e) => e.event_type === 'auto_publish_mr' && e.summary === 'catch-up #7 fast_forward cccccccc->aaaaaaaa'));
+    assert.equal(c.store.getTicket('T-behind')?.state, 'ready_to_merge');
+    setOutcome({ ok: false, code: 'diverged', error: 'remote branch is not an ancestor' });
+    c.store.putTicket(boundTicket('T-diverged', 9));
+    assert.equal(await mrAutopublish.reconcileReadyTicketMrs(c, hooks), true);
+    assert.equal(await mrAutopublish.reconcileReadyTicketMrs(c, hooks), false);
+    assert.equal(pushes.length, 2);
+    assert.ok(c.store.why('T-diverged').some((e) => e.event_type === 'auto_publish_skip' && e.summary === 'diverged: remote branch is not an ancestor'));
+    assert.equal(c.store.getTicket('T-diverged')?.state, 'ready_to_merge');
+  });
+});
+
+test('auto_merge alone never grants push permission to a lagging MR', async (t) => {
+  await catchUpFixture(t, { auto_merge: true }, async ({ c, pushes, hooks }) => {
+    c.store.putTicket(boundTicket('T-behind', 7));
+    assert.equal(await mrAutopublish.reconcileReadyTicketMrs(c, hooks), true);
+    assert.deepEqual(pushes, []);
+    assert.ok(c.store.why('T-behind').some((e) => e.event_type === 'auto_publish_skip' && e.summary === 'behind_mr: auto_publish_mr is not authorized'));
+    assert.equal(c.store.getTicket('T-behind')?.state, 'ready_to_merge');
+  });
+});
+
+test('a transient catch-up failure releases its claim and the same reviewed SHA is retried once the worktree is clean', async (t) => {
+  await catchUpFixture(t, { auto_publish_mr: true }, async ({ c, pushes, hooks, setOutcome, sourceOf }) => {
+    t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+    sourceOf.set(7, { source_branch: 'hufu/T-flaky' });
+    c.store.putTicket(boundTicket('T-flaky', 7));
+    setOutcome({ ok: false, code: 'dirty', error: 'worktree is not clean' });
+    assert.equal(await mrAutopublish.reconcileReadyTicketMrs(c, hooks), true);
+    assert.equal(pushes.length, 1);
+    assert.ok(c.store.why('T-flaky').some((e) => e.event_type === 'auto_publish_skip' && e.summary === 'dirty: worktree is not clean'));
+    assert.equal(c.store.getTicket('T-flaky')?.state, 'ready_to_merge');
+    // 轮询节流窗口内不重复探测；窗口过后条件恢复即重试。
+    assert.equal(await mrAutopublish.reconcileReadyTicketMrs(c, hooks), false);
+    assert.equal(pushes.length, 1);
+    setOutcome({ ok: true, sync: 'fast_forward' });
+    t.mock.timers.tick(31_000);
+    assert.equal(await mrAutopublish.reconcileReadyTicketMrs(c, hooks), true);
+    assert.deepEqual(pushes, ['hufu/T-flaky@aaaaaaaa:true', 'hufu/T-flaky@aaaaaaaa:true']);
+    assert.ok(c.store.why('T-flaky').some((e) => e.event_type === 'auto_publish_mr' && e.summary === 'catch-up #7 fast_forward cccccccc->aaaaaaaa'));
+    // 成功后同一提交不再触碰远端。
+    t.mock.timers.tick(31_000);
+    assert.equal(await mrAutopublish.reconcileReadyTicketMrs(c, hooks), false);
+    assert.equal(pushes.length, 2);
+  });
+});
+
+test('a push that leaves the bound MR behind is never recorded as a catch-up and is retried', async (t) => {
+  await catchUpFixture(t, { auto_publish_mr: true }, async ({ c, pushes, hooks, pushed }) => {
+    c.store.putTicket(boundTicket('T-lag', 7));
+    // git push 回执成功，但 tracker 侧 MR 源提交没有跟上。
+    t.mock.method(c.adapter, 'probeTracker', async (_project: string, iid: number) => ({ schema_version: 1, project: github.project, kind: 'github', iid, url: `https://github.com/${github.project}/pull/${iid}`, forked: false, state: 'opened', source_sha: behindSha, result_sha: null, target_tip: null, ci_state: 'unknown', ci_head_sha: null, source_branch: 'hufu/T-lag', target_branch: 'main' }));
+    assert.equal(await mrAutopublish.reconcileReadyTicketMrs(c, hooks), true);
+    assert.equal(pushes.length, 1);
+    assert.equal(c.store.why('T-lag').some((e) => e.event_type === 'auto_publish_mr'), false);
+    assert.ok(c.store.why('T-lag').some((e) => e.event_type === 'auto_publish_skip' && e.summary === 'catchup_unconfirmed: #7 source cccccccc != reviewed'));
+    assert.equal(pushed.size, 1);
+  });
+});
+
+test('a lagging MR is pushed only when it really sources from the ticket branch on the origin project', async (t) => {
+  await catchUpFixture(t, { auto_publish_mr: true }, async ({ c, pushes, hooks, sourceOf }) => {
+    sourceOf.set(11, { source_branch: 'hufu/someone-else' });
+    sourceOf.set(12, { source_branch: null });
+    sourceOf.set(13, { forked: true, source_project: 'someone/Hufu', source_branch: 'hufu/T-fork' });
+    const cases: Array<[string, number, string]> = [
+      ['T-other-branch', 11, 'source_branch_mismatch: hufu/someone-else'],
+      ['T-no-branch', 12, 'source_branch_unknown'],
+      ['T-fork', 13, 'fork_source'],
+    ];
+    for (const [id, iid] of cases) c.store.putTicket(boundTicket(id, iid));
+    assert.equal(await mrAutopublish.reconcileReadyTicketMrs(c, hooks), true);
+    assert.deepEqual(pushes, [], 'no push may update origin for an MR it does not belong to');
+    for (const [id, , reason] of cases) {
+      assert.ok(c.store.why(id).some((e) => e.event_type === 'auto_publish_skip' && e.summary === `behind_mr: ${reason}`), id);
+      assert.equal(c.store.getTicket(id)!.state, 'ready_to_merge');
+    }
+  });
+});
+
+test('a lagging MR is pushed only when the worktree origin really is the repository the MR lives in', async (t) => {
+  // 票据项目指向上游而 origin 是个人 fork：同名分支的上游 MR 落后，推 fork 不会让 MR 前进，所以一下都不能推。
+  const upstream = { tracker: { kind: 'github', project: 'upstream/Hufu' } };
+  let sourceSha = behindSha;
+  const probe = async (_project: string, iid: number) => ({ schema_version: 1, project: 'upstream/Hufu', kind: 'github', iid, url: `https://github.com/upstream/Hufu/pull/${iid}`, forked: false, source_branch: 'hufu/T-upstream', state: 'opened', source_sha: sourceSha, result_sha: null, target_tip: null, ci_state: 'unknown', ci_head_sha: null, target_branch: 'main' });
+  await catchUpFixture(t, { auto_publish_mr: true }, async ({ c, pushes, hooks }) => {
+    t.mock.method(c.adapter, 'probeTracker', probe);
+    c.store.putTicket(boundTicket('T-upstream', 14));
+    assert.equal(await mrAutopublish.reconcileReadyTicketMrs(c, hooks), true);
+    assert.deepEqual(pushes, [], 'no push may update the personal fork for an MR that lives upstream');
+    assert.ok(c.store.why('T-upstream').some((e) => e.event_type === 'auto_publish_skip' && e.summary === 'behind_mr: origin_project_mismatch: example/Hufu'));
+    assert.equal(c.store.getTicket('T-upstream')?.state, 'ready_to_merge');
+  }, upstream);
+  // origin 就是 MR 所在仓库（scp 写法、主机名前缀不同）时放行补推。
+  await catchUpFixture(t, { auto_publish_mr: true }, async ({ c, pushes, hooks }) => {
+    execFileSync('git', ['-C', c.cwd, 'remote', 'set-url', 'origin', 'git@www.github.com:upstream/Hufu.git'], { shell: false, windowsHide: true, stdio: 'ignore' });
+    t.mock.method(c.adapter, 'probeTracker', probe);
+    Object.assign(c.adapter, { pushMrBranch: async (_h: string, _w: string, branch: string, sha: string, guard?: () => boolean) => { pushes.push(`${branch}@${sha.slice(0, 8)}:${guard?.()}`); sourceSha = sha; return { ok: true, sync: 'fast_forward' }; } });
+    c.store.putTicket(boundTicket('T-upstream', 14));
+    assert.equal(await mrAutopublish.reconcileReadyTicketMrs(c, hooks), true);
+    assert.deepEqual(pushes, ['hufu/T-upstream@aaaaaaaa:true']);
+    assert.ok(c.store.why('T-upstream').some((e) => e.event_type === 'auto_publish_mr' && e.summary === 'catch-up #14 fast_forward cccccccc->aaaaaaaa'));
+  }, upstream);
+});
+
+test('a lagging MR on a remote-host worktree is not pushed: its origin cannot be verified from here', async (t) => {
+  await catchUpFixture(t, { auto_publish_mr: true }, async ({ c, pushes, hooks, sourceOf }) => {
+    sourceOf.set(14, { source_branch: 'hufu/T-remote' });
+    c.store.putTicket({ ...boundTicket('T-remote', 14), host: 'ssh-box', worktree: '/srv/wt/T-remote' });
+    assert.equal(await mrAutopublish.reconcileReadyTicketMrs(c, hooks), true);
+    assert.deepEqual(pushes, []);
+    assert.ok(c.store.why('T-remote').some((e) => e.event_type === 'auto_publish_skip' && e.summary === 'behind_mr: push_target_unverified'));
+  });
+});
+
+test('catch-up target check fails closed on unknown fork state, unparseable MR url, host and project mismatch', () => {
+  const origin = { host: 'gitlab.example.com', project: 'grp/proj' }, ok = { url: 'https://gitlab.example.com/grp/proj/-/merge_requests/7', forked: false };
+  assert.equal(trackerSync.catchUpTargetError(ok, origin, 'grp/proj'), '');
+  assert.equal(trackerSync.catchUpTargetError({ ...ok, url: 'https://www.gitlab.example.com/grp/proj/-/merge_requests/7' }, origin, 'grp/proj'), '');
+  assert.equal(trackerSync.catchUpTargetError({ ...ok, forked: undefined }, origin, 'grp/proj'), 'fork_source_unknown');
+  assert.equal(trackerSync.catchUpTargetError({ ...ok, forked: true }, origin, 'grp/proj'), 'fork_source');
+  assert.equal(trackerSync.catchUpTargetError({ ...ok, url: '' }, origin, 'grp/proj'), 'mr_url_unknown');
+  assert.equal(trackerSync.catchUpTargetError({ ...ok, url: 'https://gitlab.example.com/grp/fork/-/merge_requests/7' }, origin, 'grp/proj'), 'mr_project_mismatch: grp/fork');
+  assert.equal(trackerSync.catchUpTargetError(ok, origin, 'other/proj'), 'origin_project_mismatch: grp/proj');
+  assert.equal(trackerSync.catchUpTargetError({ ...ok, url: 'https://gitlab.example.cn/grp/proj/-/merge_requests/7' }, origin, 'grp/proj'), 'mr_host_mismatch: gitlab.example.cn');
+  assert.equal(trackerSync.catchUpTargetError(ok, { host: '', project: '' }, 'grp/proj'), 'origin_project_mismatch: unknown');
+});
+
+test('builtin Orca telemetry starts only on an explicit telemetry.command === "builtin"', async (t) => {
+  const cases = [
+    { name: 'unset', telemetry: undefined as Record<string, unknown> | undefined, started: 0, mode: 'off' },
+    { name: 'builtin', telemetry: { command: 'builtin' }, started: 1, mode: 'gate' },
+    { name: 'builtin but mode off', telemetry: { command: 'builtin', mode: 'off' }, started: 0, mode: 'off' },
+  ];
+  for (const tc of cases) {
+    await t.test(tc.name, async (t) => {
+      const { dir, git, write } = trackerRepo(t);
+      git('remote', 'add', 'origin', 'https://github.com/example/Hufu.git');
+      write('user.json', tc.telemetry ? { telemetry: tc.telemetry } : {});
+      const c = openCtx(dir, 'test');
+      try {
+        let started = 0;
+        c.builtinTelemetry = async () => { started += 1; return { source: 'builtin-orca', stale: false, checked_at: new Date().toISOString(), pools: {} }; };
+        assert.equal(snapshot(c).telemetry ?? null, null, 'a poll never waits for telemetry');
+        await new Promise((r) => setTimeout(r, 150));
+        assert.equal(started, tc.started);
+        assert.equal(snapshot(c).telemetry?.source ?? null, tc.started ? 'builtin-orca' : null);
+        assert.equal(c.cfg.telemetry?.mode ?? 'off', tc.mode);
+      } finally { c.store.db.close(); }
+    });
+  }
+});
+
+test('the snapshot carries golden slots, read-only capsule digests and the folded STATE.md summary', (t) => {
+  const { dir, write } = trackerRepo(t);
+  write('user.json', {});
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'hufu-capsule-home-'));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const saved = { HOME: process.env.HOME, USERPROFILE: process.env.USERPROFILE };
+  const restore = () => { for (const [key, value] of Object.entries(saved)) { if (value === undefined) delete process.env[key]; else process.env[key] = value; } };
+  for (const key of Object.keys(saved)) process.env[key] = home;
+  const c = openCtx(dir, 'test');
+  type Snap = ReturnType<typeof snapshot> & { slots: Array<{ id: string }>; capsules: Array<Record<string, unknown>>; state_doc: { lines: string[]; version: number; truncated: boolean } | null };
+  try {
+    let snap = snapshot(c) as Snap;
+    assert.deepEqual(snap.slots.map((s) => s.id), ['std-feature-dual', 'safe-refactor-guard', 'parallel-test-fill', 'triage-race-3x']);
+    assert.deepEqual(snap.capsules, [], 'a missing capsule directory must not block the poll');
+    assert.equal(snap.state_doc, null);
+    c.store.putTicket(ticket('T-1', 'queued'));
+    writeStateMd(c);
+    snap = snapshot(c) as Snap;
+    assert.equal(snap.state_doc?.truncated, false);
+    assert.ok(snap.state_doc!.lines.some((line) => line.startsWith('- 待拍板:')), JSON.stringify(snap.state_doc!.lines));
+    assert.deepEqual(snap.state_doc!.lines.filter((line) => line.startsWith('<!--')), [], 'the hook cursor comment stays out of the summary');
+    assert.ok(Number.isInteger(snap.state_doc!.version));
+    const capsules = path.join(home, '.hufu', 'capsules');
+    fs.mkdirSync(capsules, { recursive: true });
+    fs.writeFileSync(path.join(capsules, 'a.json'), JSON.stringify({ capsule_id: 'cap-a', stack_bucket: 'orchestrator', summary: 'keep waves small ghp_' + 'x'.repeat(36) }));
+    fs.writeFileSync(path.join(capsules, 'broken.json'), '{not json');
+    fs.writeFileSync(path.join(capsules, 'notes.txt'), 'ignored');
+    snap = snapshot(c) as Snap;
+    assert.equal(snap.capsules.length, 1);
+    assert.match(String(snap.capsules[0]!.summary), /^keep waves small/);
+    assert.doesNotMatch(JSON.stringify(snap.capsules), /ghp_/);
+    assert.equal(Number(snap.capsules[0]!.bytes) > 0, true);
+  } finally { restore(); c.store.db.close(); }
+});
+
+test('submit accepts ticket timeout_seconds and a wave slot, rejects malformed values and merges slot rules into tips', async (t) => {
+  const { dir, git, write } = trackerRepo(t);
+  write('user.json', { runner: { admission: { enabled: false } } });
+  git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.com', 'commit', '--allow-empty', '-qm', 'fixture');
+  const c = openCtx(dir, 'test');
+  const flag = { mutated: false };
+  const isErr = (res: unknown) => Boolean((res as { isError?: boolean }).isError);
+  try {
+    for (const timeout_seconds of [10, 'abc', 0, -60, true]) {
+      assert.equal(isErr(await runSubmitTicket(c, { id: 'T-BAD', title: 'bad', timeout_seconds }, flag)), true, String(timeout_seconds));
+    }
+    assert.equal(c.store.getTicket('T-BAD'), undefined);
+    const single = await runSubmitTicket(c, { id: 'T-TIMEOUT', title: 'timed', timeout_seconds: 1800, slot: 'std-feature-dual', allowed_files: ['src/a.ts'] }, flag);
+    assert.equal(isErr(single), false);
+    assert.equal(c.store.getTicket('T-TIMEOUT')?.timeout_seconds, 1800);
+    assert.match(c.store.getTicket('T-TIMEOUT')?.tips ?? '', /slot_port: 3100/);
+    assert.match(c.store.getTicket('T-TIMEOUT')?.tips ?? '', /allowed_files 必须显式声明/);
+    assert.equal(isErr(await runSubmitWave(c, { kick: false, slot: 'nope', tickets: [{ id: 'W-X', title: 'x' }] }, flag)), true);
+    assert.equal(c.store.getTicket('W-X'), undefined);
+    const wave = await runSubmitWave(c, { kick: false, slot: 'std-feature-dual', tickets: [
+      { id: 'W-A', title: 'a', allowed_files: ['src/a.ts'], timeout_seconds: '900' },
+      { id: 'W-B', title: 'b', allowed_files: ['src/b.ts'], timeout_seconds: 2400, depends_on: ['W-A'] },
+    ] }, flag);
+    assert.equal(isErr(wave), false);
+    assert.deepEqual([c.store.getTicket('W-A')?.timeout_seconds, c.store.getTicket('W-B')?.timeout_seconds], [900, 2400]);
+    const view = (wave as unknown as { structuredContent: { slot: Record<string, unknown> } }).structuredContent.slot;
+    assert.deepEqual([view.id, view.ports, view.waves], ['std-feature-dual', { 'W-A': 3100, 'W-B': 3110 }, [{ index: 1, task_ids: ['W-A'] }, { index: 2, task_ids: ['W-B'] }]]);
+    assert.match(c.store.getTicket('W-B')?.tips ?? '', /slot_port: 3110/);
+    assert.equal(c.store.getTicket('W-B')?.wave, 1, 'the slot plan never rewrites the declared campaign wave');
+  } finally { c.store.db.close(); }
 });
