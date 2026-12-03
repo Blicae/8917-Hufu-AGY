@@ -54,7 +54,7 @@ function readManifestVersion(target: string): string | null {
 // 启动时快照：入口脚本 mtime 与内存 SERVER_VERSION，此后不再随磁盘变化。
 const STARTUP_MTIME_MS = statMtimeMs(SCRIPT_PATH);
 
-const cache = new Map<string, { at: number; info: McpDriftInfo }>();
+const cache = new Map<string, { at: number; manifestMtime: number | null; info: McpDriftInfo }>();
 
 /**
  * 只读检查磁盘清单版本与入口脚本 mtime 是否已偏离当前内存进程。
@@ -69,8 +69,11 @@ export function detectMcpDrift(opts: McpDriftOptions = {}): McpDriftInfo {
   const ttl = opts.cache_ms ?? CACHE_MS;
   const key = `${scriptPath}|${manifestPath}|${baseline}|${running}`;
   const hit = cache.get(key);
-  if (hit && now - hit.at < ttl) return hit.info;
+  // 注入 now 的单测钉死纯 TTL（5 秒内不读盘）。真实时钟只 stat plugin.json 的 mtimeMs：
+  // 未变则命中缓存，hufu_ui_poll 不重复 parse；变了立刻重读，避免看板在 5 秒内漏报漂移。
+  if (hit && now - hit.at < ttl && (opts.now !== undefined || statMtimeMs(manifestPath) === hit.manifestMtime)) return hit.info;
 
+  const manifestMtime = statMtimeMs(manifestPath);
   const diskVersion = readManifestVersion(manifestPath);
   const current = statMtimeMs(scriptPath);
   const mtimeChanged = baseline !== null && current !== null && current !== baseline;
@@ -84,7 +87,7 @@ export function detectMcpDrift(opts: McpDriftOptions = {}): McpDriftInfo {
     ...(stale ? { hint: MCP_DRIFT_RELOAD_HINT } : {}),
   };
   if (cache.size > 32) cache.clear();
-  cache.set(key, { at: now, info });
+  cache.set(key, { at: now, manifestMtime, info });
   return info;
 }
 
