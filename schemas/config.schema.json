@@ -1,0 +1,385 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://hufu-agy.example/schemas/config.schema.json",
+  "title": "Hufu configuration",
+  "description": "虎符用户层、仓库层与本地层配置。所有字段均可省略；display.counsel_active 仅受信任用户层生效。",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "schema_version": {
+      "const": 1,
+      "description": "固定配置格式版本，请勿修改。"
+    },
+    "profile": {
+      "type": "string",
+      "description": "未跟踪 config.local.json 可选的激活 Profile。"
+    },
+    "active_profile": {
+      "type": "string",
+      "description": "用户层默认激活的 Profile 名称。"
+    },
+    "trusted_workspaces": {
+      "type": "array",
+      "items": { "type": "string" },
+      "uniqueItems": true,
+      "description": "允许使用完整仓库配置的工作区绝对路径。"
+    },
+    "workspace_bindings": {
+      "type": "array",
+      "description": "按工作区路径或远端地址绑定用户层 Profile。",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["profile"],
+        "properties": {
+          "match_path": { "type": "string", "description": "工作区路径前缀。" },
+          "match_remote": { "type": "string", "description": "匹配 origin URL 的正则表达式。" },
+          "profile": { "type": "string", "description": "命中后激活的 Profile。" }
+        }
+      }
+    },
+    "profiles": {
+      "type": "object",
+      "description": "用户层命名配置组。",
+      "additionalProperties": { "$ref": "#/$defs/layer" }
+    },
+    "tracker": { "$ref": "#/$defs/tracker" },
+    "runner": { "$ref": "#/$defs/runner" },
+    "workflow": { "$ref": "#/$defs/workflow" },
+    "routing": { "$ref": "#/$defs/routing" },
+    "telemetry": { "$ref": "#/$defs/telemetry" },
+    "display": { "$ref": "#/$defs/display" },
+    "budgets": { "$ref": "#/$defs/budgets" },
+    "hooks": { "$ref": "#/$defs/hooks" },
+    "gc": { "$ref": "#/$defs/gc" }
+  },
+  "$defs": {
+    "layer": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "schema_version": { "const": 1 },
+        "profile": { "type": "string" },
+        "tracker": { "$ref": "#/$defs/tracker" },
+        "runner": { "$ref": "#/$defs/runner" },
+        "workflow": { "$ref": "#/$defs/workflow" },
+        "routing": { "$ref": "#/$defs/routing" },
+        "telemetry": { "$ref": "#/$defs/telemetry" },
+        "display": { "$ref": "#/$defs/display" },
+        "budgets": { "$ref": "#/$defs/budgets" },
+        "hooks": { "$ref": "#/$defs/hooks" },
+        "gc": { "$ref": "#/$defs/gc" }
+      }
+    },
+    "stringArray": {
+      "type": "array",
+      "items": { "type": "string" }
+    },
+    "tracker": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "议题与合并请求追踪器。",
+      "properties": {
+        "kind": { "enum": ["auto", "gitlab", "github", "local"] },
+        "cli": { "type": "string", "description": "追踪器 CLI；通常使用 auto。" },
+        "project": { "type": "string", "description": "远端项目标识，例如 group/project。" },
+        "target_branch": { "type": "string", "description": "工单目标分支。" }
+      }
+    },
+    "executor": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "编码或审查执行器定义。",
+      "properties": {
+        "command": { "type": "string", "description": "可执行命令；不使用 shell 拼接。" },
+        "args": { "$ref": "#/$defs/stringArray" },
+        "review_args": { "$ref": "#/$defs/stringArray" },
+        "family": { "type": "string", "description": "模型家族，供异族审查路由使用。" },
+        "prompt_mode": { "enum": ["stdin", "file"] },
+        "model": { "type": "string" },
+        "thinking": { "type": "string" },
+        "roles": {
+          "type": "array",
+          "items": { "enum": ["impl", "review"] },
+          "uniqueItems": true
+        },
+        "hosts": { "$ref": "#/$defs/stringArray" },
+        "host": { "type": "string" },
+        "tags": { "$ref": "#/$defs/stringArray" },
+        "telemetry_pool": {
+          "type": "string",
+          "description": "执行器占用的额度池名称，对应 telemetry 快照中的池。"
+        },
+        "timeout_ms": { "type": "number", "minimum": 1000 },
+        "hard_timeout_ms": { "type": "number", "minimum": 200 },
+        "silence_ms": { "type": "number", "minimum": 200 },
+        "tail_grace_ms": { "type": "number", "minimum": 200 },
+        "review_diff_mode": { "enum": ["inline", "worktree"] },
+        "review_diff_max_bytes": { "type": "number", "minimum": 1024 },
+        "env_passthrough": {
+          "$ref": "#/$defs/stringArray",
+          "description": "允许透传给执行器的环境变量名。"
+        },
+        "env": {
+          "type": "object",
+          "additionalProperties": { "type": "string" },
+          "description": "执行器显式环境变量。"
+        },
+        "coding_tier": {
+          "enum": [1, 2, "escalation"],
+          "description": "编码主力、补位或救场梯队。"
+        },
+        "review_tier": {
+          "enum": [1, 2],
+          "description": "审查主力或补位梯队。"
+        },
+        "max_concurrency": { "type": "integer", "minimum": 1 }
+      }
+    },
+    "executorMap": {
+      "type": "object",
+      "additionalProperties": { "$ref": "#/$defs/executor" }
+    },
+    "admission": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "按宿主机余量控制派发准入与节奏。",
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "mem_reserve_gib": { "type": "number", "minimum": 0 },
+        "est_mem_per_ticket_gib": { "type": "number", "minimum": 0 },
+        "est_mem_per_review_gib": { "type": "number", "minimum": 0 },
+        "burst_step": { "type": "integer", "minimum": 1 },
+        "pace_interval_ms": { "type": "integer", "minimum": 0 },
+        "max_concurrency": {
+          "type": ["integer", "null"],
+          "minimum": 1,
+          "description": "编码在飞上限；null 表示不额外限制。"
+        },
+        "max_review_concurrency": {
+          "type": ["integer", "null"],
+          "minimum": 1,
+          "description": "审查在飞上限；null 表示不额外限制。"
+        }
+      }
+    },
+    "codingTiers": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "按执行器名称声明编码梯队。",
+      "properties": {
+        "tier1": { "$ref": "#/$defs/stringArray" },
+        "tier2": { "$ref": "#/$defs/stringArray" },
+        "escalation": { "$ref": "#/$defs/stringArray" }
+      }
+    },
+    "reviewTiers": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "按执行器名称声明审查梯队。",
+      "properties": {
+        "tier1": { "$ref": "#/$defs/stringArray" },
+        "tier2": { "$ref": "#/$defs/stringArray" }
+      }
+    },
+    "sshHost": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "SSH 远端工作区与执行器覆写。",
+      "properties": {
+        "ssh_host": { "type": "string" },
+        "ssh_args": { "$ref": "#/$defs/stringArray" },
+        "repo_dir": { "type": "string" },
+        "runs_dir": { "type": "string" },
+        "executors": { "$ref": "#/$defs/executorMap" },
+        "thinking": { "type": "string" },
+        "timeout_ms": { "type": "number", "minimum": 1000 },
+        "hard_timeout_ms": { "type": "number", "minimum": 200 },
+        "silence_ms": { "type": "number", "minimum": 200 },
+        "tail_grace_ms": { "type": "number", "minimum": 200 },
+        "env_passthrough": { "$ref": "#/$defs/stringArray" },
+        "env": {
+          "type": "object",
+          "additionalProperties": { "type": "string" }
+        },
+        "worktrees_root": { "type": "string" },
+        "admission": { "$ref": "#/$defs/admission" },
+        "orca_command": { "type": "string" },
+        "quota_snapshot_path": { "type": "string" }
+      }
+    },
+    "runner": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "执行底座、执行器池、主机路由与准入配置。",
+      "properties": {
+        "command": {
+          "type": "string",
+          "examples": ["builtin"],
+          "description": "执行底座命令；builtin 使用内置适配器。"
+        },
+        "args": { "$ref": "#/$defs/stringArray" },
+        "target_host": { "type": "string", "description": "默认派发主机，local 或 ssh_hosts 中的名称。" },
+        "hosts": { "$ref": "#/$defs/stringArray" },
+        "local_fallback": { "type": "boolean" },
+        "worktrees_root": { "type": "string", "description": "工作树根目录绝对路径。" },
+        "coding_executors": { "$ref": "#/$defs/stringArray" },
+        "review_executors": { "$ref": "#/$defs/stringArray" },
+        "executors": { "$ref": "#/$defs/executorMap" },
+        "ssh_hosts": {
+          "type": "object",
+          "additionalProperties": { "$ref": "#/$defs/sshHost" }
+        },
+        "families": {
+          "type": "object",
+          "additionalProperties": { "type": "string" },
+          "description": "执行器名称到模型家族的显式映射。"
+        },
+        "admission": { "$ref": "#/$defs/admission" },
+        "coding_tiers": { "$ref": "#/$defs/codingTiers" },
+        "review_tiers": { "$ref": "#/$defs/reviewTiers" }
+      }
+    },
+    "workflow": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "审查、技能发现、终验与自动合入策略。",
+      "properties": {
+        "review_mode": { "enum": ["standard", "matt", "single", "dual", "none"] },
+        "review_executors": { "$ref": "#/$defs/stringArray" },
+        "auto_detect_skills": { "type": "boolean" },
+        "enabled_skills": { "$ref": "#/$defs/stringArray" },
+        "extra_instructions": { "$ref": "#/$defs/stringArray" },
+        "auto_merge": { "type": "boolean", "description": "授权门禁全绿后自动合入。" },
+        "auto_publish_mr": { "type": "boolean" },
+        "final_verify_commands": {
+          "type": "array",
+          "description": "终验 argv 数组；每项是一条命令，不经过 shell。",
+          "items": {
+            "type": "array",
+            "minItems": 1,
+            "items": { "type": "string", "minLength": 1 }
+          }
+        },
+        "escalation_rounds": {
+          "enum": [0, 1, 2],
+          "description": "异族专家急诊与会审仲裁的追加轮次。"
+        }
+      }
+    },
+    "routing": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "额度感知路由策略。",
+      "properties": {
+        "strategy": { "enum": ["static", "telemetry_aware"] },
+        "soft_cap_pct": { "type": "number", "minimum": 10, "maximum": 100 },
+        "urgent_weight_exp": { "type": "number", "minimum": 0.5, "maximum": 3 },
+        "on_all_capped": { "enum": ["freeze", "fallback_lowest"] },
+        "stale_policy": { "enum": ["ignore", "strict"] },
+        "epsilon": { "type": "number", "minimum": 0, "maximum": 0.5 }
+      }
+    },
+    "telemetry": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "额度快照来源与门禁模式。",
+      "properties": {
+        "command": {
+          "type": "string",
+          "examples": ["builtin"],
+          "description": "设为 builtin 时复用内置 Orca 实时数据或脱敏快照；也可指定外部采集命令。"
+        },
+        "args": { "$ref": "#/$defs/stringArray" },
+        "ttl_ms": { "type": "number", "minimum": 5000 },
+        "mode": { "enum": ["off", "display", "gate"] }
+      }
+    },
+    "displayTerms": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "六个界面显示词的局部覆写。",
+      "properties": {
+        "autopilot": { "type": "string", "maxLength": 32, "description": "自动推进显示词。" },
+        "report": { "type": "string", "maxLength": 32 },
+        "capsules": { "type": "string", "maxLength": 32 },
+        "sparks": { "type": "string", "maxLength": 32 },
+        "counsel": { "type": "string", "maxLength": 32 },
+        "runbook": { "type": "string", "maxLength": 32 }
+      }
+    },
+    "display": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "主会话陪伴与界面显示偏好。",
+      "properties": {
+        "counsel_active": {
+          "type": "boolean",
+          "default": false,
+          "description": "仅在受信任用户层 ~/.hufu/config.json 中开启；仓库层设置会被剥离。"
+        },
+        "terms": { "$ref": "#/$defs/displayTerms" }
+      }
+    },
+    "budgets": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "启动、审查与跨执行器接力失败预算。",
+      "properties": {
+        "max_start_fails": { "type": "integer", "minimum": 1, "maximum": 3 },
+        "max_review_fails": { "type": "integer", "minimum": 1, "maximum": 2 },
+        "max_hops": { "type": "integer", "minimum": 1, "maximum": 8 }
+      }
+    },
+    "handoff": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "语义交接快照与滚动检查点配置。",
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "auto_init": { "type": "boolean" },
+        "allow_worktree": { "type": "boolean" },
+        "max_bytes": { "type": "integer", "minimum": 512, "maximum": 8192 },
+        "delta_bytes": { "type": "integer", "minimum": 16384 },
+        "min_turns": { "type": "integer", "minimum": 1 },
+        "context_token_threshold": { "type": "integer", "minimum": 32000 },
+        "stale_hours": { "type": "integer", "minimum": 1 }
+      }
+    },
+    "hooks": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "SessionStart、PreInvocation 与 Stop Hook 行为。",
+      "properties": {
+        "state_md_max_bytes": { "type": "integer", "minimum": 512, "maximum": 8192 },
+        "transcript_warn_bytes": { "type": "integer", "minimum": 65536 },
+        "compaction_warn_count": { "type": "integer", "minimum": 1 },
+        "notify_mode": {
+          "enum": ["quiet", "milestone", "verbose"],
+          "description": "quiet 静默，milestone 仅里程碑，verbose 保留紧凑增量。"
+        },
+        "handoff": { "$ref": "#/$defs/handoff" }
+      }
+    },
+    "gc": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "合入后工作树安全清理策略。",
+      "properties": {
+        "auto_delete": { "type": "boolean", "description": "授权门禁全绿后自动清理工作树。" },
+        "allowed_ignored_dirs": {
+          "$ref": "#/$defs/stringArray",
+          "description": "允许随工作树清理的忽略目录；可含 @defaults。"
+        },
+        "extra_allowed_ignored_dirs": {
+          "$ref": "#/$defs/stringArray",
+          "description": "在默认允许列表之外追加目录。"
+        },
+        "exclude_ignored_dirs": {
+          "$ref": "#/$defs/stringArray",
+          "description": "从允许清理列表排除目录。"
+        }
+      }
+    }
+  }
+}

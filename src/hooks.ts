@@ -8,7 +8,8 @@ import { DEFAULT_HANDOFF, loadConfig } from './config.ts';
 import { redactSecrets } from './env.ts';
 import { bindSessionHealthReader, formatHandoffIndex, inspectHandoff, maybeHandoffPrompt, readFencedHandoff, shortConv, syncHandoffMtime } from './handoff.ts';
 import { FACTS_FILE, FACTS_MAX_BYTES, VER, advanceNotify, bulletinDelta, completeSignals, readStateSignals, renderMilestoneNotice, seedSignals, type NotifyCursor } from './hooks-notify.ts';
-import type { HandoffConfig, HufuConfig, NotifyMode } from './types.ts';
+import type { DisplayTerms, HandoffConfig, HufuConfig, NotifyMode } from './types.ts';
+import { DEFAULT_DISPLAY_TERMS, resolveDisplayTerms } from './runbook.ts';
 import { runWatch } from './watch.ts';
 import { clipUtf8, inspectSafeFile, isInsideReal, isSelfPluginDir, recordRecentWorkspace, resolveWorkspace } from './workspace.ts';
 
@@ -58,25 +59,9 @@ export type SessionHealth = {
   sessions?: Record<string, SessionHealthSlot>;
 };
 const DEFAULT_COMPACT_CEILING = 512000;
-const DEFAULT_DISPLAY_TERMS = {
-  autopilot: '夜巡', report: '战报', capsules: '兵书残页',
-  sparks: '灵感匣', counsel: '虎符参谋', runbook: '值守手册',
-} as const;
-type CounselDisplay = { counsel_active: boolean; terms: Record<string, string> };
+type CounselDisplay = { counsel_active: boolean; terms: DisplayTerms };
 type CounselNote = { kind: 'resonance' | 'friction'; takeaway: string };
 const defaultDisplay = (): CounselDisplay => ({ counsel_active: false, terms: { ...DEFAULT_DISPLAY_TERMS } });
-function readDisplay(): CounselDisplay {
-  const out = defaultDisplay();
-  try {
-    const file = process.env.HUFU_USER_CONFIG || path.join(os.homedir(), '.hufu', 'config.json');
-    const doc = JSON.parse(fs.readFileSync(file, 'utf8')) as { display?: { counsel_active?: unknown; terms?: Record<string, unknown> } };
-    out.counsel_active = doc.display?.counsel_active === true;
-    for (const [key, value] of Object.entries(doc.display?.terms ?? {})) {
-      if (Object.hasOwn(DEFAULT_DISPLAY_TERMS, key) && typeof value === 'string' && value.trim()) out.terms[key] = value.trim();
-    }
-  } catch { return out; }
-  return out;
-}
 function readCounselTail(file: string): string {
   let fd: number | undefined;
   try {
@@ -129,9 +114,9 @@ function counselAnchor(display: CounselDisplay, notifyMode: NotifyMode, reanchor
 }
 function safeHooksCfg(cwd: string): HufuConfig['hooks'] & { notify_mode: NotifyMode; handoff: HandoffConfig; compaction_warn_count: number; contextCeiling: number | null; display: CounselDisplay } {
   try {
-    const { hooks: h, config_meta: meta } = loadConfig(cwd), th = h.handoff?.context_token_threshold;
+    const { hooks: h, display, config_meta: meta } = loadConfig(cwd), th = h.handoff?.context_token_threshold;
     return {
-      display: readDisplay(),
+      display: { counsel_active: display?.counsel_active === true, terms: resolveDisplayTerms(display?.terms) },
       notify_mode: h.notify_mode ?? 'milestone',
       state_md_max_bytes: h.state_md_max_bytes || MAX, transcript_warn_bytes: h.transcript_warn_bytes || WARN,
       compaction_warn_count: h.compaction_warn_count || 4, handoff: { ...DEFAULT_HANDOFF, ...(h.handoff ?? {}) },

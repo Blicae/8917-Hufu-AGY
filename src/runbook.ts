@@ -5,9 +5,9 @@ import { isSha40, type AuditRecord, type DispatchObservation, type DisplayTerms,
 import { trustedSummaryPath } from './review-prompt.ts';
 import { redactAuditText } from './verify-gate.ts';
 
-const ZH_TERMS: DisplayTerms = { autopilot: '夜巡', report: '战报', capsules: '兵书残页', sparks: '灵感匣', counsel: '虎符参谋', runbook: '值守手册' };
+export const DEFAULT_DISPLAY_TERMS: DisplayTerms = { autopilot: '自动推进', report: '战报', capsules: '兵书残页', sparks: '灵感匣', counsel: '虎符参谋', runbook: '值守手册' };
 const EN_TERMS: DisplayTerms = { autopilot: 'Autopilot', report: 'Report', capsules: 'Capsules', sparks: 'Sparks', counsel: 'Counsel', runbook: 'Runbook' };
-const TERM_KEYS = Object.keys(ZH_TERMS) as Array<keyof DisplayTerms>;
+const TERM_KEYS = Object.keys(DEFAULT_DISPLAY_TERMS) as Array<keyof DisplayTerms>;
 const cleanLabel = (value: unknown): string | undefined => {
   if (typeof value !== 'string') return undefined;
   const label = value.trim();
@@ -15,7 +15,7 @@ const cleanLabel = (value: unknown): string | undefined => {
 };
 
 export function resolveDisplayTerms(overrides: Partial<DisplayTerms> = {}, locale = 'zh'): DisplayTerms {
-  const out = { ...(/^en(?:[-_]|$)/i.test(locale) ? EN_TERMS : ZH_TERMS) };
+  const out = { ...(/^en(?:[-_]|$)/i.test(locale) ? EN_TERMS : DEFAULT_DISPLAY_TERMS) };
   for (const key of TERM_KEYS) out[key] = cleanLabel(overrides?.[key]) ?? out[key];
   return out;
 }

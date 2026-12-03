@@ -52,8 +52,11 @@ export interface AutopilotState {
   owner: string; pid: number; status: AutopilotStatus; started_at: string; heartbeat_at: string;
   expires_at: number; deadline_at: string; ticket_ids: string[]; merged_count: number;
   parked_count: number; chain_waiting: number; summary?: string; report_path?: string;
+  parked_tickets?: Array<{ id: string; reason: string }>;
 }
-export interface AutopilotView extends Omit<AutopilotState, 'owner' | 'expires_at'> { active: boolean; }
+export interface AutopilotView extends Omit<AutopilotState, 'owner' | 'expires_at'> {
+  active: boolean; parked_tickets?: Array<{ id: string; reason: string }>;
+}
 export type NotifyMode = 'quiet' | 'milestone' | 'verbose';
 export type SnapshotMode = 'git' | 'folder';
 export interface SnapshotDigest { mode: SnapshotMode; digest: Sha40; file_count: number; read_only?: boolean; }
@@ -129,7 +132,10 @@ export interface TelemetryPool {
   pool: string; decision: string; used_pct: number | null; cap_pct: number | null; hours_to_reset: number | null;
   soft_warn?: boolean; burn_pressure?: number | null; reason?: string;
 }
-export interface TelemetrySnapshot { source: string; stale: boolean; checked_at: string; pools: Record<string, TelemetryPool>; }
+export interface TelemetrySnapshot {
+  source: string; stale: boolean; checked_at: string; pools: Record<string, TelemetryPool>;
+  source_label?: string; error_code?: string;
+}
 export interface ModelScoreItem {
   id: string; role: string; score: number; delta: number; rel: number; low_rev: number; quality: number; eff: number;
   runs: number; rework: number; avg_dur_s: number;
@@ -280,7 +286,7 @@ export interface HufuConfig {
   schema_version: 1; tracker: { kind: TrackerKind; cli: string; project: string; target_branch: string };
   runner: { command: string; args: string[]; target_host: string; hosts?: string[]; local_fallback?: boolean; worktrees_root?: string; coding_executors: string[]; review_executors: string[]; executors?: Record<string, ExecutorSpec>; ssh_hosts?: Record<string, SshHostSpec>; families?: Record<string, string>; admission?: AdmissionConfig; coding_tiers?: CodingTierMap; review_tiers?: ReviewTierMap };
   workflow?: WorkflowConfig; routing?: RoutingConfig; telemetry?: TelemetryConfig;
-  display?: { terms?: Partial<DisplayTerms> };
+  display?: { counsel_active?: boolean; terms?: Partial<DisplayTerms> };
   budgets: { max_start_fails: number; max_review_fails: number; max_hops: number };
   hooks: { state_md_max_bytes: number; transcript_warn_bytes: number; compaction_warn_count?: number; notify_mode?: NotifyMode; handoff?: HandoffConfig };
   gc: GcConfig; config_meta?: ConfigMeta;
