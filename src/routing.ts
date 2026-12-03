@@ -7,7 +7,7 @@ import { SANDBOX_INIT, bayesHistory, scorecardHistory } from './scorecard.ts';
 import { effectiveExecutors, isSha40, normalizeFamilyName, resolveExecutorFamily, type DispatchRecord, type DispatchObservation, type RoutingConfig, type SessionPolicy, type Sha40, type TicketRecord } from './types.ts';
 import { pendingLines, redactAuditText, type EngineAudit, type EngineGates } from './verify-gate.ts';
 import { startEscalationArbitration } from './runbook.ts';
-import { reviewCap as runReviewCap, reviewCapDiffStat as readReviewCapDiffStat } from './routing-review-cap.ts';
+import { reviewCap as runReviewCap, reviewCapDiffStat as readReviewCapDiffStat } from './engine-merge.ts';
 export { DEF_REV_POOL, familyOf, reviewExecutors } from './types.ts';
 export { FULL_SUMMARY_MAX, extractReviewBlockers, trustedSummaryPath } from './review-prompt.ts';
 export type { ReviewSiblingHint } from './review-prompt.ts';
@@ -375,13 +375,14 @@ export class EngineRouting {
     }
     const scopeReason = this.gates.blockOnScope(t, rev, insp.head_sha);
     if (scopeReason) return { ok: false, reason: scopeReason };
-    const verified: { output?: string; verified?: boolean } = {};
+    let verified = false;
     if (t.verify_commands?.length) {
-      const reason = await this.gates.blockOnVerify(t, rev, insp.head_sha, verified);
+      const reason = await this.gates.blockOnVerify(t, rev, insp.head_sha);
       if (reason) return { ok: false, reason };
+      verified = true;
     }
     // 审前护栏：空与非空 verify_commands 都过这里。advisory 只记观察事件；授权 enforce 命中才退回编码返修。
-    const guard = this.engine.guardrails.preReview(t, this.store, this.audit, { head_sha: insp.head_sha!, verify_output: verified.output, verified: verified.verified === true });
+    const guard = this.engine.guardrails.preReview(t, this.store, this.audit, { head_sha: insp.head_sha!, verified });
     if (guard.blocked) return { ok: false, reason: this.engine.guardrails.blockPreReview(t, guard.blocked, insp.head_sha!, this.store, this.audit) };
     const prevFail = lastFailedReview(this.prompts, id);
     if (prevFail?.head && insp.head_sha === prevFail.head) {

@@ -363,7 +363,7 @@ async function main(): Promise<void> {
         if (aliveErr) return errRes(aliveErr);
         const ov = await verifyApproveOverride(c, cardId, decision);
         if (ov.err) return errRes(ov.err);
-        const res = decideCardAction(c.store, cardId, decision, 'advisor', c.engine.maxHops, c.engine.maxReview, ov.verifiedHead, annotation, c.engine.guardrails);
+        const res = decideCardAction(c.store, cardId, decision, 'advisor', c.engine.maxHops, c.engine.maxReview, ov.verifiedHead, annotation);
         flag.mutated = res.ok;
         // annotated 只回如实结果：裁决未落地、或裁决本身不保留批注（如 approve_override / stop）时不上报。
         return res.ok ? okRes({ decided: true, ...(res.annotated ? { annotated: true } : {}) }) : errRes(res.err!);

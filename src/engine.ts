@@ -10,9 +10,8 @@ import { HufuStore } from './store.ts';
 import { DEFAULT_ALLOWED_IGNORED_DIRS, isSha40, normalizeFamilyName, type CodingTierMap, type DispatchObservation, type DispatchRecord, type ExecutorSpec, type GcRecord, type ReviewSeverity, type ReviewSeverityInfo, type ReviewTierMap, type RoutingConfig, type RunnerAdapter, type Sha40, type SshHostSpec, type TelemetrySnapshot, type TicketRecord, type TrackerKind, type WorkflowConfig } from './types.ts';
 import { DEF_CODE_POOL, DEF_REV_POOL, DEF_ROUTING, EngineRouting, executorFreezeKey, FULL_SUMMARY_MAX, extractReviewBlockers, isReviewSandboxInitFailure, reviewErrorCode, trustedSummaryPath, writeRunFile, type ReviewSiblingHint } from './routing.ts';
 import { EngineGates, clipNote, pay, redactAuditText } from './verify-gate.ts';
-import { appendInput, answerCard, approveMerge, gcWorktree, reconcileOnBoot, retryInPlace, stopTicket, type MergeHost } from './engine-merge.ts';
+import { appendInput, answerCard, approveMerge, gcWorktree, GuardrailRuntime, reconcileGuardrailOutcomes, reconcileOnBoot, retryInPlace, stopTicket, type GuardrailRuntimeOptions, type MergeHost } from './engine-merge.ts';
 import { errorFingerprint } from './guardrails.ts';
-import { GuardrailRuntime, type GuardrailRuntimeOptions } from './guardrail-runtime.ts';
 
 export { executorFreezeKey, familyOf, reviewExecutors, type ReviewSiblingHint } from './routing.ts';
 
@@ -309,7 +308,7 @@ export class HufuEngine {
     });
     // 事务外回写护栏结局：整票过审这一次定账——过审提交上的 advise 记误报，本 revision 内被 FAIL 证实并已返修的旧提交记止损。
     for (const r of passed) this.guardrails.recordReview(this.store, id, r.dispatch_id, 'pass');
-    for (const f of this.store.db.prepare(`SELECT dispatch_id FROM dispatches WHERE ticket_id=? AND role='review' AND revision=? AND state='fail'`).all(id, rev) as Array<{ dispatch_id: string }>) this.guardrails.recordReview(this.store, id, f.dispatch_id, 'fail', head);
+    if (passed.length) for (const f of this.store.db.prepare(`SELECT dispatch_id FROM dispatches WHERE ticket_id=? AND role='review' AND revision=? AND state='fail'`).all(id, rev) as Array<{ dispatch_id: string }>) this.guardrails.recordReview(this.store, id, f.dispatch_id, 'fail', head);
   }
   private audit(ticketId: string, event: string, summary: string, dispatchId: string | null = null, payload: unknown = {}): void {
     const safeSummary = redactAuditText(String(summary ?? ''));
@@ -542,6 +541,7 @@ export class HufuEngine {
     });
   }
   async reconcileOnBoot(scope?: ReadonlySet<string>): Promise<void> { await reconcileOnBoot(this.mergeHost(), scope); }
+  settleGuardrailOutcomes(ticketIds?: readonly string[]): void { reconcileGuardrailOutcomes(this.store, this.guardrails, ticketIds); }
   /** status 观测到 unknown 时只留痕，不结束在飞 dispatch，等下一次观测。 */
   noteLivenessUnknown(d: DispatchRecord, obs?: DispatchObservation): void {
     this.store.tx(() => {

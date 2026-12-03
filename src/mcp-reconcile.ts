@@ -432,6 +432,7 @@ export async function syncInflight(c: Ctx, driver: 'mcp' | 'autopilot' = 'mcp'):
     const inScope = (tid: string) => !c.autopilotScope || c.autopilotScope.has(tid);
     const expired = () => c.stale || Boolean(c.autopilotDeadlineMs && Date.now() >= c.autopilotDeadlineMs) || (driver === 'mcp' && isExternalAutopilotLive(c.store));
     let changed = maybeReloadConfig(c);
+    c.engine.settleGuardrailOutcomes(scopedTickets(c).map((t) => t.id));
     const lastProbe = c.lastProbe ?? (c.lastProbe = new Map());
     for (const d of c.store.inflight()) {
       if (expired()) break;

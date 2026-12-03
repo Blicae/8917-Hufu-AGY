@@ -209,9 +209,11 @@ test('a false alarm confirmed by approve_override trips the affinity floor and d
   // 整票没有过审，审查 FAIL 不记账：样本仍是 1 止损 / 2 误报 => 0.4。
   assert.equal(readCapsule(file)!.fitness.false_alarms, 2);
   assert.equal(w.events('T-OVERRIDE', 'guardrail_outcome').length, 0);
-  const decided = decideCardAction(w.store, card!.id, 'approve_override', 'advisor', w.engine.maxHops, w.engine.maxReview, head, undefined, w.engine.guardrails);
+  const decided = decideCardAction(w.store, card!.id, 'approve_override', 'advisor', w.engine.maxHops, w.engine.maxReview, head);
   assert.equal(decided.ok, true, decided.err);
-  // 人工放行只记一次误报：1 / 3 => 2 / 6 ≈ 0.333，跌破 0.35，规则自动降回 advisory、封签摘除。
+  assert.equal(readCapsule(file)!.fitness.false_alarms, 2, '裁决事务内不得做胶囊文件 IO');
+  w.engine.settleGuardrailOutcomes();
+  // 对账在裁决事务提交后只记一次误报：1 / 3 => 2 / 6 ≈ 0.333，跌破 0.35，规则自动降回 advisory、封签摘除。
   const after = readCapsule(file)!;
   assert.equal(after.fitness.verified_saves, 1);
   assert.equal(after.fitness.false_alarms, 3);
@@ -245,7 +247,7 @@ test('the same 12-char error fingerprint across revisions switches the coding fa
   assert.match(fingerprint, /^[0-9a-f]{12}$/);
   const kicked = await w.engine.kick('T-SAME');
   assert.equal(kicked.ok, true, kicked.reason);
-    assert.equal(w.starts.at(-1)!.executor, 'kimi-escalation');
+  assert.equal(w.starts.at(-1)!.executor, 'kimi-escalation');
   const escalations = w.events('T-SAME', 'same_error_escalate');
   assert.equal(escalations.length, 1);
   assert.equal(escalations[0]!.summary, fingerprint);
