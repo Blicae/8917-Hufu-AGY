@@ -17,6 +17,7 @@ export interface TokenLedgerEntry {
   reasoning_tokens?: number | null; post_commit_linger_ms?: number | null;
   merge_outcome?: 'clean_pass' | 'rework_pass' | 'human_override' | 'stopped' | 'failed' | null;
   coding_executor?: string | null; review_executor?: string | null;
+  policy_hash?: string | null; capsule_ids?: string[] | null;
 }
 export type LedgerEntry = TokenLedgerEntry;
 export interface LedgerFilter { sinceIso?: string; repo?: string; host?: string; executor?: string }
@@ -196,6 +197,11 @@ function canonicalize(e: TokenLedgerEntry | Record<string, unknown>): TokenLedge
   if (e.failure_kind !== undefined) out.failure_kind = typeof e.failure_kind === 'string' && failures.includes(e.failure_kind) ? e.failure_kind as TokenLedgerEntry['failure_kind'] : null;
   const outcomes = ['clean_pass', 'rework_pass', 'human_override', 'stopped', 'failed'];
   if (e.merge_outcome !== undefined) out.merge_outcome = typeof e.merge_outcome === 'string' && outcomes.includes(e.merge_outcome) ? e.merge_outcome as TokenLedgerEntry['merge_outcome'] : null;
+  if (e.policy_hash !== undefined) out.policy_hash = typeof e.policy_hash === 'string' ? e.policy_hash : null;
+  if (e.capsule_ids !== undefined) out.capsule_ids = Array.isArray(e.capsule_ids) && e.capsule_ids.every((x) => typeof x === 'string') ? [...e.capsule_ids] : null;
+  // 未登记字段原样保留，账本冷热分层与未来扩展字段往返不丢。
+  const wide = out as unknown as Record<string, unknown>;
+  for (const [key, value] of Object.entries(e)) if (!(key in wide) && value !== undefined) wide[key] = value;
   return out;
 }
 
@@ -215,19 +221,21 @@ export function appendLedgerEntry(filePath: string, entry: TokenLedgerEntry): vo
   fs.appendFileSync(filePath, `${needLeadingNl ? '\n' : ''}${JSON.stringify(canonicalize(entry))}\n`, { encoding: 'utf8', flag: 'a' });
 }
 
+export function parseLedgerLine(line: string): TokenLedgerEntry | null {
+  const trimmed = line.replace(/^[ \t\r\uFEFF]+|[ \t\r]+$/g, '');
+  if (!trimmed) return null;
+  try {
+    const val: unknown = JSON.parse(trimmed);
+    return isRecord(val) && LEDGER_STRINGS.every((k) => typeof val[k] === 'string') ? canonicalize(val) : null;
+  } catch { return null; }
+}
+
 export function readLedgerEntries(filePath: string): TokenLedgerEntry[] {
   let raw: string;
   try { raw = fs.readFileSync(filePath, 'utf8'); }
   catch (err) { if ((err as NodeJS.ErrnoException).code === 'ENOENT') return []; throw err; }
   const out: TokenLedgerEntry[] = [];
-  for (const line of raw.split('\n')) {
-    const trimmed = line.replace(/^[ \t\r\uFEFF]+|[ \t\r]+$/g, '');
-    if (!trimmed) continue;
-    try {
-      const val: unknown = JSON.parse(trimmed);
-      if (isRecord(val) && LEDGER_STRINGS.every((k) => typeof val[k] === 'string')) out.push(canonicalize(val));
-    } catch {}
-  }
+  for (const line of raw.split('\n')) { const parsed = parseLedgerLine(line); if (parsed) out.push(parsed); }
   return out;
 }
 

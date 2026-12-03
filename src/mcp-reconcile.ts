@@ -6,7 +6,9 @@ import { commandMarksFor, defaultProbePid, judgeMarkedLiveness, toObs, type PidM
 import { readProcessCommand } from './runner-shared.ts';
 import { redactSecrets } from './hooks.ts';
 import type { HufuStore } from './store.ts';
-import { appendLedgerEntry, buildTicketSummaryLedger, classifyFailureKind, parseGitShortstat } from './token-ledger.ts';
+import { buildTicketSummaryLedger, classifyFailureKind, parseGitShortstat, type LedgerEntry } from './token-ledger.ts';
+import { appendLedgerOnce, dispatchLedgerEntry, ledgerMetaKey } from './ledger-tiering.ts';
+import { pruneTerminalRuns } from './runs-gc.ts';
 import { autoMergeReadyTickets, bindMr, markClosed, markMerged, reconcileReadyTicketMrs } from './mr-autopublish.ts';
 import { scopedTickets, syncBoundTrackerIssuesBestEffort } from './tracker-sync.ts';
 import { isSha40, type AutopilotState, type DispatchObservation, type DispatchRecord, type SessionPolicy, type TicketRecord, type TrackerSnapshot } from './types.ts';
@@ -357,13 +359,35 @@ function receiptExtras(row: DispatchRecord, obs?: DispatchObservation): { reason
   };
 }
 
+/** 幂等落账：标记缺失才构造条目；先写账本文件再提交标记，两步间崩溃后重启会核查分片并补写，不丢行。 */
+function ledgerOnce(c: Ctx, key: string, build: () => LedgerEntry): void {
+  if (c.store.db.prepare('SELECT 1 FROM meta WHERE key=?').get(key)) return;
+  const entry = build();
+  appendLedgerOnce(c.store.dbDir, entry, () => { c.store.db.prepare('INSERT OR IGNORE INTO meta(key,value) VALUES (?,?)').run(key, JSON.stringify(entry.ts)); });
+}
+function recordDispatchLedger(c: Ctx, row: DispatchRecord, obs?: DispatchObservation): void {
+  ledgerOnce(c, ledgerMetaKey.dispatch(row.dispatch_id), () => dispatchLedgerEntry(
+    row, c.store.getTicket(row.ticket_id), receiptExtras(row, obs),
+    classifyFailureKind(c.store.why(row.ticket_id), row.state, row.error_code), c.project || path.basename(c.cwd),
+  ));
+}
+/** 补写扫描：SQLite 已终态但账本标记缺失的派发（终态入库后、写账本前崩溃）在重启后补齐。 */
+function backfillLedgerEntries(c: Ctx): void {
+  try {
+    const rows = c.store.db.prepare(`SELECT dispatch_id FROM dispatches WHERE finished_at IS NOT NULL AND NOT EXISTS (SELECT 1 FROM meta WHERE key='usage_ledger:'||dispatch_id) ORDER BY rowid DESC LIMIT 200`).all() as Array<{ dispatch_id: string }>;
+    for (const { dispatch_id } of rows) {
+      const row = c.store.dispatch(dispatch_id);
+      if (row?.finished_at) recordDispatchLedger(c, row);
+    }
+  } catch { /* 账本补写失败不阻塞对账，下一轮重试。 */ }
+}
+
 function appendMergedTicketSummaries(c: Ctx): void {
+  backfillLedgerEntries(c);
   for (const ticket of scopedTickets(c)) {
     if (ticket.state !== 'merged') continue;
-    const key = `ticket_summary_ledger:${ticket.id}`;
     try {
-      if (!c.store.db.prepare('INSERT OR IGNORE INTO meta(key,value) VALUES (?,?)').run(key, JSON.stringify(ticket.updated_at)).changes) continue;
-      try {
+      ledgerOnce(c, ledgerMetaKey.ticket(ticket.id), () => {
         const dispatches = c.store.db.prepare('SELECT * FROM dispatches WHERE ticket_id=? ORDER BY rowid').all(ticket.id) as unknown as DispatchRecord[];
         const head = ticket.reviewed_sha || ticket.head_sha;
         let diffStat: ReturnType<typeof parseGitShortstat> = null;
@@ -376,9 +400,8 @@ function appendMergedTicketSummaries(c: Ctx): void {
             diffStat = parseGitShortstat(text);
           } catch { /* 工作树已清理或对象不可读时保留 null。 */ }
         }
-        const enriched = dispatches.map((d) => ({ ...d, ...receiptExtras(d) }));
-        appendLedgerEntry(path.join(c.store.dbDir, 'usage-ledger.jsonl'), buildTicketSummaryLedger(ticket, enriched, c.store.why(ticket.id), diffStat, c.project || path.basename(c.cwd)));
-      } catch { c.store.db.prepare('DELETE FROM meta WHERE key=?').run(key); }
+        return buildTicketSummaryLedger(ticket, dispatches.map((d) => ({ ...d, ...receiptExtras(d) })), c.store.why(ticket.id), diffStat, c.project || path.basename(c.cwd));
+      });
     } catch { /* 账本失败不阻塞合入或后续对账。 */ }
   }
 }
@@ -386,30 +409,11 @@ function appendMergedTicketSummaries(c: Ctx): void {
 async function ingestTerminal(c: Ctx, obs: DispatchObservation): Promise<void> {
   try { await c.engine.ingest(obs); }
   finally {
+    // 两个 MCP 进程可能同时拿到同一条在飞记录；读侧按幂等键去重。SQLite 已完成终态，账本失败不阻塞对账，补写扫描下一轮接管。
     try {
       const row = c.store.dispatch(obs.dispatch_id);
-      if (row?.finished_at) {
-        const file = path.join(c.store.dbDir, 'usage-ledger.jsonl');
-        const key = `usage_ledger:${row.dispatch_id}`;
-        // 两个 MCP 进程可能同时拿到同一条在飞记录。只有一个进程能领取写入权。
-        if (c.store.db.prepare('INSERT OR IGNORE INTO meta(key,value) VALUES (?,?)').run(key, JSON.stringify(row.finished_at)).changes) {
-          try {
-            const ticket = c.store.getTicket(row.ticket_id), extras = receiptExtras(row, obs);
-            appendLedgerEntry(file, {
-              ts: row.finished_at, repo: c.project || path.basename(c.cwd), host: row.host,
-              ticket_id: row.ticket_id, dispatch_id: row.dispatch_id, role: row.role,
-              executor: row.executor, family: row.family, state: row.state, entry_kind: 'dispatch',
-              model_version: row.model_version ?? null, thinking: row.thinking ?? null,
-              duration_ms: row.duration_ms ?? null, input_tokens: row.input_tokens ?? null,
-              output_tokens: row.output_tokens ?? null, cache_read_tokens: row.cache_read_tokens ?? null,
-              stream_id: ticket?.stream_id ?? null, allowed_files_count: ticket?.allowed_files?.length ?? null,
-              reasoning_tokens: extras.reasoning_tokens, post_commit_linger_ms: extras.post_commit_linger_ms,
-              failure_kind: classifyFailureKind(c.store.why(row.ticket_id), row.state, row.error_code),
-            });
-          } catch { c.store.db.prepare('DELETE FROM meta WHERE key=?').run(key); }
-        }
-      }
-    } catch { /* SQLite 已完成终态，账本失败不阻塞对账。 */ }
+      if (row?.finished_at) recordDispatchLedger(c, row, obs);
+    } catch { /* 账本失败不阻塞对账。 */ }
   }
 }
 
@@ -768,5 +772,8 @@ export async function runGcPrune(c: Ctx, args: Record<string, any>, flag: { muta
       }
     } catch { restoreLock(); skipped.push({ id: g.ticket_id, reason: 'gc_prune_error' }); }
   }
-  return okRes({ dry_run: dryRun, confirmed, force_dirty: forceDirty, preview, pruned, healed, skipped });
+  // 终态 runs 日志收缩与 TTL 清理：干跑只统计可回收字节，确认实跑时安全执行。
+  const runsGc = pruneTerminalRuns(c.store, { dryRun: dryRun || !confirmed, ticketDirOf: (id) => path.dirname(c.engine.ticketPromptPath(id)) });
+  if (!runsGc.dry_run && (runsGc.shrunk.length || runsGc.deleted.length)) flag.mutated = true;
+  return okRes({ dry_run: dryRun, confirmed, force_dirty: forceDirty, preview, pruned, healed, skipped, runs_gc: runsGc });
 }
