@@ -13,6 +13,7 @@ export { buildWorkerEnv } from './env.ts';
 export { CODEX_REVIEW_ARGS_POSIX, CODEX_REVIEW_ARGS_WINDOWS, codexReviewArgs, dispatchCommandMark } from './runner-shared.ts';
 // Tracker 探针与 MR 解析已拆至 adapter-tracker.ts；此处原样 re-export，既有调用方零破坏。
 export { parseGlabMrOutput, parseGhPrOutput } from './adapter-tracker.ts';
+const SHARED_DEP_LINKS = new Set(['node_modules', '.venv']);
 const LOCK_RE = /EPERM|EBUSY|EACCES|being used|Permission denied|resource busy|cannot access/i;
 const KINDS = new Set(['started', 'ask', 'done', 'error']), CODES = new Set(['QUOTA_FREEZE', 'SPAWN_FAIL', 'UNSUPPORTED', 'CANCEL_UNKNOWN', 'INFRA_TIMEOUT', 'INFRA_SLOTS_FULL', 'INFRA_MAX_TURNS']);
 export type RunResult = { code: number | null; stdout: string; stderr: string; timedOut?: boolean };
@@ -89,7 +90,9 @@ function detachLinks(root: string, tracked: Set<string>): string | null {
   }
   return null;
 }
-function extraIgnored(payload: string, allow: readonly string[], root: string): string[] {
+/** 内置缓存文件与用户显式追加的名称可为文件；放行后根级与 Monorepo 子目录下的同名路径都算预期缓存。 */
+const CACHE_FILE_NAMES = ['.coverage', '.eslintcache'];
+function extraIgnored(payload: string, allow: readonly string[], root: string, fileAllow: readonly string[] = []): string[] {
   const found: string[] = [], allowBuildInfo = ['dist', 'build', '.cache'].some((name) => allow.includes(name));
   for (const rec of payload.split('\0')) {
     if (!rec.startsWith('!! ')) continue;
@@ -98,13 +101,25 @@ function extraIgnored(payload: string, allow: readonly string[], root: string): 
     const parts = clean.split('/'), name = parts.pop()!;
     if (parts.some((p) => allow.includes(p)) || (allowBuildInfo && raw.endsWith('.tsbuildinfo'))) continue;
     if (allow.includes(name)) {
-      if (raw.endsWith('/') || (!parts.length && (name === '.coverage' || name === '.eslintcache'))) continue;
+      if (raw.endsWith('/') || CACHE_FILE_NAMES.includes(name) || fileAllow.includes(name)) continue;
       // Git can report a directory symlink or junction without a trailing slash.
       try { if (fs.statSync(path.join(root, clean)).isDirectory()) continue; } catch { /* keep unverifiable entries */ }
     }
     found.push(clean);
   }
   return found;
+}
+/** 依赖链接残壳：根目录是真实目录，里面只剩共享依赖链接（`node_modules` / `.venv`）。混进任何其他条目、根目录本身是链接或依赖是实体目录，都返回 null。 */
+function linkShell(root: string): string[] | null {
+  let st: fs.Stats; try { st = fs.lstatSync(root); } catch { return null; }
+  if (!st.isDirectory() || st.isSymbolicLink()) return null;
+  let ents: fs.Dirent[]; try { ents = fs.readdirSync(root, { withFileTypes: true }); } catch { return null; }
+  const names = ents.filter((ent) => SHARED_DEP_LINKS.has(ent.name)).map((ent) => ent.name).sort();
+  if (!names.length || names.length !== ents.length) return null;
+  for (const name of names) {
+    try { if (!fs.lstatSync(path.join(root, name)).isSymbolicLink()) return null; } catch { return null; }
+  }
+  return names;
 }
 export function toObs(id: string, raw: unknown, fallback: DispatchObservation['remote']): DispatchObservation | undefined {
   if (!raw || typeof raw !== 'object') return undefined;
@@ -289,7 +304,7 @@ export class LocalRunnerAdapter extends TrackerOps implements RunnerAdapter {
   }
   private async linkSharedDeps(worktree: string): Promise<void> {
     const ignored = async (spec: string) => (await this.exec('git', ['-C', worktree, 'check-ignore', '-q', '--', spec], { env: this.wEnv(), timeoutMs: 5000 })).code === 0;
-    for (const name of ['node_modules', '.venv']) {
+    for (const name of SHARED_DEP_LINKS) {
       const src = path.join(this.repoDir, name), dst = path.join(worktree, name);
       try { if (!fs.statSync(src).isDirectory() || fs.lstatSync(dst, { throwIfNoEntry: false })) continue; } catch { continue; }
       if (!(await ignored(name)) && (await ignored(`${name}/`))) await this.ensureRootExclude(worktree, name);
@@ -369,7 +384,10 @@ export class LocalRunnerAdapter extends TrackerOps implements RunnerAdapter {
     if (add.code === 0) { await this.linkSharedDeps(resolved); return { ok: true, worktree: resolved, created: true, branch_created: !branchExists }; }
     return { ok: false, worktree, error: (add.stderr || add.stdout || 'worktree add failed').trim().slice(0, 400) || 'worktree add failed' };
   }
-  async inspectWorktree(host: string, worktree: string, allowedIgnored?: string[]): Promise<WorktreeInspection> {
+  repoDirFor(host: string, worktree: string): string {
+    return host === 'local' ? worktree : this.cfg.runner.ssh_hosts?.[host]?.repo_dir?.trim() || worktree;
+  }
+  async inspectWorktree(host: string, worktree: string, allowedIgnored?: string[]): Promise<WorktreeInspection & { link_shell?: string[] }> {
     const allowed = allowedIgnored ?? this.cfg.gc.allowed_ignored_dirs;
     if (host !== 'local') {
       const r = await this.runner('inspect', { host, worktree, allowed_ignored_dirs: allowed });
@@ -385,7 +403,24 @@ export class LocalRunnerAdapter extends TrackerOps implements RunnerAdapter {
     const h = head.code === 0 ? head.stdout.trim() : '', curBr = br.code === 0 ? br.stdout.trim() : '', ok = st.code === 0 && head.code === 0 && stash.code === 0 && ign.code === 0;
     const stashLines = stash.code === 0 ? stash.stdout.split(/\r?\n/).filter((l) => l.trim()) : [];
     const stashCnt = stash.code !== 0 ? -1 : curBr && curBr !== 'HEAD' ? stashLines.filter((l) => l.startsWith(`On ${curBr}:`) || l.startsWith(`WIP on ${curBr}:`)).length : stashLines.length;
-    return { clean: ok && st.stdout.trim() === '', head_sha: isSha40(h) ? h : null, stash_count: stashCnt, extra_ignored: ign.code === 0 ? extraIgnored(ign.stdout, allowed, worktree) : [], status_text: st.stdout };
+    // Git 已认不出这个目录、里面又只剩共享依赖链接（Windows 上 `worktree remove` 不跟随 junction 会留下这种残壳）：按「工作树缺失 + 残壳清单」上报，解除与否交给 GC 流程凭合入证据裁决。
+    const shell = ok ? null : linkShell(worktree);
+    if (shell) return { clean: false, missing: true, link_shell: shell, head_sha: null, stash_count: -1, extra_ignored: [], status_text: 'dependency link shell' };
+    return { clean: ok && st.stdout.trim() === '', head_sha: isSha40(h) ? h : null, stash_count: stashCnt, extra_ignored: ign.code === 0 ? extraIgnored(ign.stdout, allowed, worktree, this.cfg.gc.extra_allowed_ignored_dirs) : [], status_text: st.stdout };
+  }
+  /** 解除依赖链接残壳：只摘链接本身（`unlink` / `rmdir` 都不跟随目标，绝不递归删），再删空目录；临删前复核目录内容仍恰为这份清单，任何偏差原样保留。 */
+  async clearLinkShell(host: string, worktree: string, names: string[]): Promise<'cleared' | 'kept'> {
+    if (host !== 'local') return 'kept';
+    const want = [...names].sort().join('/');
+    if (linkShell(worktree)?.join('/') !== want) return 'kept';
+    try {
+      for (const name of names) {
+        const link = path.join(worktree, name);
+        try { fs.unlinkSync(link); } catch (err) { const c = (err as NodeJS.ErrnoException).code; if (c !== 'EPERM' && c !== 'EACCES' && c !== 'EISDIR') throw err; fs.rmdirSync(link); }
+      }
+      fs.rmdirSync(worktree);
+    } catch { return 'kept'; }
+    return fs.existsSync(worktree) ? 'kept' : 'cleared';
   }
   /** 净室/远端补丁校验：本地在独立裁判工作树重放白名单补丁，远端交给 remote-worker 的 verify-patch op；`opts.timeoutMs` 是引擎剩余预算（第 7 参，见 VerifyPatchCall），耗尽即止。空命令只判范围。 */
   async verifyPatch(host: string, worktree: string, baseSha: Sha40, headSha: Sha40, allowedFiles: string[], verifyCommands: string[][], opts: { timeoutMs?: number } = {}): Promise<VerifyPatchResult | null> {
@@ -452,7 +487,7 @@ export class LocalRunnerAdapter extends TrackerOps implements RunnerAdapter {
     if (ign.code !== 0) return { removed: false, error: 'ignored check failed' };
     const g2 = guard ? guard() : true;
     if (g2 === false) return { removed: false, error: 'auth_revoked' };
-    if (!forceDirty && Array.isArray(g2) && extraIgnored(ign.stdout, g2, worktree).length) return { removed: false, error: 'blocked by worktree inspection' };
+    if (!forceDirty && Array.isArray(g2) && extraIgnored(ign.stdout, g2, worktree, this.cfg.gc.extra_allowed_ignored_dirs).length) return { removed: false, error: 'blocked by worktree inspection' };
     const linkError = detachLinks(worktree, new Set(trk.stdout.split('\0').filter(Boolean))); if (linkError) return { removed: false, deferred: true, error: linkError };
     const pd = { common, branch, head: view.head_sha };
     if (!keepBranch) onPendingDrop?.(pd);

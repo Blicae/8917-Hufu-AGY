@@ -234,6 +234,8 @@ export async function replayVerifyPatch(port: VerifyGitPort, worktree: string, b
 }
 
 type GateHost = Pick<HufuEngine, 'store' | 'adapter' | 'project' | 'trackerKind' | 'allowedIgnored' | 'deadlineMs'>;
+type LinkShellAdapter = { clearLinkShell?(host: string, worktree: string, names: string[]): Promise<'cleared' | 'kept'> };
+type RepoDirAdapter = { repoDirFor?(host: string, worktree: string): string };
 
 export class EngineGates {
   private readonly activeGc = new Set<string>();
@@ -566,7 +568,14 @@ export class EngineGates {
         },
       );
     };
-    const healMissing = (): GcRecord => {
+    const healMissing = async (shell: string[] | undefined, home: string | null): Promise<GcRecord> => {
+      if (shell) {
+        if (!home || this.localBranchState(home, t.branch) !== 'absent' || this.worktreeRegistered(home, t.worktree)) return releaseLockPatch('blocked', 'missing_worktree');
+        // 对账只把已查证的残壳放回队列，由下一轮持有实时授权的 GC 动盘。
+        if (healMissingOnly && prevGc.state === 'blocked') return releaseLockPatch('ready', 'link_shell');
+        if (healMissingOnly || !guard || guard() === false) return releaseLockPatch(prevGc.state, prevGc.reason);
+        if (await (this.adapter as LinkShellAdapter).clearLinkShell?.(t.host, t.worktree, shell).catch(() => 'kept') !== 'cleared') return releaseLockPatch('blocked', 'link_shell');
+      }
       return releaseLockPatch('done', 'self_healed_missing_worktree', () => {
         this.store.db.prepare('DELETE FROM meta WHERE key=?').run(`gc_drop:${id}`);
         this.store.db.prepare(`UPDATE cards SET decision='self_healed', decided_at=? WHERE ticket_id=? AND kind='gc_blocked' AND decision IS NULL`).run(this.store.now(), id);
@@ -575,7 +584,8 @@ export class EngineGates {
     };
     try {
       const local = await this.isLocalMode(t);
-      if (!healMissingOnly && t.host === 'local' && isSha40(t.reviewed_sha) && (this.adapter.hasPendingDrop?.(t.worktree, t.branch, t.reviewed_sha) || this.restoreGcDrop(t))) {
+      const shellOnly = prevGc.state === 'ready' && prevGc.reason === 'link_shell';
+      if (!healMissingOnly && !shellOnly && t.host === 'local' && isSha40(t.reviewed_sha) && (this.adapter.hasPendingDrop?.(t.worktree, t.branch, t.reviewed_sha) || this.restoreGcDrop(t))) {
         const dropCommon = this.store.getMetaJson<{ common?: string }>(`gc_drop:${id}`)?.common;
         if (!dropCommon) return releaseLockPatch('blocked', 'not_ancestor');
         const checkDir = path.dirname(dropCommon);
@@ -605,27 +615,59 @@ export class EngineGates {
             manualMerged = revOk && shaOk && p.merged !== false && evOk;
           } catch { manualMerged = false; }
         }
-        if (manualMerged) return healMissing();
+        const shell = (insp as WorktreeInspection & { link_shell?: string[] }).link_shell;
+        // 主仓定位只看 host；local Tracker 模式只决定合入证据链，不再决定是否改用主仓。
+        const home = t.host === 'local' ? this.localRepoHome(t.worktree) : null;
+        const gitDir = t.host === 'local'
+          ? (home ?? t.worktree)
+          : ((this.adapter as RepoDirAdapter).repoDirFor?.(t.host, t.worktree) || t.worktree);
+        const brSha = !shell && !manualMerged ? await this.adapter.resolveRef?.(t.host, gitDir, `refs/heads/${t.branch}`).catch(() => null) : null;
+        if (manualMerged) return await healMissing(shell, home);
         if (local) {
-          const brSha = await this.adapter.resolveRef?.(t.host, t.worktree, `refs/heads/${t.branch}`).catch(() => null);
           const ancSha = brSha ?? t.reviewed_sha ?? t.head_sha;
-          if (!brSha || (isSha40(ancSha) && await this.adapter.isAncestor?.(t.host, t.worktree, ancSha, t.target_branch))) {
-            return healMissing();
+          if (isSha40(ancSha) && await this.adapter.isAncestor?.(t.host, gitDir, ancSha, t.target_branch)) {
+            return await healMissing(shell, home);
           }
         } else {
           const tr = t.mr_iid == null ? null : await this.adapter.probeTracker(this.engine.project, t.mr_iid).catch(() => null);
           const chkSha = t.reviewed_sha ?? t.head_sha;
-          const isMerged = tr?.state === 'merged' || (isSha40(chkSha) && await this.adapter.isAncestor?.(t.host, t.worktree, chkSha, t.target_branch).catch(() => false));
-          if (isMerged) return healMissing();
+          const isMerged = tr?.state === 'merged' || (isSha40(chkSha) && await this.adapter.isAncestor?.(t.host, gitDir, chkSha, t.target_branch).catch(() => false));
+          if (isMerged) return await healMissing(shell, home);
         }
         return releaseLockPatch('blocked', 'missing_worktree');
       }
       if (healMissingOnly) return releaseLockPatch(prevGc.state, prevGc.reason);
+      if (shellOnly) return releaseLockPatch('blocked', 'dirty_or_stash');
       const plan = await this.gcRemovalPlan(t, insp, allow0, local, guard);
       if (plan.reason) return releaseLockPatch(plan.reason === 'auth_revoked' ? 'ready' : 'blocked', plan.reason);
       return finishRm(await this.adapter.removeWorktreeSafe(t.host, t.worktree, t.branch, t.reviewed_sha!, plan.allow1, guard, persistDrop));
     } catch (e) { return releaseLockPatch('blocked', (e as Error).message); }
     finally { this.activeGc.delete(id); }
+  }
+  /** `show-ref` 的 0/1 分别确认分支存在/不存在；其他状态都视为查询失败，残壳继续停车。 */
+  private localBranchState(home: string, branch: string): 'present' | 'absent' | 'unknown' {
+    try {
+      const res = spawnSync('git', ['-C', home, '-c', 'safe.directory=*', 'show-ref', '--verify', '--quiet', `refs/heads/${branch}`], { encoding: 'utf8', shell: false, windowsHide: true, timeout: 10_000, env: gitReadEnv() });
+      if (res.error || res.status == null) return 'unknown';
+      return res.status === 0 ? 'present' : res.status === 1 ? 'absent' : 'unknown';
+    } catch { return 'unknown'; }
+  }
+  /** 工作树目录已消失时另找本机仓库落点验祖先：先试票据工作树，再试库所在的 git common dir（库默认落在 `<common>/hufu/`，其父目录即主仓），最后才是进程 cwd；每个候选都验过 git 可用才算数。 */
+  private localRepoHome(worktree: string): string | null {
+    const dbHome = path.basename(this.store.dbDir) === 'hufu' ? path.dirname(this.store.dbDir) : null;
+    for (const dir of [worktree, dbHome, process.cwd()]) {
+      if (!dir || !fs.existsSync(dir)) continue;
+      const common = (this.gitRead(dir, ['rev-parse', '--path-format=absolute', '--git-common-dir']) ?? '').trim();
+      if (!path.isAbsolute(common) || !fs.existsSync(common)) continue;
+      const main = path.dirname(common);
+      return this.gitRead(main, ['rev-parse', '--verify', '--quiet', 'HEAD']) == null ? common : main;
+    }
+    return null;
+  }
+  /** Git 未明确确认登记已消失时，保留残壳。 */
+  private worktreeRegistered(home: string, worktree: string): boolean {
+    const out = this.gitRead(home, ['worktree', 'list', '--porcelain']);
+    return !out?.trim() || parseWtEntry(out, worktree).registered;
   }
   restoreGcDrop(t: TicketRecord): boolean {
     const saved = this.store.getMetaJson<{ common?: string; branch?: string; head?: string }>(`gc_drop:${t.id}`);
