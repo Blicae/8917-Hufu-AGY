@@ -32,7 +32,13 @@ const sleepSync = (ms: number) => { try { Atomics.wait(new Int32Array(new Shared
 const exists = (p: string): boolean => fs.existsSync(p);
 const isDir = (p: string): boolean => { try { return fs.statSync(p).isDirectory(); } catch { return false; } };
 const isLink = (p: string): boolean => { try { return fs.lstatSync(p).isSymbolicLink(); } catch { return false; } };
-const realPath = (p: string): string => { try { return fs.realpathSync.native(p); } catch { return path.resolve(p); } };
+const realPath = (p: string): string => {
+  const abs = path.resolve(p);
+  try { return fs.realpathSync.native(abs); } catch {
+    const parent = path.dirname(abs);
+    return parent === abs ? abs : path.join(realPath(parent), path.basename(abs));
+  }
+};
 const normKey = (p: string): string => WIN ? path.resolve(p).toLowerCase() : path.resolve(p);
 const strictlyInside = (child: string, parent: string): boolean => { const c = normKey(realPath(child)), p = normKey(realPath(parent)), rel = path.relative(p, c); return c !== p && rel !== '' && rel !== '..' && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel); };
 const expandUser = (raw: string): string => raw === '~' ? os.homedir() : raw.startsWith('~/') ? path.join(os.homedir(), raw.slice(2)) : raw;
@@ -48,7 +54,7 @@ const slotEnv = (port: unknown): NodeJS.ProcessEnv => Number.isInteger(port) && 
 const removeLink = (p: string): void => { if (!isLink(p)) return; try { fs.unlinkSync(p); } catch { try { fs.rmdirSync(p); } catch {} } };
 function run(bin: string, args: string[], opts: { cwd?: string; env?: NodeJS.ProcessEnv; timeoutMs?: number } = {}): Run {
   try {
-    const r = spawnSync(bin, args, { cwd: opts.cwd, env: { ...opts.env, GIT_TERMINAL_PROMPT: '0' }, encoding: 'utf8', shell: false, windowsHide: true, timeout: opts.timeoutMs, maxBuffer: 256 * 1024 * 1024 });
+    const r = spawnSync(bin, args, { cwd: opts.cwd, env: { ...(opts.env ?? process.env), GIT_TERMINAL_PROMPT: '0' }, encoding: 'utf8', shell: false, windowsHide: true, timeout: opts.timeoutMs, maxBuffer: 256 * 1024 * 1024 });
     return { code: r.status ?? 1, stdout: r.stdout ?? '', stderr: r.stderr ?? '', timedOut: (r.error as NodeJS.ErrnoException | undefined)?.code === 'ETIMEDOUT' };
   } catch (e) { return { code: 1, stdout: '', stderr: (e as Error).message, timedOut: false }; }
 }
@@ -67,16 +73,17 @@ function popen(argv: string[], opts: { cwd?: string; env?: NodeJS.ProcessEnv; ti
     const parts = { stdout: '', stderr: '' }, sizes = { stdout: 0, stderr: 0 }, ended = { stdout: false, stderr: false };
     let code: number | null = null, exited = false, done = false, timedOut = false, overflow = false, killing = false, spawnError: string | null = null;
     const finish = () => { if (!done) { done = true; clearTimeout(timer); resolve({ code: code ?? 1, stdout: parts.stdout, stderr: parts.stderr, timedOut, overflow, spawnError }); } };
-    const child = spawn(argv[0]!, argv.slice(1), { cwd: opts.cwd, env: { ...opts.env, GIT_TERMINAL_PROMPT: '0' }, shell: false, windowsHide: true, detached: !WIN, stdio: ['ignore', 'pipe', 'pipe'] });
+    const maybeFinish = () => { if (!killing && exited && ended.stdout && ended.stderr) finish(); };
+    const child = spawn(argv[0]!, argv.slice(1), { cwd: opts.cwd, env: { ...(opts.env ?? process.env), GIT_TERMINAL_PROMPT: '0' }, shell: false, windowsHide: true, detached: !WIN, stdio: ['ignore', 'pipe', 'pipe'] });
     const kill = (why: 'timedOut' | 'overflow') => { if (killing) return; killing = true; timedOut = why === 'timedOut'; overflow = why === 'overflow'; void killTree(child.pid).then(finish); };
     const timer = setTimeout(() => kill('timedOut'), Math.ceil(opts.timeoutMs));
     for (const [name, stream] of [['stdout', child.stdout], ['stderr', child.stderr]] as const) {
       stream!.setEncoding('utf8');
       stream!.on('data', (text: string) => { sizes[name] += text.length; if (opts.cap && sizes[name] > opts.cap) { kill('overflow'); return; } parts[name] += text; });
-      stream!.on('error', () => {}).on('close', () => { ended[name] = true; if (exited) finish(); });
+      stream!.on('error', () => {}).on('close', () => { ended[name] = true; maybeFinish(); });
     }
     child.once('error', (e) => { spawnError = e.message; parts.stderr += e.message; code = 1; exited = true; finish(); });
-    child.once('exit', (c) => { code = c; exited = true; if (ended.stdout && ended.stderr) finish(); });
+    child.once('exit', (c) => { code = c; exited = true; maybeFinish(); });
   });
 }
 function writePrivate(file: string, data: string): void {
@@ -576,7 +583,8 @@ async function handleVerifyPatch(payload: Json): Promise<Json> {
   } catch (e) { return e === TIMEOUT ? fail('verify_patch: verify command timed out') : budgetExhausted(); }
   const commonDir = common.stdout.trim(), mainRes = parseWorktrees(commonDir).find((e) => e.main)?.dir ?? path.dirname(commonDir);
   if (common.code !== 0 || !path.isAbsolute(commonDir)) return fail('verify_patch: git_common_dir_failed');
-  const holder = path.join(allowedRoot(hostCfg), `hufu-verify-${process.pid}-${Date.now()}`), verifier = path.join(holder, 'wt'), patch = path.join(holder, 'patch.diff');
+  const root = allowedRoot(hostCfg), holder = path.join(root, `hufu-verify-${process.pid}-${Date.now()}`), verifier = path.join(holder, 'wt'), patch = path.join(holder, 'patch.diff');
+  if (!strictlyInside(verifier, root)) return fail('verify_patch: worktree escapes allowed root');
   let result = fail('verify_patch: worktree_add_failed'), created = false, addSent = false;
   try {
     // 登记由 git 在检出完成前写入：add 一经发出，即使被预算掐断（created 仍为 false）也可能残留登记。

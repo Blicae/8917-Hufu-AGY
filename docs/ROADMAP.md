@@ -4,7 +4,7 @@
 
 ## 1. 薄核与可执行护栏
 
-- 拆解 `verify-gate.ts` / `engine.ts`，收拢 `remote-worker.py` 双写路径。
+- 拆解 `verify-gate.ts` / `engine.ts`；`remote-worker` 已随全仓纯 TS 化直接复用唯一的校验 / 脱敏 / GC 源码，不再有跨语言双写路径。
 - 由执行底座提供可插拔、可执行的护栏契约；经验胶囊从软提示晋升为可装卸门禁，保持确定性与可审计性。
 
 ## 2. 胶囊结局校准
