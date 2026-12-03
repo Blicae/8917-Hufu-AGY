@@ -16,13 +16,31 @@ import { pendingLines, runVerifyCommand } from './verify-gate.ts';
 
 const LEASE_TTL_MS = 30_000, LEASE_RENEW_MS = 5_000;
 export const REPO_FREEZE_KEY = 'repo_dispatch_frozen';
+type RepoFreezeMark = { reason?: string; frozen_at?: string; pid?: number; phase?: 'cancelling' | 'settled'; epoch?: string };
 export const isDispatchFrozen = (store: HufuStore): boolean => store.getMetaJson(REPO_FREEZE_KEY) !== null;
+/** 逐票取消未结束（phase=cancelling 且持有者仍在）时拒绝解冻，避免取消名单固定后新派发重新启动。 */
+function freezeLiftBlocked(store: HufuStore): boolean {
+  const cur = store.getMetaJson<RepoFreezeMark>(REPO_FREEZE_KEY);
+  if (cur?.phase !== 'cancelling') return false;
+  const pid = Number(cur.pid);
+  if (!Number.isInteger(pid) || pid <= 0) return true;
+  return store.isProcessLockLive({ pid, expires_at: Date.now() + 60_000 });
+}
 export function liftRepoDispatch(store: HufuStore): boolean {
   return store.tx(() => {
-    if (!isDispatchFrozen(store)) return false;
+    if (!isDispatchFrozen(store) || freezeLiftBlocked(store)) return false;
     store.db.prepare('DELETE FROM meta WHERE key=?').run(REPO_FREEZE_KEY);
     return true;
   });
+}
+const submitLiftDepth = new WeakMap<HufuStore, number>();
+export function armSubmitUnfreeze(store: HufuStore): void {
+  submitLiftDepth.set(store, (submitLiftDepth.get(store) ?? 0) + 1);
+}
+export function disarmSubmitUnfreeze(store: HufuStore): void {
+  const next = (submitLiftDepth.get(store) ?? 0) - 1;
+  if (next > 0) submitLiftDepth.set(store, next);
+  else submitLiftDepth.delete(store);
 }
 
 type StoredAutopilotState = AutopilotState & { stopped_count?: number };
@@ -38,6 +56,13 @@ export function guardRepoDispatch(c: Ctx): Ctx {
   c.engine.continueReviewRound = async (...args) => isDispatchFrozen(c.store) ? { ok: false, reason: 'repo_frozen', startedCount: 0 } : continueReviewRound(...args);
   const claim = c.store.claimWorktreeDispatch.bind(c.store);
   c.store.claimWorktreeDispatch = (...args) => c.store.tx(() => isDispatchFrozen(c.store) ? false : claim(...args));
+  // 新票写入与解冻同一事务：校验失败不会走到 saveTicket；取消阶段 lift 会被 freezeLiftBlocked 拒绝。
+  const saveTicket = c.store.saveTicket.bind(c.store);
+  c.store.saveTicket = (t) => {
+    const fresh = (submitLiftDepth.get(c.store) ?? 0) > 0 && !c.store.getTicket(t.id);
+    saveTicket(t);
+    if (fresh) liftRepoDispatch(c.store);
+  };
   const start = c.adapter.start.bind(c.adapter);
   c.adapter.start = async (req) => {
     if (isDispatchFrozen(c.store)) throw new Error('repo_frozen');
@@ -59,6 +84,17 @@ function parkedList(dead: ReadonlyMap<string, string>): Array<{ id: string; reas
 const PERM_MERGE_SKIPS = new Set(['review_evidence', 'merge_base', 'head', 'source_sha', 'target_branch', 'mr_state', 'not_ready', 'auth_revoked', 'mergeLocal_unsupported', 'mergeMr_unsupported', 'missing']);
 const URI_CRED_RE = /:\/\/[^/\s:@]+:[^/\s@]+@/g;
 
+/** 测试缝：事务外的冻结读已经通过后、领租事务开始前等待门闩。`.ready` 表示外层检查已结束。 */
+async function waitAutopilotClaimGate(): Promise<void> {
+  const gate = process.env.HUFU_AUTOPILOT_CLAIM_GATE;
+  if (!gate) return;
+  try { fs.writeFileSync(`${gate}.ready`, String(process.pid)); } catch { /* 只给测试观察窗口 */ }
+  const deadline = Date.now() + 8_000;
+  while (!fs.existsSync(gate)) {
+    if (Date.now() >= deadline) return;
+    await new Promise((r) => setTimeout(r, 20));
+  }
+}
 function argVal(argv: string[], key: string, fb: string): string {
   const i = argv.indexOf(key), v = i >= 0 ? argv[i + 1] : undefined;
   return v && !v.startsWith('--') ? v : fb;
@@ -339,14 +375,17 @@ export async function runAutopilot(argv: string[]): Promise<number> {
 
     const owner = `ap:${process.pid}:${crypto.randomBytes(4).toString('hex')}`, reportPath = path.join(c.store.dbDir, 'autopilot-report.md');
     let state: StoredAutopilotState = { owner, pid: process.pid, status: 'running', started_at: startedAt, heartbeat_at: startedAt, expires_at: startedMs + LEASE_TTL_MS, deadline_at: deadlineAt, ticket_ids: ticketIds, merged_count: preMerged.size, parked_count: 0, chain_waiting: 0, stopped_count: 0, report_path: reportPath };
+    const claimDeny = { reason: '' };
     const saveState = (patch: Partial<StoredAutopilotState>, claim = false): boolean => c.store.tx(() => {
+      if (claim && isDispatchFrozen(c.store)) { claimDeny.reason = 'repo_frozen'; return false; }
       const cur = c.store.getMetaJson<StoredAutopilotState>('autopilot_state');
-      if (claim ? (cur && cur.owner !== owner && c.store.isProcessLockLive({ pid: cur.pid, expires_at: cur.expires_at })) : cur?.owner !== owner) return false;
+      if (claim ? (cur && cur.owner !== owner && c.store.isProcessLockLive({ pid: cur.pid, expires_at: cur.expires_at })) : cur?.owner !== owner) { claimDeny.reason = 'already_running'; return false; }
       state = { ...state, ...patch, heartbeat_at: new Date().toISOString(), expires_at: Date.now() + LEASE_TTL_MS };
       c.store.setMetaJson('autopilot_state', state);
       return true;
     });
-    if (!saveState({}, true)) { process.stderr.write('[hufu] autopilot already_running\n'); return 1; }
+    await waitAutopilotClaimGate();
+    if (!saveState({}, true)) { process.stderr.write(`[hufu] autopilot ${claimDeny.reason || 'already_running'}\n`); return 1; }
     hbTimer = setInterval(() => { if (!renewAutopilotLeaseHeartbeat(() => saveState({}), hbFailures)) { leaseLost = true; c.stale = true; } }, LEASE_RENEW_MS);
     hbTimer.unref?.();
     await c.engine.reconcileOnBoot(c.autopilotScope);
@@ -373,8 +412,8 @@ export async function runAutopilot(argv: string[]): Promise<number> {
         if (maxSeq === lastSeq) {
           if (!quietSince) quietSince = Date.now();
           if (Date.now() - quietSince >= quietNeedMs) {
-            // 全停不算通关：分母恒为计划总票数，停止票单独计数，不缩小完成分母。
-            outcome = cls.dead.size === 0 && cls.gcIssues.length === 0 && cls.stopped < ticketIds.length ? 'completed' : 'partial_parked';
+            // 通关只认合入数等于原始计划总数；停 1 合 1 不得写成 completed。
+            outcome = cls.merged === ticketIds.length && cls.dead.size === 0 && cls.gcIssues.length === 0 ? 'completed' : 'partial_parked';
             if (cls.gcIssues.length) detailNote = `gc_attention(${cls.gcIssues.slice(0, 4).join(',')})`;
             break;
           }

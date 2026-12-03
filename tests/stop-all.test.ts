@@ -52,17 +52,17 @@ class McpClient {
     });
   }
 
-  request(method: string, params: unknown = {}): Promise<any> {
+  request(method: string, params: unknown = {}, timeoutMs = 15_000): Promise<any> {
     const id = ++this.seq;
     return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => { this.waiters.delete(id); reject(new Error(`RPC timeout: ${method}`)); }, 15_000);
+      const timer = setTimeout(() => { this.waiters.delete(id); reject(new Error(`RPC timeout: ${method}`)); }, timeoutMs);
       this.waiters.set(id, (msg) => { clearTimeout(timer); resolve(msg); });
       this.proc.stdin!.write(`${JSON.stringify({ jsonrpc: '2.0', id, method, params })}\n`);
     });
   }
 
-  async tool(name: string, args: Record<string, unknown>): Promise<any> {
-    const res = await this.request('tools/call', { name, arguments: args });
+  async tool(name: string, args: Record<string, unknown>, timeoutMs = 15_000): Promise<any> {
+    const res = await this.request('tools/call', { name, arguments: args }, timeoutMs);
     assert.equal(res.result?.isError ?? false, false, JSON.stringify(res));
     return res.result.structuredContent;
   }
@@ -260,4 +260,149 @@ process.stdout.write(JSON.stringify({ schema_version: 1, dispatch_id: req.dispat
     } finally { c.stale = true; c.store.db.close(); }
   }
   assert.equal(git(repo, ['status', '--porcelain']), '');
+});
+
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+async function waitFor(pred: () => boolean, ms = 8_000): Promise<boolean> {
+  const end = Date.now() + ms;
+  while (Date.now() < end) { if (pred()) return true; await sleep(30); }
+  return pred();
+}
+const freezeOf = (store: HufuStore) => store.getMetaJson<{ phase?: string; epoch?: string }>(REPO_FREEZE_KEY);
+
+test('stop_all refuses unfreeze until cancels finish, then a successful submit lifts it', async (t) => {
+  const gate = path.join(fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'hufu-stop-gate-'))), 'cancel-gate');
+  t.after(() => { try { fs.rmSync(path.dirname(gate), { recursive: true, force: true }); } catch {} });
+  const fx = makeRepo(t, 'hufu-stop-race-', ['run', 'draft', 'next'], `
+if (op === 'cancel') {
+  const deadline = Date.now() + 12_000;
+  const ia = new Int32Array(new SharedArrayBuffer(4));
+  while (!fs.existsSync(${JSON.stringify(gate)}) && Date.now() < deadline) Atomics.wait(ia, 0, 0, 40);
+  process.stdout.write(JSON.stringify({ schema_version: 1, dispatch_id: req.dispatch_id, remote: 'dead' }));
+} else process.stdout.write(JSON.stringify({ schema_version: 1, dispatch_id: req.dispatch_id, remote: 'dead', kind: 'error' }));
+`);
+  const { repo, env, root } = fx;
+  const base = (name: string) => git(path.join(root, name), ['rev-parse', 'HEAD']);
+  const now = new Date().toISOString();
+  {
+    const c = openCtx(repo, '');
+    try {
+      ticket(c, 'T-RUN', 'running', path.join(root, 'run'), { hops: 1 });
+      c.store.insertDispatch({
+        dispatch_id: 'D-RUN', ticket_id: 'T-RUN', revision: 1, role: 'impl', executor: 'codex', family: 'openai', host: 'local',
+        state: 'running', remote_handle: 'h-run', exit_code: null, error_code: null, retry_after_at: null,
+        receipt_path: path.join(root, 'run.json'), created_at: now, finished_at: null, head_sha: null,
+      });
+      ticket(c, 'T-QUEUED', 'queued', path.join(root, 'draft'));
+    } finally { c.stale = true; c.store.db.close(); }
+  }
+  const watch = fx.store();
+  t.after(() => { try { watch.db.close(); } catch {} });
+  const mcp = new McpClient(env);
+  t.after(() => { void mcp.close(); });
+  await mcp.request('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'stop-all-race', version: '1' } });
+  const stopping = mcp.tool('hufu_stop_all', { reason: 'race halt' }, 30_000);
+  assert.ok(await waitFor(() => freezeOf(watch)?.phase === 'cancelling'), 'freeze must stay in cancelling while cancel is in flight');
+
+  const resume = await mcp.request('tools/call', { name: 'hufu_stop_all', arguments: { resume: true } });
+  assert.equal(resume.result?.isError, true);
+  assert.match(resume.result.content[0].text, /stop_all_in_progress/);
+  const rejected = await mcp.request('tools/call', { name: 'hufu_submit_ticket', arguments: { title: '' } });
+  assert.equal(rejected.result?.isError, true);
+  assert.match(rejected.result.content[0].text, /invalid_title/);
+  const wave = await mcp.request('tools/call', { name: 'hufu_submit_wave', arguments: { tickets: [] } });
+  assert.equal(wave.result?.isError, true);
+  const live = await mcp.tool('hufu_submit_ticket', {
+    id: 'T-NEW', title: 'submitted while cancelling', kick: true,
+    worktree: path.join(root, 'next'), branch: 'feat/next', base_sha: base('next'),
+  });
+  assert.deepEqual(live.kicked, { ok: false, reason: 'repo_frozen' });
+  assert.equal(freezeOf(watch)?.phase, 'cancelling', 'a submit or resume during cancel must not lift the freeze');
+  assert.equal(watch.getTicket('T-NEW')?.state, 'queued');
+  assert.equal(watch.inflight().some((d) => d.ticket_id === 'T-NEW'), false);
+
+  fs.writeFileSync(gate, 'go');
+  const stopped = await stopping as { frozen: boolean; stopped_ids: string[]; uncertain_ids: string[] };
+  assert.equal(stopped.frozen, true);
+  assert.deepEqual(stopped.uncertain_ids, []);
+  assert.deepEqual([...stopped.stopped_ids].sort(), ['T-QUEUED', 'T-RUN']);
+  assert.equal(freezeOf(watch)?.phase, 'settled');
+  assert.equal(isDispatchFrozen(watch), true);
+  assert.equal(watch.getTicket('T-NEW')?.state, 'queued', 'tickets created after the cancel snapshot stay queued and frozen');
+
+  const rejectedAfter = await mcp.request('tools/call', { name: 'hufu_submit_ticket', arguments: { title: '   ' } });
+  assert.equal(rejectedAfter.result?.isError, true);
+  assert.equal(isDispatchFrozen(watch), true, 'a rejected submit must not unfreeze');
+  const recovered = await mcp.tool('hufu_submit_ticket', {
+    id: 'T-RECOVER', title: 'manual recovery', kick: false,
+    worktree: path.join(root, 'draft'), branch: 'feat/recover', base_sha: base('draft'),
+  });
+  assert.equal(recovered.ticket?.id, 'T-RECOVER');
+  assert.equal(recovered.ticket?.state, 'queued');
+  assert.equal(isDispatchFrozen(watch), false, 'a committed new ticket unfreezes at the submit boundary');
+  assert.equal(watch.inflight().length, 0);
+  assert.equal(git(repo, ['status', '--porcelain']), '');
+  await mcp.close();
+});
+
+test('one merged and one stopped ticket is not a completed autopilot run', async (t) => {
+  const fx = makeRepo(t, 'hufu-stop-half-', ['m', 's'], `
+process.stdout.write(JSON.stringify({ schema_version: 1, dispatch_id: req.dispatch_id, remote: 'dead', kind: 'error' }));
+`);
+  const { repo, env, root } = fx;
+  const head = git(path.join(root, 'm'), ['rev-parse', 'HEAD']);
+  {
+    const c = openCtx(repo, '');
+    try {
+      ticket(c, 'T-M', 'merged', path.join(root, 'm'), { hops: 1, head_sha: head, reviewed_sha: head });
+      ticket(c, 'T-S', 'stopped', path.join(root, 's'));
+    } finally { c.stale = true; c.store.db.close(); }
+  }
+  const res = await runAutopilot(['--cwd', repo, '--tickets', 'T-M,T-S', '--interval', '250', '--max-minutes', '1'], { ...env, HUFU_LOCALE: 'zh' }).done;
+  assert.equal(res.code, 1, `stdout=${res.stdout}\nstderr=${res.stderr}`);
+  const lines = res.stdout.trimEnd().split(/\r?\n/);
+  assert.match(lines[0]!, /^【虎符 · 自动推进战报】PARTIAL_PARKED · 已合 1\/2 · 已停 1$/);
+  assert.doesNotMatch(res.stdout, /已合 1\/1/);
+  const payload = JSON.parse(lines.at(-1)!) as { outcome: string; total: number; merged: number; stopped: number; parked_count: number };
+  assert.deepEqual([payload.outcome, payload.total, payload.merged, payload.stopped, payload.parked_count], ['partial_parked', 2, 1, 1, 0]);
+  const report = fs.readFileSync(path.join(repo, '.git', 'hufu', 'autopilot-report.md'), 'utf8');
+  assert.match(report, /^# 虎符自动推进战报 \(repo\)/);
+  assert.match(report, /- 推进: 已合入 1\/2（本轮新合 0） · 泊车\/受阻 0 · 已停止 1/);
+  {
+    const c = openCtx(repo, '');
+    try {
+      const st = readState(c.store)!;
+      assert.equal(st.status, 'partial_parked');
+      assert.notEqual(st.status, 'completed');
+      assert.equal(st.stopped_count, 1);
+      assert.deepEqual([st.merged_count, st.ticket_ids.length, st.parked_tickets?.length ?? 0], [1, 2, 0]);
+    } finally { c.stale = true; c.store.db.close(); }
+  }
+  assert.equal(git(repo, ['status', '--porcelain']), '');
+});
+
+test('autopilot lease claim rechecks the freeze inside the transaction', async (t) => {
+  const fx = makeRepo(t, 'hufu-stop-claim-', ['c1'], `
+process.stdout.write(JSON.stringify({ schema_version: 1, dispatch_id: req.dispatch_id, remote: 'dead', kind: 'error' }));
+`);
+  const { repo, env, root } = fx;
+  {
+    const c = openCtx(repo, '');
+    try { ticket(c, 'T-C1', 'queued', path.join(root, 'c1')); }
+    finally { c.stale = true; c.store.db.close(); }
+  }
+  const gate = path.join(root, 'claim-gate');
+  const child = runAutopilot(['--cwd', repo, '--tickets', 'T-C1', '--interval', '250', '--max-minutes', '1'], { ...env, HUFU_AUTOPILOT_CLAIM_GATE: gate, HUFU_LOCALE: 'zh' }, 20_000);
+  assert.ok(await waitFor(() => fs.existsSync(`${gate}.ready`)), 'outer freeze check must complete before the claim gate');
+  const store = fx.store();
+  try {
+    store.setMetaJson(REPO_FREEZE_KEY, { reason: 'race', frozen_at: new Date().toISOString(), pid: process.pid, phase: 'settled' });
+    fs.writeFileSync(gate, '1');
+    const done = await child.done;
+    assert.equal(done.code, 1, `stdout=${done.stdout}\nstderr=${done.stderr}`);
+    assert.match(done.stderr, /repo_frozen/);
+    assert.equal(done.stdout, '');
+    assert.equal(readState(store), null, 'a freeze that lands before the claim transaction must not publish a lease');
+    assert.equal(isDispatchFrozen(store), true);
+  } finally { store.db.close(); }
 });

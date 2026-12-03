@@ -9,7 +9,7 @@ import { resolveDbPath } from './store.ts';
 import { redactInlineDiff, redactSecrets } from './env.ts';
 import { type CardAnnotation, verifyApproveOverride, verifyCancelDead, decideCardAction } from './mcp-cards.ts';
 import { bindMr, isExternalAutopilotLive, runCloseTicket, runGcPrune, runReconcile, runSubmitTicket, runSubmitWave, syncInflight } from './mcp-reconcile.ts';
-import { guardRepoDispatch, isDispatchFrozen, liftRepoDispatch, REPO_FREEZE_KEY, runAutopilot } from './autopilot.ts';
+import { armSubmitUnfreeze, disarmSubmitUnfreeze, guardRepoDispatch, isDispatchFrozen, liftRepoDispatch, REPO_FREEZE_KEY, runAutopilot } from './autopilot.ts';
 import { type Ctx, FLYING, SERVER_VERSION, admissionCfgFor, admissionFor, boardSummary, clearKickPending, depsOf, detectCapabilities, docPreviewRel, ensureFreshHostHealth, enter, errRes, formatWhy, leave, maybeReloadConfig, okRes, oneLine, openCtx, presentTicket, readDocPreview, readPanelHtml, redactEvents, setCampaign, snapshot, ticketDetail, unboundBoardSummary, unboundSnapshot, writeStateMd } from './mcp-snapshot.ts';
 import { detectMcpDrift, mcpDriftGate, mcpDriftReloadText, type McpDriftInfo } from './mcp-drift.ts';
 
@@ -28,12 +28,12 @@ const TOOLS = [
   { name: 'hufu_answer_card', description: '参谋回答阻塞卡片（单写幂等；note / append_text 与裁决同一事务写入票据，不再需要先 append_input）', inputSchema: { type: 'object', required: ['card_id', 'decision'], properties: { cwd: S_OPT, card_id: S_OPT, decision: S_OPT, note: S_OPT, append_text: S_OPT } } },
   { name: 'hufu_stop_ticket', description: '停止票据后续派发并取消在飞任务', inputSchema: { type: 'object', required: ['ticket_id'], properties: { cwd: S_OPT, ticket_id: S_OPT } } },
   /**
-   * 仓库级安全全停（不暴力删锁）：① 短事务内持久化仓级冻结标记 `meta['repo_dispatch_frozen']` 并废止当前 autopilot 租约，
-   * MCP 与 autopilot 双驱动自此停止一切新派发；② 事务外逐票走 stopTicket → adapter.cancel() 取消在飞/排队票。
+   * 仓库级安全全停（不暴力删锁）：① 短事务内持久化仓级冻结标记 `meta['repo_dispatch_frozen']`（phase=cancelling）并废止当前 autopilot 租约，
+   * MCP 与 autopilot 双驱动自此停止一切新派发；② 事务外逐票走 stopTicket → adapter.cancel()，全部回执落地后才把 phase 改为 settled。
    * 返回 `{ frozen, stopped_ids, uncertain_ids }`：取消结果未知或无法安全停止的票如实进 `uncertain_ids`，不报假成功。
-   * 解冻：传入 `resume: true` 仅解除冻结并返回；或直接提交新票/新波次（视为人工恢复）。冻结期间看板只读轮询不受影响。
+   * cancelling 期间拒绝 resume 与新票/波次解冻。取消结束后，resume: true 或成功提交的新票/新波次（同一写入事务）才解冻。冻结期间看板只读轮询不受影响。
    */
-  { name: 'hufu_stop_all', description: '仓库级安全全停：冻结全仓派发并废止自动推进租约，再逐票安全取消在飞/排队票；取消结果未知的票如实列入 uncertain_ids（resume: true 仅解冻）', inputSchema: { type: 'object', properties: { cwd: S_OPT, reason: S_OPT, resume: B_OPT } } },
+  { name: 'hufu_stop_all', description: '仓库级安全全停：冻结全仓派发并废止自动推进租约，再逐票安全取消在飞/排队票；取消结果未知的票如实列入 uncertain_ids。逐票取消结束前拒绝解冻；结束后 resume: true 或成功提交新票/波次才恢复派发', inputSchema: { type: 'object', properties: { cwd: S_OPT, reason: S_OPT, resume: B_OPT } } },
   { name: 'hufu_reconcile', description: '对账核销已通过整合分支间接合入的票据，并清理失联工作树残留记录', inputSchema: { type: 'object', properties: { cwd: S_OPT, ticket_ids: S_ARR, force_close: B_OPT, resolution: S_OPT, reason: S_OPT, include_terminal_non_merged: B_OPT } } },
   { name: 'hufu_close_ticket', description: '手动核销或收口单张非在飞票据（indirect_merged 或 stopped）', inputSchema: { type: 'object', required: ['ticket_id', 'resolution'], properties: { cwd: S_OPT, ticket_id: S_OPT, resolution: S_OPT, reason: S_OPT } } },
   { name: 'hufu_gc_prune', description: '按确认预览并清理已合入票据的工作树残留（默认 dry_run=true 只预览，显式 dry_run=false 且 confirm=true 才执行）', inputSchema: { type: 'object', properties: { cwd: S_OPT, ticket_ids: S_ARR, dry_run: B_OPT, confirm: B_OPT, force_dirty: B_OPT } } },
@@ -83,11 +83,12 @@ function loadOrCreateUiToken(): string {
 
 type StopAllResult = { frozen: true; lease_revoked: boolean; stopped_ids: string[]; uncertain_ids: string[] };
 
-/** 第一步只写冻结标记并废止租约；第二步在事务外逐票调用 stopTicket，由既有 adapter.cancel 安全取消。 */
+/** 第一步只写冻结标记并废止租约；第二步在事务外逐票调用 stopTicket。取消结束前 phase 保持 cancelling，拒绝解冻。 */
 async function stopAll(c: Ctx, reason?: string): Promise<StopAllResult> {
   const note = oneLine(redactSecrets(redactInlineDiff(reason ?? '')).text, 200);
+  const epoch = crypto.randomBytes(8).toString('hex');
   const plan = c.store.tx(() => {
-    c.store.setMetaJson(REPO_FREEZE_KEY, { reason: note, frozen_at: c.store.now(), pid: process.pid });
+    c.store.setMetaJson(REPO_FREEZE_KEY, { reason: note, frozen_at: c.store.now(), pid: process.pid, phase: 'cancelling', epoch });
     const cur = c.store.getMetaJson<AutopilotState>('autopilot_state');
     const leaseRevoked = cur?.status === 'running' || cur?.status === 'verifying';
     if (cur && leaseRevoked) c.store.setMetaJson('autopilot_state', { ...cur, owner: `revoked:${cur.owner}`, pid: 0, expires_at: 0, status: 'stale' });
@@ -96,10 +97,17 @@ async function stopAll(c: Ctx, reason?: string): Promise<StopAllResult> {
     return { leaseRevoked, targets, uncertain };
   });
   const stoppedIds: string[] = [], uncertainIds = plan.uncertain;
-  for (const id of plan.targets) {
-    const ticket = await c.engine.stopTicket(id).catch(() => null);
-    if (ticket?.state === 'stopped') stoppedIds.push(id);
-    else uncertainIds.push(id);
+  try {
+    for (const id of plan.targets) {
+      const ticket = await c.engine.stopTicket(id).catch(() => null);
+      if (ticket?.state === 'stopped') stoppedIds.push(id);
+      else uncertainIds.push(id);
+    }
+  } finally {
+    c.store.tx(() => {
+      const cur = c.store.getMetaJson<{ phase?: string; epoch?: string }>(REPO_FREEZE_KEY);
+      if (cur?.phase === 'cancelling' && cur.epoch === epoch) c.store.setMetaJson(REPO_FREEZE_KEY, { ...cur, phase: 'settled' });
+    });
   }
   return { frozen: true, lease_revoked: plan.leaseRevoked, stopped_ids: stoppedIds, uncertain_ids: uncertainIds };
 }
@@ -348,8 +356,11 @@ async function main(): Promise<void> {
         const summary = formatWhy(events, c.store.getTicket(id));
         return okRes({ events, summary }, `【虎符 · 因果】\n${summary}`);
       }
-      if (name === 'hufu_submit_ticket') { liftRepoDispatch(c.store); return await runSubmitTicket(c, args, flag); }
-      if (name === 'hufu_submit_wave') { liftRepoDispatch(c.store); return await runSubmitWave(c, args, flag); }
+      if (name === 'hufu_submit_ticket' || name === 'hufu_submit_wave') {
+        armSubmitUnfreeze(c.store);
+        try { return name === 'hufu_submit_ticket' ? await runSubmitTicket(c, args, flag) : await runSubmitWave(c, args, flag); }
+        finally { disarmSubmitUnfreeze(c.store); }
+      }
       if (name === 'hufu_append_input') {
         const tid = String(args.ticket_id ?? '').trim();
         const rawText = typeof args.text === 'string' ? args.text : '';
@@ -404,8 +415,9 @@ async function main(): Promise<void> {
       if (name === 'hufu_stop_all') {
         if (args.reason !== undefined && args.reason !== null && typeof args.reason !== 'string') return errRes('invalid_reason: expected string');
         if (args.resume === true) {
+          const lifted = liftRepoDispatch(c.store);
+          if (!lifted && isDispatchFrozen(c.store)) return errRes('stop_all_in_progress');
           flag.mutated = true;
-          liftRepoDispatch(c.store);
           return okRes({ frozen: false, stopped_ids: [], uncertain_ids: [] }, '【虎符 · 解冻】仓级派发已恢复');
         }
         flag.mutated = true;
