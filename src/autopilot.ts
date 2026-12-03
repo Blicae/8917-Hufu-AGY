@@ -2,11 +2,12 @@ import { execFileSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { isDispatchFrozen, REPO_FREEZE_KEY } from './engine.ts';
 import { redactCommandArgv, redactInlineDiff, redactSecrets } from './env.ts';
 import type { HufuStore } from './store.ts';
 import { implDispatchArmed, isExternalAutopilotLive, quotaFreezeUntilMs, reviewTriggerReady, syncInflight } from './mcp-reconcile.ts';
 import { type Ctx, DONE, admissionFor, autoMergeEvidenceOk, depsOf, getKickPending, liveAuthorizedConfig, maybeReloadConfig, oneLine, openCtx, probeCached, writeStateMd } from './mcp-snapshot.ts';
-import { effectiveExecutors, isSha40, normalizeRepoPath, normalizeVerifyCommands, resolveExecutorFamily, type AutopilotState, type AutopilotStatus, type CampaignPlan, type SessionPolicy, type TicketRecord } from './types.ts';
+import { isSha40, normalizeRepoPath, normalizeVerifyCommands, resolveExecutorFamily, type AutopilotState, type AutopilotStatus, type CampaignPlan, type SessionPolicy, type TicketRecord } from './types.ts';
 import { resolveNotifyMode } from './watch.ts';
 import { decideCardAction, verifyApproveOverride } from './mcp-cards.ts';
 import { buildEscalationChart, extractIncidentPaths, extractRoundFailurePaths, extractRunbookCandidates, formatRunbookCandidateSection, hasExplicitNonBlockerEvidence, isHardRedlineBlocked, matchRunbookRule, pendingEscalationArbitrations, readRunbookRules, resolveDisplayTerms, retainPendingRunbookCandidates, runbookAutoCounts, runbookTriggerForCard, syncEscalationArbitrations } from './runbook.ts';
@@ -16,9 +17,8 @@ import { writeSetsOverlap } from './slots.ts';
 import { latestPublishSkip } from './mr-autopublish.ts';
 
 const LEASE_TTL_MS = 30_000, LEASE_RENEW_MS = 5_000;
-export const REPO_FREEZE_KEY = 'repo_dispatch_frozen';
+export { isDispatchFrozen, REPO_FREEZE_KEY };
 type RepoFreezeMark = { reason?: string; frozen_at?: string; pid?: number; phase?: 'cancelling' | 'settled'; epoch?: string };
-export const isDispatchFrozen = (store: HufuStore): boolean => store.getMetaJson(REPO_FREEZE_KEY) !== null;
 /** 逐票取消未结束（phase=cancelling 且持有者仍在）时拒绝解冻，避免取消名单固定后新派发重新启动。 */
 function freezeLiftBlocked(store: HufuStore): boolean {
   const cur = store.getMetaJson<RepoFreezeMark>(REPO_FREEZE_KEY);
@@ -47,7 +47,7 @@ export function disarmSubmitUnfreeze(store: HufuStore): void {
 type StoredAutopilotState = AutopilotState & { stopped_count?: number };
 const dispatchGuarded = new WeakSet<Ctx>();
 
-/** MCP 与 autopilot 共用的仓级冻结护栏；adapter.start 是最后防线，覆盖 await 期间发生的全停。 */
+/** MCP 与 autopilot 共用的仓级冻结护栏，最终派发由引擎在 adapter.start 处复核。 */
 export function guardRepoDispatch(c: Ctx): Ctx {
   if (dispatchGuarded.has(c)) return c;
   dispatchGuarded.add(c);
@@ -63,11 +63,6 @@ export function guardRepoDispatch(c: Ctx): Ctx {
     const fresh = (submitLiftDepth.get(c.store) ?? 0) > 0 && !c.store.getTicket(t.id);
     saveTicket(t);
     if (fresh) liftRepoDispatch(c.store);
-  };
-  const start = c.adapter.start.bind(c.adapter);
-  c.adapter.start = async (req) => {
-    if (isDispatchFrozen(c.store)) throw new Error('repo_frozen');
-    return start(req);
   };
   return c;
 }
@@ -134,7 +129,9 @@ function classifyMergeState(c: Ctx, t: TicketRecord, mergeTries?: Map<string, nu
   }
   const rows = audit.filter((e) => {
     if (e.event_type !== 'auto_merge_skip') return false;
-    if (e.summary === 'not_ready' && (t.mr_iid == null ? latestSkip?.parked === false : e.seq < lastBindSeq)) return false;
+    if (e.summary === 'not_ready' && (t.mr_iid == null
+      ? latestSkip?.parked !== true && liveAuthorizedConfig(c, 'auto_publish_mr')
+      : e.seq < lastBindSeq)) return false;
     try { const p = JSON.parse(e.payload_json) as { rev?: unknown; revision?: unknown }; return p.rev === t.revision || p.revision === t.revision; } catch { return true; }
   });
   let ciWaiting = false;
@@ -155,6 +152,8 @@ function classifyMergeState(c: Ctx, t: TicketRecord, mergeTries?: Map<string, nu
 }
 
 export function classifyPlanScope(c: Ctx, ids: readonly string[], opts?: { deadlineMs?: number; mergeTries?: Map<string, number> }) {
+  // 每轮从完整审计重新计数，同一条记录不会因反复查看而消耗重试次数。
+  opts?.mergeTries?.clear();
   const now = Date.now(), open = new Set(c.store.listOpenCards().map((x) => x.ticket_id));
   const allById = new Map(c.store.listTickets().map((t) => [t.id, t] as const));
   const extDead = new Set<string>();
@@ -265,14 +264,6 @@ function runbookEvidence(card: CardRecord, reason: string, logs: readonly AuditR
 function durableRunbookCounts(c: Ctx): Record<string, number> {
   return runbookAutoCounts(c.store.db.prepare(`SELECT * FROM audit_log WHERE event_type='runbook_auto'`).all() as unknown as AuditRecord[]);
 }
-function runbookExpert(c: Ctx, t: TicketRecord, logs: readonly AuditRecord[]): string | undefined {
-  if ((c.engine.workflow.escalation_rounds ?? 1) < 1 || logs.some((e) => e.event_type === 'escalation_dispatch')) return undefined;
-  const opts = { host: t.host, executors: c.engine.executors, families: c.engine.families, sshHosts: c.engine.sshHosts };
-  const author = resolveExecutorFamily(t.author_family, opts), specs = effectiveExecutors(c.engine.executors, c.engine.sshHosts, t.host);
-  const names = new Set(c.cfg.runner.coding_tiers?.escalation ?? []);
-  for (const [name, spec] of Object.entries(specs)) if (spec.coding_tier === 'escalation') names.add(name);
-  return [...names].sort().find((name) => (!specs[name]?.roles || specs[name]!.roles!.includes('impl')) && resolveExecutorFamily(name, opts) && resolveExecutorFamily(name, opts) !== author);
-}
 function ticketTags(t: TicketRecord): string[] {
   try { const raw = JSON.parse(t.tags_json || '[]') as unknown; return Array.isArray(raw) ? raw.filter((x): x is string => typeof x === 'string') : []; } catch { return []; }
 }
@@ -281,7 +272,7 @@ function escalationDiffStat(t: TicketRecord): string {
   try { return execFileSync('git', ['-C', t.worktree, 'diff', '--stat', `${t.base_sha}..${t.head_sha}`], { encoding: 'utf8', shell: false, windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'], timeout: 5000 }).trim().slice(0, 5000); } catch { return ''; }
 }
 function safeTestExpansion(t: TicketRecord, rawPaths: readonly string[]): string[] | null {
-  if (t.host !== 'local' || !rawPaths.length) return null;
+  if (t.host !== 'local' || !t.allowed_files?.length || !rawPaths.length) return null;
   const out: string[] = [];
   try {
     const root = fs.realpathSync(t.worktree);
@@ -314,8 +305,10 @@ export async function applyRunbookRules(c: Ctx, scope: { byId: ReadonlyMap<strin
     if (!t || !card) continue;
     const logs = c.store.why(id), evidence = runbookEvidence(card, reason, logs), trigger = evidence.trigger;
     if (!trigger || isHardRedlineBlocked(evidence.text).blocked || (trigger === 'review_cap_non_blocker' && !evidence.nonBlocker)) continue;
-    const expert = runbookExpert(c, t, logs);
-    const eligible = rules.filter((rule) => rule.action !== 'escalate' || (trigger === 'review_cap_non_blocker' && Boolean(expert)));
+    const canEscalate = trigger === 'review_cap_non_blocker' && (c.engine.workflow.escalation_rounds ?? 1) >= 1
+      && !logs.some((e) => e.event_type === 'escalation_dispatch') && rules.some((rule) => rule.action === 'escalate');
+    const expert = canEscalate ? c.engine.selectEscalationExpert(t) : undefined;
+    const eligible = expert ? rules : rules.filter((rule) => rule.action !== 'escalate');
     const matchCtx = { trigger, text: evidence.text, paths: evidence.paths, tags: ticketTags(t) };
     const rule = matchRunbookRule(eligible, { ...matchCtx, counts: durableRunbookCounts(c) });
     if (!rule || (rule.action === 'expand_test_scope' && trigger !== 'test_scope_expand')) continue;
@@ -334,7 +327,10 @@ export async function applyRunbookRules(c: Ctx, scope: { byId: ReadonlyMap<strin
       result = c.store.tx(() => {
         const current = matchRunbookRule(eligible, { ...matchCtx, counts: durableRunbookCounts(c) });
         if (current?.id !== rule.id || (expansion && testExpansionConflicts(c.store, id, expansion))) return { ok: false };
-        if (expansion && c.store.getTicket(id)?.state !== 'waiting_human') return { ok: false };
+        if (expansion) {
+          const cur = c.store.getTicket(id);
+          if (cur?.state !== 'waiting_human' || !cur.allowed_files?.length) return { ok: false };
+        }
         const action = rule.action === 'escalate' || rule.action === 'expand_test_scope' ? 'retry_impl' : rule.action;
         const decided = decideCardAction(c.store, card.id, action, undefined, c.engine.maxHops, c.engine.maxReview, verifiedHead, { note: rule.note });
         if (!decided.ok) return decided;

@@ -344,6 +344,11 @@ test('a false alarm confirmed by approve_override trips the affinity floor and d
   await w.engine.submitReview('T-OVERRIDE', 'gemini', 'fail', w.head(), w.openReview('T-OVERRIDE'));
   // 1 止损 / 2 误报 => 0.4，仍可注入；未获授权所以只剩 advisory。
   const { file } = armEnforce(w.root, capsule('cap_override0001', diffRule('enforce'), { verified_saves: 1, false_alarms: 2 }), { authorize: false });
+  const draftDir = path.join(w.root, 'drafts');
+  fs.mkdirSync(draftDir);
+  const drafts = ['promoted', 'missing'].map((name) => ({ ...capsule(`cap_${name}000001`, { ...diffRule('advisory'), gate_id: `gate:${name}` }), status: 'draft' as const, title: name, patch: { coder_hint: '', reviewer_rule: '', verify_guard_regex: '' } }));
+  const draftFile = (cap: Capsule) => path.join(draftDir, `${cap.capsule_id}.json`);
+  for (const cap of drafts) fs.writeFileSync(draftFile(cap), JSON.stringify(cap));
   w.commit('still.ts', 'export const still = dangerous_call(3);\n');
   await w.implRound('T-OVERRIDE');
   assert.equal((await w.engine.beginReviews('T-OVERRIDE')).ok, true);
@@ -358,6 +363,8 @@ test('a false alarm confirmed by approve_override trips the affinity floor and d
   const decided = decideCardAction(w.store, card!.id, 'approve_override', 'advisor', w.engine.maxHops, w.engine.maxReview, head);
   assert.equal(decided.ok, true, decided.err);
   assert.equal(readCapsule(file)!.fitness.false_alarms, 2, '裁决事务内不得做胶囊文件 IO');
+  const promoted = saveCapsule(drafts[0]!, w.root);
+  for (const cap of drafts) fs.unlinkSync(draftFile(cap));
   w.engine.settleGuardrailOutcomes();
   // 对账在裁决事务提交后只记一次误报：1 / 3 => 2 / 6 ≈ 0.333，跌破 0.35，规则自动降回 advisory、封签摘除。
   const after = readCapsule(file)!;
@@ -365,13 +372,18 @@ test('a false alarm confirmed by approve_override trips the affinity floor and d
   assert.equal(after.fitness.false_alarms, 3);
   assert.equal(after.guardrail!.mode, 'advisory');
   assert.equal(after.attestation, undefined);
-  const alarms = w.events('T-OVERRIDE', 'guardrail_outcome').filter((e) => e.payload.result === 'false_alarm');
+  const alarms = w.events('T-OVERRIDE', 'guardrail_outcome').filter((e) => e.payload.capsule_id === after.capsule_id && e.payload.result === 'false_alarm');
   assert.equal(alarms.length, 1);
   assert.equal(alarms[0]!.payload.evidence_kind, 'approve_override');
   assert.equal(alarms[0]!.payload.downgraded, true);
+  assert.equal(readCapsule(promoted)!.fitness.false_alarms, 1);
+  assert.deepEqual(w.events('T-OVERRIDE', 'guardrail_outcome_error').map((e) => e.summary), ['gate:missing']);
   // 幂等：重投同一裁决不重复计数。
   w.engine.guardrails.recordOverride(w.store, 'T-OVERRIDE', card!.id, 'advisor');
   assert.equal(readCapsule(file)!.fitness.false_alarms, 3);
+  fs.unlinkSync(promoted);
+  w.engine.settleGuardrailOutcomes();
+  assert.deepEqual(w.events('T-OVERRIDE', 'guardrail_outcome_error').map((e) => e.summary), ['gate:missing']);
   assert.equal(w.store.getTicket('T-OVERRIDE')!.state, 'ready_to_merge');
 });
 
@@ -414,6 +426,21 @@ test('the same 12-char error fingerprint across revisions switches the coding fa
   assert.equal(capped.ok, false);
   assert.equal(capped.reason, 'hops');
   assert.equal(w.events('T-HOPS', 'same_error_escalate').length, 0);
+  // Both ordinary fallbacks consume a required review family. Retain the original coder.
+  w.engine.reviewPool = ['claude', 'gemini'];
+  w.engine.workflow.review_mode = 'dual';
+  w.engine.codingPool = ['claude', 'codex'];
+  w.engine.executors!['kimi-escalation']!.coding_tier = 1;
+  seed('T-DUAL-FALLBACK', 1);
+  const retained = await w.engine.kick('T-DUAL-FALLBACK');
+  assert.equal(retained.ok, true, retained.reason);
+  assert.equal(w.starts.at(-1)!.executor, 'codex');
+  assert.equal(w.events('T-DUAL-FALLBACK', 'same_error_escalate').length, 0);
+  await w.engine.ingest({ schema_version: 1, dispatch_id: retained.dispatch_id!, remote: 'dead', kind: 'done', exit_code: 0, head_sha: 'c'.repeat(40) });
+  w.engine.reviewPool = ['gemini'];
+  w.engine.workflow.review_mode = 'single';
+  w.engine.codingPool = ['codex', 'claude', 'kimi-escalation'];
+  w.engine.executors!['kimi-escalation']!.coding_tier = 'escalation';
   // 常规池全部并发占满时，只要票据仍有余量且 escalation 可用，就不能在救场选择前提前返回。
   seed('T-SAME-BUSY', 1);
   for (const executor of ['codex', 'claude']) {

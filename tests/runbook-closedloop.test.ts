@@ -76,6 +76,20 @@ test('expand_test_scope appends only real test paths with an atomic annotated re
   } finally { store.db.close(); fs.rmSync(dir, { recursive: true, force: true }); }
 });
 
+test('expand_test_scope leaves a ticket without an allowlist unrestricted', async () => {
+  const { dir, repo, store, c } = fixture();
+  try {
+    const id = 'T-no-allowlist';
+    store.putTicket(ticket(id, repo, { allowed_files: undefined }));
+    scopeCard(store, id, ['tests/core.test.ts']);
+    assert.equal(await applyRunbookRules(c, scope(store, id), [EXPAND]), false);
+    assert.equal(store.getTicket(id)!.allowed_files, undefined);
+    assert.equal(store.getTicket(id)!.state, 'waiting_human');
+    assert.equal(store.listOpenCards().some((card) => card.ticket_id === id), true);
+    assert.equal(store.why(id).some((event) => event.event_type === 'runbook_auto'), false);
+  } finally { store.db.close(); fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
 test('gate_cap expands the new head’s test scope after an older production review failure', async () => {
   const { dir, repo, store, c } = fixture();
   try {

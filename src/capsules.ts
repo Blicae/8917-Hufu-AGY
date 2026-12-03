@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { attestCapsuleFitness, attestationMatches, capsulesRoot, ensureCapsuleKeyPair, readCapsulePublicKey, recomputeEpochScore, redactText, scanAndRedactCapsule, type DsseEnvelope } from './capsules-crypto.ts';
 import type { GuardrailRule } from './guardrails.ts';
+import { fileMatchesAllowed } from './types.ts';
 
 /** 兵书残页：跨项目沉淀的「失败 → 修复」经验页。派单前纯代码确定性匹配注入，未命中零 Token 负担。 */
 export type CapsuleScope = 'worker' | 'orchestrator';
@@ -28,11 +29,6 @@ export const capsuleTitle = (c: Pick<Capsule, 'stack_bucket' | 'patch'>): string
   const sentence = hint.match(/^.*?[。！？.!?]/u)?.[0] ?? hint.split(/\r?\n/, 1)[0] ?? '';
   return clip(`${c.stack_bucket}: ${sentence}`, 80);
 };
-
-const globRe = (glob: string): RegExp => new RegExp(`${escapeRe(glob).replace(/\\\*\\\*\//g, "(?:.*/)?").replace(/\\\*\\\*/g, ".*").replace(/\\\*/g, "[^/]*")}$`);
-const globHit = (globs: readonly string[], files: readonly string[]): boolean => globs.some((g) => files.some((f) => {
-  try { return globRe(g).test(f.replace(/\\/g, '/')); } catch { return false; }
-}));
 
 export interface CapsuleQuery { text: string; scope?: CapsuleScope; engines?: readonly string[]; platforms?: readonly string[]; files?: readonly string[]; stack_bucket?: string; dep_major?: string | null; dir?: string; root?: string; now?: Date }
 export interface CapsuleSummary extends Record<string, unknown> { capsule_id: string; scope: CapsuleScope; stack_bucket: string; status: 'active' | 'draft' | 'stale' | 'tripped'; confidence: number; verified_saves: number; false_alarms: number; last_verified_at: string; stale: boolean; tripped: boolean; file: string }
@@ -104,7 +100,7 @@ export function selectCapsules(q: CapsuleQuery): { capsules: Capsule[]; markdown
         if (err?.test(text) || err?.test(normalizeErrorText(text))) score += 3;
         if (c.match.engines.some((e) => q.engines?.includes(e))) score += 1;
         if (c.match.platforms.includes(process.platform) && c.match.platforms.length) score += 1;
-        if (globHit(c.match.file_globs, q.files ?? [])) score += 2;
+        if (q.files?.some((file) => fileMatchesAllowed(file, c.match.file_globs))) score += 2;
         if (q.stack_bucket && c.stack_bucket === q.stack_bucket) score += 1;
         if (score > 0) scored.push({ c, score, rank: status === 'draft' ? 1 : 0 });
       } catch { /* 单页损坏隔离：跳过该页，不影响其余残页与派单 */ }

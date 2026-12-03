@@ -649,6 +649,8 @@ test('familyOf maps model families and review_mode selects or fail-closes', asyn
   assert.deepEqual(mattRun.executors, ['codex']);
   const mattDispatch = matt.store.inflight().find((d) => d.ticket_id === 'tm')!;
   const reviewPrompt = fs.readFileSync(path.join(path.dirname(mattDispatch.receipt_path), 'review-prompt.md'), 'utf8');
+  assert.match(reviewPrompt, /基于提示词附带的 `Inline Diff` 审查/);
+  assert.doesNotMatch(reviewPrompt, /不存在的 Inline Diff/);
   assert.match(reviewPrompt, /Standards/);
   assert.match(reviewPrompt, /Spec/);
   assert.match(reviewPrompt, /高风险阻塞项/);
@@ -681,6 +683,10 @@ test('familyOf maps model families and review_mode selects or fail-closes', asyn
   assert.equal(card.kind, 'error');
   assert.match(card.body, /非作者家族审查器/);
   assert.equal(closed.ad.calls.some((c) => c.startsWith('start:')), false);
+  // Older persisted state may re-enter the same revision with its card already on disk.
+  closed.store.saveTicket({ ...closed.store.getTicket('tc')!, state: 'queued' });
+  assert.equal((await closed.engine.beginReviews('tc')).reason, 'self_review');
+  assert.equal(closed.store.listOpenCards().filter((row) => row.id === 'card:tc:no_reviewer:1').length, 1);
   closed.store.db.close();
 });
 

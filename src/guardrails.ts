@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { evaluateCapsuleAffinity, normalizeErrorText, readCapsule, type Capsule } from './capsules.ts';
 import { attestationMatches, capsuleContentDigest, readCapsulePublicKey, scanAndRedactCapsule } from './capsules-crypto.ts';
+import { fileMatchesAllowed } from './types.ts';
 
 export type GuardrailPhase = 'pre_dispatch' | 'pre_review' | 'pre_merge' | 'post_outcome';
 export type GuardrailMode = 'advisory' | 'enforce';
@@ -42,39 +43,49 @@ const exactKeys = (v: Record<string, unknown>, allowed: readonly string[]): bool
   const keys = Object.keys(v);
   return keys.every((k) => allowed.includes(k)) && allowed.every((k) => BASE_KEYS.includes(k) || k in v);
 };
-interface Quantifier { length: number; kind: 'unbounded' | 'optional' | 'fixed' | 'ranged' }
+interface Quantifier { length: number; kind: 'unbounded' | 'optional' | 'fixed' | 'ranged'; count?: number }
 const quantifierAt = (s: string, at: number): Quantifier | null => {
   const ch = s[at];
   if (ch === '*' || ch === '+') return { length: 1, kind: 'unbounded' };
   if (ch === '?') return { length: 1, kind: 'optional' };
-  const brace = /^\{\d+(,\d*)?\}/.exec(s.slice(at))?.[0];
-  return brace ? { length: brace.length, kind: brace.includes(',') ? 'ranged' : 'fixed' } : null;
+  const brace = /^\{(\d+)(,\d*)?\}/.exec(s.slice(at));
+  return brace ? { length: brace[0].length, kind: brace[2] ? 'ranged' : 'fixed', count: Number(brace[1]) } : null;
 };
 const MAX_UNBOUNDED_QUANTIFIERS = 1, MAX_OPTIONAL_QUANTIFIERS = 4;
+const MAX_ALTERNATIONS = 4, MAX_COUNTED_REPEAT = 64;
 
 /**
  * 静态拒绝可致指数回溯的形态：嵌套量词、带量词或重复分支的分组再被量化、相邻重复原子、区间量词 `{n,m}`、反向引用、后顾，
- * 以及全模式多于 1 个无界量词或多于 4 个可选量词（分段重叠重复段因此整体被拒）。
+ * 全模式最多 1 个无界量词、4 个可选量词和 4 个分支符，单个定次量词最多重复 64 次。
  * 通过后仅用无多行、无全局状态的原生正则逐行匹配。
  */
 export const safeGuardrailRegex = (pattern: string): RegExp | null => {
   if (!pattern || pattern.length > 160 || /[\r\n]/.test(pattern)) return null;
   const groups: Array<{ quantified: boolean; alternation: boolean }> = [];
-  let inClass = false, unbounded = 0, optional = 0, quantifierEnd = -1;
+  let inClass = false, unbounded = 0, optional = 0, alternations = 0;
+  let quantifierEnd = -1, lazyUnboundedAt = -1;
   const apply = (q: Quantifier, at: number): boolean => {
-    if (at === quantifierEnd || q.kind === 'ranged') return false;
+    if (at === quantifierEnd || q.kind === 'ranged' || (q.count ?? 0) > MAX_COUNTED_REPEAT) return false;
     if (q.kind === 'unbounded' && ++unbounded > MAX_UNBOUNDED_QUANTIFIERS) return false;
     if (q.kind === 'optional' && ++optional > MAX_OPTIONAL_QUANTIFIERS) return false;
     quantifierEnd = at + q.length;
+    if (q.kind === 'unbounded') lazyUnboundedAt = quantifierEnd;
     return true;
   };
   for (let i = 0; i < pattern.length; i++) {
     const ch = pattern[i];
-    if (ch === '\\') { if (/[1-9]/.test(pattern[i + 1] ?? '')) return null; i++; quantifierEnd = -1; continue; }
+    if (ch === '\\') {
+      if (/[1-9]/.test(pattern[i + 1] ?? '') || (!inClass && pattern.startsWith('\\k<', i))) return null;
+      i++; quantifierEnd = -1; continue;
+    }
     if (inClass) { if (ch === ']') inClass = false; continue; }
     if (ch === '[') { inClass = true; quantifierEnd = -1; continue; }
     if (ch === '(') { if (/^\(\?<[=!]/.test(pattern.slice(i, i + 4))) return null; groups.push({ quantified: false, alternation: false }); quantifierEnd = -1; continue; }
-    if (ch === '|' && groups.length) { groups[groups.length - 1]!.alternation = true; continue; }
+    if (ch === '|') {
+      if (++alternations > MAX_ALTERNATIONS) return null;
+      if (groups.length) groups[groups.length - 1]!.alternation = true;
+      continue;
+    }
     if (ch === ')') {
       const group = groups.pop();
       if (!group) return null;
@@ -90,7 +101,7 @@ export const safeGuardrailRegex = (pattern: string): RegExp | null => {
     }
     const q = quantifierAt(pattern, i);
     if (!q) { quantifierEnd = -1; continue; }
-    if (ch === '?' && (pattern[i - 1] === '*' || pattern[i - 1] === '+')) { quantifierEnd = i + 1; continue; }
+    if (ch === '?' && i === lazyUnboundedAt) { quantifierEnd = i + 1; continue; }
     if (!apply(q, i)) return null;
     if (groups.length) groups[groups.length - 1]!.quantified = true;
     i += q.length - 1;
@@ -122,11 +133,6 @@ export function validateGuardrailRule(value: unknown): string | null {
 }
 
 export const errorFingerprint = (text: string): string => crypto.createHash('sha256').update(normalizeErrorText(text)).digest('hex').slice(0, 12);
-const escapeRe = (s: string): string => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-const globRe = (glob: string): RegExp => new RegExp(`^${escapeRe(glob).replace(/\\\*\\\*\//g, '(?:.*/)?').replace(/\\\*\\\*/g, '.*').replace(/\\\*/g, '[^/]*')}$`);
-const globHit = (globs: readonly string[], files: readonly string[]): boolean => globs.some((g) => files.some((f) => {
-  try { return globRe(g).test(f.replace(/\\/g, '/')); } catch { return false; }
-}));
 /** 两道确定性上限：静态校验仍放行未锚定的单个无界量词，其失败匹配最坏随行长二次增长，故不求值超长行并限制累计扫描量。 */
 const MAX_REGEX_LINE = 16_384, MAX_REGEX_TOTAL_CHARS = 262_144;
 /**
@@ -158,7 +164,7 @@ const addedLines = (diff: string): string[] => {
 
 function matched(rule: GuardrailRule, context: GuardrailContext): Pick<GuardrailDecision, 'action' | 'reason' | 'fingerprint' | 'exclude_family'> {
   if (rule.predicate === 'requires_check') {
-    if (!globHit(rule.file_globs, context.files ?? [])) return { action: 'allow' };
+    if (!context.files?.some((file) => fileMatchesAllowed(file, rule.file_globs))) return { action: 'allow' };
     const ok = context.checks?.some((c) => c.check_id === rule.check_id && c.trusted
       && (c.passed === true || c.status === 'passed' || (context.phase === 'pre_dispatch' && (c.declared === true || c.status === 'declared'))));
     return ok ? { action: 'allow' } : { action: 'advise', reason: `required_check:${rule.check_id}` };
@@ -291,7 +297,7 @@ function withOutcomeLock<T>(file: string, run: () => T): T {
 export function recordGuardrailOutcome(
   capsuleFile: string, outcome: GuardrailOutcome,
   opts: { now?: Date; resolveEvidence: (evidence: GuardrailOutcomeEvidence) => GuardrailEvidenceRecord | null },
-): { written: boolean; duplicate: boolean; capsule: Capsule } {
+): { written: true; duplicate: false; capsule: Capsule } | { written: false; duplicate: true; capsule: Capsule | null } {
   const now = (opts.now ?? new Date()).getTime();
   if (!settledEvidence(outcome.evidence, outcome, now)) throw new Error('guardrail outcome requires settled identity-bound independent review or human approve_override evidence');
   if (!opts.resolveEvidence || !confirmedEvidence(outcome.evidence, opts.resolveEvidence(outcome.evidence))) throw new Error('guardrail outcome evidence is not confirmed as decided by the host record');
@@ -300,6 +306,11 @@ export function recordGuardrailOutcome(
   const dir = path.dirname(capsuleFile), ledgerFile = path.join(dir, 'guardrail-outcomes.json'), key = outcomeKey(outcome);
   return withOutcomeLock(path.join(dir, 'guardrail-outcomes.lock'), () => {
     const ledger = readLedger(ledgerFile);
+    const existing = ledger.entries.find((entry) => entry.key === key);
+    if (existing?.abandoned) throw new Error('guardrail outcome abandoned: capsule changed outside the outcome journal');
+    if (existing && existing.applied !== false) {
+      return { written: false, duplicate: true, capsule: existing.after ?? readCapsule(capsuleFile) };
+    }
     let capsule = readCapsule(capsuleFile);
     if (!capsule) throw new Error('guardrail capsule unavailable');
     // 先收敛同一胶囊的全部待应用条目，再处理新结局：B 不会越过崩溃的 A 写入，A 重投时也不会卡在恢复冲突。
@@ -312,7 +323,6 @@ export function recordGuardrailOutcome(
       pending.applied = true; recovered = true;
     }
     if (recovered) writeJsonAtomic(ledgerFile, ledger);
-    const existing = ledger.entries.find((e) => e.key === key);
     if (existing?.abandoned) throw new Error('guardrail outcome abandoned: capsule changed outside the outcome journal');
     if (existing) return { written: false, duplicate: true, capsule };
     if (!capsule.guardrail || capsule.guardrail.gate_id !== outcome.gate_id || capsuleContentDigest(capsule) !== outcome.capsule_digest) throw new Error('guardrail outcome identity mismatch');

@@ -256,7 +256,8 @@ export interface GuardrailRuntimeOptions { root?: string; authorizations?: reado
 export interface CapsuleInjection { capsules: Capsule[]; capsule_ids: string[]; markdown: string }
 export interface SameErrorEscalation { fingerprint: string; revisions: number[]; exclude_family: string }
 export interface PreReviewFacts { head_sha: string; verify_output?: string; files?: string[]; diff?: string; verified: boolean }
-interface DecisionRow { capsule_id: string; status: string; revision: number; head_sha: string; capsule_digest: string; gate_id: string; file: string; enforce: boolean }
+interface DecisionRow { capsule_id: string; revision: number; head_sha: string; capsule_digest: string; gate_id: string; file: string; enforce: boolean }
+const terminalOutcomeError = /^(?:invalid guardrail outcome identity|guardrail capsule unavailable|guardrail outcome (?:abandoned:|identity mismatch|requires |evidence is not |result is not ))/;
 const resultOf = (e: GuardrailOutcomeEvidence): GuardrailOutcome['result'] => e.kind === 'approve_override' ? 'false_alarm' : e.verdict === 'fail' ? 'verified_save' : 'false_alarm';
 const MAX_AUTO_REWORK = 2, MAX_DIFF_CHARS = 262_144;
 const payloadOf = (text: string): Record<string, unknown> => {
@@ -476,18 +477,37 @@ export class GuardrailRuntime {
   }
 
   private outcomeRows(store: HufuStore, ticketId: string, revision: number, headSha: string): DecisionRow[] {
-    const seen = new Set<string>(), rows: DecisionRow[] = [];
+    const settled = new Set<string>(), unavailable = new Set<string>(), decisions = new Map<string, DecisionRow>();
+    const keyOf = (capsule: string, gate: string, digest: unknown) => JSON.stringify([capsule, gate, digest ?? null]);
     for (const event of store.why(ticketId)) {
       const p = payloadOf(event.payload_json);
-      if (event.event_type !== 'guardrail_decision' || p.phase !== 'pre_review' || p.revision !== revision || p.head_sha !== headSha) continue;
+      if (p.revision !== revision || p.head_sha !== headSha || typeof p.capsule_id !== 'string') continue;
+      if (event.event_type === 'guardrail_outcome' || (event.event_type === 'guardrail_outcome_error' && p.terminal === true)) {
+        const gate = typeof p.gate_id === 'string' ? p.gate_id : event.summary.slice(0, event.summary.lastIndexOf(':'));
+        settled.add(keyOf(p.capsule_id, gate, p.capsule_digest));
+        continue;
+      }
+      if (event.event_type === 'guardrail_outcome_error' && p.terminal === undefined && typeof p.error === 'string') {
+        const key = keyOf(p.capsule_id, event.summary, p.capsule_digest);
+        // 旧版的「胶囊不可用」可以由本版的升格路径回退恢复。
+        if (p.error === 'guardrail capsule unavailable') unavailable.add(key);
+        else if (terminalOutcomeError.test(p.error)) settled.add(key);
+        continue;
+      }
+      if (event.event_type !== 'guardrail_decision' || p.phase !== 'pre_review') continue;
       if (p.action !== 'advise' && p.action !== 'block') continue;
-      if (typeof p.capsule_id !== 'string' || typeof p.capsule_digest !== 'string' || typeof p.gate_id !== 'string') continue;
-      const key = `${p.capsule_digest}:${p.gate_id}`;
-      if (seen.has(key)) continue;
-      seen.add(key);
-      rows.push({ capsule_id: p.capsule_id, status: String(p.status), revision, head_sha: headSha, capsule_digest: p.capsule_digest, gate_id: p.gate_id, file: this.capsuleFile(p.capsule_id, p.status === 'draft'), enforce: p.mode === 'enforce' });
+      if (typeof p.capsule_digest !== 'string' || typeof p.gate_id !== 'string') continue;
+      const key = JSON.stringify([p.capsule_digest, p.gate_id]);
+      if (decisions.has(key)) continue;
+      let file = this.capsuleFile(p.capsule_id, p.status === 'draft');
+      if (p.status === 'draft' && !fs.existsSync(file)) file = this.capsuleFile(p.capsule_id);
+      decisions.set(key, { capsule_id: p.capsule_id, revision, head_sha: headSha, capsule_digest: p.capsule_digest, gate_id: p.gate_id, file, enforce: p.mode === 'enforce' });
     }
-    return rows;
+    return [...decisions.values()].filter((row) => {
+      const key = keyOf(row.capsule_id, row.gate_id, row.capsule_digest), legacy = keyOf(row.capsule_id, row.gate_id, null);
+      if (settled.has(key) || settled.has(legacy)) return false;
+      return !(unavailable.has(key) || unavailable.has(legacy)) || fs.existsSync(row.file);
+    });
   }
 
   private reviewRecord(store: HufuStore, dispatchId: string, verdict: 'pass' | 'fail'): GuardrailEvidenceRecord | null {
@@ -528,12 +548,14 @@ export class GuardrailRuntime {
 
   private apply(store: HufuStore, ticketId: string, rows: readonly DecisionRow[], evidenceOf: (row: DecisionRow) => GuardrailOutcomeEvidence, resolveEvidence: (e: GuardrailOutcomeEvidence) => GuardrailEvidenceRecord | null): void {
     for (const row of rows) {
+      const identity = { capsule_id: row.capsule_id, capsule_digest: row.capsule_digest, gate_id: row.gate_id, revision: row.revision, head_sha: row.head_sha };
       try {
         const evidence = evidenceOf(row), result = resultOf(evidence);
-        const { written, capsule } = recordGuardrailOutcome(row.file, { ticket_id: ticketId, revision: row.revision, head_sha: row.head_sha, capsule_digest: row.capsule_digest, gate_id: row.gate_id, result, evidence }, { resolveEvidence });
-        if (written) store.audit(ticketId, 'guardrail_outcome', `${row.gate_id}:${result}`, null, { capsule_id: row.capsule_id, revision: row.revision, head_sha: row.head_sha, result, evidence_kind: evidence.kind, downgraded: row.enforce && capsule.guardrail?.mode === 'advisory' });
+        const { written, capsule } = recordGuardrailOutcome(row.file, { ticket_id: ticketId, ...identity, result, evidence }, { resolveEvidence });
+        if (written) store.audit(ticketId, 'guardrail_outcome', `${row.gate_id}:${result}`, null, { ...identity, result, evidence_kind: evidence.kind, downgraded: row.enforce && capsule.guardrail?.mode === 'advisory' });
       } catch (e) {
-        store.audit(ticketId, 'guardrail_outcome_error', row.gate_id, null, { capsule_id: row.capsule_id, revision: row.revision, head_sha: row.head_sha, error: (e as Error).message.slice(0, 160) });
+        const error = (e as Error).message.slice(0, 160);
+        store.audit(ticketId, 'guardrail_outcome_error', row.gate_id, null, { ...identity, error, terminal: terminalOutcomeError.test(error) });
       }
     }
   }

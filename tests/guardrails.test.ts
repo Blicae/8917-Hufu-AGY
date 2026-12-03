@@ -138,6 +138,17 @@ test('regex scanning stays bounded: oversized lines and the cumulative cap fail 
   assert.ok(performance.now() - started < 2_000, 'bounded scan stays fast');
 });
 
+test('guardrail regex caps alternations and fixed repeats across groups', () => {
+  const validate = (regex: string) => validateGuardrailRule({ ...forbid(), regex });
+  assert.equal(validate(String.raw`^[a|b]{64}\|(a|b|c|d|e)$`), null);
+  assert.equal(validate('a|b|c|d|e|f'), 'unsafe_regex');
+  assert.equal(validate('(a|b|c)(d|e|f)|g|h'), 'unsafe_regex');
+  assert.equal(validate('a{65}'), 'unsafe_regex');
+  assert.equal(validate('(ab){00065}'), 'unsafe_regex');
+  assert.equal(validate(String.raw`\*?a\+?b\*?c\+?d\*?`), 'unsafe_regex');
+  assert.equal(validate(String.raw`(?<letter>a)\k<letter>`), 'unsafe_regex');
+});
+
 test('anchored regexes keep whole-line semantics: oversized lines neither fake a line start nor hide a span', () => {
   const rule = (regex: string): GuardrailRule => ({ ...forbid('advisory'), predicate: 'verify_output_regex_forbid', regex });
   const at = (regex: string, verify_output: string) => evaluateGuardrail(rule(regex), { phase: 'pre_merge', verify_output });
@@ -179,6 +190,11 @@ test('requires_check uses matching write sets and trusted host evidence; repeate
   const base = { phase: 'pre_review' as const, files: ['src/a.ts'] };
   assert.equal(evaluateGuardrail(check, base).action, 'advise');
   assert.equal(evaluateGuardrail(check, { ...base, files: ['docs/a.md'] }).action, 'allow');
+  assert.equal(evaluateGuardrail({ ...check, file_globs: ['src'] }, { ...base, files: ['src\\lib\\a.ts'] }).action, 'advise');
+  assert.equal(evaluateGuardrail(check, { ...base, files: ['nested/src/a.ts'] }).action, 'allow');
+  const deep = { ...check, file_globs: [`src/${'**/'.repeat(16)}x`] };
+  assert.equal(evaluateGuardrail(deep, { ...base, files: [`src/${'deep/'.repeat(24)}miss`] }).action, 'allow');
+  assert.equal(evaluateGuardrail(deep, { ...base, files: ['src/deep/x'] }).action, 'advise');
   assert.equal(evaluateGuardrail({ ...check, file_globs: ['src/**'] }, { ...base, files: ['src/lib/a.ts'] }).action, 'advise');
   assert.equal(evaluateGuardrail(check, { ...base, checks: [{ check_id: 'typecheck', passed: true, trusted: false }] }).action, 'advise');
   assert.equal(evaluateGuardrail(check, { ...base, checks: [{ check_id: 'typecheck', passed: true, trusted: true }] }).action, 'allow');
@@ -309,6 +325,7 @@ test('outcome attribution accepts only settled evidence confirmed by the host re
   assert.equal(readCapsule(file)!.fitness.verified_saves, 4);
   assert.equal(readCapsule(file)!.fitness.false_alarms, 0);
   const cleared = recordGuardrailOutcome(file, { ...base, revision: 3, head_sha: 'd'.repeat(40), result: 'false_alarm', evidence: reviewEvidence({ ...base, revision: 3, head_sha: 'd'.repeat(40) }, { review_dispatch_id: 'dispatch-5', verdict: 'pass' }) }, settled);
+  assert.equal(cleared.written, true);
   assert.equal(cleared.capsule.fitness.false_alarms, 1);
   assert.equal(cleared.capsule.fitness.verified_saves, 4);
 
@@ -318,6 +335,7 @@ test('outcome attribution accepts only settled evidence confirmed by the host re
   fs.writeFileSync(weakFile, JSON.stringify(weakSigned));
   const weakBase = { ticket_id: 'T2', revision: 1, head_sha: 'b'.repeat(40), capsule_digest: capsuleContentDigest(weakSigned), gate_id: weakRule.gate_id };
   const alarm = recordGuardrailOutcome(weakFile, { ...weakBase, result: 'false_alarm', evidence: overrideEvidence(weakBase) }, settled);
+  assert.equal(alarm.written, true);
   assert.equal(alarm.capsule.guardrail!.mode, 'advisory');
   assert.equal(evaluateCapsuleAffinity(alarm.capsule).tripped, true);
   assert.equal(alarm.capsule.attestation, undefined, 'mode change invalidates the old content seal');
@@ -395,6 +413,19 @@ const crashSetup = (ticket_id: string) => {
   return { root, file, base, outcome: { ...base, result: 'verified_save' as const, evidence: reviewEvidence(base) }, opts: { now: NOW, resolveEvidence: (e: GuardrailOutcomeEvidence) => hostRecord(e) } };
 };
 
+test('an applied outcome can be redelivered after the capsule is archived', () => {
+  const { root, file, outcome, opts } = crashSetup('T-archived');
+  const original = recordGuardrailOutcome(file, outcome, opts);
+  fs.renameSync(file, `${file}.archived`);
+  assert.deepEqual(recordGuardrailOutcome(file, outcome, opts), {
+    written: false, duplicate: true, capsule: original.capsule,
+  });
+  const ledgerFile = path.join(root, 'guardrail-outcomes.json');
+  const { entries: [{ key, result, evidence_kind, at }] } = JSON.parse(fs.readFileSync(ledgerFile, 'utf8'));
+  fs.writeFileSync(ledgerFile, JSON.stringify({ schema_version: 1, entries: [{ key, result, evidence_kind, at }] }));
+  assert.deepEqual(recordGuardrailOutcome(file, outcome, opts), { written: false, duplicate: true, capsule: null });
+});
+
 test('outcome journal recovers a crash between capsule and ledger writes without double counting', (t) => {
   const { root, file, outcome, opts } = crashSetup('T-crash');
   const rename = fs.renameSync;
@@ -409,7 +440,7 @@ test('outcome journal recovers a crash between capsule and ledger writes without
   const recovered = recordGuardrailOutcome(file, outcome, opts);
   assert.equal(recovered.duplicate, true);
   assert.equal(readCapsule(file)!.fitness.verified_saves, 4);
-  assert.equal(recordGuardrailOutcome(file, outcome, opts).capsule.fitness.verified_saves, 4);
+  assert.equal(recordGuardrailOutcome(file, outcome, opts).capsule?.fitness.verified_saves, 4);
   const ledger = JSON.parse(fs.readFileSync(path.join(root, 'guardrail-outcomes.json'), 'utf8')) as { entries: Array<{ applied: boolean }> };
   assert.deepEqual(ledger.entries.map((e) => e.applied), [true]);
 });
@@ -441,7 +472,7 @@ test('two processes delivering the same outcome serialize on the ledger lock', a
   const source = `import { recordGuardrailOutcome } from ${JSON.stringify(moduleUrl)}; const [file, raw, record] = process.argv.slice(1); recordGuardrailOutcome(file, JSON.parse(raw), { resolveEvidence: () => JSON.parse(record) });`;
   const args = [file, JSON.stringify(outcome), JSON.stringify(hostRecord(outcome.evidence))];
   const deliver = (): Promise<void> => new Promise((resolve, reject) => {
-    const child = spawn(process.execPath, ['--input-type=module', '--eval', source, ...args], { shell: false, stdio: ['ignore', 'ignore', 'pipe'] });
+    const child = spawn(process.execPath, ['--input-type=module', '--eval', source, ...args], { shell: false, windowsHide: true, stdio: ['ignore', 'ignore', 'pipe'] });
     let stderr = ''; child.stderr.on('data', (chunk) => { stderr += String(chunk); });
     child.once('error', reject); child.once('close', (code) => code === 0 ? resolve() : reject(new Error(stderr || `child exit ${code}`)));
   });

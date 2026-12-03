@@ -177,7 +177,11 @@ export function decideCardAction(store: HufuStore, cardId: string, decision: str
       arr.push('same_head_nudge: 上轮未产生新提交，请实际修改代码并执行 git add / git commit 生成新 HEAD 后交回。');
     }
     t.pending_input_json = withNote(t, JSON.stringify(arr));
-    if (Number(openCu) === 0) t.state = Number(openOther) > 0 ? 'waiting_human' : 'queued';
+    if (Number(openCu) === 0) {
+      t.state = Number(openOther) > 0 ? 'waiting_human' : 'queued';
+      const noReviewer = meta?.kind === 'error' && /^card:.+:no_reviewer:\d+$/.test(cardId);
+      if (t.state === 'queued' && (sameHead || noReviewer)) t.revision += 1;
+    }
     store.saveTicket(t);
   });
   // 裁决没落地时批注也没落地：不回报 annotated。
