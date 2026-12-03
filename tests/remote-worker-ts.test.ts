@@ -260,3 +260,41 @@ test('verify-patch enforces scope and assertion invariants in a clean detached r
     fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 });
+
+test('remote timeout ignores heartbeat frames and grants grace for work in progress', async (t) => {
+  ensureBuilt();
+  const tmp = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'hufu-ts-progress-')));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }));
+  const prompt = path.join(tmp, 'prompt.md'), runs = path.join(tmp, 'runs');
+  fs.writeFileSync(prompt, 'test timeout accounting');
+  async function run(program: string, dispatch_id: string) {
+    const wt = path.join(tmp, dispatch_id);
+    initRepo(wt);
+    const env = {
+      executors: { node: { command: process.execPath, args: ['-e', program], prompt_mode: 'stdin' as const } },
+      sshHosts: { box: { ssh_host: 'compute.example.test', runs_dir: runs } },
+    };
+    const req = { host: 'box', dispatch_id, worktree: wt, branch: 'main', prompt_path: prompt, receipt_path: path.join(tmp, dispatch_id + '.json'), executor: 'node', role: 'impl', timeout_ms: 2400 };
+    const started = out(await runSshOp('start', req, env, localNodeExec));
+    assert.equal(started.remote, 'alive', JSON.stringify(started));
+    await until(async () => {
+      const status = out(await runSshOp('status', req, env, localNodeExec));
+      return status.remote === 'dead' ? status : null;
+    });
+    const dir = fs.readdirSync(runs).find((x) => x.startsWith(dispatch_id + '_'))!;
+    return JSON.parse(fs.readFileSync(path.join(runs, dir, 'result.json'), 'utf8')) as Out;
+  }
+  const heartbeat = 'let i=0; setInterval(()=>{console.log(JSON.stringify({type:"heartbeat",tick:i}));console.error("keepalive "+ (++i));},150);';
+  const finish = 'setTimeout(()=>process.exit(0),3200);';
+  const [fake, output, file] = await Promise.all([
+    run(heartbeat + finish, 'heartbeat'),
+    run(heartbeat + 'setTimeout(()=>console.log("Updated parser assertions"),2200);' + finish, 'output'),
+    run(heartbeat + 'setTimeout(()=>require("node:fs").writeFileSync("progress.txt","changed"),2200);' + finish, 'file'),
+  ]);
+  assert.match(fake.stdout, /"type":"heartbeat"/);
+  assert.equal(fake.timed_out, true, JSON.stringify(fake));
+  assert.equal(output.timed_out, false, JSON.stringify(output));
+  assert.equal(output.exit_code, 0);
+  assert.equal(file.timed_out, false, JSON.stringify(file));
+  assert.equal(file.exit_code, 0);
+});

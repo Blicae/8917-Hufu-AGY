@@ -261,3 +261,29 @@ test('Recent429Tracker expires hits outside the 60s window', () => {
   assert.equal(tracker.totalCount(t0 + 62_000), 0);
   assert.equal(tracker.count('nobody', t0), 0);
 });
+
+test('split host caps admit review when 11 implementations are active, including warm zones', () => {
+  const healthy = {
+    host: 'local', sampled_at: new Date().toISOString(), zone: 'green' as const,
+    cpu_cores: 16, load1: 1, load_ratio: 0.1,
+    mem_total_gib: 32, mem_avail_gib: 24, mem_used_pct: 25,
+    disk_avail_gib: 100, disk_used_pct: 20, in_flight: 11, recent_429_count_60s: 0,
+  };
+  const cfg = { max_concurrency: 11, max_review_concurrency: 4 };
+  const reviewing = { inFlight: 11, roleInFlight: 0, role: 'review' as const, recent429: 0 };
+  assert.equal(evaluateAdmission(healthy, cfg, reviewing).allowCount, 4);
+  for (const [probe, reason] of [
+    [{ ...healthy, load_ratio: 1.5 }, 'load_warm'],
+    [{ ...healthy, mem_avail_gib: 3.4 }, 'mem_warm'],
+    [{ ...healthy, disk_used_pct: 86 }, 'disk_warm'],
+  ] as const) {
+    const decision = evaluateAdmission(probe, cfg, reviewing);
+    assert.equal(decision.reason, reason);
+    assert.equal(decision.allowCount, 1);
+    assert.equal(evaluateAdmission(probe, cfg, { ...reviewing, roleInFlight: 1 }).allowCount, 0);
+  }
+  assert.equal(evaluateAdmission(healthy, cfg, { ...reviewing, recent429: 1 }).allowCount, 0);
+  assert.equal(evaluateAdmission({ ...healthy, load_ratio: 2 }, cfg, reviewing).allowCount, 0);
+  assert.equal(evaluateAdmission(healthy, { max_concurrency: 11 }, reviewing).allowCount, 0);
+  assert.equal(evaluateAdmission(null, { ...cfg, burst_step: 4 }, { ...reviewing, role: 'impl', roleInFlight: 7 }).allowCount, 4);
+});

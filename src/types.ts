@@ -45,6 +45,7 @@ export interface RunbookRule {
 }
 export interface WorkflowConfig {
   review_mode: ReviewMode; review_executors: string[];
+  review_group_mode?: 'serial' | 'context_only';
   auto_detect_skills: boolean; enabled_skills: string[]; extra_instructions: string[];
   auto_merge?: boolean; auto_publish_mr?: boolean; final_verify_commands?: string[][]; escalation_rounds?: 0 | 1 | 2;
 }

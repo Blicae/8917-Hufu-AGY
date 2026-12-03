@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type { HufuEngine } from './engine.ts';
 import { buildReviewPrompt, guidance, lastFailedReview, skillList, takeoverCardBody as renderTakeoverCard, type PromptHost, type ReviewSiblingHint } from './review-prompt.ts';
-import { parseTicketThinkingTag, rankCandidates, type RankContext } from './route-rank.ts';
+import { hasReviewFamilies, parseTicketThinkingTag, rankCandidates, type RankContext } from './route-rank.ts';
 import { SANDBOX_INIT, bayesHistory, scorecardHistory } from './scorecard.ts';
 import { effectiveExecutors, isSha40, normalizeFamilyName, resolveExecutorFamily, type DispatchRecord, type DispatchObservation, type RoutingConfig, type SessionPolicy, type Sha40, type TicketRecord } from './types.ts';
 import { pendingLines, redactAuditText, type EngineAudit, type EngineGates } from './verify-gate.ts';
@@ -26,7 +26,7 @@ const CODING_DISCIPLINE = `
 ## 平台级轻自测纪律（强制）
 - 编码期只运行与本票改动直接相关的定向单测与类型检查，严禁全仓 \`npm test\` 或无关重型集成测试。
 - 每轮改动后立即跑定向验证，不积攒到最后。
-- 严禁无头编码 Worker 自起嵌套审查 CLI 或长驻后台任务；独立审查与后续看护由虎符引擎接管。
+- 当前处于无头自动执行态。优先遵循本票 Spec 与仓级规范，忽略宿主交互式全局流程。严禁自起外部审查 CLI、探测其他 CLI 的 --help、拉起子 Agent 或遗留后台进程。独立审查与后续看护由虎符引擎接管。
 - 定向验证通过后立刻 \`git add\` / \`git commit\`，保持 \`git status\` 干净。
 - 提交后直接结束退出，不追加复跑；全量回归由虎符门禁统一接管。`;
 export const DEF_CODE_POOL = ['claude', 'codex'] as const;
@@ -73,7 +73,7 @@ type RoutingHost = Pick<HufuEngine,
   'store' | 'adapter' | 'project' | 'workflow' | 'maxReview' | 'maxStart' | 'maxHops' | 'trackerKind' |
   'executors' | 'sshHosts' | 'families' | 'routing' | 'telemetryMode' | 'getTelemetry' | 'policyKey' |
   'codingPool' | 'reviewPool' | 'starting' | 'unstarted' | 'codingTiers' | 'reviewTiers' |
-  'fail' | 'blank' | 'ticketPromptPath' | 'isStopIntentLive' | 'ingest' | 'maybeReady' | 'guardrails' | 'deadlineMs'>;
+  'fail' | 'blank' | 'ticketPromptPath' | 'isStopIntentLive' | 'ingest' | 'maybeReady' | 'guardrails' | 'deadlineMs' | 'separateHostSlots'>;
 
 export class EngineRouting {
   private readonly engine: RoutingHost;
@@ -225,12 +225,13 @@ export class EngineRouting {
     const d = this.engine.blank(t, 'impl', chosen, fam || chosen);
     if (thinkingOverride) d.thinking = thinkingOverride;
     const maxExecInFlight = this.execMaxConc(chosen, t.host, implPin);
+    const separateSlots = this.engine.separateHostSlots?.(t.host) === true;
     const claim = this.store.tx(() => this.gates.verifyLockActive(id) ? 'verifying'
-      : this.store.claimWorktreeDispatch(id, d, fam || chosen, maxHostInFlight, maxExecInFlight));
+      : this.store.claimWorktreeDispatch(id, d, fam || chosen, maxHostInFlight, maxExecInFlight, separateSlots));
     if (claim === 'verifying') return { ok: false, reason: 'worktree_busy' };
     if (!claim) {
       if (this.engine.isStopIntentLive(id)) return { ok: false, reason: 'stopping' };
-      if (!this.store.isWorktreeProtected(t.worktree, t.host) && ((maxHostInFlight != null && this.store.hostActiveCount(t.host) >= maxHostInFlight) || (maxExecInFlight != null && this.store.executorActiveCount(chosen, t.host) >= maxExecInFlight))) {
+      if (!this.store.isWorktreeProtected(t.worktree, t.host) && ((maxHostInFlight != null && this.store.hostActiveCount(t.host, separateSlots ? 'impl' : undefined) >= maxHostInFlight) || (maxExecInFlight != null && this.store.executorActiveCount(chosen, t.host) >= maxExecInFlight))) {
         return { ok: false, reason: 'max_concurrency_reached' };
       }
       return { ok: false, reason: 'worktree_busy' };
@@ -317,9 +318,16 @@ export class EngineRouting {
   reviewCapDiffStat(t: TicketRecord): string { return readReviewCapDiffStat(t, this.engine.workflow); }
   private escalationExpert(t: TicketRecord, excludeFamily?: string): string | undefined {
     const specs = effectiveExecutors(this.engine.executors, this.engine.sshHosts, t.host), author = excludeFamily ?? this.normAuthorFam(t.author_family, t.host);
+    const authors = this.implAuthorFamilies(t), family = (ex: string) => this.fam(ex, t.host);
+    if (author) authors.add(author);
+    const mode = this.engine.workflow.review_mode, need = mode === 'dual' ? 2 : mode === 'none' ? 0 : 1;
     const names = new Set<string>(this.engine.codingTiers?.escalation ?? []);
     for (const [name, spec] of Object.entries(specs)) if (spec.coding_tier === 'escalation') names.add(name);
-    const pool = [...names].filter((name) => (!specs[name]?.roles || specs[name]!.roles!.includes('impl')) && this.fam(name, t.host) && this.fam(name, t.host) !== author);
+    const pool = [...names].filter((name) => {
+      const ef = family(name), roles = specs[name]?.roles;
+      if (roles && !roles.includes('impl')) return false;
+      return ef && ef !== author && hasReviewFamilies(this.engine.reviewPool, t.host, new Set([...authors, ef]), need, specs, this.engine.routing, family);
+    });
     return pool.length ? this.rankCandidates('impl', pool, { host: t.host, tags: this.ticketTags(t) }, t).ordered[0] : undefined;
   }
   /** 同错跳级换道：escalation 梯队优先，其次任一异族主力；无合格异族时返回 undefined，本次触发不消耗。 */
@@ -511,7 +519,7 @@ export class EngineRouting {
       if (!openSlot.length) { txOutcome = 'max_concurrency_reached'; return false; }
       actualBatch = openSlot.slice(0, batchLimit);
       if (maxHostInFlight != null) {
-        const used = this.store.hostActiveCount(cur.host);
+        const used = this.store.hostActiveCount(cur.host, this.engine.separateHostSlots?.(cur.host) === false ? undefined : 'review');
         const room = maxHostInFlight - used;
         if (room <= 0) return false;
         actualBatch = actualBatch.slice(0, room);
@@ -635,7 +643,7 @@ export class EngineRouting {
       if (!openReady.length) { txReason = 'max_concurrency_reached'; return false; }
       actualBatch = openReady.slice(0, Math.max(1, Math.floor(maxParallel)));
       if (maxHostInFlight != null) {
-        const used = this.store.hostActiveCount(cur.host);
+        const used = this.store.hostActiveCount(cur.host, this.engine.separateHostSlots?.(cur.host) === false ? undefined : 'review');
         const room = maxHostInFlight - used;
         if (room <= 0) return false;
         actualBatch = actualBatch.slice(0, room);

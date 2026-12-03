@@ -11,6 +11,7 @@ import { fileMatchesAllowed, isSha40, normalizeRepoPath, type HufuConfig } from 
 import { appendRepoExclude, discoverSharedDepPaths, linkSharedDepPaths, unlinkSharedDepPaths } from './shared-deps.ts';
 import { parseTestAssertionInvariant } from './verify-counts.ts';
 import { verifyPatchDiffArgs } from './verify-gate.ts';
+import { isSubstantiveProgressLine } from './runner-shared.ts';
 import { finalizeRawResult, type RemoteRawResult } from './ssh-runner.ts';
 /** 远端无状态哑执行器（Node >= 20，不依赖任何数据库模块）：只管子进程托管与流式采样，裁决与脱敏一律由控制面的同一份 `finalizeRawResult` 收口。 */
 type Json = Record<string, any>;
@@ -173,18 +174,21 @@ async function runWorker(stateFile: string): Promise<number> {
   if (mode === 'stdin') { child.stdin?.on('error', () => {}); child.stdin?.end(readText(runFile(rdir, 'prompt.txt'))); }
   writePrivate(runFile(rdir, 'child.pid'), String(pid));
   const startT = performance.now();
-  let lastOut = startT, lastAct = '', lastLiveAt = 0, settleAt = 0, protoErr = false;
-  const note = (line: string) => { if (!settleAt && seesEndMarker(line, req.role)) settleAt = performance.now() + tailGraceMs; if (seesProtocolError(line)) protoErr = true; };
+  let lastProgressAt = startT, lastFsAt = 0, lastAct = '', lastLiveAt = -Infinity, settleAt = 0, protoErr = false;
+  const note = (line: string) => {
+    if (isSubstantiveProgressLine(line)) lastProgressAt = performance.now();
+    if (!settleAt && seesEndMarker(line, req.role)) settleAt = performance.now() + tailGraceMs;
+    if (seesProtocolError(line)) protoErr = true;
+  };
   // 按整行识别结束帧与协议错误帧，流结束时的残行同样判定；stdout 另留一份剥掉签名帧的完整副本供控制面解析用量。
   const drain = (stream: Readable | null, keepFull: boolean): Promise<{ tail: string; full: string }> => new Promise((resolve) => {
     let tail = '', pending = '', full: string | null = keepFull ? '' : null, ended = false;
     const line = (l: string) => { note(l); if (full !== null) { full += `${l.replace(SIGNATURE_VALUE_RE, '$1""')}\n`; if (full.length > STDOUT_PARSE_MAX) full = null; } };
     const chunk = (text: string) => {
       const now = performance.now();
-      lastOut = now;
       tail = tail.length + text.length > 524_288 ? (tail + text).slice(-262_144) : tail + text;
-      const act = pickLive(text);
-      if (act && act !== lastAct && (!lastLiveAt || now - lastLiveAt >= 2000)) { lastLiveAt = now; lastAct = act; try { atomicJson(liveFile, { activity: act, updated_at: utcNow() }); } catch { /* best effort */ } }
+      lastAct = pickLive(text) || lastAct;
+      if (now - lastLiveAt >= 2000) { lastLiveAt = now; try { atomicJson(liveFile, { activity: lastAct || '运行中', updated_at: utcNow() }); } catch { /* best effort */ } }
     };
     const finish = () => { if (ended) return; ended = true; if (pending) line(pending); resolve({ tail, full: full ?? '' }); };
     stream?.setEncoding('utf8');
@@ -194,7 +198,14 @@ async function runWorker(stateFile: string): Promise<number> {
   const outDone = drain(child.stdout, true), errDone = drain(child.stderr, false);
   let exitCode: number | null = null, exited = false;
   const exitPromise = new Promise<void>((resolve) => { child.once('exit', (code) => { exited = true; exitCode = code; resolve(); }); });
-  let lastHead = gitHead(req.worktree), lastCommit = startT, graceNotified = false, timedOut = false, cancelled = false, settled = false;
+  let watcher: fs.FSWatcher | undefined;
+  try {
+    watcher = fs.watch(req.worktree, { recursive: true }, (_event, name) => {
+      if (name && !/^\.git(?:[/\\]|$)/.test(name)) lastFsAt = performance.now();
+    });
+    watcher.on('error', () => watcher?.close());
+  } catch { /* 文件监听不可用时仍可用输出和提交确认进展。 */ }
+  let lastHead = gitHead(req.worktree), graceNotified = false, timedOut = false, cancelled = false, settled = false;
   while (!exited) {
     if (exists(runFile(rdir, 'cancel.flag'))) { cancelled = true; await killTree(pid); break; }
     const now = performance.now(), elapsed = (now - startT) / 1000;
@@ -205,15 +216,16 @@ async function runWorker(stateFile: string): Promise<number> {
     // 结束帧已到：尾部宽限内停用普通超时判断（静默时心跳宽限可能先于尾部宽限到期，误判 INFRA_TIMEOUT），只等 settleAt 或总上限。
     if (!settleAt) {
       // 临门新提交也算心跳：临近超时起轮询 HEAD 指向，刚产出 commit 的 worker 续上滑动宽限（仍受 hard_max 封顶）。
-      if (elapsed + grace >= timeout) { const head = gitHead(req.worktree); if (head && head !== lastHead) { lastHead = head; lastCommit = now; } }
+      if (elapsed + grace >= timeout) { const head = gitHead(req.worktree); if (head && head !== lastHead) { lastHead = head; lastProgressAt = now; } }
       if (elapsed >= timeout) {
-        const quiet = Math.min(now - lastOut, now - lastCommit) / 1000;
+        const quiet = (now - Math.max(lastProgressAt, lastFsAt)) / 1000;
         if (quiet < grace) { if (!graceNotified) { graceNotified = true; try { atomicJson(liveFile, { activity: `${(lastAct || '运行中').slice(0, 96)} (执行活跃，自动续命中)`, updated_at: utcNow() }); } catch { /* best effort */ } } }
         else { timedOut = true; await killTree(pid); break; }
       }
     }
     await Promise.race([exitPromise, sleep(pollMs)]);
   }
+  watcher?.close();
   if (!exited) await Promise.race([exitPromise, sleep(2000)]);
   const finishedMs = Date.now(), out = await Promise.race([outDone, sleep(2000)]), err = await Promise.race([errDone, sleep(2000)]);
   for (const stale of [liveFile, runFile(rdir, 'child.pid')]) { try { fs.unlinkSync(stale); } catch { /* already gone */ } }

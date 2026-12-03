@@ -39,33 +39,37 @@ function diskOf(dir: string): { avail: number; usedPct: number } {
   return { avail: 0, usedPct: 100 };
 }
 
-export function evaluateAdmission(probe: HostHealthSnapshot | null, cfg: AdmissionConfig | undefined, ctx: { inFlight: number; role: 'impl' | 'review'; recent429: number }): AdmissionDecision {
+export function evaluateAdmission(probe: HostHealthSnapshot | null, cfg: AdmissionConfig | undefined, ctx: { inFlight: number; roleInFlight?: number; role: 'impl' | 'review'; recent429: number }): AdmissionDecision {
   const paceMs = Math.max(1000, Math.min(60000, Number(cfg?.pace_interval_ms) || 6000));
   const reviewMax = cfg?.max_review_concurrency;
-  const cap = ctx.role === 'review' && typeof reviewMax === 'number' && Number.isInteger(reviewMax) && reviewMax >= 1 ? reviewMax : cfg?.max_concurrency;
+  const split = typeof reviewMax === 'number' && Number.isInteger(reviewMax) && reviewMax >= 1;
+  const roleInFlight = ctx.roleInFlight ?? ctx.inFlight;
+  const capUsed = split ? roleInFlight : ctx.inFlight;
+  const cap = ctx.role === 'review' && split ? reviewMax : cfg?.max_concurrency;
   const maxConc = typeof cap === 'number' && Number.isFinite(cap) && cap >= 1 ? Math.floor(cap) : null;
   const est = ctx.role === 'review' ? Math.max(0.25, Number(cfg?.est_mem_per_review_gib) || 0.5) : Math.max(0.25, Number(cfg?.est_mem_per_ticket_gib) || 0.8);
   const burst = Math.min(16, Math.max(1, Number(cfg?.burst_step) || Math.min(8, Math.max(2, Math.floor((probe?.cpu_cores || 4) / 2)))));
   const red = (reason: string): AdmissionDecision => ({ zone: 'red', allowCount: 0, headroom: 0, paceMs, reason });
-  const yellow = (reason: string): AdmissionDecision => ({ zone: 'yellow', allowCount: ctx.inFlight === 0 ? 1 : 0, headroom: 0, paceMs, reason });
+  const warmFloor = (ctx.role === 'review' ? roleInFlight : ctx.inFlight) === 0 ? 1 : 0;
+  const yellow = (reason: string, allowCount = warmFloor): AdmissionDecision => ({ zone: 'yellow', allowCount, headroom: 0, paceMs, reason });
 
   if (cfg?.enabled === false || probe === null) {
     if (ctx.recent429 >= 3) return red('api_429_backoff');
-    if (maxConc != null && ctx.inFlight >= maxConc) return red('max_concurrency_reached');
-    return { zone: 'green', allowCount: maxConc != null ? Math.min(burst, Math.max(0, maxConc - ctx.inFlight)) : burst, headroom: burst, paceMs, reason: cfg?.enabled === false ? 'admission_disabled' : 'probe_unavailable' };
+    if (maxConc != null && capUsed >= maxConc) return red('max_concurrency_reached');
+    return { zone: 'green', allowCount: maxConc != null ? Math.min(burst, maxConc - capUsed) : burst, headroom: burst, paceMs, reason: cfg?.enabled === false ? 'admission_disabled' : 'probe_unavailable' };
   }
   const memReserve = typeof cfg?.mem_reserve_gib === 'number' && cfg.mem_reserve_gib >= 0 ? cfg.mem_reserve_gib : Math.min(4, Math.max(2, Math.round(probe.mem_total_gib * 0.1 * 10) / 10));
-  if (maxConc != null && ctx.inFlight >= maxConc) return red('max_concurrency_reached');
+  if (maxConc != null && capUsed >= maxConc) return red('max_concurrency_reached');
   if (ctx.recent429 >= 3) return red('api_429_backoff');
   if (probe.disk_avail_gib < 15 || probe.disk_used_pct >= 90) return red('disk_low');
   if (probe.load_ratio != null && probe.load_ratio >= 2.0) return red('load_high');
   if (probe.mem_avail_gib < memReserve) return red('mem_low');
-  if (ctx.recent429 >= 1) return yellow('api_429_caution');
+  if (ctx.recent429 >= 1) return yellow('api_429_caution', ctx.inFlight === 0 ? 1 : 0);
 
   const headroom = Math.max(0, Math.floor((probe.mem_avail_gib - memReserve) / est));
-  const capLeft = maxConc != null ? Math.max(0, maxConc - ctx.inFlight) : Infinity;
+  const capLeft = maxConc != null ? maxConc - capUsed : Infinity;
   if (probe.mem_avail_gib < memReserve + est * 2) {
-    return { zone: 'yellow', allowCount: Math.min(burst, capLeft, Math.max(ctx.inFlight === 0 ? 1 : 0, Math.min(2, Math.max(0, headroom - ctx.inFlight)))), headroom, paceMs, reason: 'mem_warm' };
+    return { zone: 'yellow', allowCount: Math.min(burst, capLeft, Math.max(warmFloor, Math.min(2, Math.max(0, headroom - ctx.inFlight)))), headroom, paceMs, reason: 'mem_warm' };
   }
   if (probe.load_ratio != null && probe.load_ratio >= 1.3) return yellow('load_warm');
   if (probe.disk_used_pct >= 85) return yellow('disk_warm');

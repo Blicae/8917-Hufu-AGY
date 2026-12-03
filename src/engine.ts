@@ -44,7 +44,8 @@ export function extractReviewSeverity(text: string | null | undefined): ReviewSe
     const r = SEV_RANK[tag];
     if (r > rank) { rank = r; max = tag; }
   }
-  return { max_severity: max, has_blocker: has_blocker || /\b(?:P0|P1|BLOCK)\b|阻断|(?<!无)(?<!非)阻塞|必须修/i.test(String(text ?? '')) };
+  const assertions = String(text ?? '').replace(/(?:未发现|未见|没有|不存在|不含|无|非|零)\s*(?:(?:任何|明显|新)的?\s*)?(?:合并\s*)?(?:阻塞|阻断|\b(?:P0|P1|BLOCK)\b(?:\s*[/／、]\s*\b(?:P0|P1|BLOCK)\b)*)/gi, '');
+  return { max_severity: max, has_blocker: has_blocker || /\b(?:P0|P1|BLOCK)\b|阻断|阻塞|必须修/i.test(assertions) };
 }
 
 const DUAL_WORKFLOW: WorkflowConfig = { review_mode: 'dual', review_executors: [], auto_detect_skills: false, enabled_skills: [], extra_instructions: [] };
@@ -63,6 +64,7 @@ export class HufuEngine {
   executors?: Record<string, ExecutorSpec>; sshHosts?: Record<string, SshHostSpec>; routing: RoutingConfig; codingTiers?: CodingTierMap; reviewTiers?: ReviewTierMap;
   getTelemetry?: () => TelemetrySnapshot | null; telemetryMode: 'off' | 'display' | 'gate';
   trackerKind: TrackerKind; workflow: WorkflowConfig;
+  separateHostSlots?: (host: string) => boolean;
   store: HufuStore; private runnerAdapter!: RunnerAdapter; private readonly portAdapters = new WeakSet<RunnerAdapter>(); readonly starting: Set<string>; readonly unstarted: Set<string>; policyKey: string; deadlineMs?: number; onQuota429?: (executor: string, host?: string) => void; private seq = 0; private readonly gates: EngineGates; private readonly routes: EngineRouting; readonly guardrails: GuardrailRuntime;
   get adapter(): RunnerAdapter { return this.runnerAdapter; }
   set adapter(adapter: RunnerAdapter) {
