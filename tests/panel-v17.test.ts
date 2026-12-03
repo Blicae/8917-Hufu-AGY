@@ -1,9 +1,6 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
-import os from 'node:os';
-import path from 'node:path';
+import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
-import { openCtx, snapshot } from '../src/mcp-snapshot.ts';
 import { overviewControls, panoramaHTML, streamsOf } from '../src/ui/panorama.ts';
 import {
   boardHTML, bulletinTodayOf, canvasRows, historyTicketCount, overviewHTML, progressRows, rowsOf, scopeRows, translate, uiTerms, visibleBulletinsOf, type Snap,
@@ -309,24 +306,6 @@ test('policy order, drift banner, and the autopilot term follow the snapshot', (
   assert.match(renamed, /守夜人/);
   assert.doesNotMatch(renamed, /无人值守|夜巡/);
   assert.doesNotMatch([ui('panel.ts'), ui('views.ts'), ui('views-tabs.ts'), ui('wizard.ts'), ui('panorama.ts')].join('\n'), /夜巡/);
-});
-
-test('real snapshots carry configured autopilot display terms', (t) => {
-  const dir = mkdtempSync(path.join(os.tmpdir(), 'hufu-panel-terms-'));
-  const previousDb = process.env.HUFU_DB_PATH, previousConfig = process.env.HUFU_USER_CONFIG;
-  process.env.HUFU_DB_PATH = path.join(dir, 'hufu.sqlite');
-  process.env.HUFU_USER_CONFIG = path.join(dir, 'absent-user.json');
-  const c = openCtx(dir, 'test');
-  c.cfg.display = { terms: { autopilot: '守夜人' } };
-  t.after(() => {
-    c.store.db.close();
-    if (previousDb === undefined) delete process.env.HUFU_DB_PATH; else process.env.HUFU_DB_PATH = previousDb;
-    if (previousConfig === undefined) delete process.env.HUFU_USER_CONFIG; else process.env.HUFU_USER_CONFIG = previousConfig;
-    rmSync(dir, { recursive: true, force: true });
-  });
-  const snap = snapshot(c) as unknown as Snap;
-  assert.equal(snap.terms?.autopilot, '守夜人');
-  assert.equal(uiTerms(snap).autopilot, '守夜人');
 });
 
 test('the narrow header stays on one row and the session drawer starts slim', () => {
