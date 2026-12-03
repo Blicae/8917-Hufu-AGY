@@ -50,9 +50,10 @@ export function planProgress(plan: CampaignPlan | null, tickets: readonly Ticket
   return { ...counts, stopped, basis: scope.basis, scoped: scope.scoped, finished, pct: counts.total ? Math.round((100 * finished) / counts.total) : 0 };
 }
 
+export type StreamView = StreamSummary & { waves: number[] };
 /** 战线进度：声明顺序保留，`waves` 为该战线出现过的波次（去重升序）。 */
-export function summarizeStreams(plan: CampaignPlan | null, tickets: readonly TicketRecord[]): StreamSummary[] {
-  const streams = new Map<string, StreamSummary & { waves: number[] }>();
+export function summarizeStreams(plan: CampaignPlan | null, tickets: readonly TicketRecord[]): StreamView[] {
+  const streams = new Map<string, StreamView>();
   for (const spec of Array.isArray(plan?.streams) ? plan.streams : []) {
     if (!isStreamId(spec?.id) || typeof spec.label !== 'string' || streams.has(spec.id)) continue;
     const summary = typeof spec.summary === 'string' ? { summary: spec.summary } : {};
@@ -81,7 +82,7 @@ const jsonStamps = (dir: string): string[] => {
     return fs.readdirSync(dir).filter((f) => f.endsWith('.json')).sort().map((f) => { const st = fs.statSync(path.join(dir, f)); return `${f}:${st.mtimeMs}:${st.size}`; });
   } catch { return []; }
 };
-/** 只读摘录规范残页库：活跃页与草稿均过结构校验，隐藏 Stale / 熔断页与密钥文件；缓存键含逐文件 mtime/大小，结局账本改写残页后立即失效。 */
+/** 只读摘录规范残页库：活跃、草稿、Stale 与熔断页均过结构校验并透传实时状态；缓存键含逐文件 mtime/大小，结局账本改写残页后立即失效。 */
 export function capsuleDigests(c: Ctx): CapsuleDigest[] {
   try {
     const root = capsulesRoot(), dirs = [root, capsuleDraftsDir(root)];
@@ -89,7 +90,6 @@ export function capsuleDigests(c: Ctx): CapsuleDigest[] {
     if (c.capsuleCache?.key === key) return c.capsuleCache.value;
     const out: CapsuleDigest[] = [];
     for (const row of listCapsuleSummaries(root)) {
-      if (row.stale || row.tripped) continue;
       try {
         const capsule = readCapsule(row.file);
         if (!capsule) continue;
@@ -108,8 +108,8 @@ export function capsuleDigests(c: Ctx): CapsuleDigest[] {
   } catch { return []; }
 }
 
-/** 插件磁盘版本与入口脚本 mtime 是否偏离当前内存进程；供面板与 `doctor` 提示重载。只读探测绕过缓存：启动期快照不得替写入刹车提前缓存结论。 */
-export const mcpDriftView = (): McpDriftInfo => detectMcpDrift({ cache_ms: 0 });
+/** 插件磁盘版本与入口脚本 mtime 是否偏离当前内存进程；供面板与 `doctor` 提示重载。 */
+export const mcpDriftView = (): McpDriftInfo => detectMcpDrift();
 
 type AuditDb = { prepare(sql: string): { get(...args: unknown[]): unknown } };
 /** 历史全量 `events_total` 与本地自然日 00:00 起的 `today_events_count` 分离，含噪声事件。 */

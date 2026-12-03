@@ -77,7 +77,7 @@ export interface VerifyPatchResult {
 }
 export interface WaveSlotSpec { label?: string; summary?: string; rules?: string[]; slot_id?: string; }
 export interface StreamSpec { id: string; label: string; summary?: string; }
-export interface StreamSummary extends StreamSpec { total: number; merged: number; ready: number; active: number; attention: number; failed: number; stopped?: number; /** 该战线出现过的波次（去重升序）。 */ waves?: number[]; }
+export interface StreamSummary extends StreamSpec { total: number; merged: number; ready: number; active: number; attention: number; failed: number; stopped?: number; }
 export interface CampaignPlan { campaign_id?: string; goal: string; doc?: string; milestone?: string; policy?: string; tips?: string; ticket_ids?: string[]; wave_slots?: Record<string, string | WaveSlotSpec>; streams?: StreamSpec[]; updated_at?: string; tracker_binding?: TrackerBinding | null; }
 export const isStreamId = (value: unknown): value is string => typeof value === 'string' && /^[A-Za-z0-9._-]{1,64}$/.test(value);
 export function streamIdFromTags(tags: unknown): string | null {

@@ -637,7 +637,7 @@ type HostSpec = NonNullable<HufuConfig['runner']['ssh_hosts']>[string];
 const cfgWithHosts = (hosts: Record<string, HostSpec>): HufuConfig => ({ runner: { ssh_hosts: hosts } } as unknown as HufuConfig);
 const cfgNoHosts = (): HufuConfig => cfgWithHosts({});
 const SSH_OPTS = ['-o', 'BatchMode=yes', '-o', 'StrictHostKeyChecking=yes', '-o', 'ConnectTimeout=5'];
-const UNMETERED: TelemetrySnapshot = { source: 'builtin-orca', source_label: '', stale: false, checked_at: '2026-12-01T00:00:00.000Z', pools: {} };
+const UNMETERED: TelemetrySnapshot = { source: 'builtin-orca', stale: false, checked_at: '2026-12-01T00:00:00.000Z', pools: {} };
 const RESET_AT = Date.parse('2026-12-01T03:00:00.000Z');
 
 test('collectBuiltinOrcaTelemetry merges local Orca and remote hosts on the highest water level', async () => {

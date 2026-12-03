@@ -149,6 +149,20 @@ test('capsule digest carries title, mode and fitness, and the cache drops once a
   writeFileSync(file, JSON.stringify(page(9)));
   utimesSync(file, new Date(Date.now() + 5000), new Date(Date.now() + 5000));
   assert.equal(snapshot(c).capsules[0]?.verified_saves, 9);
+  const stale = page(2);
+  stale.capsule_id = 'cap-stale';
+  stale.fitness.last_verified_at = '2020-01-01T00:00:00.000Z';
+  const tripped = page(0);
+  tripped.capsule_id = 'cap-tripped';
+  tripped.fitness.false_alarms = 20;
+  writeFileSync(path.join(rootDir, 'cap-stale.json'), JSON.stringify(stale));
+  writeFileSync(path.join(rootDir, 'cap-tripped.json'), JSON.stringify(tripped));
+  mkdirSync(path.join(rootDir, 'drafts'), { recursive: true });
+  writeFileSync(path.join(rootDir, 'drafts', 'cap-draft.json'), JSON.stringify({ ...page(2), capsule_id: 'cap-draft', status: 'draft' }));
+  const statuses = new Map(snapshot(c).capsules.map((x) => [x.capsule_id, x.status]));
+  assert.equal(statuses.get('cap-stale'), 'stale');
+  assert.equal(statuses.get('cap-tripped'), 'tripped');
+  assert.equal(statuses.get('cap-draft'), 'draft');
 });
 
 test('SSH quota snapshot denied with Permission denied records permission_denied and no host or path', async () => {
