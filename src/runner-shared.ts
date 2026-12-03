@@ -1,6 +1,7 @@
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
+import { stripVTControlCharacters } from 'node:util';
 import { redactInlineDiff, redactSecrets } from './env.ts';
 import type { ExecutorSpec } from './types.ts';
 
@@ -21,6 +22,35 @@ export function executorPreset(executor: string, platform?: string): ExecutorSpe
   const name = executor.toLowerCase();
   if (!Object.hasOwn(PRESETS, name)) return null;
   return name === 'codex' && platform === 'win32' ? CODEX_PRESET_WINDOWS : PRESETS[name as keyof typeof PRESETS];
+}
+
+const SPINNER_RE = /^[\s\u2800-\u28ff\u2580-\u259f|/\\.·…*#=<>◐◓◑◒\[\]+-]*$/u;
+const PROGRESS_BAR_RE = /^[\s\u2800-\u28ff\u2580-\u259f#=<>.\[\]+-]*\d{1,3}%[\s\u2580-\u259f#=<>.\[\]+-]*$/u;
+const WAIT_RE = /^waiting(?:\s+for)?\s+(?:\d+(?:\.\d+)?\s*(?:ms|s|m|h)\s*)+(?:\/\s*\d+(?:\.\d+)?\s*(?:ms|s|m|h))?[.!…]*$/i;
+const STATUS_RE = /^(?:reconnecting|retrying|rate[-_ ]limit(?:ed| exceeded| reached)?|back[- ]?off|heart[- ]?beat|keep[- ]?alive)(?=$|[\s:.!…])[\s:.!…]*/i;
+const STATUS_DETAIL_RE = /^(?:(?:(?:in |after |attempt |reset in )?\d[\d.:/]*(?:\s*(?:ms|s|m|h))?|alive)\s*)?(?:\([^()]+\))?[.!…]*$/i;
+const NON_PROGRESS_TYPES = /^(?:heartbeat|ping|keepalive|usage|available_commands|session|signature)$/i;
+
+function isProgressText(line: string): boolean {
+  const text = line.trim().replace(/^[\u2800-\u28ff◐◓◑◒]+\s*/u, '');
+  if (SPINNER_RE.test(text) || PROGRESS_BAR_RE.test(text) || WAIT_RE.test(text) || /^skipped\s*\(not-due\)[.!…]*$/i.test(text)) return false;
+  const status = STATUS_RE.exec(text);
+  return !status || !STATUS_DETAIL_RE.test(text.slice(status[0].length));
+}
+
+export function isSubstantiveProgressLine(line: string): boolean {
+  const text = stripVTControlCharacters(line).trim();
+  if (text.startsWith('{') && text.endsWith('}')) {
+    try {
+      const frame = JSON.parse(text) as { type?: unknown; message?: unknown; error?: { message?: unknown } };
+      const type = textField(frame.type);
+      if (NON_PROGRESS_TYPES.test(type)) return false;
+      const message = textField(frame.message) || textField(frame.error?.message);
+      if (/^(?:error|status)$/i.test(type) && message) return isProgressText(stripVTControlCharacters(message));
+      return true;
+    } catch { /* Plain text can also start and end with braces. */ }
+  }
+  return text.split('\r').some(isProgressText);
 }
 
 const QUOTA_RE = /\b429\b|rate[-_ ]?limit|quota exceeded|too many requests|usage limit/i, QUOTA_TAIL_CHARS = 2048;

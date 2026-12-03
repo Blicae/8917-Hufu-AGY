@@ -5,9 +5,10 @@ import path from 'node:path';
 import { performance } from 'node:perf_hooks';
 import { StringDecoder } from 'node:string_decoder';
 import { fileURLToPath } from 'node:url';
-import { buildWorkerEnv, redactInlineDiff, redactSecrets } from './env.ts';
+import { stripVTControlCharacters } from 'node:util';
+import { buildWorkerEnv, redactCommandText, redactInlineDiff, redactSecrets } from './env.ts';
 import { resolveWinShim } from './win-shim.ts';
-import { addModelFlag, compactRunnerSignatures, diffCap, dispatchCommandMark, envJson, executorPreset, formatInlinePrompt, hasDispatchMark, launchedModel, parseVerdict, quotaFromStderrTail, readJson, readPidFile, readProcessCommand, redactRunnerText, resolvedThinking, runnerResultSummary, textField, thinkingFromArgs, writeJsonAtomic } from './runner-shared.ts';
+import { addModelFlag, compactRunnerSignatures, diffCap, dispatchCommandMark, envJson, executorPreset, formatInlinePrompt, hasDispatchMark, isSubstantiveProgressLine, launchedModel, parseVerdict, quotaFromStderrTail, readJson, readPidFile, readProcessCommand, redactRunnerText, resolvedThinking, runnerResultSummary, textField, thinkingFromArgs, writeJsonAtomic } from './runner-shared.ts';
 import { extractCliUsage } from './token-ledger.ts';
 import { isSha40, normalizeFamilyName, type DispatchObservation, type DispatchRequest, type ExecutorSpec } from './types.ts';
 
@@ -15,7 +16,7 @@ type SlotRequest = DispatchRequest & { slot_port?: unknown };
 type StateFile = { req: SlotRequest; spec: ExecutorSpec; started_at: string };
 type LimitFields = { hard_timeout_ms?: number; silence_ms?: number; tail_grace_ms?: number };
 const slotPortEnv = (port: unknown): NodeJS.ProcessEnv => Number.isInteger(port) && Number(port) > 0 && Number(port) <= 65535 ? { HUFU_SLOT_PORT: String(port) } : {};
-const MAX_MEM = 262144, ANSI_RE = /\x1b\[[0-9;]*[A-Za-z]/g, SILENCE_DEFAULT_MS = 15 * 60 * 1000, TAIL_GRACE_DEFAULT_MS = 30_000, SAFETY_CAP_MS = 6 * 60 * 60 * 1000;
+const MAX_MEM = 262144, SILENCE_DEFAULT_MS = 15 * 60 * 1000, TAIL_GRACE_DEFAULT_MS = 30_000, SAFETY_CAP_MS = 6 * 60 * 60 * 1000;
 const MAX_DISK_LOG = 8 * 1024 * 1024, MAX_JSON_LOG = 4 * 1024 * 1024, STEP_KEEP = 8, STEP_MAX = 160, ACTIVITY_MAX = 120, LIVE_CONTEXT_LINES = 8;
 const DANGLING_KV_RE = /(?:^|[^A-Za-z0-9_])["']?[A-Za-z0-9_]*(?:token|secret|password|api_key|private_key|credential)["']?[ \t]*[:=][ \t]*["']?$/i;
 const DANGLING_BEARER_RE = /(?:^|[^A-Za-z0-9_])bearer[ \t]*$/i;
@@ -117,11 +118,52 @@ const isGarbageLine = (line: string, prevWasBase64 = false): boolean => {
 };
 const redactLiveLine = (text: string): string => redactInlineDiff(redactSecrets(text).text).replace(/\s+/g, ' ').trim();
 
+const record = (value: unknown): Record<string, unknown> | undefined =>
+  value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : undefined;
+
+function jsonLiveText(value: unknown): string {
+  const text = stripVTControlCharacters(textField(value));
+  return !isGarbageLine(text) && isSubstantiveProgressLine(text) ? redactLiveLine(text) : '';
+}
+
+function jsonLiveTool(frame: Record<string, unknown>): string {
+  const input = record(frame.input) ?? record(frame.arguments) ?? record(frame.parameters);
+  const rawCommand = frame.command ?? frame.cmd ?? input?.command ?? input?.cmd;
+  const command = typeof rawCommand === 'string' ? jsonLiveText(redactCommandText(rawCommand)) : '';
+  if (command) return `[cmd] ${command}`;
+  const name = jsonLiveText(frame.toolName ?? frame.tool_name ?? frame.name ?? frame.tool);
+  const target = jsonLiveText(input?.file_path ?? input?.path ?? frame.file_path ?? frame.path);
+  return name ? `[tool] ${name}${target ? ` ${target}` : ''}` : '';
+}
+
+function jsonLiveStep(line: string): string {
+  let frame: Record<string, unknown> | undefined;
+  try { frame = record(JSON.parse(line)); } catch { return ''; }
+  if (!frame) return '';
+  if (frame.type === 'item.started' || frame.type === 'item.completed') frame = record(frame.item);
+  if (!frame) return '';
+  if (frame.type === 'tool_call' || frame.type === 'tool_use' || frame.type === 'command_execution' || frame.type === 'mcp_tool_call') return jsonLiveTool(frame);
+  if (!/^(?:assistant|message|agent_message|text|output_text|thinking|reasoning)$/.test(textField(frame.type))) return '';
+  const message = record(frame.message) ?? frame;
+  if (message.role && message.role !== 'assistant' && message.role !== 'model') return '';
+  const text = jsonLiveText(message.text ?? message.data ?? message.thinking ?? message.content ?? frame.message);
+  if (text || !Array.isArray(message.content)) return text;
+  for (const part of message.content) {
+    const block = record(part);
+    if (!block) continue;
+    const step = block.type === 'tool_use' || block.type === 'tool_call' ? jsonLiveTool(block)
+      : block.type === 'text' || block.type === 'output_text' || block.type === 'thinking' ? jsonLiveText(block.text ?? block.thinking) : '';
+    if (step) return step;
+  }
+  return '';
+}
+
 function liveStep(line: string, prior: readonly string[], prevWasBase64 = false): { step: string; keep: string; base64: boolean } {
-  const physical = line.replace(ANSI_RE, '').replace(/[ \t]+$/g, ''), raw = physical.replace(/\s+/g, ' ').trim();
+  const physical = stripVTControlCharacters(line).trimEnd(), raw = physical.trim();
   if (!raw) return { step: '', keep: '', base64: false };
+  if (raw.startsWith('{') && raw.endsWith('}')) return { step: jsonLiveStep(raw).slice(0, STEP_MAX), keep: '', base64: false };
+  if (raw.startsWith('[') && raw.endsWith(']')) return { step: '', keep: '', base64: false };
   if (isGarbageLine(raw, prevWasBase64)) return { step: '', keep: '', base64: isBase64Chunk(raw) || (prevWasBase64 && isBase64Tail(raw)) };
-  if ((raw.startsWith('{') && raw.endsWith('}')) || (raw.startsWith('[') && raw.endsWith(']'))) return { step: '', keep: '', base64: false };
   const redactedLines = redactInlineDiff(redactSecrets([...prior, physical].slice(-LIVE_CONTEXT_LINES).join('\n')).text).split(/\r?\n/).map((s) => s.replace(/\s+/g, ' ').trim()).filter(Boolean);
   let last = redactedLines.at(-1) ?? '';
   if (!last) return { step: '', keep: physical, base64: false };
@@ -296,7 +338,8 @@ async function handleWorker(statePath: string): Promise<number> {
   const { bin, args, stdinText, modelVersion, thinkingTier } = cmdSpawn(spec, spawnReq, promptText);
   const limits = req as DispatchRequest & LimitFields, specLimits = spec as ExecutorSpec & LimitFields;
   const explicitTimeoutMs = firstMs(200, SAFETY_CAP_MS, req.timeout_ms, spec.timeout_ms, process.env.HUFU_WORKER_TIMEOUT_MS);
-  const hardTimeoutMs = firstMs(200, SAFETY_CAP_MS, limits.hard_timeout_ms, specLimits.hard_timeout_ms, process.env.HUFU_HARD_TIMEOUT_MS);
+  const hardTimeoutMs = firstMs(200, SAFETY_CAP_MS, limits.hard_timeout_ms, specLimits.hard_timeout_ms, process.env.HUFU_HARD_TIMEOUT_MS)
+    ?? (explicitTimeoutMs === null ? null : Math.min(explicitTimeoutMs * 2, explicitTimeoutMs + 900_000));
   const silenceMs = firstMs(200, SAFETY_CAP_MS, limits.silence_ms, specLimits.silence_ms, process.env.HUFU_SILENCE_MS) ?? SILENCE_DEFAULT_MS;
   const tailGraceMs = firstMs(200, 120_000, limits.tail_grace_ms, specLimits.tail_grace_ms, process.env.HUFU_TAIL_GRACE_MS) ?? TAIL_GRACE_DEFAULT_MS;
   const safetyCapMs = configuredMs(process.env.HUFU_SAFETY_CAP_MS, 60_000, 24 * 60 * 60 * 1000) ?? SAFETY_CAP_MS;
@@ -310,7 +353,7 @@ async function handleWorker(statePath: string): Promise<number> {
 
   const res = await new Promise<{ code: number | null; stdout: string; stderr: string; stdoutJsonLog: string; stderrJsonLog: string; logWrittenBytes: number; errCode?: string; timedOut?: boolean; cancelled?: boolean; settled?: boolean; reaped?: boolean; sawProtocolError?: boolean; stdinErr?: string }>((resolve) => {
     let stdout = '', stderr = '', stdoutJsonLog = '', stderrJsonLog = '', done = false, stdinErr = '', killReason: 'timeout' | 'cancel' | 'settle' | null = null;
-    let lastAct = '', lastOutputAt = 0, lastFsAt = 0, lastLiveWriteAt = 0, sawOutput = false, liveWritten = false, stalled = false, markerArmed = false, sawProtocolError = false, logBytes = 0, liveQueued = false, prevStamp = 0;
+    let lastAct = '', lastProgressAt = startedAt, lastFsAt = 0, lastLiveWriteAt = 0, liveWritten = false, stalled = false, markerArmed = false, sawProtocolError = false, logBytes = 0, liveQueued = false, prevStamp = 0;
     const slotEnv = slotPortEnv(req.slot_port);
     const recentSteps: string[] = [], env = { ...buildWorkerEnv(process.env, spec.env_passthrough, spec.env), ...slotEnv };
     if (!slotEnv.HUFU_SLOT_PORT) delete env.HUFU_SLOT_PORT;
@@ -324,9 +367,8 @@ async function handleWorker(statePath: string): Promise<number> {
     };
     const scheduleLive = () => { if (!liveQueued) { liveQueued = true; queueMicrotask(() => { liveQueued = false; if (!done) flushLive(); }); } };
     const markOutput = () => {
-      const monoNow = performance.now();
-      lastOutputAt = monoNow; lastOutputIso = new Date().toISOString(); sawOutput = true;
-      if (stalled) { stalled = false; flushLive(); } else if (!liveWritten || monoNow - lastLiveWriteAt >= 500) scheduleLive();
+      lastOutputIso = new Date().toISOString();
+      if (!liveWritten || performance.now() - lastLiveWriteAt >= 500) scheduleLive();
     };
     const appendLog = (text: string) => {
       if (!text || logBytes >= MAX_DISK_LOG) return;
@@ -358,6 +400,10 @@ async function handleWorker(statePath: string): Promise<number> {
       const dec = new StringDecoder('utf8'), rawWindow: string[] = [];
       let pending = '', ended = false, prevBase64 = false;
       const onLine = (line: string) => {
+        if (isSubstantiveProgressLine(line)) {
+          lastProgressAt = performance.now();
+          if (stalled) { stalled = false; scheduleLive(); }
+        }
         const trimmed = line.trim();
         const endMarker = seesEndMarker(trimmed, req.role), protocolError = seesProtocolError(trimmed);
         if (endMarker && !protocolError) sawProtocolError = false;
@@ -405,17 +451,19 @@ async function handleWorker(statePath: string): Promise<number> {
       if (done || killReason) return;
       if (fs.existsSync(path.join(runDir, 'cancel.flag'))) { finishKill('cancel'); return; }
       const stamp = treeStamp(req.worktree); if (stamp > prevStamp) lastFsAt = performance.now(); prevStamp = stamp;
-      const monoNow = performance.now(), elapsed = monoNow - startedAt, nowStalled = monoNow - (sawOutput ? lastOutputAt : startedAt) >= silenceMs;
-      if (nowStalled !== stalled) { stalled = nowStalled; flushLive(); }
+      const monoNow = performance.now(), elapsed = monoNow - startedAt;
       // 编码全程记录首次新提交；临门推进同时续上滑动宽限（仍受 hardTimeoutMs / safetyCapMs 封顶）。
       const nearTimeout = explicitTimeoutMs !== null && prevHead !== null && elapsed + graceMs >= explicitTimeoutMs;
       const head = req.role === 'impl' || nearTimeout ? gitHead(req.worktree) : prevHead;
       if (req.role === 'impl' && firstCommitMs === null && head && commitBase && head !== commitBase) firstCommitMs = Date.now();
-      if (head && head !== prevHead) { prevHead = head; if (nearTimeout) lastFsAt = monoNow; }
+      if (head && head !== prevHead) { prevHead = head; lastProgressAt = monoNow; }
+      lastProgressAt = Math.max(lastProgressAt, lastFsAt);
+      const nowStalled = monoNow - lastProgressAt >= silenceMs;
+      if (nowStalled !== stalled) { stalled = nowStalled; flushLive(); }
       if (hardTimeoutMs !== null && elapsed >= hardTimeoutMs) { firedLimit = hardTimeoutMs; finishKill('timeout'); return; }
       if (elapsed >= safetyCapMs) { firedLimit = safetyCapMs; finishKill('timeout'); return; }
       if (explicitTimeoutMs === null || markerArmed || elapsed < explicitTimeoutMs) return;
-      if ((lastOutputAt > 0 && monoNow - lastOutputAt < graceMs) || (lastFsAt > 0 && monoNow - lastFsAt < graceMs)) return;
+      if (monoNow - lastProgressAt < graceMs) return;
       firedLimit = explicitTimeoutMs; finishKill('timeout');
     }, checkMs);
     if (stdinText !== null) child.stdin?.write(stdinText);

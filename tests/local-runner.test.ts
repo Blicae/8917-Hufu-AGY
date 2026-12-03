@@ -1679,7 +1679,9 @@ test('local-runner observation filters base64, records steps, reuses token usage
     const tailBin = path.join(root, 'tail.mjs');
     const verdictBin = path.join(root, 'verdict.mjs');
     const usageBin = path.join(root, 'usage.mjs');
-    const touchFile = path.join(wt, 'hufu-touch.txt');
+    const wtFiles = path.join(root, 'wt-files');
+    git(repo, ['worktree', 'add', '-b', 'feat/files', wtFiles]);
+    const touchFile = path.join(wtFiles, 'hufu-touch.txt');
     fs.writeFileSync(stepsBin, `
 import fs from 'node:fs';
 fs.readFileSync(0);
@@ -1758,8 +1760,8 @@ console.log(JSON.stringify({ type: 'assistant', message: { content: [{ type: 'te
         command: 'builtin',
         executors: {
           'code-steps': { command: stepsBin, args: [], family: 'claude', prompt_mode: 'stdin' },
-          'code-long': { command: longBin, args: [], family: 'claude', prompt_mode: 'stdin', timeout_ms: 1000 },
-          'code-files': { command: filesBin, args: [touchFile], family: 'claude', prompt_mode: 'stdin', timeout_ms: 1000 },
+          'code-long': { command: longBin, args: [], family: 'claude', prompt_mode: 'stdin', timeout_ms: 2000 },
+          'code-files': { command: filesBin, args: [touchFile], family: 'claude', prompt_mode: 'stdin', timeout_ms: 1500 },
           'code-hard': { command: hardBin, args: [], family: 'claude', prompt_mode: 'stdin' },
           'code-tail': { command: tailBin, args: [], family: 'openai', prompt_mode: 'stdin' },
           'rev-verdict': { command: verdictBin, review_args: [], family: 'openai', prompt_mode: 'stdin' },
@@ -1789,7 +1791,7 @@ console.log(JSON.stringify({ type: 'assistant', message: { content: [{ type: 'te
     // 其余 6 个派发只看各自的输出与硬上限，互不影响：随 d-steps 一并发出（hufu-touch.txt 的文件事件只被 d-files 自己用作心跳）。
     const longStarted = Date.now();
     const rLong = start('d-long', 'code-long', 'impl', { silence_ms: 300 });
-    const rFiles = start('d-files', 'code-files', 'impl', { silence_ms: 300 });
+    const rFiles = start('d-files', 'code-files', 'impl', { silence_ms: 300, worktree: wtFiles, branch: 'feat/files' });
     const rHard = start('d-hard', 'code-hard', 'impl', { hard_timeout_ms: 900 });
     const rTail = start('d-tail', 'code-tail', 'impl', { tail_grace_ms: 700 });
     const rVerdict = start('d-verdict', 'rev-verdict', 'review', { tail_grace_ms: 700, head_sha: baseSha });
@@ -2110,6 +2112,7 @@ setInterval(() => {}, 1000);
     fs.writeFileSync(chatterBin, `
 import fs from 'node:fs'; fs.readFileSync(0);
 setInterval(() => console.log('still talking'), 150);
+setTimeout(() => process.exit(0), 3500);
 `);
     fs.writeFileSync(path.join(wt, 'late.txt'), 'late\n');
     const userCfg = path.join(root, 'user.json');
@@ -2120,7 +2123,7 @@ setInterval(() => console.log('still talking'), 150);
         executors: {
           'code-late-commit': { command: lateCommitBin, args: [], family: 'claude', prompt_mode: 'stdin', timeout_ms: 4000, hard_timeout_ms: 30000 },
           'code-exec-result': { command: execResultBin, args: [], family: 'openai', prompt_mode: 'stdin', tail_grace_ms: 400 },
-          'code-chatter': { command: chatterBin, args: [], family: 'claude', prompt_mode: 'stdin', timeout_ms: 600, hard_timeout_ms: 1200 },
+          'code-chatter': { command: chatterBin, args: [], family: 'claude', prompt_mode: 'stdin', timeout_ms: 1000 },
         },
       },
     }));
@@ -2163,13 +2166,113 @@ setInterval(() => console.log('still talking'), 150);
     assert.equal(obsExec.error_code, undefined);
     assert.ok(execElapsed < 10_000, `exec.result must settle via tail grace, not the safety cap (${execElapsed}ms)`);
 
-    // 3. 持续输出可以滑动续期，但续不过 hard_timeout_ms 的有界总上限。
+    // 3. 持续输出只能续到默认硬封顶（1000ms × 2）。
     assert.equal(obsChatter.remote, 'dead');
     assert.equal(obsChatter.error_code, 'INFRA_TIMEOUT');
-    assert.match(obsChatter.summary ?? '', /worker timeout after 1200ms/);
+    assert.match(obsChatter.summary ?? '', /worker timeout after 2000ms/);
   } finally {
     if (prevUserCfg === undefined) delete process.env.HUFU_USER_CONFIG; else process.env.HUFU_USER_CONFIG = prevUserCfg;
     try { fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); } catch {}
+  }
+});
+
+test('heartbeat-only workers still stall and hit the soft timeout', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'hufu-lr-heartbeat-'));
+  t.after(() => fs.promises.rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }));
+  const { repo, wt } = setupRepo(root);
+  const cli = path.join(root, 'heartbeat.mjs');
+  fs.writeFileSync(cli, `
+import fs from 'node:fs';
+fs.readFileSync(0);
+setInterval(() => {
+  console.log('Waiting 56s / 1m');
+  console.log(JSON.stringify({ type: 'heartbeat' }));
+  console.error(JSON.stringify({ type: 'error', message: 'Reconnecting... 2/5 (Selected model is at capacity...)' }));
+}, 80);
+setTimeout(() => process.exit(0), 3000);
+`);
+  const cfg = bareCfg();
+  cfg.runner.executors = { 'code-heartbeat': { command: cli, args: [], family: 'openai', timeout_ms: 2000, silence_ms: 400 } };
+  const adapter = createAdapter(cfg, { repoDir: repo });
+  const promptPath = path.join(root, 'prompt.md'), receiptPath = path.join(root, 'receipt.json');
+  fs.writeFileSync(promptPath, 'run');
+  await adapter.start({
+    schema_version: 1, ticket_id: 'T-HEARTBEAT', dispatch_id: 'd-heartbeat', revision: 1, host: 'local',
+    worktree: wt, branch: 'feat/local', prompt_path: promptPath, receipt_path: receiptPath, executor: 'code-heartbeat', role: 'impl',
+  });
+  const livePath = path.join(root, 'live.json');
+  let stalledOutputAt = '';
+  let rawOutputAdvanced = false;
+  await waitUntil(() => {
+    if (fs.existsSync(livePath)) {
+      const live = JSON.parse(fs.readFileSync(livePath, 'utf8')) as { stalled: boolean; last_output_at: string };
+      if (live.stalled) {
+        stalledOutputAt ||= live.last_output_at;
+        rawOutputAdvanced ||= live.last_output_at > stalledOutputAt;
+      }
+    }
+    return rawOutputAdvanced || receiptRemote(receiptPath) === 'dead';
+  });
+  const obs = await settleStatus(adapter, 'd-heartbeat', receiptPath);
+  assert.equal(obs.error_code, 'INFRA_TIMEOUT');
+  assert.equal(obs.summary, 'worker timeout after 2000ms');
+  assert.ok(rawOutputAdvanced, 'raw output should keep updating while the worker stays stalled');
+});
+
+test('JSON stream frames publish redacted live activity for tools, commands, and assistant text', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'hufu-lr-json-live-'));
+  t.after(() => fs.promises.rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }));
+  const { repo, wt } = setupRepo(root);
+  const cli = path.join(root, 'stream.mjs'), stop = path.join(root, 'stop');
+  const secret = 'fixture-value-for-redaction', blob = Buffer.from('signature marker'.repeat(16)).toString('base64');
+  const frames = [
+    { type: 'tool_call', toolCallId: 'call_1', toolName: 'read_file', input: { file_path: 'src/one.ts' } },
+    { type: 'assistant', message: { role: 'assistant', content: [{ type: 'tool_use', name: 'Read', input: { file_path: 'src/two.ts' } }] } },
+    { type: 'item.started', item: { id: 'item-cmd', type: 'command_execution', command: 'npm run check --token ' + secret } },
+    { type: 'item.completed', item: { id: 'item-msg', type: 'agent_message', text: 'Checked the diff.' } },
+    { type: 'text', data: 'Reviewed configuration API_KEY=' + secret },
+    { type: 'heartbeat', text: 'heartbeat marker' },
+    { type: 'usage', text: 'usage marker', input_tokens: 20 },
+    { type: 'signature', text: 'signature marker' },
+    { type: 'text', data: blob },
+    { type: 'tool_use', name: blob, input: { path: blob } },
+  ];
+  fs.writeFileSync(cli, `
+import fs from 'node:fs';
+fs.readFileSync(0);
+const frames = ${JSON.stringify(frames)};
+const stream = setInterval(() => {
+  const frame = frames.shift();
+  if (frame) console.log(JSON.stringify(frame)); else clearInterval(stream);
+}, 60);
+const timer = setInterval(() => { if (fs.existsSync(${JSON.stringify(stop)})) clearInterval(timer); }, 80);
+setTimeout(() => process.exit(0), 15000).unref();
+`);
+  const cfg = bareCfg();
+  cfg.runner.executors = { 'code-stream': { command: cli, args: [], family: 'grok' } };
+  const adapter = createAdapter(cfg, { repoDir: repo });
+  const promptPath = path.join(root, 'prompt.md'), receiptPath = path.join(root, 'receipt.json');
+  fs.writeFileSync(promptPath, 'run');
+  await adapter.start({
+    schema_version: 1, ticket_id: 'T-JSON', dispatch_id: 'd-json', revision: 1, host: 'local',
+    worktree: wt, branch: 'feat/local', prompt_path: promptPath, receipt_path: receiptPath, executor: 'code-stream', role: 'impl',
+  });
+  const livePath = path.join(root, 'live.json');
+  try {
+    await waitUntil(() => fs.existsSync(livePath));
+    // 等完整流进盘后再读取侧车，避免在首帧处提前取样。
+    await waitUntil(() => fs.readFileSync(path.join(root, 'output.log'), 'utf8').includes(JSON.stringify(frames.at(-1))));
+    const obs = await adapter.status('d-json', 'local', receiptPath);
+    const live = fs.readFileSync(livePath, 'utf8');
+    assert.equal(obs.activity, 'Reviewed configuration API_KEY=[REDACTED_SECRET]', live);
+    assert.deepEqual(JSON.parse(live).recent_steps, [
+      '[tool] read_file src/one.ts', '[tool] Read src/two.ts', '[cmd] npm run check --token [REDACTED_SECRET]',
+      'Checked the diff.', 'Reviewed configuration API_KEY=[REDACTED_SECRET]',
+    ]);
+    for (const marker of [secret, blob, 'heartbeat marker', 'usage marker', 'signature marker']) assert.equal(live.includes(marker), false);
+  } finally {
+    fs.writeFileSync(stop, '');
+    await settleStatus(adapter, 'd-json', receiptPath);
   }
 });
 

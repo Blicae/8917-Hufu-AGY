@@ -108,6 +108,23 @@ test('isVerifyInfraFailure matches a missing toolchain and ignores user-code err
   assert.equal(isVerifyInfraFailure('src/a.ts(1,1): error TS2322: Type number is not assignable\n', 1), false);
 });
 
+test('isVerifyInfraFailure identifies offline uv and verify timeouts without swallowing code failures', () => {
+  const messages = [
+    'error: No virtual environment found; run `uv venv` to create one',
+    'error: Failed to inspect Python interpreter from virtual environment',
+    'error: Virtual environment at: .venv does not exist',
+    'error: Failed to download python; network access is disabled in offline mode',
+    'verify_patch: verify command timed out after 120000ms',
+    'verify_patch: verify budget exhausted',
+    'spawnSync node ETIMEDOUT',
+  ];
+  for (const message of messages) assert.equal(isVerifyInfraFailure(message, 1), true, message);
+  for (const error of ['ModuleNotFoundError', 'ImportError', 'AssertionError', 'error TS2322']) {
+    for (const message of messages) assert.equal(isVerifyInfraFailure(`${error}: ${message}`, 1), false, error);
+  }
+  assert.equal(isVerifyInfraFailure('error: Failed to download python\nOffline mode selected', 1), false);
+});
+
 test('zero-config discovery links nested deps and the clean room leaves no junction', async (t) => {
   const { root, repo, base, head } = makeMono(t);
   const outside = path.join(root, 'outside-deps');
@@ -167,6 +184,8 @@ test('verify infra parks on the first miss and retry_verify reenters review', as
     ['T-PYTEST', 'Failed to spawn: pytest', 1],
     ['T-ENOENT', 'spawn vitest ENOENT', 1],
     ['T-EXIT', 'exit 127', 127],
+    ['T-UV', 'error: No virtual environment found; run `uv venv` to create one', 1],
+    ['T-VERIFY-TIMEOUT', 'verify_patch: verify command timed out', 1],
   ] as const;
   for (const [id, text, code] of cases) {
     const wt = path.join(root, id);

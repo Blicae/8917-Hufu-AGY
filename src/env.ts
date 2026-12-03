@@ -1,5 +1,5 @@
 const HARD_GIT_BLOCK_RE = /^(?:GITLAB_TOKEN|GLAB_TOKEN|GH_TOKEN|GITHUB_TOKEN|CI_JOB_TOKEN|GIT_ASKPASS|GITLAB_PRIVATE_TOKEN|GL_TOKEN|GITHUB_PAT|GH_ENTERPRISE_TOKEN|GIT_CONFIG_COUNT|GIT_CONFIG_KEY_\d+|GIT_CONFIG_VALUE_\d+|GIT_CONFIG_PARAMETERS|GIT_HTTP_EXTRAHEADER)$/i;
-const HOST_NEST_RE = /^(?:CLAUDECODE|CLAUDE_CODE_(?!OAUTH_TOKEN$).*|CODEX_(?!HOME$).*|ANTIGRAVITY_.*|AGENT_AUTOLOOP_.*|HUFU_RUNNER_.*)$/i;
+const HOST_NEST_RE = /^(?:CLAUDECODE|CLAUDE_CODE_(?!OAUTH_TOKEN$).*|CLAUDE_AGENT_SDK_.*|CODEX_(?!(?:HOME|API_KEY)$).*|ANTIGRAVITY_.*|AGENT_AUTOLOOP_.*|VSCODE_.*|CURSOR_(?!API_KEY$).*|GEMINI_CLI_IDE_.*|OPENCODE_(?:CLIENT|SESSION_ID|SERVER_.*)|HUFU_(?:RUNNER_.*|SPEC_ENV_JSON|SSH_HOSTS_JSON|SHARED_DEP_PATHS_JSON|WORKER|DISABLE_HOOKS))$/i;
 const SAFE_ENV_KEY_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
 
 export function stripHostEnv(base: NodeJS.ProcessEnv = process.env, stripSshAuth = false): NodeJS.ProcessEnv {
@@ -16,12 +16,12 @@ export function buildWorkerEnv(base: NodeJS.ProcessEnv = process.env, passthroug
   if (Array.isArray(passthrough)) {
     for (const rawKey of passthrough) {
       const k = rawKey.trim();
-      if (SAFE_ENV_KEY_RE.test(k) && !HARD_GIT_BLOCK_RE.test(k) && !HOST_NEST_RE.test(k) && !/^HUFU_RUNNER_/i.test(k) && !/ASKPASS|^SSH_AUTH_SOCK$/i.test(k) && base[k] !== undefined) env[k] = base[k]!;
+      if (SAFE_ENV_KEY_RE.test(k) && !HARD_GIT_BLOCK_RE.test(k) && !HOST_NEST_RE.test(k) && !/ASKPASS|^SSH_AUTH_SOCK$/i.test(k) && base[k] !== undefined) env[k] = base[k]!;
     }
   }
   if (extra) {
     for (const [k, v] of Object.entries(extra)) {
-      if (SAFE_ENV_KEY_RE.test(k) && !HARD_GIT_BLOCK_RE.test(k) && !/ASKPASS|^SSH_AUTH_SOCK$/i.test(k) && typeof v === 'string') env[k] = v;
+      if (SAFE_ENV_KEY_RE.test(k) && !HARD_GIT_BLOCK_RE.test(k) && !HOST_NEST_RE.test(k) && !/ASKPASS|^SSH_AUTH_SOCK$/i.test(k) && typeof v === 'string') env[k] = v;
     }
   }
   Object.assign(env, { GIT_TERMINAL_PROMPT: '0', GIT_SSH_COMMAND: 'false', ForwardAgent: 'no', GIT_CONFIG_PARAMETERS: "'core.sshCommand=false' 'ssh.forwardAgent=false' 'credential.helper=' 'credential.interactive=never'", GCM_INTERACTIVE: 'never', HUFU_WORKER: '1', HUFU_DISABLE_HOOKS: '1' });
@@ -33,7 +33,7 @@ export function buildRemoteRunnerEnv(base: NodeJS.ProcessEnv = process.env, pass
   if (Array.isArray(passthrough)) {
     for (const rawKey of passthrough) {
       const k = rawKey.trim();
-      if (SAFE_ENV_KEY_RE.test(k) && !HARD_GIT_BLOCK_RE.test(k) && !HOST_NEST_RE.test(k) && !/^HUFU_RUNNER_/i.test(k) && !/ASKPASS/i.test(k) && base[k] !== undefined) env[k] = base[k]!;
+      if (SAFE_ENV_KEY_RE.test(k) && !HARD_GIT_BLOCK_RE.test(k) && !HOST_NEST_RE.test(k) && !/ASKPASS/i.test(k) && base[k] !== undefined) env[k] = base[k]!;
     }
   }
   Object.assign(env, { GIT_TERMINAL_PROMPT: '0', HUFU_WORKER: '1', HUFU_DISABLE_HOOKS: '1' });
@@ -54,10 +54,14 @@ const BEARER_HEAD = `(?:[ \\t]*\\\\[ \\t]*(?:\\r?\\n${NO_NEWLINE_RE.source})?\\r
 const MULTILINE_BEARER_RE = new RegExp(`(?<![A-Za-z0-9_])(?<![^\\r\\n]-)${BEARER_CI}((?:${BEARER_HEAD}[A-Za-z0-9\\-._~+/]{24,}={0,2}|(?:\\r?\\n${NO_NEWLINE_RE.source})?\\r?\\n[+\\- ]?[ \\t]*[A-Za-z0-9\\-._~+/]{24,}={0,2}(?=[ \\t]*(?:\\r?\\n|$)))(?:${WRAP_CONT})*)(?![A-Za-z0-9\\-._~+/=])`, 'g');
 const INLINE_BEARER_RE = new RegExp(`(?<![A-Za-z0-9_])(?<![^\\r\\n]-)${BEARER_CI}((?:${BEARER_HEAD}[A-Za-z0-9\\-._~+/]{8,}={0,2}|(?:\\r?\\n${NO_NEWLINE_RE.source})?\\r?\\n[+\\- ]?[ \\t]*${PURE_LINE_TOK})(?:${WRAP_CONT})*)(?![A-Za-z0-9\\-._~+/=])`, 'g');
 const Q_LINE_VAL = `"(?:\\\\.|[^"\\\\\\r\\n])*"?|'(?:\\\\.|[^'\\\\\\r\\n])*'?`;
-const KV_VAL_CORE = `${Q_LINE_VAL}|[^\\s'",}\\]\\\`\\\\]+(?:\\\\(?![ \\t]*\\r?\\n)[^\\s'",}\\]\\\`\\\\]*)*(?:${WRAP_CONT})*`;
+const KV_VAL_CORE = `${Q_LINE_VAL}|(?:\\[REDACTED_SECRET\\][^\\s'",}\\]\\\`\\\\]*|[^\\s'",}\\]\\\`\\\\]+)(?:\\\\(?![ \\t]*\\r?\\n)[^\\s'",}\\]\\\`\\\\]*)*(?:${WRAP_CONT})*`;
 const KV_NEXT_LINE = `(?:\\\\[ \\t]*)?(?:\\r?\\n${NO_NEWLINE_RE.source})?\\r?\\n[+\\- ]?[ \\t]*(?:${Q_LINE_VAL}|${KV_LINE_TOK})(?:${WRAP_CONT})*`;
 const INLINE_KV_RE = new RegExp(`(?<![A-Za-z0-9_])(["']?[A-Za-z0-9_]*(?:${KV_NAMES_CI})["']?[ \\t]*[:=][ \\t]*)(${KV_VAL_CORE}|${KV_NEXT_LINE})`, 'g');
-const SENSITIVE_ARG_FLAG_RE = /^--?(?:password|pass|passwd|pwd|token|secret|api[-_]?key|private[-_]?key|credential|auth(?:[-_]?token)?)$/i;
+const SENSITIVE_ARG_NAME = 'password|pass|passwd|pwd|token|secret|api[-_]?key|private[-_]?key|credential|auth(?:[-_]?token)?';
+const SENSITIVE_ARG_FLAG_RE = new RegExp(`^--?(?:${SENSITIVE_ARG_NAME})$`, 'i');
+const SENSITIVE_ARG_TEXT_RE = new RegExp(`(^|\\s)(--?(?:${SENSITIVE_ARG_NAME})(?:=|\\s+))(?:${Q_LINE_VAL}|[^\\s]+)`, 'gi');
+
+export const redactCommandText = (text: string): string => text.replace(SENSITIVE_ARG_TEXT_RE, '$1$2[REDACTED_SECRET]');
 
 const lineStartChar = (text: string, offset: number): string => offset === 0 ? (text[0] ?? '') : (text[text.lastIndexOf('\n', offset - 1) + 1] ?? '');
 const splitOppositeDiff = (val: string, startChar: string): { head: string; tail: string } => {

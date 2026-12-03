@@ -140,7 +140,7 @@ export function unlinkSharedDepPaths(wtDir: string, relPaths: readonly string[])
 }
 
 const USER_CODE_RE = /\b(?:ModuleNotFoundError|ImportError|AssertionError)\b|\berror TS\d+\b/;
-/** 命令缺失或进程起不来。用户代码的导入 / 断言 / TypeScript 编译错不算。 */
+/** 识别校验所需的工具链、环境和执行预算故障。 */
 export function isVerifyInfraFailure(output: string, exitCode?: number | null): boolean {
   if (exitCode === 127) return true;
   const text = output ?? '';
@@ -148,5 +148,7 @@ export function isVerifyInfraFailure(output: string, exitCode?: number | null): 
   if (/(?:^|\n)exit(?:\s+code)?\s+127\b/.test(text)) return true;
   const spawnMiss = /\bENOENT\b/.test(text) || /Failed to spawn:/.test(text) || /command not found/i.test(text) || /is not recognized as an internal or external command/i.test(text);
   const shellMiss = /Command\s+['"`]?[^\n]+?['"`]?\s+not found/.test(text) || /(?:^|[\s'"`])[\w.+/-]+:\s+not found\b/i.test(text);
-  return spawnMiss || shellMiss;
+  const uvMiss = /No virtual environment found|Failed to inspect Python interpreter|Virtual environment\b[^\n]*does not exist|failed to download\b[^\n]*offline/i.test(text);
+  const verifyTimeout = /verify command timed out|verify_patch: verify budget exhausted|\bETIMEDOUT\b/i.test(text);
+  return spawnMiss || shellMiss || uvMiss || verifyTimeout;
 }
