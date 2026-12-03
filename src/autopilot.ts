@@ -246,11 +246,14 @@ function runbookEvidence(card: CardRecord, reason: string, logs: readonly AuditR
     const p = auditPayload(e);
     return [e.summary, p.full_summary, p.summary, p.reason].filter((x): x is string => typeof x === 'string').join('\n');
   });
-  const baseTrigger = runbookTriggerForCard(card.id, [cardText, ...details].join('\n'));
-  const pathTrigger = baseTrigger === 'test_scope_expand' && /^card:.+:same_head:\d+$/.test(card.id) ? 'review_cap_non_blocker' : baseTrigger;
-  const incidentPaths = extractIncidentPaths(logs, pathTrigger);
-  const roundPaths = baseTrigger === 'test_scope_expand' || baseTrigger === 'scope_violation' ? extractRoundFailurePaths(logs) : [];
-  const paths = [...new Set([...incidentPaths, ...roundPaths])];
+  const text = [cardText, ...details].join('\n');
+  const gateCap = /^card:.+:gate_cap:\d+$/.test(card.id);
+  const baseTrigger = runbookTriggerForCard(card.id, gateCap ? cardText : text);
+  // 扩白只采用该门禁卡对应修订的越界记录，历史审查仍参与红线检查。
+  const incidentLogs = baseTrigger === 'scope_violation'
+    ? logs.filter((e) => e.event_type === 'scope_violation' && auditPayload(e).revision === card.expected_revision)
+    : logs;
+  const paths = baseTrigger === 'test_scope_expand' ? extractRoundFailurePaths(logs) : extractIncidentPaths(incidentLogs, baseTrigger);
   const testOnly = paths.length > 0 && paths.every((p) => /^tests?\//.test(p));
   const productionOverreach = paths.some((p) => !/^tests?\//.test(p));
   const trigger = testOnly && (baseTrigger === 'test_scope_expand' || baseTrigger === 'scope_violation') ? 'test_scope_expand' as const : baseTrigger === 'test_scope_expand' && productionOverreach ? null : baseTrigger;
@@ -260,7 +263,7 @@ function runbookEvidence(card: CardRecord, reason: string, logs: readonly AuditR
   const gates = logs.filter((e) => ['gate_reject', 'verify_failed', 'scope_violation'].includes(e.event_type)).map((e) => {
     const p = auditPayload(e); return String(p.full_summary ?? p.summary ?? p.reason ?? e.summary);
   });
-  return { text: [cardText, ...details].join('\n'), trigger, paths, productionOverreach, nonBlocker: hasExplicitNonBlockerEvidence(logs), reviews, gates };
+  return { text, trigger, paths, productionOverreach, nonBlocker: hasExplicitNonBlockerEvidence(logs), reviews, gates };
 }
 function durableRunbookCounts(c: Ctx): Record<string, number> {
   return runbookAutoCounts(c.store.db.prepare(`SELECT * FROM audit_log WHERE event_type='runbook_auto'`).all() as unknown as AuditRecord[]);

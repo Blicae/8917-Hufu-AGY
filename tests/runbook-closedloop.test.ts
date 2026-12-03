@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { applyRunbookRules } from '../src/autopilot.ts';
+import { decideCardAction } from '../src/mcp-cards.ts';
 import { boardSummary, openCtx, snapshot } from '../src/mcp-snapshot.ts';
 import { submitWarnings } from '../src/mcp-submit.ts';
 import { buildReviewPrompt } from '../src/review-prompt.ts';
@@ -58,7 +59,7 @@ function scope(store: HufuStore, id: string) {
   return { byId: new Map([[id, t]]), dead: new Map([[id, 'waiting_human']]) };
 }
 function scopeCard(store: HufuStore, id: string, outside: string[], body = 'scope_violation: 请扩白测试') {
-  store.audit(id, 'scope_violation', '1', null, { outside, allowed_files: ['src/core.ts'] });
+  store.audit(id, 'scope_violation', String(outside.length), null, { outside, allowed_files: ['src/core.ts'], base_sha: BASE, head_sha: HEAD, revision: 1, hop: 3 });
   store.putCard({ id: `card:${id}:gate_cap:1`, ticket_id: id, expected_revision: 1, kind: 'ask', title: '门禁越界', body: `${body}\n${outside.join('\n')}`, options_json: JSON.stringify(['retry_impl', 'stop']), decision: null, decided_at: null });
 }
 const EXPAND: RunbookRule = { id: 'expand-tests', trigger: 'test_scope_expand', action: 'expand_test_scope', max_auto: 2, note: '只补直接受影响的测试' };
@@ -72,6 +73,19 @@ test('expand_test_scope appends only real test paths with an atomic annotated re
     assert.equal(cur.state, 'queued'); assert.deepEqual(cur.allowed_files, ['src/core.ts', 'tests/core.test.ts']);
     assert.match(cur.pending_input_json, /advisor_note: 只补直接受影响的测试/);
     assert.ok(store.why(cur.id).some((e) => e.event_type === 'runbook_auto' && e.summary === 'expand-tests:expand_test_scope'));
+  } finally { store.db.close(); fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('gate_cap expands the new head’s test scope after an older production review failure', async () => {
+  const { dir, repo, store, c } = fixture();
+  try {
+    store.putTicket(ticket('T-new-head', repo, { hops: 3 }));
+    store.audit('T-new-head', 'review_verdict', 'codex:fail', null, { head: 'c'.repeat(40), full_summary: '请补改白名单外的 src/extra.ts', has_blocker: true, max_severity: 'P1' });
+    scopeCard(store, 'T-new-head', ['tests/core.test.ts']);
+    assert.equal(await applyRunbookRules(c, scope(store, 'T-new-head'), [EXPAND]), true);
+    const cur = store.getTicket('T-new-head')!;
+    assert.equal(cur.state, 'queued');
+    assert.deepEqual(cur.allowed_files, ['src/core.ts', 'tests/core.test.ts']);
   } finally { store.db.close(); fs.rmSync(dir, { recursive: true, force: true }); }
 });
 
@@ -192,14 +206,26 @@ test('autopilot JSON and durable state expose runbook candidates and automatic h
     const setup = openCtx(repo, '');
     setup.store.putTicket(ticket('T-auto', repo, { state: 'merged', head_sha: HEAD, reviewed_sha: HEAD }));
     setup.store.putCard({ id: 'card:T-auto:review_stuck:1', ticket_id: 'T-auto', expected_revision: 1, kind: 'error', title: '审查异常', body: 'temporary reviewer crash', options_json: null, decision: 'retry_review', decided_at: new Date(Date.now() + 60_000).toISOString() });
+    setup.store.putTicket(ticket('T-manual', repo, { hops: 3 }));
+    setup.store.audit('T-manual', 'review_verdict', 'codex:fail', null, { head: 'c'.repeat(40), full_summary: '请补改白名单外的 src/extra.ts', has_blocker: true, max_severity: 'P1' });
+    scopeCard(setup.store, 'T-manual', ['tests/core.test.ts']);
+    assert.equal(decideCardAction(setup.store, 'card:T-manual:gate_cap:1', 'retry_impl').ok, true);
+    setup.store.db.prepare('UPDATE cards SET decided_at=? WHERE id=?').run(new Date(Date.now() + 60_000).toISOString(), 'card:T-manual:gate_cap:1');
+    const manual = setup.store.getTicket('T-manual')!;
+    setup.store.audit(manual.id, 'scope_violation', '1', null, { outside: ['src/later.ts'], revision: manual.revision, head_sha: 'd'.repeat(40), hop: 4 });
+    setup.store.saveTicket({ ...manual, state: 'merged', reviewed_sha: HEAD });
     setup.stale = true; setup.store.db.close();
-    const stdout = execFileSync(process.execPath, [path.join(process.cwd(), 'src', 'mcp-server.ts'), 'autopilot', '--cwd', repo, '--tickets', 'T-auto', '--json', '--interval', '250', '--max-minutes', '1'], { encoding: 'utf8', env: { ...process.env }, shell: false, windowsHide: true, timeout: 20_000 });
-    const payload = JSON.parse(stdout.trim()) as { runbook_candidates: unknown[]; runbook_auto_hits: number };
-    assert.equal(payload.runbook_candidates.length, 1); assert.equal(payload.runbook_auto_hits, 0);
+    const stdout = execFileSync(process.execPath, [path.join(process.cwd(), 'src', 'mcp-server.ts'), 'autopilot', '--cwd', repo, '--tickets', 'T-auto,T-manual', '--json', '--interval', '250', '--max-minutes', '1'], { encoding: 'utf8', env: { ...process.env }, shell: false, windowsHide: true, timeout: 20_000 });
+    const payload = JSON.parse(stdout.trim()) as { runbook_candidates: RunbookRule[]; runbook_auto_hits: number };
+    const candidate = payload.runbook_candidates.find((rule) => rule.id === 'candidate:card:T-manual:gate_cap:1');
+    assert.equal(candidate?.trigger, 'test_scope_expand');
+    assert.equal(candidate.action, 'expand_test_scope');
+    assert.deepEqual(candidate.path_prefixes, ['tests/core.test.ts']);
+    assert.equal(payload.runbook_candidates.length, 2); assert.equal(payload.runbook_auto_hits, 0);
     const store = new HufuStore(path.join(repo, '.git', 'hufu', 'hufu.sqlite'));
     try {
       const state = store.getMetaJson<{ runbook_candidates: unknown[]; runbook_auto_hits: number }>('autopilot_state')!;
-      assert.equal(state.runbook_candidates.length, 1); assert.equal(state.runbook_auto_hits, 0);
+      assert.deepEqual(state.runbook_candidates, payload.runbook_candidates); assert.equal(state.runbook_auto_hits, 0);
     } finally { store.db.close(); }
   } finally {
     if (oldUser === undefined) delete process.env.HUFU_USER_CONFIG; else process.env.HUFU_USER_CONFIG = oldUser;
