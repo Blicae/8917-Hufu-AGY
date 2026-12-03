@@ -1,6 +1,6 @@
 # 虎符架构（0.2.14）
 
-本文件描述当前代码的控制面、执行面、持久化与纯函数算法边界。运行时 `dependencies` 为 0，产物由 Node.js 24 直接执行，不启动独立 Daemon，不监听常驻端口。
+本文件描述当前代码的控制面、执行面、持久化与纯函数算法边界。架构是 **100% 纯 TypeScript**：控制面由 Node.js 24 直接执行，运行时 `dependencies` 为 0；远端只跑打包后的 `dist/remote-worker.mjs`（Node >= 20，零 Python、零运行时依赖）。不启动独立 Daemon，不监听常驻端口。
 
 ```mermaid
 flowchart LR
@@ -19,7 +19,7 @@ flowchart LR
   engine --> adapter[Runner Adapter]
   adapter --> local[local-runner.mjs]
   adapter --> ssh[ssh-runner.mjs]
-  ssh --> worker[remote-worker.py]
+  ssh --> worker[remote-worker.mjs]
   local --> ledger[Token Ledger]
   worker --> finalize[finalizeRawResult]
   mcp --> telemetry[Built-in Orca Telemetry]
@@ -53,7 +53,9 @@ flowchart LR
 
 `loadConfigWithSig()` 分层加载配置，`configSignature()` 变化时热更新。票据生命周期由 `engine.ts` 管理，越界、净室校验、合入与清理由 `verify-gate.ts` 等模块执行硬门禁。
 
-面板资源为 `ui://hufu/panel`，由 `src/ui/panel.ts`、`views.ts`、`panorama.ts` 打成单文件 `dist/app.html`。V16 纯只读双形态沙盘的总览、战报、评分、策略四页签均为纯只读；总览可在任务列表与 SVG 水墨合流全景之间切换。面板仅调用 `hufu_ui_poll`、`hufu_ui_ticket_detail`、`hufu_ui_doc_preview`，没有提交、合入或删除按钮。
+面板资源为 `ui://hufu/panel`，由 `src/ui/panel.ts`、`views.ts`、`views-tabs.ts`、`panorama.ts` 与 `wizard.ts` 打成单文件 `dist/app.html`。V16 纯只读看板有五个页签：总览、计划书、战报、评分、策略。总览可在任务列表与 SVG 水墨合流全景之间切换。只读区块按任务进度、执行中、执行主机与并发、会话状态、暂停待确认理解，没有提交、合入或删除按钮。面板仅调用 `hufu_ui_poll`、`hufu_ui_ticket_detail`、`hufu_ui_doc_preview`。
+
+参谋三态都停在只读面：**发散**给出路径；**Battle Map 发车沙盘**是 30 秒发车向导与计划书预览，只复制立项口令；**执行**先给结论。向导不写仓库。
 
 每个仓库使用独立数据库与上下文；右侧面板锁定当前项目，左侧全局看板只读切换工作区。未绑定工作区返回显式 `unbound`；`roots/list_changed` 跟随工作区。`~/.hufu/ui-token` 持久化面板令牌，`token_stale` 时重读资源恢复连接。
 
@@ -73,7 +75,9 @@ flowchart LR
 
 ### 本机与 SSH Runner
 
-`runner.command: "builtin"` 且目标为 `local` 时，适配器执行 `dist/local-runner.mjs`；远端目标执行 `dist/ssh-runner.mjs`，再由无状态 `remote-worker.py` 采集 stdout、stderr、退出码、HEAD 与 Git 操作结果。子进程一律 `shell: false`、`windowsHide: true`，Windows npm 垫片解析为 `node <entry>`，不经过命令解释器。
+`runner.command: "builtin"` 且目标为 `local` 时，适配器执行 `dist/local-runner.mjs`。远端目标执行 `dist/ssh-runner.mjs`，把同一份纯 TypeScript `dist/remote-worker.mjs` 经 stdin 推到远端，再用 `node --input-type=module` 当 ESM 执行。远端不安装虎符、不需要 Python，只要 **Node >= 20**。Worker 采集 stdout、stderr、退出码、HEAD 与 Git 操作结果，裁决仍回到控制面的 `finalizeRawResult()`。子进程一律 `shell: false`、`windowsHide: true`，Windows npm 垫片解析为 `node <entry>`，不经过命令解释器。
+
+Monorepo 与净室会自动探测主仓里已被 Git 忽略的共享依赖目录 `node_modules` 与 `.venv`，在工作树或裁判树上接成软链（Windows 为 junction），并在 `git worktree remove` 之前摘链。只剩这些链接的残壳按缺失工作树上报，不当成活树。校验命令出现 `ENOENT` 或超时且事务已提交时，门禁以 `verify_infra` 蒸馏一条 orchestrator 经验；这是编排层故障，不记入模型评分。
 
 `finalizeRawResult()` 统一收口启动失败、取消、超时、429、审查 Verdict、实现 HEAD 与 Token 用量。共享远端环境只配置一次于 `runner.ssh_hosts.<host>.env`。内置预设与自定义原生 CLI 分开描述编码 `args` 和只读 `review_args`；Windows 与 POSIX 的 Codex 审查参数差异由 `runner-shared.ts` 明确定义。
 
@@ -92,13 +96,28 @@ flowchart LR
 
 `token-ledger.ts` 只记录可确认的真实 Token；`scorecard.ts` 按本地自然日聚合可靠度、低返工、复核质量与效率，基建故障独立豁免，并计算贝叶斯分和 Pass³。`route-rank.ts` 合并主机执行器与历史评分，执行 Tier 1 主力注水、Tier 2 溢位补位、escalation 压轴救场，以及同票超时换人和主机冷却。默认无随机探索，排序可复现。
 
-### 双层兵书残页
+### 双层经验胶囊
 
-`capsules/` 分为 worker 与 orchestrator 两类经验：前者沉淀代码失败与修法，后者沉淀编排事故与处置。派单前以纯代码匹配错误、引擎、平台和文件 glob；Stale、亲和度熔断、排除项或封签不符均不注入。orchestrator 残页可携带 Ed25519 DSSE 封签，绑定内容指纹与原始计分底账。导出前递归脱敏，私有根目录默认为 `~/.hufu/capsules/`。
+`capsules/` 分为 worker 与 orchestrator 两类经验：前者沉淀代码失败与修法，后者沉淀编排事故与处置。默认显示词仍是「兵书残页」，`display.terms.capsules` 可改成「经验规则」。派单前以纯代码匹配错误、引擎、平台和文件 glob；Stale、亲和度熔断、排除项或封签不符均不注入。orchestrator 胶囊可携带 Ed25519 DSSE 封签，绑定内容指纹与原始计分底账。导出前递归脱敏，私有根目录默认为 `~/.hufu/capsules/`。护栏从 `advisory` 升到 `enforce` 的条件见 [GUARDRAIL-CONTRACT.md](./GUARDRAIL-CONTRACT.md)：零样本禁止硬拦，enforce 还必须绑定胶囊内容 digest。
 
 ### 黄金插槽与双快照
 
-`slots.ts` 提供标准特性双审、安全重构、并行补测、三路分诊四种声明式模板，编译依赖波次、检查同波物理写集并分配错峰端口；黄区 / 红区可按模板建议 SSH 溢出。`snapshot-provider.ts` 对 Git 工作区计算 HEAD 树与脏文件内容指纹，对非 Git 目录计算按规范路径排序的内容 Merkle 根。
+六个声明式编排插槽里，前四个是可选黄金模板，后两个是所有模板共用的绑定。模板只声明并行度、审查形态、端口与溢出策略，不含命令或脚本。契约见 [GUARDRAIL-CONTRACT.md](./GUARDRAIL-CONTRACT.md)。
+
+| 插槽 | 标识 | 要点 |
+|---|---|---|
+| 标准特性双审 | `std-feature-dual` | 写集显式且同波不相交；两名审查者异于作者且彼此异族 |
+| 安全重构守卫 | `safe-refactor-guard` | 窄写集，必须带 `verify_commands` |
+| 并行补测 | `parallel-test-fill` | 只写测试，每票一个错峰端口 |
+| 三路竞速分诊 | `triage-race-3x` | 三路写集不相交 |
+| 波次 DAG | `depends_on` | 成环即 `dep_cycle`；同波写集重叠即拒绝 |
+| 错峰端口 | `slot_port:<ticket_id>` | `port_base + index * port_stride`；未知模板 `unknown_slot` |
+
+黄区 / 红区可按模板建议 SSH 溢出。`snapshot-provider.ts` 对 Git 工作区计算 HEAD 树与脏文件内容指纹，对非 Git 目录计算按规范路径排序的内容 Merkle 根。
+
+### 冷热三层账本
+
+`ledger-tiering.ts` 把用量账本分成三层，都在 `<git-common-dir>/hufu/ledger/`：当月热 `YYYY-MM.jsonl`、跨月冷 `YYYY-MM.jsonl.gz`（Node 内置 `node:zlib`）、可重建的月度 `rollup.json`。文件写入发生在 SQLite 事务之外；追加与压缩共用跨进程锁。
 
 ## Hooks、Watch 与有界 Autopilot
 
@@ -106,11 +125,13 @@ flowchart LR
 
 `src/runbook.ts` 提供开放词表、值守手册匹配与专家急诊 / 会审仲裁纯函数；`src/hooks.ts` 负责陪伴锚和私有默契只读边界。后者安全读取 `~/.hufu/counsel-prefs.jsonl` 的尾部小窗口，逐行核验 `{ ts, kind, scene, takeaway }`，仅取最近 3 条有效观察并以 300 UTF-8 字节封顶；文件缺失、损坏、非普通文件或不可读均静默降级，Hook 绝不写入该文件。进入宿主模型上下文的只有“存在共振 / 摩擦”的固定非原文提示，`scene` 与 `takeaway` 原文始终留在本机。
 
-`node dist/hooks.mjs watch --cwd <repo>` 只读 SQLite，出现新卡片、提醒态或在途任务收敛时打印一次唤醒并退出。`node dist/hooks.mjs autopilot --cwd <repo>` 围绕已定案 Plan 使用 30 秒原子 PID 租约单活推进，支持同 `review_group` 串审、预授权自动合入与清树、冲突泊车及可信终验；收敛后将脱敏战报写入 `<git-common-dir>/hufu/autopilot-report.md`。两者都不是常驻服务。
+一键接入走实际安装入口：源码仓运行 `npm run install:plugin`，Marketplace 则启用插件。随包 `hooks.json` 负责注册 `dist/hooks.mjs` 的 `SessionStart`、`PreInvocation` 与 `Stop`；`node dist/hooks.mjs --event SessionStart` 只是宿主完成注册后的调用命令，并不执行初始化。没有单独的常驻安装器。
+
+`node dist/hooks.mjs watch --cwd <repo>` 只读 SQLite，出现新卡片、提醒态或在途任务收敛时打印一次唤醒并退出。`node dist/hooks.mjs autopilot --cwd <repo>`（自动推进 / Autopilot）围绕已定案 Plan 使用 30 秒原子 PID 租约单活推进，支持同 `review_group` 串审、预授权自动合入与清树、冲突泊车及可信终验；收敛后将脱敏战报写入 `<git-common-dir>/hufu/autopilot-report.md`。两者都不是常驻服务。默认显示词是「自动推进」；面板运行态状态条目前写「无人值守」。`display.terms` 可覆盖。
 
 ## 参谋词表、默契与值守手册
 
-`display.counsel_active` 显性开启 `hufu-counsel`，不改变其他 Skill 或人设。`display.terms` 可覆盖六个显示键：`autopilot=夜巡`、`report=战报`、`capsules=兵书残页`、`sparks=灵感匣`、`counsel=虎符参谋`、`runbook=值守手册`。需要异族专家急诊 / 会审仲裁时，`loadConfig` 将 `workflow.escalation_rounds`（默认 `1`，允许 `0/1/2`）归一化并约束追加轮次；实际派发仍须满足值守手册、可信授权与既有门禁，专家意见不替代引擎门禁。
+`display.counsel_active` 显性开启 `hufu-counsel`，不改变其他 Skill 或人设。`display.terms` 的代码默认是 `autopilot=自动推进`、`report=战报`、`capsules=兵书残页`、`sparks=灵感匣`（待办池）、`counsel=虎符参谋`、`runbook=值守手册`。编排模板在发车向导里称作锦囊；`capsules` 可覆盖为「经验规则」，`autopilot` 可覆盖为「无人值守」。需要异族专家急诊 / 会审仲裁时，`loadConfig` 将 `workflow.escalation_rounds`（默认 `1`，允许 `0/1/2`）归一化并约束追加轮次；实际派发仍须满足值守手册、可信授权与既有门禁，专家意见不替代引擎门禁。
 
 `hufu-counsel` 只在真实协作出现正向共振或负向摩擦时追加一条观察，不索取评价、不讨好、不记录敏感业务正文。项目灵感写 `<git-common-dir>/hufu/sparks/`，跨项目灵感写 `~/.hufu/sparks/`，两级灵感匣均本机私有且天然不进 Git。战报复盘时，只有用户明确点头，成熟且非高危的习惯才增量写入 `~/.hufu/runbook.json`；没有初始化表单，也不借手册自动执行发布、合入、删除或权限变更。
 
@@ -154,7 +175,7 @@ dist/mcp-server.mjs
 dist/hooks.mjs
 dist/local-runner.mjs
 dist/ssh-runner.mjs
-dist/remote-worker.py
+dist/remote-worker.mjs
 dist/app.html
 ```
 

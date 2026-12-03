@@ -6,7 +6,7 @@
 
 ### 你定方向与边界，机制守住并行交付。
 
-不阻断人的心智与心流：人专注方向、边界与裁决；并行写、净室门禁、异族盲审与夜巡兜底交给确定性机制和可核验证据。
+不阻断人的心智与心流：人专注方向、边界与裁决；并行写、净室门禁、异族盲审与自动推进兜底交给确定性机制和可核验证据。
 
 <p>
   <a href="https://github.com/Blicae/hufu-AGY/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/Blicae/hufu-AGY/ci.yml?style=flat&colorA=1c1917&colorB=b83b2a&label=CI" alt="CI" /></a>
@@ -33,13 +33,13 @@
 
 ## 六个关键设计
 
-### 01 · 零运行时依赖，14 文件原生轻量插件
+### 01 · 100% 纯 TypeScript，14 文件原生轻量插件
 
-Node.js 24 自带 `node:sqlite`，运行时第三方依赖为 **0**。插件通过 stdio MCP 与 3 个生命周期 Hook 工作；没有常驻 Daemon，没有监听端口，也不用维护外部数据库。源码、本机 / SSH Runner、只读面板和三个 Skill 收敛为 **14 个可校验交付文件**。
+控制面与执行面都是 **100% 纯 TypeScript**。本机开发、面板与 `node:sqlite` 需要 **Node.js >= 24**，运行时第三方依赖为 **0**。远端 Linux 只接收打包好的 `dist/remote-worker.mjs`：**零 Python、零 npm 依赖**，只要 **Node >= 20**。插件通过 stdio MCP 与 3 个生命周期 Hook 工作；没有常驻 Daemon，没有监听端口，也不用维护外部数据库。源码、本机 / SSH Runner、只读面板和三个 Skill 收敛为 **14 个可校验交付文件**。
 
-### 02 · 四层插槽 × V16 双形态全景，过程不吵你
+### 02 · 四层模型 × 五行只读页签，过程不吵你
 
-**`State → Plan → Stream → Ticket`** 持久化目标、路线与最小工单，横向用 `Wave` 组织依赖和并行。V16 纯只读沙盘可切换任务列表与 SVG 水墨合流全景，总览 / 战报 / 评分 / 策略四页签只看事实，不提供写按钮。
+**`State → Plan → Stream → Ticket`** 持久化目标、路线与最小工单，横向用 `Wave` 组织依赖和并行。V16 纯只读看板有五个页签：**总览、计划书、战报、评分、策略**。总览可在任务列表与 SVG 水墨合流全景之间切换。五个页签只看事实，不提供写按钮。只读区块按中性含义阅读：任务进度、执行中、执行主机与并发、会话状态、暂停待确认。
 
 `hooks.notify_mode: "milestone"` 默认只推送里程碑、失败熔断与待拍板裁决；日常过程保持 **0 字节注入**，主会话不必沦为第二个终端。
 
@@ -54,22 +54,30 @@ Node.js 24 自带 `node:sqlite`，运行时第三方依赖为 **0**。插件通�
 | 资产 | 位置 | 边界 |
 |---|---|---|
 | 执行插槽 | `<git-common-dir>/hufu/hufu.sqlite`（即仓级 `.git/hufu/` 体系） | WAL 短事务；不随 worktree 删除，不进 Git |
-| 可共享兵书残页 | `capsules/` | worker / orchestrator 双层经验，递归脱敏，支持 Ed25519 DSSE 封签 |
+| 可共享经验胶囊 | `capsules/` | worker / orchestrator 双层经验，递归脱敏，支持 Ed25519 DSSE 封签。默认称呼仍是「兵书残页」，可用 `display.terms.capsules` 改成「经验规则」 |
 | 双级灵感匣 | `<git-common-dir>/hufu/sparks/` 与 `~/.hufu/sparks/` | 项目级 / 全局级，100% 本机私有，天然不进 Git |
 
 经验可以分享，私有上下文不必跟着分享。
 
 ### 05 · 显性「虎符参谋」，有陪伴，不邀功
 
-`hufu-counsel` 由 `display.counsel_active` 显式开关，如水叠加在其他 Skill 与人设之上。发散时给出可选路径，执行时先给结论；压缩重锚或长对话达到条件时，Hook 用轻陪伴锚防止节奏淡化。
+`hufu-counsel` 由 `display.counsel_active` 显式开关，如水叠加在其他 Skill 与人设之上。参谋按三态推进，看板不替主会话执行：
+
+1. **发散**：给出 2–3 条可落地路径与取舍。
+2. **Battle Map 发车沙盘**：只读的 30 秒发车向导与计划书预览，生成立项口令供复制。它不写仓库、不合入。
+3. **执行**：先给结论与下一动作；过程留在看板。
+
+压缩重锚或长对话达到条件时，Hook 用轻陪伴锚防止节奏淡化。
 
 真实协作出现正向共振或负向摩擦时，才静默追加一条本机观察到 `~/.hufu/counsel-prefs.jsonl`。Hook 只读最近 3 条有效观察（300 字节预算），仅注入是否出现共振 / 摩擦的非原文提示；`scene` 与 `takeaway` 原文不进入宿主模型上下文。**不索要点赞、不讨好、不自揽功劳。**
 
-词表也可换成你的习惯：`display.terms` 开放「夜巡 / 战报 / 兵书残页 / 灵感匣 / 虎符参谋 / 值守手册」六项称呼。
+词表也可换成你的习惯。代码默认是 `autopilot=自动推进`、`report=战报`、`capsules=兵书残页`、`sparks=灵感匣`（待办池）、`counsel=虎符参谋`、`runbook=值守手册`。编排模板在发车向导里称作锦囊。`display.terms` 可整键覆盖，例如把胶囊改成「经验规则」、把自动推进改成「无人值守」。面板上正在运行的自动推进状态条目前写的是「无人值守」。
 
-### 06 · 夜巡、值守手册与 5 维评测，形成长期闭环
+### 06 · 自动推进、值守手册与 5 维评测，形成长期闭环
 
-- **有界夜巡**：`hooks.mjs autopilot` 以 30 秒原子 PID 租约单活推进已定案 Plan，串联编码、净室校验、串审、预授权合入、冲突泊车与终验；它不是常驻服务。
+- **自动推进 / Autopilot**：`hooks.mjs autopilot` 以 30 秒原子 PID 租约单活推进已定案 Plan，串联编码、净室校验、串审、预授权合入、冲突泊车与终验；它不是常驻服务。默认显示词是「自动推进」。
+- **冷热三层账本**：当月热文件 `ledger/YYYY-MM.jsonl`、跨月冷文件 `ledger/YYYY-MM.jsonl.gz`、可重建的月度 `ledger/rollup.json`，放在 `<git-common-dir>/hufu/ledger/`。
+- **Monorepo 共享依赖**：净室与工作树自动把主仓已被忽略的 `node_modules` 与 `.venv` 接成软链（Windows 为 junction），移除前先摘链，避免 `git worktree remove` 被链接绊住。`ENOENT` 与超时记为 `verify_infra` 编排经验，不记成模型失败。
 - **零填表值守手册**：战报复盘时，只有你明确点头，成熟且非高危的习惯才增量写入 `~/.hufu/runbook.json`。
 - **结果导向账本**：按模型版本与思考档位记录 `Pass@1`、`Pass^3`、贝叶斯平滑、DORA 阶段拆时、返工和结果结算；基建故障与模型表现分开归因，评分再进入确定性三梯队列路由。
 
@@ -79,7 +87,7 @@ Node.js 24 自带 `node:sqlite`，运行时第三方依赖为 **0**。插件通�
 
 ## 3 分钟安装
 
-> 需要 **Node.js >= 24.0.0**，以及至少两个已登录、支持无头模式的不同家族 CLI，例如 `claude` 与 `codex`。
+> 控制面需要 **Node.js >= 24.0.0**，以及至少两个已登录、支持无头模式的不同家族 CLI，例如 `claude` 与 `codex`。远端 SSH 主机只需要 **Node >= 20** 来跑 `dist/remote-worker.mjs`，不必安装 Python 或本插件。
 
 ### 方式 A：源码安装
 
@@ -138,7 +146,9 @@ git pull && npm ci && npm run install:plugin
    node <plugin_dir>/dist/hooks.mjs watch --cwd <repo>
    ```
 
-3. 看板只读观察；主会话只收里程碑与裁决卡。整份 Plan 已定案且预授权齐备时，可改用 `hooks.mjs autopilot` 夜巡。
+3. 看板只读观察；主会话只收里程碑与裁决卡。一键接入使用实际安装入口：源码仓运行 `npm run install:plugin`，Marketplace 则启用插件；两者都通过随包 `hooks.json` 注册 `dist/hooks.mjs` 的 `SessionStart`、`PreInvocation` 与 `Stop`。`node <plugin_dir>/dist/hooks.mjs --event SessionStart` 是宿主完成注册后的调用命令，不是初始化命令，也没有单独的常驻安装器。
+
+   整份 Plan 已定案且预授权齐备时，可改用 `hooks.mjs autopilot` 自动推进。
 4. 完成后核对真实提交、净室验证和异家族审查；手工或整合作业分支收尾后，用 `hufu_reconcile` / `hufu_close_ticket` 清账。
 
 ## 环境自检
@@ -153,10 +163,10 @@ Doctor 检查 Node 24、`node:sqlite`、Git、四层配置、本机 / SSH 执行
 
 ## 文档与安全
 
-- [架构说明与安全边界（0.2.14）](./docs/ARCHITECTURE.md)：模块地图、14 文件清单、四层配置隔离与 Worker 零信任边界
-- [Runner 与额度遥测接入协议](./docs/RUNNER-PROTOCOL.md) · [0.2.15 路线锚点](./docs/ROADMAP.md)
+- [架构说明与安全边界（0.2.14）](./docs/ARCHITECTURE.md)：纯 TypeScript 模块地图、14 文件清单、四层配置隔离与 Worker 零信任边界
+- [声明式护栏契约](./docs/GUARDRAIL-CONTRACT.md) · [Runner 与额度遥测接入协议](./docs/RUNNER-PROTOCOL.md) · [0.2.15 路线锚点](./docs/ROADMAP.md)
 - [虎符参谋 Skill](./skills/hufu-counsel/SKILL.md) · [初始化 / 升级 Skill](./skills/hufu-setup/SKILL.md) · [协作规则](./rules/AGENTS.md)
-- [变更日志](./CHANGELOG.md) · [贡献指南](./CONTRIBUTING.md) · [安全政策](./SECURITY.md) · [MIT License](./LICENSE)
+- [变更日志](./CHANGELOG.md) · [贡献指南](./CONTRIBUTING.md) · [English contributing guide](./CONTRIBUTING.en.md) · [安全政策](./SECURITY.md) · [MIT License](./LICENSE)
 
 ## Star History
 
