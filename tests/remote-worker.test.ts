@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { redactInlineDiff, redactSecrets } from '../src/env.ts';
+import { buildWorkerEnv, redactInlineDiff, redactSecrets } from '../src/env.ts';
 import { parseVerdict } from '../src/runner-shared.ts';
 import {
   buildInlinePrompt,
@@ -38,6 +38,14 @@ function findPython(): string {
 function git(cwd: string, args: string[]): string {
   return execFileSync('git', args, { cwd, encoding: 'utf8', shell: false, windowsHide: true }).trim();
 }
+
+test('worker env disables HTTPS credential helpers and strips injected Git auth', () => {
+  const env = buildWorkerEnv({ PATH: 'fixture-path', GIT_CONFIG_PARAMETERS: "'credential.helper=store'", GIT_HTTP_EXTRAHEADER: 'Authorization: fixture' }, [], { GIT_HTTP_EXTRAHEADER: 'Authorization: fixture' });
+  assert.equal(env.PATH, 'fixture-path');
+  assert.equal(env.GIT_HTTP_EXTRAHEADER, undefined);
+  assert.equal(env.GIT_CONFIG_PARAMETERS, "'core.sshCommand=false' 'ssh.forwardAgent=false' 'credential.helper=' 'credential.interactive=never'");
+  assert.equal(env.GCM_INTERACTIVE, 'never');
+});
 
 test('dist/remote-worker.py is the packaged dumb executor', () => {
   assert.equal(fs.existsSync(distPy), true, 'run npm run build so dist/remote-worker.py exists');

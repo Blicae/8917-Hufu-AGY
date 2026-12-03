@@ -10,7 +10,7 @@ import { redactCommandArgv } from '../src/env.ts';
 import { computeFolderMerkleSnapshot, computeGitSnapshot } from '../src/snapshot-provider.ts';
 import { HufuStore } from '../src/store.ts';
 import type { HufuConfig, TicketRecord, WorkflowConfig } from '../src/types.ts';
-import { isTestCommand, parseTestAssertionInvariant, parseTestRunnerCounts, replayVerifyPatch, runVerifyCommand, verifyPatchBudgetMs, verifyPatchResponse, type VerifyBudget, type VerifyPatchCall, type VerifyPatchDetail, type VerifyGitPort } from '../src/verify-gate.ts';
+import { isTestCommand, parseTestAssertionInvariant, parseTestRunnerCounts, replayVerifyPatch, resolveVerifyBin, runVerifyCommand, verifyPatchBudgetMs, verifyPatchResponse, type VerifyBudget, type VerifyPatchCall, type VerifyPatchDetail, type VerifyGitPort } from '../src/verify-gate.ts';
 
 const IDENT = { GIT_AUTHOR_NAME: 'Hufu Test', GIT_AUTHOR_EMAIL: 'hufu-test@example.com', GIT_COMMITTER_NAME: 'Hufu Test', GIT_COMMITTER_EMAIL: 'hufu-test@example.com' };
 const FAMILIES: Record<string, string> = { 'coder-a': 'minimax', codex: 'openai' };
@@ -211,6 +211,21 @@ test('assertion invariant recognizes common test entries and judges by the tests
   // 终局行之外的普通日志（`1 failed, 1 passed in 0.11s` 属 pytest；`Compiled in 1.5s` 不是汇总）不能冒充汇总。
   assert.deepEqual(parseTestAssertionInvariant(['npm', 'test'], 'Compiled in 1.5s\n      Tests  10 passed (10)\n'), { run: 10, skipped: 0, fail: null });
   assert.deepEqual(parseTestAssertionInvariant(['npm', 'test'], 'Compiled in 1.5s\n'), { run: 0, skipped: 0, fail: INVARIANT_SILENT });
+});
+
+test('resolveVerifyBin resolves Windows relative shims against the verify cwd', async (t) => {
+  if (process.platform !== 'win32') { t.skip('Windows shim behavior'); return; }
+  const dir = tmp(t), entry = path.join(dir, 'node_modules', 'typescript', 'lib', 'tsc.js'), shim = path.join(dir, 'node_modules', '.bin', 'tsc.cmd');
+  fs.mkdirSync(path.dirname(entry), { recursive: true });
+  fs.mkdirSync(path.dirname(shim), { recursive: true });
+  fs.writeFileSync(entry, 'process.stdout.write(JSON.stringify(process.argv.slice(2)));');
+  fs.writeFileSync(shim, '@ECHO off\r\n"%~dp0\\..\\typescript\\lib\\tsc.js" %*\r\n');
+  for (const bin of ['./node_modules/.bin/tsc', 'node_modules/.bin/tsc']) {
+    assert.deepEqual(resolveVerifyBin(bin, ['--noEmit'], dir), { bin: process.execPath, args: [entry, '--noEmit'] });
+  }
+  const run = await runVerifyCommand(dir, ['./node_modules/.bin/tsc', '--noEmit']);
+  assert.equal(run.ok, true, run.ok ? '' : run.output);
+  if (run.ok) assert.deepEqual(JSON.parse(run.output), ['--noEmit']);
 });
 
 test('runVerifyCommand disables inherited color overrides', async () => {

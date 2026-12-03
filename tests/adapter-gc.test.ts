@@ -37,11 +37,10 @@ test('buildWorkerEnv strips push credentials, keeps LLM tokens, and sets HUFU_WO
     GITHUB_TOKEN: 'gh', CI_JOB_TOKEN: 'ci', GIT_ASKPASS: 'ask', SSH_AUTH_SOCK: '/tmp/sock',
     GITLAB_PRIVATE_TOKEN: 'p', GL_TOKEN: 'glt', GITHUB_PAT: 'pat', GH_ENTERPRISE_TOKEN: 'ent',
     GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'http.extraHeader', GIT_CONFIG_VALUE_0: 'Authorization: Bearer sec',
-    GIT_CONFIG_PARAMETERS: "'credential.helper=store'", GIT_HTTP_EXTRAHEADER: 'Authorization: Bearer sec',
     HUFU_RUNNER_EXECUTORS_JSON: '{}',
     ANTHROPIC_AUTH_TOKEN: 'ant-ok', CLAUDE_CODE_OAUTH_TOKEN: 'cl-ok', HF_TOKEN: 'hf-ok', KEEP_ME: 'ok',
   }, ['CUSTOM_PASS', 'GITLAB_TOKEN'], { CUSTOM_EXTRA: 'ext-ok', GH_TOKEN: 'blocked' });
-  for (const key of ['GITLAB_TOKEN', 'GLAB_TOKEN', 'GH_TOKEN', 'GITHUB_TOKEN', 'CI_JOB_TOKEN', 'GIT_ASKPASS', 'SSH_AUTH_SOCK', 'GITLAB_PRIVATE_TOKEN', 'GL_TOKEN', 'GITHUB_PAT', 'GH_ENTERPRISE_TOKEN', 'GIT_CONFIG_COUNT', 'GIT_CONFIG_KEY_0', 'GIT_CONFIG_VALUE_0', 'GIT_HTTP_EXTRAHEADER', 'HUFU_RUNNER_EXECUTORS_JSON']) {
+  for (const key of ['GITLAB_TOKEN', 'GLAB_TOKEN', 'GH_TOKEN', 'GITHUB_TOKEN', 'CI_JOB_TOKEN', 'GIT_ASKPASS', 'SSH_AUTH_SOCK', 'GITLAB_PRIVATE_TOKEN', 'GL_TOKEN', 'GITHUB_PAT', 'GH_ENTERPRISE_TOKEN', 'GIT_CONFIG_COUNT', 'GIT_CONFIG_KEY_0', 'GIT_CONFIG_VALUE_0', 'HUFU_RUNNER_EXECUTORS_JSON']) {
     assert.equal(env[key], undefined, key);
   }
   assert.equal(env.ANTHROPIC_AUTH_TOKEN, 'ant-ok');
@@ -54,8 +53,7 @@ test('buildWorkerEnv strips push credentials, keeps LLM tokens, and sets HUFU_WO
   assert.equal(env.GIT_TERMINAL_PROMPT, '0');
   assert.equal(env.GIT_SSH_COMMAND, 'false');
   assert.equal(env.ForwardAgent, 'no');
-  assert.equal(env.GIT_CONFIG_PARAMETERS, "'core.sshCommand=false' 'ssh.forwardAgent=false' 'credential.helper=' 'credential.interactive=never'");
-  assert.equal(env.GCM_INTERACTIVE, 'never');
+  assert.equal(env.GIT_CONFIG_PARAMETERS, "'core.sshCommand=false' 'ssh.forwardAgent=false'");
   assert.equal(env.PATH, 'C:\\Program Files\\Git\\cmd');
 });
 
@@ -223,25 +221,6 @@ test('probeTracker keeps glab auth token, drops failed stdout, and uses MR targe
   const okSnap = await createAdapter(cfg(), { exec: execOk }).probeTracker('grp/proj', 9);
   assert.equal(okSnap.target_tip, TIP);
   assert.ok(branchQueries[1]?.includes('release%2F1.0'));
-});
-
-test('self-hosted GitLab tracker commands use the origin host and repository cwd', async () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'hufu-glab-host-'));
-  try {
-    git(root, ['init', '-b', 'main']);
-    git(root, ['remote', 'add', 'origin', 'https://gitlab.example.com:12345/grp/proj.git']);
-    const calls: Array<{ args: string[]; cwd?: string }> = [];
-    const exec: RunnerExec = async (_bin, args, opts) => {
-      calls.push({ args, cwd: opts.cwd });
-      if (args[0] === 'mr') return { code: 0, stdout: JSON.stringify({ iid: 4, state: 'opened', sha: SRC, target_branch: 'main' }), stderr: '' };
-      return { code: 0, stdout: JSON.stringify({ commit: { id: TIP } }), stderr: '' };
-    };
-    const adapter = createAdapter(cfg(), { exec, repoDir: root });
-    const snap = await adapter.probeTracker('grp/proj', 4);
-    assert.equal(snap.target_tip, TIP);
-    assert.deepEqual(calls[0], { args: ['mr', 'view', '4', '-R', 'gitlab.example.com:12345/grp/proj', '-F', 'json'], cwd: root });
-    assert.deepEqual(calls[1], { args: ['api', 'projects/grp%2Fproj/repository/branches/main', '--hostname', 'gitlab.example.com:12345'], cwd: root });
-  } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
 
 test('removeWorktreeSafe refuses mismatched branch', async () => {

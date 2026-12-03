@@ -32,7 +32,7 @@ export type VerifyResult = { ok: true; output: string } | { ok: false; argv: str
 const SHIM_RE = /\.(?:cmd|bat)$/i;
 /** Windows 下 shell:false 无法执行 .cmd/.bat shim（如 `npm run loc` 报 spawn npm ENOENT）：解析 shim 内 `%~dp0` / `%dp0%` 指向的 .js/.cjs/.mjs 入口，
  * 改由 process.execPath 直接执行；.exe/.com 直连；全程 shell:false，严禁拉起 cmd.exe。纯函数，找不到入口时原样返回。 */
-export function resolveVerifyBin(bin: string, args: readonly string[], cwd: string): { bin: string; args: string[] } {
+export function resolveVerifyBin(bin: string, args: readonly string[], cwd = process.cwd()): { bin: string; args: string[] } {
   if (process.platform !== 'win32') return { bin, args: [...args] };
   const bases = path.isAbsolute(bin) ? [bin] : /[\\/]/.test(bin) ? [path.resolve(cwd, bin)] : (process.env.Path ?? process.env.PATH ?? '').split(path.delimiter).filter(Boolean).map((d) => path.join(d, bin));
   // 无扩展名时先试 PATHEXT（node 目录里混有给 Git Bash 用的同名脚本，裸文件排最后）。
