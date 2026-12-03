@@ -6,6 +6,7 @@
   "type": "object",
   "additionalProperties": false,
   "properties": {
+    "$schema": { "type": "string" },
     "schema_version": {
       "const": 1,
       "description": "固定配置格式版本，请勿修改。"
@@ -58,6 +59,7 @@
       "type": "object",
       "additionalProperties": false,
       "properties": {
+        "$schema": { "type": "string" },
         "schema_version": { "const": 1 },
         "profile": { "type": "string" },
         "tracker": { "$ref": "#/$defs/tracker" },

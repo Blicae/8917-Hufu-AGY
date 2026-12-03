@@ -3,13 +3,13 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { buildRemoteRunnerEnv, redactTicketForView, redactWorkflowForView as redactWorkflowCommands } from './env.ts';
+import { buildRemoteRunnerEnv, redactCommandText, redactTicketForView, redactWorkflowForView as redactWorkflowCommands } from './env.ts';
 import { evaluateAdmission, probeLocalHost, Recent429Tracker } from './admission.ts';
 import { configSignature, isSha40, loadConfigWithSig, normalizeFamilyName, resolveExecutorFamily, type AutopilotState, type AutopilotView, type CampaignPlan, type HostHealthSnapshot, type HufuConfig, type MergeGateCheck, type MergeGateView, type ModelScoreDay, type MrDetail, type RunnerAdapter, type SessionGuardSnapshot, type SessionPolicy, type StreamSummary, type TelemetryPool, type TelemetrySnapshot, type TicketRecord, type TicketState, type TrackerSnapshot, type WaveSummary, type WorkspaceSummary } from './types.ts';
 import { HufuStore, resolveDbPath } from './store.ts';
 import { HufuEngine } from './engine.ts';
 import { createAdapter } from './adapter.ts';
-import { inspectHandoff, readSessionHealth, redactSecrets } from './hooks.ts';
+import { inspectHandoff, readSessionHealth } from './hooks.ts';
 import { isInsideReal, normFsPath, normWtKey, pathHash, resolveWorkspace } from './workspace.ts';
 import { NOISE_LIST, REASON_CN, boardPresentation, bulletinOf, computeTodayWorkload, okRes, redactEvents, redactViewText, writeStateDocument } from './mcp-bulletin.ts';
 import { detectRepoTracker, syncBoundTrackerIssuesBestEffort, trackerProjectForAdapter } from './tracker-sync.ts';
@@ -47,6 +47,7 @@ export const FLYING = new Set(['queued', 'launching', 'running', 'reviewing', 'm
 
 const MODES = new Set(['standard', 'matt', 'single', 'dual', 'none']);
 const PCT: Record<string, number> = { queued: 10, launching: 22, running: 48, reviewing: 72, merging: 88, waiting_human: 60, cancel_uncertain: 60, ready_to_merge: 92, merged: 100, stopped: 100, failed: 100 };
+const redactActivity = (activity: string | null): string | null => activity === null ? null : redactViewText(redactCommandText(activity));
 
 type HostHealthEntry = { snap: HostHealthSnapshot | null; at: number; pending?: boolean };
 export type Ctx = { cwd: string; managedTicketWorktree: boolean; cfg: HufuConfig; cfgPath: string; cfgSig: string; project: string; detectedTracker: ReturnType<typeof detectRepoTracker>; maxBytes: number; targetBranch: string; targetHost: string; uiToken: string; sessionId: string; store: HufuStore; adapter: RunnerAdapter; engine: HufuEngine; ops: number; stale: boolean; stateVersion: number; autopilotScope?: ReadonlySet<string> | null; autopilotParked?: Set<string>; autopilotDeadlineMs?: number; trackers429: Map<string, Recent429Tracker>; waveTimers: Set<ReturnType<typeof setTimeout>>; hostHealthMap: Map<string, HostHealthEntry>; submitTail?: Promise<void>; syncing?: boolean; syncQueued?: boolean; syncPromise?: Promise<void> | null; originHostMemo?: string; originUrlMemo?: string; telemetryCache?: TelemetrySnapshot | null; telemetryAt?: number; telemetryPending?: boolean; probeIdentity?: string; probeCache?: Map<string, { snap: TrackerSnapshot; at: number }>; probePending?: Set<string>; detailCache?: Map<string, { detail: MrDetail | null; at: number }>; mrLookupAt?: Map<string, { mark: string; at: number }>; cuProbeAt?: Map<string, number>; indirectProbeAt?: Map<string, number>; gcHealAt?: Map<string, number>; lastProbe?: Map<string, number>; liveStamp?: Map<string, number>; scorecardCache?: { sig: string; days: ModelScoreDay[]; byHost: Record<string, ModelScoreDay[]> }; builtinTelemetry?: typeof collectBuiltinOrcaTelemetry; docCache?: { key: string; value: StateDocSummary | null }; capsuleCache?: { key: string; value: CapsuleDigest[] } };
@@ -57,6 +58,7 @@ export function maybeReloadConfig(c: Ctx): boolean {
   try {
     const { cfg: live, file: f2, sig: s2 } = loadConfigWithSig(c.cwd);
     const runnerChanged = JSON.stringify(c.cfg.runner) !== JSON.stringify(live.runner) || JSON.stringify(c.cfg.tracker) !== JSON.stringify(live.tracker);
+    if (JSON.stringify(c.cfg.workflow) !== JSON.stringify(live.workflow)) c.mrLookupAt?.clear();
     c.detectedTracker = detectRepoTracker(c.cwd, live);
     c.cfg = live; c.cfgPath = f2; c.cfgSig = s2; c.project = c.detectedTracker.project; c.targetBranch = live.tracker.target_branch; c.targetHost = live.runner.target_host;
     c.originHostMemo = undefined; c.originUrlMemo = undefined; c.hostHealthMap.clear();
@@ -380,7 +382,7 @@ export function snapshot(c: Ctx, workspaces: WorkspaceSummary[] = []) {
   const row = (t: TicketRecord, extra: Record<string, unknown>): Record<string, any> => {
     const d = c.store.db.prepare(`SELECT role, created_at, live_activity FROM dispatches WHERE ticket_id=? ORDER BY rowid DESC LIMIT 1`).get(t.id) as { role: string; created_at: string; live_activity: string | null } | undefined;
     const depends_on = depsOf(t), started_at = d?.created_at ?? null, ev = execView(t);
-    const liveAct = d?.live_activity ? redactViewText(d.live_activity) : null;
+    const liveAct = redactActivity(d?.live_activity ?? null);
     return { id: t.id, title: t.title, state: t.state, branch: t.branch, target_branch: t.target_branch, host: t.host, executor: ev.executor, model_version: ev.model_version, thinking: ev.thinking, role: d?.role ?? null, live_activity: liveAct, started_at, updated_at: t.updated_at, elapsed_s: started_at ? Math.max(0, Math.floor((Date.now() - Date.parse(started_at)) / 1000)) : null, wave: t.wave ?? 1, stream_id: t.stream_id ?? null, depends_on, blocked_by: depends_on.filter((id) => known.get(id) !== 'merged'), mr_iid: t.mr_iid, mr_url: t.mr_url, tracker_kind: c.cfg.tracker.kind, progress_pct: PCT[t.state] ?? 0, ...extra };
   };
   const ready = tickets.filter((t) => t.state === 'ready_to_merge').map((t) => row(t, { revision: t.revision, reviewed_sha: t.reviewed_sha, reviewers: revs(t).filter((r) => r.state === 'pass').map((r) => r.executor), merge_gate: computeMergeGate(c, t) }));
@@ -398,7 +400,7 @@ export function snapshot(c: Ctx, workspaces: WorkspaceSummary[] = []) {
   }
   const bulletins = bulletinOf(c, tickets, implByTicket, knownExecIds);
   const bulletinCounts = c.store.bulletinCounts(NOISE_LIST);
-  const busyExecutors = Object.fromEntries(Object.entries(c.store.liveBusyByExecutor()).map(([k, v]) => [k, { ...v, activity: v.activity ? redactViewText(v.activity) : null }]));
+  const busyExecutors = Object.fromEntries(Object.entries(c.store.liveBusyByExecutor()).map(([k, v]) => [k, { ...v, activity: redactActivity(v.activity) }]));
   const scored = scoreBundle(c, [...new Set([...remoteScoreHosts(tickets, c.store.inflight().map((d) => d.host)), ...Object.keys(c.cfg.runner.ssh_hosts ?? {})])].slice(0, 16));
   const events = auditEventCounts(c.store.db);
   const apRaw = c.store.getMetaJson<AutopilotState>('autopilot_state');
@@ -408,6 +410,16 @@ export function snapshot(c: Ctx, workspaces: WorkspaceSummary[] = []) {
     const live = running && c.store.isProcessLockLive({ pid: apRaw.pid, expires_at: apRaw.expires_at });
     const { owner: _o, expires_at: _e, ...rest } = apRaw;
     autopilot = { ...rest, status: running && !live ? 'stale' : apRaw.status, active: live, ...(rest.summary ? { summary: redactViewText(rest.summary) } : {}) };
+    if (!live && apRaw.status === 'running' && Array.isArray(apRaw.ticket_ids)) {
+      const states = [...new Set(apRaw.ticket_ids)].map((id) => known.get(id)).filter((state): state is TicketState => state !== undefined);
+      const liveMerged = states.filter((state) => state === 'merged').length;
+      const liveParked = states.filter((state) => state === 'failed' || state === 'waiting_human' || state === 'cancel_uncertain').length;
+      const liveActive = states.length - liveMerged - liveParked - states.filter((state) => state === 'stopped').length;
+      autopilot.merged_count = liveMerged;
+      if (states.length && liveActive === 0 && liveParked === 0) {
+        Object.assign(autopilot, { status: 'completed', parked_count: 0, parked_tickets: [], chain_waiting: 0 });
+      }
+    }
   }
   c.stateVersion = Math.max(c.stateVersion, Number(c.store.getMetaJson<number>('state_version') ?? 0));
   return { workspace_id: pathHash(c.cwd), workspaces, state_version: c.stateVersion, synced_at: new Date().toISOString(), server_version: SERVER_VERSION, terms: resolveDisplayTerms(c.cfg.display?.terms, process.env.HUFU_LOCALE ?? 'zh'), runbook_stats: runbookStats(c), mcp_drift: mcpDriftView(), telemetry_source_label: c.telemetryCache?.source_label ?? '', events_total: events.events_total, today_events_count: events.today_events_count, repo: path.basename(c.cwd) || c.project || 'hufu', target_branch: c.targetBranch, tracker_kind: c.cfg.tracker.kind, detected_tracker: c.detectedTracker, today_workload: computeTodayWorkload(c.store, tickets), workflow: redactWorkflowForView(c.cfg.workflow), routing: c.cfg.routing, config_meta: c.cfg.config_meta, capabilities: detectCapabilities(c.cwd, c.cfg), bulletin: bulletins, bulletin_total: bulletinCounts.total, bulletin_today: bulletinCounts.today, cards, ready, flying, gc_queue, done, history_done, waves, streams: summarizeStreams(plan, scope.scoped ? tickets.filter(inPlan) : tickets), tracks, plan, plan_progress: planProgress(plan, tickets), plan_scope, autopilot, release: c.store.getMetaJson('release_state'), policy: c.store.getMetaJson(`session_policy:${c.sessionId}`) ?? c.store.getMetaJson('session_policy:active'), executors: { coding: c.cfg.runner.coding_executors, review: c.engine.reviewPool, pools: executor_pools, coding_tiers: c.cfg.runner.coding_tiers ?? null, review_tiers: c.cfg.runner.review_tiers ?? null }, busy_executors: busyExecutors, host_health: liveHostSnapshot(c, c.targetHost || 'local'), guard: computeGuard(c, canvas), scorecard: scored.days, scorecard_by_host: scored.byHost, telemetry: c.telemetryCache ?? null, auto_merge: isAutoMergeActive(c.cfg), gc_auto_delete: Boolean(c.cfg.gc.auto_delete), state_doc: stateDocSummaryOf(c), slots: listGoldenSlots().map(({ id, label, summary, review_mode, max_parallel, overflow_to_ssh }) => ({ id, label, summary, review_mode, max_parallel, overflow_to_ssh })), capsules: capsuleDigests(c) };
@@ -426,11 +438,12 @@ function remoteHostname(url: string): string {
 export function repoOriginHost(cwd: string): string {
   try { return remoteHostname(execFileSync('git', ['-C', cwd, 'remote', 'get-url', 'origin'], { encoding: 'utf8', shell: false, windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] }).trim()); } catch { return ''; }
 }
+const canonicalMrHost = (host: string): string => host.toLowerCase().replace(/^(?:www\.|ssh\.)(github\.com)$|^www\.(gitlab\.com)$/, '$1$2');
 function mrUrlMatches(url: string, project: string, iid: number, kind: string, originHost: string): boolean {
   if (!project || !originHost) return false;
   try {
     const u = new URL(url);
-    if (u.hostname.toLowerCase() !== originHost) return false;
+    if (canonicalMrHost(u.hostname) !== canonicalMrHost(originHost)) return false;
     const proj = project.replace(/^\/+|\/+$/g, '').toLowerCase();
     const p = u.pathname.replace(/\/+$/, '').toLowerCase();
     const gh = p === `/${proj}/pull/${iid}`;
@@ -445,17 +458,18 @@ export function autoMergeEvidenceOk(c: Ctx, t: TicketRecord, cfg: HufuConfig = c
   if (typeof bound.target_branch === 'string' && bound.target_branch !== t.target_branch) return false;
   const originHost = c.originHostMemo ?? (c.originHostMemo = repoOriginHost(c.cwd));
   const expectedKind = cfg.tracker.kind !== 'auto' ? cfg.tracker.kind : (!originHost ? 'local' : /github/i.test(originHost) ? 'github' : /gitlab/i.test(originHost) ? 'gitlab' : 'local');
+  const project = trackerProjectForAdapter(cfg, c.detectedTracker);
   if (bound.project !== undefined || bound.tracker_kind !== undefined) {
-    if (bound.project !== cfg.tracker.project || (bound.mr_iid != null && bound.mr_iid !== t.mr_iid) || bound.tracker_kind !== expectedKind) return false;
+    if (bound.project !== project || (bound.mr_iid != null && bound.mr_iid !== t.mr_iid) || bound.tracker_kind !== expectedKind) return false;
     if (t.mr_iid != null) {
       if (!originHost) return false;
-      if (bound.mr_iid != null && (typeof bound.mr_host !== 'string' || bound.mr_host !== originHost)) return false;
+      if (bound.mr_iid != null && (typeof bound.mr_host !== 'string' || canonicalMrHost(bound.mr_host) !== canonicalMrHost(originHost))) return false;
       if (bound.mr_iid == null && (typeof t.mr_url !== 'string' || !t.mr_url)) return false;
-      if (typeof t.mr_url === 'string' && t.mr_url && !mrUrlMatches(t.mr_url, cfg.tracker.project, t.mr_iid, expectedKind, originHost)) return false;
+      if (typeof t.mr_url === 'string' && t.mr_url && !mrUrlMatches(t.mr_url, project, t.mr_iid, expectedKind, originHost)) return false;
     }
   } else if (t.mr_iid == null) {
-    if (!(expectedKind === 'local' && !cfg.tracker.project)) return false;
-  } else if (typeof t.mr_url !== 'string' || !mrUrlMatches(t.mr_url, cfg.tracker.project, t.mr_iid, expectedKind, originHost)) {
+    if (!(expectedKind === 'local' && !project)) return false;
+  } else if (typeof t.mr_url !== 'string' || !mrUrlMatches(t.mr_url, project, t.mr_iid, expectedKind, originHost)) {
     return false;
   }
   const rank = (m?: string) => m === 'none' ? 0 : m === 'dual' ? 2 : 1;
@@ -536,7 +550,7 @@ export async function ticketDetail(c: Ctx, args: Record<string, any>) {
       }
     }
   }
-  const dispatches = (c.store.db.prepare(`SELECT dispatch_id, revision, role, executor, family, state, error_code, exit_code, created_at, finished_at, model_version, thinking, head_sha, duration_ms, input_tokens, output_tokens, cache_read_tokens, live_activity FROM dispatches WHERE ticket_id=? ORDER BY rowid DESC LIMIT 30`).all(id) as Array<Record<string, any>>).map((d) => ({ ...d, live_activity: typeof d.live_activity === 'string' ? redactSecrets(d.live_activity).text : d.live_activity }));
+  const dispatches = (c.store.db.prepare(`SELECT dispatch_id, revision, role, executor, family, state, error_code, exit_code, created_at, finished_at, model_version, thinking, head_sha, duration_ms, input_tokens, output_tokens, cache_read_tokens, live_activity FROM dispatches WHERE ticket_id=? ORDER BY rowid DESC LIMIT 30`).all(id) as Array<Record<string, any>>).map((d) => ({ ...d, live_activity: redactActivity(d.live_activity) }));
   const events = redactEvents(c.store.why(id).slice(-40));
   const tr = t.mr_iid != null ? probeCached(c, t.mr_iid) : null;
   return okRes({ ticket: redactTicketForView(t), merge_gate: t.state === 'ready_to_merge' ? computeMergeGate(c, t, tr) : null, dispatches, events, mr_detail });

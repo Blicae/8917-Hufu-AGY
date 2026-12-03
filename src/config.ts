@@ -45,37 +45,30 @@ const tierMap = (v: unknown, keys: readonly string[]): Record<string, string[]> 
   }
   return Object.keys(out).length ? out : undefined;
 };
-function applyHostTiers(hostExecs: Record<string, ExecutorSpec> | undefined, baseExecs: Record<string, ExecutorSpec> | undefined, coding?: CodingTierMap, review?: ReviewTierMap): void {
+type ExecutorTiers = Pick<ExecutorSpec, 'coding_tier' | 'review_tier'>;
+function tierOverrides(coding?: CodingTierMap, review?: ReviewTierMap): ReadonlyMap<string, ExecutorTiers> {
+  const overrides = new Map<string, ExecutorTiers>();
+  const fill = (names: string[] | undefined, tiers: ExecutorTiers) => {
+    for (const name of names ?? []) overrides.set(name, { ...overrides.get(name), ...tiers });
+  };
+  fill(coding?.escalation, { coding_tier: 'escalation' });
+  fill(coding?.tier2, { coding_tier: 2 });
+  fill(coding?.tier1, { coding_tier: 1 });
+  fill(review?.tier2, { review_tier: 2 });
+  fill(review?.tier1, { review_tier: 1 });
+  return overrides;
+}
+function applyHostTiers(hostExecs: Record<string, ExecutorSpec> | undefined, baseExecs: Record<string, ExecutorSpec> | undefined, overrides: ReadonlyMap<string, ExecutorTiers>): void {
   if (!hostExecs) return;
   for (const [name, spec] of Object.entries(hostExecs)) {
-    const base = baseExecs?.[name];
+    const base = baseExecs?.[name] ?? overrides.get(name);
     if (spec.coding_tier == null && base?.coding_tier != null) spec.coding_tier = base.coding_tier;
     if (spec.review_tier == null && base?.review_tier != null) spec.review_tier = base.review_tier;
   }
-  const fill = (names: string[] | undefined, set: (s: ExecutorSpec) => void) => {
-    for (const name of names ?? []) { const s = hostExecs[name]; if (s) set(s); }
-  };
-  fill(coding?.tier1, (s) => { s.coding_tier = 1; });
-  fill(coding?.tier2, (s) => { s.coding_tier = 2; });
-  fill(coding?.escalation, (s) => { s.coding_tier = 'escalation'; });
-  fill(review?.tier1, (s) => { s.review_tier = 1; });
-  fill(review?.tier2, (s) => { s.review_tier = 2; });
 }
-function applyExecutorTiers(executors: Record<string, ExecutorSpec> | undefined, coding?: CodingTierMap, review?: ReviewTierMap): Record<string, ExecutorSpec> | undefined {
-  if (!coding && !review) return executors;
-  const out: Record<string, ExecutorSpec> = { ...(executors ?? {}) };
-  const fill = (names: string[] | undefined, set: (spec: ExecutorSpec) => void) => {
-    for (const name of names ?? []) {
-      const spec = out[name];
-      if (spec) set(spec);
-    }
-  };
-  fill(coding?.tier1, (s) => { s.coding_tier = 1; });
-  fill(coding?.tier2, (s) => { s.coding_tier = 2; });
-  fill(coding?.escalation, (s) => { s.coding_tier = 'escalation'; });
-  fill(review?.tier1, (s) => { s.review_tier = 1; });
-  fill(review?.tier2, (s) => { s.review_tier = 2; });
-  return Object.keys(out).length ? out : undefined;
+function applyExecutorTiers(executors: Record<string, ExecutorSpec> | undefined, overrides: ReadonlyMap<string, ExecutorTiers>): Record<string, ExecutorSpec> | undefined {
+  if (executors) for (const [name, spec] of Object.entries(executors)) Object.assign(spec, overrides.get(name));
+  return executors;
 }
 const execMap = (v: unknown, allowPartial = false): Record<string, ExecutorSpec> | undefined => {
   if (!isObj(v)) return undefined;
@@ -326,7 +319,7 @@ function stripUntrusted(src: Record<string, any>, allowAuto: boolean, ignored: s
     }
   }
   if (isObj(out.runner)) {
-    for (const k of ['command', 'args', 'executors', 'ssh_hosts', 'families', 'hosts', 'local_fallback', 'target_host', 'worktrees_root', 'admission', 'coding_tiers', 'review_tiers', 'coding_executors', 'review_executors']) drop(out.runner, k, `runner.${k}`);
+    for (const k of ['command', 'args', 'executors', 'ssh_hosts', 'families', 'hosts', 'local_fallback', 'target_host', 'worktrees_root', 'admission', 'coding_tiers', 'review_tiers', 'coding_executors', 'review_executors', 'shared_dep_paths']) drop(out.runner, k, `runner.${k}`);
   }
   if (isObj(out.telemetry)) {
     for (const k of ['command', 'args']) drop(out.telemetry, k, `telemetry.${k}`);
@@ -511,8 +504,15 @@ function readConfig(cwd: string) {
 
   const codingTiers = tierMap(merged.runner?.coding_tiers, ['tier1', 'tier2', 'escalation']) as CodingTierMap | undefined;
   const reviewTiers = tierMap(merged.runner?.review_tiers, ['tier1', 'tier2']) as ReviewTierMap | undefined;
-  const executors = applyExecutorTiers(execMap(merged.runner?.executors), codingTiers, reviewTiers), sshHosts = sshHostsMap(merged.runner?.ssh_hosts), rawFams = strRec(merged.runner?.families);
-  if (sshHosts) for (const hostSpec of Object.values(sshHosts)) applyHostTiers(hostSpec.executors, executors, codingTiers, reviewTiers);
+  const overrides = tierOverrides(codingTiers, reviewTiers);
+  // 没有 executor 条目的内置执行器直接按 review_tiers.tier2 命中。
+  if (reviewTiers?.tier2) {
+    const tier2 = reviewTiers.tier2.filter((name) => overrides.get(name)?.review_tier === 2);
+    if (tier2.length) reviewTiers.tier2 = tier2;
+    else delete reviewTiers.tier2;
+  }
+  const executors = applyExecutorTiers(execMap(merged.runner?.executors), overrides), sshHosts = sshHostsMap(merged.runner?.ssh_hosts), rawFams = strRec(merged.runner?.families);
+  if (sshHosts) for (const hostSpec of Object.values(sshHosts)) applyHostTiers(hostSpec.executors, executors, overrides);
   const effectiveCoding = strArr(merged.runner?.coding_executors) ?? DEF_CODE;
   if ((Array.isArray(repoLayer?.runner?.coding_executors) || Array.isArray(localLayer?.runner?.coding_executors)) && userCoding?.length) {
     const have = new Set(effectiveCoding);

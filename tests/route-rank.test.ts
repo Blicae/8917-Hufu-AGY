@@ -594,15 +594,15 @@ describe('route-rank', { concurrency: false }, () => {
             },
             ssh_hosts: { box: { executors: { hot: { command: 'hot-box' }, spare: { command: 'spare' } } } },
             coding_tiers: { tier1: ['hot', 'warm'], tier2: ['overflow'], escalation: ['anchor', 'warm', 'overflow', 'spare'] },
-            review_tiers: { tier1: ['anchor'], tier2: ['overflow', 'spare'] },
+            review_tiers: { tier1: ['anchor'], tier2: ['anchor', 'overflow', 'spare'] },
           },
         });
         const backed = loadConfig(cwd);
         assert.equal(backed.runner.executors?.hot?.coding_tier, 1);
         assert.equal(backed.runner.executors?.hot?.max_concurrency, 4);
-        assert.equal(backed.runner.executors?.warm?.coding_tier, 'escalation');
+        assert.equal(backed.runner.executors?.warm?.coding_tier, 1);
         assert.equal(backed.runner.executors?.warm?.max_concurrency, undefined);
-        assert.equal(backed.runner.executors?.overflow?.coding_tier, 'escalation');
+        assert.equal(backed.runner.executors?.overflow?.coding_tier, 2);
         assert.equal(backed.runner.executors?.overflow?.max_concurrency, undefined);
         assert.equal(backed.runner.executors?.overflow?.review_tier, 2);
         assert.equal(backed.runner.executors?.anchor?.coding_tier, 'escalation');
@@ -625,6 +625,66 @@ describe('route-rank', { concurrency: false }, () => {
     } finally { fs.rmSync(cwd, { recursive: true, force: true }); }
   });
 
+  test('SSH executors preserve explicit tiers and inherit missing tiers independently', () => {
+    const cwd = makeRepo('hufu-rr-host-tiers-');
+    const userFile = path.join(cwd, 'user.json');
+    try {
+      withConfigEnv({ HUFU_USER_CONFIG: userFile }, () => {
+        writeJson(userFile, {
+          runner: {
+            executors: {
+              inherited: { command: 'inherited', coding_tier: 2, review_tier: 2 },
+              coding: { command: 'coding' },
+            },
+            ssh_hosts: { box: { executors: {
+              inherited: { max_concurrency: 2 },
+              coding: { coding_tier: 'escalation' },
+              review: { review_tier: 2 },
+              mapped: { command: 'mapped' },
+            } } },
+            coding_tiers: { tier1: ['coding', 'review', 'mapped'], tier2: ['mapped'], escalation: ['mapped'] },
+            review_tiers: { tier1: ['coding', 'review', 'mapped'], tier2: ['mapped'] },
+          },
+        });
+        const cfg = loadConfig(cwd);
+        const host = effectiveExecutors(cfg.runner.executors, cfg.runner.ssh_hosts, 'box');
+        assert.deepEqual([host.inherited?.coding_tier, host.inherited?.review_tier], [2, 2]);
+        assert.deepEqual([host.coding?.coding_tier, host.coding?.review_tier], ['escalation', 1]);
+        assert.deepEqual([host.review?.coding_tier, host.review?.review_tier], [1, 2]);
+        assert.deepEqual([host.mapped?.coding_tier, host.mapped?.review_tier], [1, 1]);
+      });
+    } finally { fs.rmSync(cwd, { recursive: true, force: true }); }
+  });
+
+  test('untrusted repo and local layers cannot override shared dependency paths', () => {
+    const cwd = makeRepo('hufu-rr-shared-deps-');
+    const userFile = path.join(cwd, 'user.json');
+    const user = { runner: { shared_dep_paths: ['node_modules'] } };
+    const layers = [
+      ['config.json', 'apps/repo/node_modules'],
+      ['config.local.json', 'apps/local/node_modules'],
+    ] as const;
+    try {
+      withConfigEnv({ HUFU_USER_CONFIG: userFile }, () => {
+        writeJson(userFile, user);
+        for (const [file, sharedPath] of layers) {
+          writeJson(path.join(cwd, '.hufu', file), { runner: { shared_dep_paths: [sharedPath] } });
+          const untrusted = loadConfig(cwd);
+          assert.deepEqual(untrusted.runner.shared_dep_paths, ['node_modules']);
+          assert.ok(untrusted.config_meta?.ignored_untrusted.includes('runner.shared_dep_paths'));
+        }
+        writeJson(userFile, { ...user, trusted_workspaces: [cwd] });
+        assert.deepEqual(loadConfig(cwd).runner.shared_dep_paths, ['apps/local/node_modules']);
+      });
+    } finally { fs.rmSync(cwd, { recursive: true, force: true }); }
+  });
+
+  test('config schema accepts a string $schema on the root and profile layers', () => {
+    const schema = JSON.parse(fs.readFileSync(new URL('../schemas/config.schema.json', import.meta.url), 'utf8'));
+    assert.equal(schema.properties.$schema?.type, 'string');
+    assert.equal(schema.$defs.layer.properties.$schema?.type, 'string');
+  });
+
   test('built-in tiers do not synthesize executors and untrusted L2 cannot inject routes', () => {
     const cwd = makeRepo('hufu-rr-trust-');
     const userFile = path.join(cwd, 'user.json');
@@ -632,7 +692,7 @@ describe('route-rank', { concurrency: false }, () => {
       runner: {
         review_executors: ['team-reviewer'],
         coding_tiers: { tier1: ['claude', 'codex'], tier2: ['gemini'], escalation: ['grok'] },
-        review_tiers: { tier1: ['claude'], tier2: ['codex'] },
+        review_tiers: { tier1: ['claude'], tier2: ['codex', 'claude'] },
       },
     };
     try {
@@ -642,6 +702,8 @@ describe('route-rank', { concurrency: false }, () => {
         assert.equal(builtIns.runner.executors, undefined);
         const routed = rankCandidates('impl', ['grok', 'gemini', 'codex', 'claude'], {}, undefined, DEF_ROUTING, null, () => '', () => false, builtIns.runner);
         assert.deepEqual(routed.ordered, ['codex', 'claude', 'gemini']);
+        const reviewers = rankCandidates('review', ['codex', 'claude'], { authorFams: new Set(['google']) }, undefined, DEF_ROUTING, null, (name) => name, () => false, builtIns.runner);
+        assert.deepEqual(reviewers.ordered, ['claude', 'codex']);
 
         writeJson(path.join(cwd, '.hufu', 'config.json'), {
           runner: {

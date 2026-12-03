@@ -7,6 +7,7 @@ import { describe, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { PLUGIN_FILES } from '../scripts/install-plugin.ts';
 import {
+  checkInstalledPlugin,
   checkPluginParity,
   commandForExecutor,
   createDoctorExec,
@@ -121,6 +122,29 @@ describe('doctor', { concurrency: false }, () => {
     assertNoSsh(calls);
   });
 
+  test('builtin telemetry uses preset pool names but still requires explicit pools for custom executors', (t) => {
+    const cwd = makeRepo('hufu-doctor-preset-telemetry-');
+    const userFile = path.join(cwd, 'user.json');
+    t.after(() => fs.rmSync(cwd, { recursive: true, force: true }));
+    const coding = ['claude', 'codex', 'gemini', 'grok', 'kimi', 'zcode', 'mcode'];
+    const { exec, calls } = recordingExec(new Set([...coding, 'custom']));
+    const run = (review: string[], command: string) => {
+      writeJson(userFile, { runner: { coding_executors: coding, review_executors: review }, telemetry: { command } });
+      return check(runDoctor({ cwd, offline: true, exec, env: isolatedEnv({ HUFU_USER_CONFIG: userFile }) }, 'linux'), 'telemetry');
+    };
+    assert.equal(run(['codex'], 'builtin').status, 'ok');
+    assert.equal(run(['custom'], 'builtin').detail, 'Configure executors[name].telemetry_pool for custom.');
+    assert.match(run(['codex'], 'quota-sample').detail ?? '', /claude, codex, gemini, grok, kimi, zcode, mcode/);
+    assertNoSsh(calls);
+  });
+
+  test('all user configuration examples set builtin telemetry at the top level', () => {
+    for (const example of ['user-config.example.json', 'user-config-local.example.json', 'user-config-remote-ssh.example.json']) {
+      const config = JSON.parse(fs.readFileSync(path.join(repoRoot, 'examples', example), 'utf8'));
+      assert.equal(config.telemetry?.command, 'builtin', example);
+    }
+  });
+
   test('SSH warns when aliases share a host and repo directory', (t) => {
     const cwd = makeRepo('hufu-doctor-duplicate-');
     const userFile = path.join(cwd, 'user.json');
@@ -136,6 +160,31 @@ describe('doctor', { concurrency: false }, () => {
     assert.equal(check(report, 'ssh').status, 'warn');
     assert.match(check(report, 'ssh').detail ?? '', /first.*second.*worktree/);
     assertNoSsh(calls);
+  });
+
+  test('online SSH probes export each configured PATH as one literal before checking Node', (t) => {
+    const cwd = makeRepo('hufu-doctor-ssh-path-');
+    const userFile = path.join(cwd, 'user.json');
+    t.after(() => fs.rmSync(cwd, { recursive: true, force: true }));
+    const host = { ssh_host: 'compute.example', repo_dir: '/srv/repo' };
+    writeJson(userFile, { runner: { ssh_hosts: {
+      first: { ...host, env: { PATH: "/opt/team's bin:/opt/$(printf literal):/usr/bin" } },
+      other: { ...host, env: { PATH: '/bin' } },
+      plain: host,
+    } } });
+    const { exec: fallback } = recordingExec();
+    const commands: string[] = [];
+    const exec: DoctorExec = (cmd, args) => {
+      if (cmd !== 'ssh') return fallback(cmd, args);
+      commands.push(args.at(-1) ?? '');
+      return { ok: true, stdout: 'node=v24.0.0\nuser=worker\nLinger=yes\n', stderr: '' };
+    };
+    runDoctor({ cwd, exec, env: isolatedEnv({ HUFU_USER_CONFIG: userFile }) }, 'linux');
+    const nodeProbe = 'printf "node=%s\\n" "$(node --version 2>/dev/null)"';
+    assert.equal(commands.length, 3);
+    assert.ok(commands[0]?.startsWith(`export PATH='/opt/team'"'"'s bin:/opt/$(printf literal):/usr/bin'; ${nodeProbe}`));
+    assert.ok(commands[1]?.startsWith(`export PATH='/bin'; ${nodeProbe}`));
+    assert.ok(commands[2]?.startsWith(nodeProbe));
   });
 
   test('tracker auth warns with login and push guidance online and skips auth offline', (t) => {
@@ -388,11 +437,21 @@ describe('doctor', { concurrency: false }, () => {
       const ok = checkPluginParity(source, dest);
       assert.equal(ok.status, 'ok');
       assert.match(ok.summary, new RegExp(`${PLUGIN_FILES.length}/${PLUGIN_FILES.length}`));
+      assert.equal(checkInstalledPlugin(dest).status, 'ok');
+
+      const retired = path.join(dest, 'dist', 'remote-worker.py');
+      fs.writeFileSync(retired, 'retired worker');
+      for (const result of [checkPluginParity(source, dest), checkInstalledPlugin(dest)]) {
+        assert.equal(result.status, 'warn');
+        assert.match(result.detail ?? '', /retired file present: dist\/remote-worker\.py/);
+      }
+
       fs.writeFileSync(path.join(dest, 'plugin.json'), '{}\n');
       const drift = checkPluginParity(source, dest);
       assert.equal(drift.status, 'warn');
       assert.match(drift.summary, /differ/);
       assert.match(drift.detail ?? '', /plugin\.json/);
+      assert.match(drift.detail ?? '', /retired file present: dist\/remote-worker\.py/);
     } finally {
       fs.rmSync(tmp, { recursive: true, force: true });
     }

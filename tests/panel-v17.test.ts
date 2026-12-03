@@ -73,39 +73,40 @@ test('panorama and route chips default to the active plan and can reveal older t
   assert.deepEqual(canvasRows(snap, true).map((row) => row.id), ['T-A', 'T-OLD', 'T-HIST']);
   const hidden = panoramaHTML(snap, all, streamsOf(snap, all), null, undefined, 'zh');
   assert.match(hidden, /data-id="T-A"/);
-  assert.match(hidden, /class="pan-wave-tag">W2/);
-  assert.doesNotMatch(hidden, /T-OLD|T-HIST|pan-chassis|class="pan-wave"/);
-  const shown = panoramaHTML(snap, all, streamsOf(snap, all), null, undefined, 'zh', false, true);
+  assert.match(hidden, /<th scope="col">W2<\/th>/);
+  assert.doesNotMatch(hidden, /T-OLD|T-HIST|>W1<|<svg|<path/);
+  const shown = panoramaHTML(snap, all, streamsOf(snap, all), null, undefined, 'zh', true);
   assert.match(shown, /T-OLD/);
   assert.match(shown, /T-HIST/);
-  const controls = overviewControls('list', streamsOf(snap, scopeRows(snap, false)), null, 'zh', false, false, historyTicketCount(snap));
-  assert.match(controls, /显示历史 2 票/);
+  const controls = overviewControls(streamsOf(snap, scopeRows(snap, false)), null, 'zh', false, historyTicketCount(snap));
+  assert.match(controls, /历史 \(\+2\)/);
   assert.match(controls, /甲线/);
   assert.doesNotMatch(controls, /beta/);
   snap.plan_scope = { scoped: true, member_ids: ['T-A'], history: { done_total: 242, done_outside: 240, live_outside: 3 } };
   assert.equal(historyTicketCount(snap), 243);
   const src = ui('panel.ts');
   assert.match(src, /act === 'pan-ticket'[^]*?canvasRows\(last, showHistory\)\.find/);
-  assert.match(src, /act === 'ov-stream'[^]*?routeTicket\(canvasRows\(last, showHistory\)/);
-  assert.match(src, /act === 'pan-focus-active'[^]*?canvasRows\(last, showHistory\)/);
+  assert.doesNotMatch(src, /pan-focus-active|camera\.|pointerover/);
 });
 
 test('crystal cells drop the merged glyph and fold finished history', () => {
   const snap = {
+    plan: { ticket_ids: ['T-RUN'] },
     flying: [{ id: 'T-RUN', title: '在飞', state: 'running', host: 'local' }],
     done: [{ id: 'T-OK', title: '已合', state: 'merged', host: 'local' }],
   } as Snap;
   const rows = rowsOf(snap);
   const folded = runtimeHTML(snap, rows, runtimeOpts);
   assert.match(folded, /任务进度/);
-  assert.match(folded, /展开全部历史 \(已合 1 \/ 共 2\)/);
+  assert.match(folded, /含历史 \(\+1\)/);
   assert.match(folded, /data-id="T-RUN"/);
   assert.doesNotMatch(folded, /data-id="T-OK"|dc-core[^>]*>合<|>合</);
   const open = runtimeHTML(snap, rows, { ...runtimeOpts, showHistory: true });
   assert.match(open, /data-id="T-OK"/);
-  assert.match(open, /收起历史/);
+  assert.match(open, /仅当前计划/);
   assert.doesNotMatch(open, /dc-core[^>]*>合</);
   assert.doesNotMatch(folded, /COMBO|战果消除/);
+  assert.doesNotMatch(runtimeHTML({}, rows, runtimeOpts), /data-act="pan-history"/);
 });
 
 test('crystal cells keep current merges and older unfinished tickets visible, and open historical details', () => {

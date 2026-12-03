@@ -46,8 +46,13 @@ function readShardLines(dbDir: string, month: string): string[] | null {
 }
 function writeAtomic(file: string, data: Buffer | string): void {
   const tmp = `${file}.tmp-${process.pid}`;
-  fs.writeFileSync(tmp, data);
-  fs.renameSync(tmp, file);
+  try {
+    fs.writeFileSync(tmp, data);
+    fs.renameSync(tmp, file);
+  } finally { removeTemp(tmp); }
+}
+function removeTemp(tmp: string): void {
+  try { fs.rmSync(tmp, { force: true }); } catch { /* 临时文件清理失败时保留原始写入异常。 */ }
 }
 
 function ownerExited(pid: number): boolean {
@@ -59,7 +64,7 @@ function removeLockOwner(dir: string, owner?: string): void {
     try { fs.unlinkSync(path.join(dir, owner)); } catch (err) { if (!isEnoent(err)) throw err; }
   }
   // 只删除空目录。迟到的回收者既删不到新所有者的文件，也删不了新锁目录。
-  try { fs.rmdirSync(dir); } catch (err) { if (!['ENOENT', 'ENOTEMPTY', 'EEXIST'].includes(errorCode(err) ?? '')) throw err; }
+  try { fs.rmdirSync(dir); } catch (err) { if (!['ENOENT', 'ENOTEMPTY', 'EEXIST', 'EBUSY', 'EPERM', 'EACCES'].includes(errorCode(err) ?? '')) throw err; }
 }
 function reapLedgerLock(lock: string): void {
   let owner: string | undefined;
@@ -213,10 +218,12 @@ function compactClosedMonthFiles(dbDir: string, now = new Date()): number {
     const lines = (readShardLines(dbDir, month) ?? []).filter((line) => { const e = parseLedgerLine(line); if (!e || seen.has(dedupKey(e))) return false; seen.add(dedupKey(e)); return true; });
     if (!lines.length) continue;
     const tmp = `${gz}.tmp-${process.pid}`;
-    fs.writeFileSync(tmp, gzipSync(Buffer.from(`${lines.join('\n')}\n`, 'utf8')), { flush: true });
-    const restored = gunzipSync(fs.readFileSync(tmp)).toString('utf8').split('\n').filter(nonEmpty);
-    if (restored.length !== lines.length) { fs.unlinkSync(tmp); throw new Error(`ledger compaction verify failed: ${month}`); }
-    fs.renameSync(tmp, gz);
+    try {
+      fs.writeFileSync(tmp, gzipSync(Buffer.from(`${lines.join('\n')}\n`, 'utf8')), { flush: true });
+      const restored = gunzipSync(fs.readFileSync(tmp)).toString('utf8').split('\n').filter(nonEmpty);
+      if (restored.length !== lines.length) throw new Error(`ledger compaction verify failed: ${month}`);
+      fs.renameSync(tmp, gz);
+    } finally { removeTemp(tmp); }
     fs.unlinkSync(plain);
     compacted += 1;
   }

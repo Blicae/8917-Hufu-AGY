@@ -42,37 +42,21 @@ test('selecting a fully archived stream shows its tickets without opening global
   assert.doesNotMatch(html, /data-task-id="T-2"|今日已合 1|已折叠完结/);
 });
 
-test('overview controls show stream progress and a panorama height toggle', () => {
-  const controls = overviewControls('panorama', [{ id: 'panel', label: '面板<&', total: 4, merged: 3 }, { id: 'api', label: 'API' }], 'panel', 'zh');
+test('overview controls show stream counts and only offer history when available', () => {
+  const streams = [{ id: 'panel', label: '面板<&', total: 4, merged: 3 }, { id: 'api', label: 'API' }];
+  const controls = overviewControls(streams, 'panel', 'zh');
   assert.match(controls, /面板&lt;&amp; 3\/4/);
   assert.match(controls, /API 0\/0/);
-  assert.match(controls, /data-act="pan-tall"[^>]*>加高画布</);
-  const tall = panoramaHTML({}, [], [], null, undefined, 'zh', true);
-  assert.match(tall, /class="panorama tall"/);
+  assert.doesNotMatch(controls, /pan-history|pan-toolbar|全览适应|聚焦活跃波|缩放|加高画布/);
+  assert.match(overviewControls(streams, null, 'zh', false, 43), /历史 \(\+43\)/);
+  assert.match(overviewControls(streams, null, 'zh', true), /仅当前计划/);
 });
 
-test('panorama mount is idempotent and aborts every old listener before rebinding', (t) => {
-  const previous = Object.getOwnPropertyDescriptor(globalThis, 'ResizeObserver');
-  Object.defineProperty(globalThis, 'ResizeObserver', { configurable: true, value: class { disconnect() {} observe() {} } });
-  t.after(() => { if (previous) Object.defineProperty(globalThis, 'ResizeObserver', previous); else Reflect.deleteProperty(globalThis, 'ResizeObserver'); });
-  const listeners: Array<{ options?: AddEventListenerOptions | boolean }> = [];
-  const surface = () => {
-    const stage = { offsetWidth: 100, offsetHeight: 100, style: {}, classList: { toggle() {}, add() {}, remove() {} } } as unknown as HTMLElement;
-    const el = {
-      clientWidth: 500, clientHeight: 400,
-      querySelector: () => stage,
-      addEventListener: (_type: string, _listener: EventListener, options?: AddEventListenerOptions | boolean) => { listeners.push({ options }); },
-    } as unknown as HTMLElement;
-    return el;
-  };
-  const camera = createPanorama(), first = surface();
-  camera.mount(first);
-  assert.equal(listeners.length, 5);
-  camera.mount(first);
-  assert.equal(listeners.length, 5);
-  camera.mount(surface());
-  assert.equal(listeners.length, 10);
-  for (const { options } of listeners.slice(0, 5)) assert.equal(typeof options === 'object' && options.signal?.aborted, true);
+test('panorama compatibility mount leaves native scrolling and pointer events alone', () => {
+  const viewport = { querySelector: () => ({}), addEventListener: () => assert.fail('matrix must scroll natively') } as unknown as HTMLElement;
+  const camera = createPanorama();
+  camera.mount(viewport);
+  camera.mount(null);
 });
 
 test('overview shows workload totals and a safely linkable milestone binding', () => {
@@ -160,14 +144,36 @@ test('runtime overview uses real ticket cells, live hosts and a separate route s
   assert.match(routes, /data-act="ov-stream"/);
 });
 
-test('panorama cards keep absolute wave coordinates and wide details live outside the hideable drawer', () => {
+test('swimlanes sort occupied wave headers and stack readable cards in the matching cells', () => {
+  const snap: Snap = { flying: [
+    { id: 'T-2', title: '对照<&', stream_id: 'alpha', state: 'running', wave: 4, executor: 'codex' },
+    { id: 'T-3', stream_id: 'alpha', state: 'reviewing', wave: 4 },
+    { id: 'T-1', stream_id: 'beta', state: 'queued', wave: 2 },
+  ] };
+  const streams = [{ id: 'alpha', label: '甲线', merged: 1, total: 3 }, { id: 'beta', label: '乙线', merged: 0, total: 1 }];
+  const html = panoramaHTML(snap, rowsOf(snap), streams, null, 'T-2', 'zh');
+  assert.match(html, /<th scope="col">路线<\/th><th scope="col">W2<\/th><th scope="col">W4<\/th>/);
+  assert.match(html, /甲线.*1\/3.*<td>.*—.*<\/td><td>.*data-id="T-2".*data-id="T-3".*<\/td>/s);
+  assert.match(html, /data-id="T-2"[^>]*aria-expanded="true"/);
+  assert.match(html, /<code class="tk-id">T-2<\/code>.*codex.*对照&lt;&amp;/s);
+  assert.match(html, /点击任意票卡查看详情 · Plan → Stream → Wave → Ticket/);
+  assert.doesNotMatch(html, /<svg|<path|transform:|<input\b|<select\b|<textarea\b|<form\b/);
+  assert.doesNotMatch(panoramaHTML(snap, rowsOf(snap), streams, 'beta', undefined, 'zh'), />W4<|T-2|甲线/);
+});
+
+test('428px layout removes the canvas and drawer toggle while wide ticket details open in the sidebar', () => {
   const css = readFileSync(new URL('../src/ui/panel.css', import.meta.url), 'utf8');
   const src = readFileSync(new URL('../src/ui/panel.ts', import.meta.url), 'utf8');
-  assert.match(css, /\.pan-lane, \.pan-node, \.pan-anchor, \.pan-wave, \.pan-empty \{ position: absolute; \}/);
-  assert.match(css, /\.task-row, \.fly-item \{ position: relative; overflow: hidden; \}/);
-  assert.doesNotMatch(css, /\.task-row, \.fly-item, \.pan-node\s*\{[^}]*position:\s*relative/);
+  assert.match(css, /\.surface-narrow \.canvas-pane, \.surface-narrow \.drawer-ear \{[^}]*display: none !important;[^}]*width: 0;/);
+  assert.match(css, /\.side-drawer \{[^}]*width: 100%;[^}]*max-width: 100%;/);
+  assert.match(css, /\.pan-viewport \{[^}]*overflow: auto;/);
+  assert.match(css, /\.pan-grid thead th \{[^}]*position: sticky;/);
+  assert.doesNotMatch(css, /\.pan-stage|\.pan-edge|\.pan-zone|\.pan-toolbar/);
   const canvas = src.match(/function canvasHTML\([^]*?\n\}/)?.[0] ?? '';
-  assert.match(canvas, /panoramaDetailHTML\(active\)/);
+  assert.doesNotMatch(canvas, /panoramaDetailHTML/);
+  assert.match(src, /selectedDetail: active \? panoramaDetailHTML\(active\)/);
+  assert.match(src, /routes: wide \? '' : routeStagesHTML/);
+  assert.match(src, /panoramaTicket = id; drawerOpen = true; tab = 0;/);
   assert.match(src, /id="doc-root"/);
   assert.match(src, /docRootEl\.innerHTML = nextDoc/);
   assert.doesNotMatch(src.match(/function viewHTML\([^]*?\n\}/)?.[0] ?? '', /body \+ docPreviewHTML/);
@@ -180,7 +186,7 @@ test('unchanged document previews survive polling renders without DOM replacemen
   assert.match(render, /const nextDoc = docPreviewHTML\(\)/);
   assert.match(render, /if \(nextDoc !== lastDocHtml\)/);
   assert.doesNotMatch(render, /docRootEl\.innerHTML = docPreviewHTML\(\)/);
-  assert.match(render, /if \(stripElapsed\(nextCanvas\) !== stripElapsed\(lastCanvasHtml\)\)/);
+  assert.match(render, /if \(nextCanvas !== lastCanvasHtml\)/);
 });
 
 test('slot cards show configured capacity without copying one busy ticket into every slot', () => {

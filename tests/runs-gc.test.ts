@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test, { type TestContext } from 'node:test';
-import { appendTieredLedgerEntry, ledgerMetaKey } from '../src/ledger-tiering.ts';
+import { appendTieredLedgerEntry, ledgerMetaKey, readAllLedgerEntries } from '../src/ledger-tiering.ts';
 import { pruneTerminalRuns, RUNS_LOG_TAIL_BYTES } from '../src/runs-gc.ts';
 import { HufuStore } from '../src/store.ts';
 import type { CardRecord, DispatchRecord, TicketRecord } from '../src/types.ts';
@@ -140,6 +140,52 @@ test('ticket-scoped GC previews and changes only the requested runs', (t) => {
   assert.equal(size(path.join(selected, 'output.log')), RUNS_LOG_TAIL_BYTES);
   assert.equal(size(path.join(other, 'output.log')), 512 * KIB);
   assert.equal(fs.existsSync(path.join(other, 'context.json')), true);
+});
+
+test('two dispatches sharing a run directory count an expired log only once', (t) => {
+  const { store, add } = fixture(t);
+  const runDir = add('T-SHARED', 'stopped', { updatedAt: OLD });
+  store.insertDispatch({ ...store.dispatch('D-T-SHARED')!, dispatch_id: 'D-RETRY', receipt_path: path.join(runDir, 'retry.json') });
+  appendTieredLedgerEntry(store.dbDir, { ...readAllLedgerEntries(store.dbDir)[0]!, dispatch_id: 'D-RETRY' });
+
+  const preview = pruneTerminalRuns(store, { dryRun: true, now: NOW });
+  assert.equal(preview.deleted.length, 1);
+  assert.equal(preview.reclaimable_bytes, 3 * KIB);
+  assert.deepEqual(pruneTerminalRuns(store, { dryRun: false, now: NOW }).deleted, preview.deleted);
+});
+
+test('Windows run paths match across drive and directory casing', { skip: process.platform !== 'win32' }, (t) => {
+  const { store, add } = fixture(t);
+  const runDir = add('T-CASE', 'stopped', { updatedAt: OLD });
+  const changedCase = runDir.toUpperCase().replace(/^[A-Z]:/, (drive) => drive.toLowerCase());
+  const update = store.db.prepare('UPDATE dispatches SET receipt_path=? WHERE dispatch_id=?');
+  update.run(path.join(changedCase, 'receipt.json'), 'D-T-CASE');
+  assert.equal(pruneTerminalRuns(store, { dryRun: true, now: NOW }).reclaimable_bytes, 3 * KIB);
+
+  store.insertDispatch({ ...store.dispatch('D-T-CASE')!, dispatch_id: 'D-CASE-RETRY', receipt_path: path.join(runDir, 'retry.json') });
+  appendTieredLedgerEntry(store.dbDir, { ...readAllLedgerEntries(store.dbDir)[0]!, dispatch_id: 'D-CASE-RETRY' });
+  const preview = pruneTerminalRuns(store, { dryRun: true, now: NOW });
+  assert.equal(preview.deleted.length, 1);
+  assert.equal(preview.reclaimable_bytes, 3 * KIB);
+});
+
+test('TTL deletion tolerates a log removed after its size was read', (t) => {
+  const { store, add } = fixture(t);
+  const runDir = add('T-VANISHED', 'stopped', { updatedAt: OLD });
+  const log = path.join(runDir, 'output.log');
+  const stat = fs.statSync;
+  let vanished = false;
+  t.mock.method(fs, 'statSync', (file: fs.PathLike) => {
+    const result = stat(file);
+    if (String(file).toLowerCase() === log.toLowerCase() && !vanished) {
+      fs.unlinkSync(log);
+      vanished = true;
+    }
+    return result;
+  });
+  pruneTerminalRuns(store, { dryRun: false, now: NOW });
+  assert.ok(vanished);
+  assert.equal(fs.existsSync(log), false);
 });
 
 test('active, parked, cancel-uncertain and guarded tickets are never touched', (t) => {

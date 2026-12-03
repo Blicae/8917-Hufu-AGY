@@ -1,5 +1,6 @@
 {
   "schema_version": 1,
+  "telemetry": { "command": "builtin" },
   "active_profile": "remote-ssh",
   "trusted_workspaces": [],
   "workspace_bindings": [
