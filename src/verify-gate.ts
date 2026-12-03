@@ -121,7 +121,9 @@ export type VerifyPatchCall = (host: string, worktree: string, baseSha: Sha40, h
 const SCOPE_ONLY_TRIGGER: string[][] = [[]];
 
 /** verifyPatch 的完整回执：`code` / `outside` / `command` 供门禁分流到越界或校验失败反馈；`budget_exhausted` 表示耗尽的是引擎截止预算而非票据问题。 */
-export type VerifyPatchDetail = VerifyPatchResult & { code?: 'scope_violation'; outside?: string[]; allowed_files?: string[]; command?: string[]; budget_exhausted?: boolean };
+export type VerifyPatchDetail = VerifyPatchResult & { code?: 'scope_violation'; outside?: string[]; allowed_files?: string[]; command?: string[]; budget_exhausted?: boolean; verify_output?: string };
+/** 审前护栏可消费的宿主事实：校验命令确实全部通过，以及它们的输出（供 `verify_output_regex_forbid` 求值）。 */
+export interface VerifyTrace { output?: string; verified?: boolean }
 const verifyPatchFail = (summary: string, extra: Record<string, unknown> = {}): VerifyPatchDetail => ({ ok: false, exit_code: 1, summary, ...extra });
 const budgetExhausted = (): VerifyPatchDetail => verifyPatchFail('verify_patch: verify budget exhausted', { budget_exhausted: true });
 const parseJsonObject = (text: string): Record<string, unknown> | null => { try { const v = JSON.parse(text.trim()) as unknown; return v && typeof v === 'object' && !Array.isArray(v) ? v as Record<string, unknown> : null; } catch { return null; } };
@@ -136,6 +138,7 @@ export function verifyPatchResponse(run: RunResult): VerifyPatchDetail {
     ok: doc.ok === true, exit_code: typeof doc.exit_code === 'number' ? doc.exit_code : doc.ok === true ? 0 : 1,
     summary: typeof doc.summary === 'string' ? doc.summary.slice(0, 850) : '',
     ...(intOrNull(doc.assertions_run) !== null ? { assertions_run: intOrNull(doc.assertions_run) } : {}), ...(intOrNull(doc.assertions_skipped) !== null ? { assertions_skipped: intOrNull(doc.assertions_skipped) } : {}),
+    ...(typeof doc.verify_output === 'string' ? { verify_output: doc.verify_output.slice(-64_000) } : {}),
     ...(typeof doc.verifier_cleaned === 'boolean' ? { verifier_cleaned: doc.verifier_cleaned } : {}),
     ...(doc.budget_exhausted === true ? { budget_exhausted: true } : {}),
     ...(doc.code === 'scope_violation' ? { code: 'scope_violation' as const, outside: stringList(doc.outside), allowed_files: stringList(doc.allowed_files) } : {}),
@@ -153,6 +156,7 @@ export interface VerifyBudget { timeoutMs?: number }
 /** 顺序执行校验命令：任一命令非零退出或触发断言计数不变量即判失败，并带回失败命令与用例计数留痕；每条命令的时限取 120s 与剩余预算的较小者，预算耗尽即止。 */
 async function runInvariantCommands(cwd: string, commands: readonly string[][], deadline: number): Promise<VerifyPatchDetail> {
   let run = 0, skipped = 0, counted = false;
+  const outputs: string[] = [];
   for (const argv of commands) {
     const left = Math.floor(deadline - Date.now());
     if (left <= 0) return budgetExhausted();
@@ -160,11 +164,13 @@ async function runInvariantCommands(cwd: string, commands: readonly string[][], 
     // 时限被预算压短后掐断：耗尽的是引擎截止时间，不是票据问题。
     if (!hit.ok && hit.timedOut && left < VERIFY_CMD_TIMEOUT_MS) return budgetExhausted();
     if (!hit.ok) return verifyPatchFail(summarizeVerifyFailure(hit.output), { exit_code: hit.code ?? 1, command: [...argv] });
+    outputs.push(hit.output);
     const inv = parseTestAssertionInvariant(argv, hit.output);
     if (inv?.fail) return { ok: false, exit_code: 0, summary: inv.fail, assertions_run: inv.run, assertions_skipped: inv.skipped, command: [...argv] };
     if (inv) { run += inv.run; skipped += inv.skipped; counted = true; }
   }
-  return { ok: true, exit_code: 0, summary: 'verify_patch: ok', ...(counted ? { assertions_run: run, assertions_skipped: skipped } : {}) };
+  const verify_output = outputs.join('\n').slice(-64_000);
+  return { ok: true, exit_code: 0, summary: 'verify_patch: ok', ...(counted ? { assertions_run: run, assertions_skipped: skipped } : {}), ...(verify_output ? { verify_output } : {}) };
 }
 
 type VerifyGitFn = VerifyGitPort['git'];
@@ -395,7 +401,7 @@ export class EngineGates {
     return lock?.owner === owner && inspected?.clean && inspected.head_sha === headSha && this.currentVerifyTicket(t, rev) ? null : 'stale_or_busy';
   }
   /** 净室/远端补丁重放：越界走 scope_violation 返修，断言计数不变量、命令失败与清理残留走 verify_failed 并留下计数审计；预算耗尽按 stale_or_busy 收口。 */
-  private async verifyPatchGate(t: TicketRecord, rev: number, headSha: string, owner: string, budget: number): Promise<'scope_violation' | 'scope_unread' | 'verify_failed' | 'stale_or_busy' | 'no_result' | null> {
+  private async verifyPatchGate(t: TicketRecord, rev: number, headSha: string, owner: string, budget: number, facts?: VerifyTrace): Promise<'scope_violation' | 'scope_unread' | 'verify_failed' | 'stale_or_busy' | 'no_result' | null> {
     const live = this.claimVerifySlot(t, rev, owner);
     if (!live) return 'stale_or_busy';
     const commands = live.verify_commands ?? []; // 库内真实命令；占位触发的范围校验为空，只判越界、不建裁判工作树。
@@ -420,10 +426,11 @@ export class EngineGates {
     }
     // 裁判工作树须目录与 Git 登记均已移除：清理失败阻断本次进审，避免残留净室污染后续校验与 GC。
     if (detail.verifier_cleaned !== true) return this.noteVerifyFailed(t, rev, detail.command ?? commands[0] ?? [], 'verify_patch: verifier clean room was left behind') ? 'verify_failed' : 'stale_or_busy';
+    if (detail.verify_output !== undefined && facts) facts.output = detail.verify_output;
     return this.verifySettled(t, rev, headSha, owner);
   }
   /** 每条命令续约校验锁，停票看见校验锁时转入 cancel_uncertain。adapter 提供 verifyPatch 时走净室/远端重放；远端旧 stub 未提供时平滑退化。 */
-  async blockOnVerify(t: TicketRecord, rev: number, headSha: string): Promise<'verify_failed' | 'scope_violation' | 'scope_unread' | 'stale_or_busy' | null> {
+  async blockOnVerify(t: TicketRecord, rev: number, headSha: string, trace?: VerifyTrace): Promise<'verify_failed' | 'scope_violation' | 'scope_unread' | 'stale_or_busy' | null> {
     const cmds = t.verify_commands ?? [];
     if (!cmds.length || !t.worktree || (t.host !== 'local' && !this.adapter.verifyPatch) || (!this.adapter.verifyPatch && !fs.existsSync(t.worktree))) return null;
     const owner = `${process.pid}:${BOOT_ID}:${crypto.randomBytes(4).toString('hex')}`;
@@ -432,8 +439,8 @@ export class EngineGates {
         // 与下方逐条命令的旧路径同口径：派发前先核剩余预算，引擎 deadline 已过就不再启动净室/远端校验（单命令可占 120s，远端整次可达十余分钟）。
         const budget = verifyPatchBudgetMs(this.engine.deadlineMs);
         if (budget <= 0) return 'stale_or_busy';
-        const judged = await this.verifyPatchGate(t, rev, headSha, owner, budget);
-        if (judged !== 'no_result') return judged;
+        const judged = await this.verifyPatchGate(t, rev, headSha, owner, budget, trace);
+        if (judged !== 'no_result') { if (!judged && trace) trace.verified = true; return judged; }
         if (t.host !== 'local') return this.noteVerifyFailed(t, rev, cmds[0] ?? [], 'verify_patch: remote runner returned no result') ? 'verify_failed' : 'stale_or_busy';
       }
       for (let i = 0; i < cmds.length; i++) {
@@ -445,12 +452,14 @@ export class EngineGates {
         if (!argv) continue;
         const hit = await runVerifyCommand(live.worktree, argv, Math.min(120_000, rem));
         if (this.store.getMetaJson<{ owner?: string }>(this.verifyLockKey(t.id))?.owner !== owner) return 'stale_or_busy';
-        if (hit.ok) continue;
+        if (hit.ok) { if (trace) trace.output = `${trace.output ?? ''}\n${hit.output}`; continue; }
         if (this.engine.deadlineMs && Date.now() >= this.engine.deadlineMs) return 'stale_or_busy';
         return this.noteVerifyFailed(t, rev, hit.argv, hit.output) ? 'verify_failed' : 'stale_or_busy';
       }
       // 必须 await：否则 finally 会先于尾检落定释放校验锁，尾检读不到占位而误判 stale_or_busy。
-      return await this.verifySettled(t, rev, headSha, owner);
+      const settled = await this.verifySettled(t, rev, headSha, owner);
+      if (!settled && trace) trace.verified = true;
+      return settled;
     } finally {
       this.store.releaseMetaLock(this.verifyLockKey(t.id), owner);
     }

@@ -245,6 +245,8 @@ export async function applyRunbookRules(c: Ctx, scope: { byId: ReadonlyMap<strin
       return decided;
     });
     if (!result.ok) continue;
+    // 裁决事务已提交：人工放行的护栏结局回写只许在事务外做。
+    if (rule.action === 'approve_override') c.engine.guardrails.recordOverride(c.store, id, card.id, 'runbook');
     if (rule.action === 'escalate' && expert) await c.engine.kick(id, expert);
     changed = true;
   }

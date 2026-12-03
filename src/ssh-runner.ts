@@ -167,6 +167,8 @@ export async function runSshOp(op: string, req: Record<string, any>, runnerEnv: 
   const failBeforeStart = (summary: string) => { const err = deadObs(dispatchId, 'SPAWN_FAIL', summary); if (req.receipt_path) writeJsonAtomic(String(req.receipt_path), err); return { code: 0, out: err }; };
   if (op === 'start') {
     const pPath = String(req.prompt_path ?? '');
+    // 插槽端口随引擎写入 req 抵达这里（SQLite meta['slot_port:<id>']）：只放行 1–65535 的整数，脏值出发前摘掉，远端 Worker 才不会被喂进非法的 HUFU_SLOT_PORT。
+    if (req.slot_port !== undefined && !(Number.isInteger(req.slot_port) && req.slot_port > 0 && req.slot_port <= 65535)) delete req.slot_port;
     try { promptText = pPath ? fs.readFileSync(pPath, 'utf8') : ''; } catch (e) { return failBeforeStart(`failed to read prompt: ${(e as Error).message}`); }
     const cPath = String(req.context_path ?? '');
     if (cPath) { try { contextText = fs.readFileSync(cPath, 'utf8'); } catch (e) { return failBeforeStart(`failed to read context: ${(e as Error).message}`); } }

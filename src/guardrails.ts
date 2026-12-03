@@ -1,4 +1,4 @@
-// 本模块是 W2 独立纯函数契约层：生产派单/复核/合入接线归下游 T15-W3-WIRE，这里不读取实时授权、不执行 Shell。
+// 本模块是 W2 独立纯函数契约层：不读取实时授权、不执行 Shell；生产派单/进审/结局接线见 `guardrail-runtime.ts`，这里只被调用。
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';

@@ -3,6 +3,7 @@ import type { HufuStore } from './store.ts';
 import type { Ctx } from './mcp-snapshot.ts';
 import { pendingLines, redactAuditText } from './verify-gate.ts';
 import { stopEscalationArbitration } from './runbook.ts';
+import type { GuardrailRuntime } from './guardrail-runtime.ts';
 
 const CANCEL_OK = new Set(['confirmed_dead', '已确认停止']), CANCEL_STOP = new Set(['confirmed_dead_stop', '确认停止并归档']);
 
@@ -47,7 +48,7 @@ const annotate = (pending: string, decision: string, extra?: CardAnnotation): st
   for (const line of [note ? `advisor_note: ${note}` : '', text ? (/^\s*review_fail:/i.test(text) ? `external:${text}` : text) : '']) if (line && !lines.includes(line)) { lines.push(line); added = true; }
   return added ? JSON.stringify(lines) : null;
 };
-export function decideCardAction(store: HufuStore, cardId: string, decision: string, verifiedBy?: 'advisor', maxHops = 8, maxReview = 2, verifiedOverrideHead?: Sha40, extra?: CardAnnotation): { ok: boolean; annotated?: boolean; err?: string } {
+export function decideCardAction(store: HufuStore, cardId: string, decision: string, verifiedBy?: 'advisor', maxHops = 8, maxReview = 2, verifiedOverrideHead?: Sha40, extra?: CardAnnotation, guardrails?: Pick<GuardrailRuntime, 'recordOverride'>): { ok: boolean; annotated?: boolean; err?: string } {
   let annotated = false;
   // 加注与票据状态在同一事务内一起落库；null 表示无需写入。
   const withNote = (t: TicketRecord, next: string): string => { const pending = annotate(next, decision, extra); if (pending === null) return next; annotated = true; return pending; };
@@ -163,6 +164,8 @@ export function decideCardAction(store: HufuStore, cardId: string, decision: str
     if (Number(openCu) === 0) t.state = Number(openOther) > 0 ? 'waiting_human' : 'queued';
     store.saveTicket(t);
   });
+  // 裁决事务已提交：人工放行把审前护栏的 advise 记为误报（文件 IO 在事务外）。
+  if (ok && decision === 'approve_override' && isRevCap && meta) guardrails?.recordOverride(store, meta.ticket_id, cardId, verifiedBy ?? 'repo_owner');
   // 裁决没落地时批注也没落地：不回报 annotated。
   return ok ? { ok: true, ...(annotated ? { annotated: true } : {}) } : { ok: false, err: 'card already decided, missing, or stale revision' };
 }
