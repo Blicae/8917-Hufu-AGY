@@ -263,7 +263,7 @@ async function handleWorker(statePath: string): Promise<number> {
   const injected = envJson<Record<string, string>>('HUFU_SPEC_ENV_JSON');
   delete process.env.HUFU_SPEC_ENV_JSON;
   const spec: ExecutorSpec = injected ? { ...state.spec, env: injected } : state.spec;
-  const { req } = state, runDir = path.dirname(req.receipt_path), childPidFile = path.join(runDir, 'child.pid'), livePath = path.join(runDir, 'live.json');
+  const { req } = state, runDir = path.dirname(req.receipt_path), childPidFile = path.join(runDir, 'child.pid'), workerPidFile = path.join(runDir, 'worker.pid'), livePath = path.join(runDir, 'live.json');
   if (fs.existsSync(path.join(runDir, 'cancel.flag'))) {
     writeJsonAtomic(req.receipt_path, { schema_version: 1, dispatch_id: req.dispatch_id, remote: 'dead', kind: 'error', summary: 'cancelled before spawn' } satisfies DispatchObservation);
     return 0;
@@ -470,6 +470,7 @@ async function handleWorker(statePath: string): Promise<number> {
     obs.post_commit_linger_ms = firstCommitMs === null ? null : Math.max(0, (childFinishedMs ?? Date.now()) - firstCommitMs);
   }
   writeJsonAtomic(req.receipt_path, obs);
+  try { fs.unlinkSync(workerPidFile); } catch {}
   return 0;
 }
 

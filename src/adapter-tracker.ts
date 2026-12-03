@@ -1,8 +1,9 @@
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { isSha40, isValidTrackerProject, SHA40_RE, type HufuConfig, type MrDetail, type PublishMrResult, type Sha40, type TrackerSnapshot, type WorktreeInspection } from './types.ts';
 import { redactRunnerText } from './runner-shared.ts';
-import { remoteHost } from './workspace.ts';
+import { parseOriginTracker, remoteHost } from './workspace.ts';
 import type { RunResult, RunnerExec } from './adapter.ts';
 
 // Tracker 与 MR/合入操作：GitHub/GitLab 探针、MR 发布/合入、本地 tracker 合入，以及合入门禁依赖的 git 祖先关系查询。
@@ -81,7 +82,33 @@ export abstract class TrackerOps {
   protected abstract gitReadEnv(): NodeJS.ProcessEnv;
   protected abstract runner(op: string, payload: Record<string, unknown>, cwd?: string): Promise<RunResult>;
   abstract inspectWorktree(host: string, worktree: string, allowedIgnored?: string[]): Promise<WorktreeInspection>;
-  private tRun(args: string[], cli = this.cfg.tracker.cli, timeoutMs?: number, cwd?: string) { const [bin, full] = cliOf(cli, args); return this.exec(bin, full, { cwd, env: { ...process.env, ...this.baseEnv }, timeoutMs: timeoutMs ?? this.timeoutMs ?? 20000 }); }
+  private readonly originHosts = new Map<string, string>();
+  private originHost(cwd: string): string {
+    const cached = this.originHosts.get(cwd);
+    if (cached !== undefined) return cached;
+    let host = '';
+    try {
+      const url = execFileSync('git', ['-C', cwd, 'remote', 'get-url', 'origin'], { encoding: 'utf8', shell: false, windowsHide: true, timeout: 4000, stdio: ['ignore', 'pipe', 'pipe'] });
+      host = parseOriginTracker(url).host;
+      if (url.includes('://')) {
+        try {
+          const parsed = new URL(url.trim());
+          const web = parsed.protocol === 'http:' || parsed.protocol === 'https:';
+          host = (web ? parsed.host : parsed.hostname).toLowerCase() || host;
+        } catch {}
+      }
+      host = host.replace(/^(?:www\.|ssh\.)(github\.com)$|^www\.(gitlab\.com)$/i, '$1$2');
+    } catch { /* 无 origin 时保持 CLI 默认路由。 */ }
+    this.originHosts.set(cwd, host);
+    return host;
+  }
+  private tRun(args: string[], cli = this.cfg.tracker.cli, timeoutMs?: number, cwd = this.repoDir) {
+    const host = this.originHost(cwd), routed = host && host !== 'github.com' && host !== 'gitlab.com';
+    const fullArgs = routed ? args.map((arg, i) => i > 0 && args[i - 1] === '-R' ? `${host}/${arg}` : arg) : [...args];
+    if (routed && args[0] === 'api') fullArgs.push('--hostname', host);
+    const [bin, full] = cliOf(cli, fullArgs);
+    return this.exec(bin, full, { cwd, env: { ...process.env, ...this.baseEnv }, timeoutMs: timeoutMs ?? this.timeoutMs ?? 20000 });
+  }
   private trackerCli(kind: 'gitlab' | 'github') { const cli = this.cfg.tracker.cli, custom = cli && cli !== 'auto' && cli !== 'git'; return kind === 'github' ? (custom ? cli : 'gh') : (custom ? cli : 'glab'); }
   private encProject(project: string): string {
     return project.split('/').map((seg) => encodeURIComponent(seg)).join('/');

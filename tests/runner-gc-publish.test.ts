@@ -6,8 +6,11 @@ import path from 'node:path';
 import test, { type TestContext } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { LocalRunnerAdapter, defaultExec, type RunResult, type RunnerExec } from '../src/adapter.ts';
+import type { TrackerProbe } from '../src/adapter-tracker.ts';
+import { openCtx, setCampaign } from '../src/mcp-snapshot.ts';
+import * as mrAutopublish from '../src/mr-autopublish.ts';
 import { finalizeRawResult, runSshOp } from '../src/ssh-runner.ts';
-import type { DispatchRequest, HufuConfig } from '../src/types.ts';
+import type { DispatchRequest, HufuConfig, TicketRecord } from '../src/types.ts';
 
 const sha = 'a'.repeat(40);
 const reviewText = 'Reviewed the diff.\n\nVERDICT: PASS';
@@ -283,6 +286,28 @@ test('same-wave overlap uses exact paths and returns unknown for a failed diff',
 const ok = (stdout = ''): RunResult => ({ code: 0, stdout, stderr: '' });
 const failed = (stderr: string): RunResult => ({ code: 1, stdout: '', stderr });
 
+test('self-hosted GitLab tracker commands preserve web ports but never route APIs to SSH ports', async (t) => {
+  const { dir, git } = repo(t), tip = 'd'.repeat(40);
+  git('remote', 'add', 'origin', 'https://gitlab.example.com:12345/grp/proj.git');
+  const calls: Array<{ args: string[]; cwd?: string }> = [];
+  const exec: RunnerExec = async (_bin, args, opts) => {
+    calls.push({ args, cwd: opts.cwd });
+    if (args[0] === 'mr') return ok(JSON.stringify({ iid: 4, state: 'opened', sha, target_branch: 'main' }));
+    return ok(JSON.stringify({ commit: { id: tip } }));
+  };
+  const snap = await makeAdapter(dir, exec).probeTracker('grp/proj', 4);
+  assert.equal(snap.target_tip, tip);
+  assert.deepEqual(calls[0], { args: ['mr', 'view', '4', '-R', 'gitlab.example.com:12345/grp/proj', '-F', 'json'], cwd: dir });
+  assert.deepEqual(calls[1], { args: ['api', 'projects/grp%2Fproj/repository/branches/main', '--hostname', 'gitlab.example.com:12345'], cwd: dir });
+
+  git('remote', 'set-url', 'origin', 'ssh://git@gitlab.example.com:2222/grp/proj.git');
+  calls.length = 0;
+  const sshSnap = await makeAdapter(dir, exec).probeTracker('grp/proj', 4);
+  assert.equal(sshSnap.target_tip, tip);
+  assert.deepEqual(calls[0], { args: ['mr', 'view', '4', '-R', 'gitlab.example.com/grp/proj', '-F', 'json'], cwd: dir });
+  assert.deepEqual(calls[1], { args: ['api', 'projects/grp%2Fproj/repository/branches/main', '--hostname', 'gitlab.example.com'], cwd: dir });
+});
+
 test('controlled publish runs the actual pre-push hook, creates and then reuses a merge request', async (t) => {
   const { dir, git, base } = repo(t);
   const origin = path.join(tmp(t), 'origin.git');
@@ -434,6 +459,90 @@ test('linking shared deps adds /<name> to info/exclude when .gitignore only has 
   assert.equal((await remote.inspectWorktree('remote', wt2)).clean, true);
   if (process.platform !== 'win32') assert.equal(fs.existsSync(path.join(wt2, 'node_modules', 'pkg', 'index.js')), true);
 });
+function mrTicket(id: string, extra: Partial<TicketRecord> = {}): TicketRecord {
+  return {
+    id, state: 'ready_to_merge', title: 'Ship change', revision: 1, host: 'local', worktree: 'fixture-worktree', branch: `hufu/${id}`,
+    target_branch: 'main', base_sha: 'b'.repeat(40), head_sha: sha, reviewed_sha: sha, author_family: 'coder', mr_iid: null, mr_url: null,
+    start_fails: 0, review_fails: 0, hops: 1, pending_input_json: '[]', updated_at: '2026-01-01T00:00:00Z', ...extra,
+  };
+}
+
+function mrContext(t: TestContext) {
+  const { dir, git } = repo(t);
+  git('remote', 'add', 'origin', 'https://github.com/example/Hufu.git');
+  const values: Record<string, string | undefined> = { HUFU_USER_CONFIG: path.join(dir, 'user.json'), HUFU_CONFIG: '', HUFU_PROFILE: '', HUFU_DB_PATH: '', HUFU_TRACKER_PROJECT: undefined, HUFU_TARGET_BRANCH: undefined };
+  for (const [key, value] of Object.entries(values)) {
+    const previous = process.env[key];
+    if (value === undefined) delete process.env[key]; else process.env[key] = value;
+    t.after(() => { if (previous === undefined) delete process.env[key]; else process.env[key] = previous; });
+  }
+  fs.writeFileSync(values.HUFU_USER_CONFIG!, JSON.stringify({ workflow: { auto_publish_mr: true } }));
+  const c = openCtx(dir, 'test');
+  setCampaign(c, { plan: { goal: 'Ship', workflow: { auto_publish_mr: true } } }, { mutated: false });
+  return c;
+}
+
+function auditingHooks(c: ReturnType<typeof openCtx>) {
+  return {
+    bindMr: mrAutopublish.bindMr, expired: () => false,
+    skipAuditDedup: (_c: unknown, id: string, revision: number, event: string, reason: string) => {
+      const seen = c.store.why(id).some((e) => e.event_type === event && e.summary === reason && (JSON.parse(e.payload_json) as { rev?: number }).rev === revision);
+      if (!seen) c.store.audit(id, event, reason, null, { rev: revision });
+      return true;
+    },
+  };
+}
+
+test('first MR publication uses a TTL claim and releases it after a transient failure', async (t) => {
+  const c = mrContext(t);
+  try {
+    const good = mrTicket('T-good'), denied = mrTicket('T-denied'), url = 'https://github.com/example/Hufu/pull/42';
+    const publishCalls: string[] = [], events: string[] = [];
+    c.adapter.findMrByBranch = async () => null;
+    c.adapter.publishMr = async (_host, _worktree, _project, branch, _target, _expected, _title, _body, guard) => {
+      assert.equal(guard?.(), true);
+      assert.equal(c.store.db.isTransaction, false);
+      publishCalls.push(branch);
+      return branch === denied.branch ? { ok: false, code: 'push_auth', guidance: 'git push, then hufu_bind_mr' } : { ok: true, iid: 42, url };
+    };
+    c.adapter.probeTracker = async () => ({ schema_version: 1, project: 'example/Hufu', kind: 'github', iid: 42, url, state: 'opened', source_sha: sha, result_sha: null, target_tip: null, ci_state: 'unknown', ci_head_sha: null, source_branch: good.branch, target_branch: 'main' });
+    const hooks = { ...auditingHooks(c), skipAuditDedup: (_c: unknown, _id: string, _rev: number, event: string, reason: string) => { events.push(`${event}/${reason}`); return true; } };
+    c.store.putTicket(good);
+    c.store.putTicket(denied);
+    assert.equal(await mrAutopublish.reconcileReadyTicketMrs(c, hooks), true);
+    assert.equal(c.store.getTicket(good.id)?.mr_iid, 42);
+    const successKey = `auto_publish_mr_attempt:${JSON.stringify([good.id, good.revision, sha])}`;
+    const failedKey = `auto_publish_mr_attempt:${JSON.stringify([denied.id, denied.revision, sha])}`;
+    assert.equal(typeof (c.store.getMetaJson(successKey) as { at?: unknown })?.at, 'number');
+    assert.equal(c.store.getMetaJson(failedKey), null);
+    c.mrLookupAt?.clear();
+    assert.equal(await mrAutopublish.reconcileReadyTicketMrs(c, hooks), true);
+    assert.deepEqual(publishCalls, [denied.branch, good.branch, denied.branch]);
+    assert.equal(c.store.getMetaJson(failedKey), null);
+    assert.deepEqual(events, ['auto_publish_skip/push_auth: git push, then hufu_bind_mr', 'auto_publish_skip/push_auth: git push, then hufu_bind_mr']);
+  } finally { c.store.db.close(); }
+});
+
+test('catch-up rechecks tracker refresh with backoff and leaves no permanent skip marker', async (t) => {
+  const c = mrContext(t);
+  try {
+    const behind = 'c'.repeat(40), row = mrTicket('T-lag', { mr_iid: 7, mr_url: 'https://github.com/example/Hufu/pull/7' });
+    let probes = 0, pushes = 0;
+    c.adapter.probeTracker = async (_project, iid): Promise<TrackerProbe> => {
+      probes++;
+      return { schema_version: 1, project: 'example/Hufu', kind: 'github', iid, url: row.mr_url!, forked: false, state: 'opened', source_sha: behind, result_sha: null, target_tip: null, ci_state: 'unknown', ci_head_sha: null, source_branch: row.branch, target_branch: 'main' };
+    };
+    Object.assign(c.adapter, { pushMrBranch: async () => { pushes++; return { ok: true, sync: 'fast_forward' }; } });
+    c.store.putTicket(row);
+    assert.equal(await mrAutopublish.reconcileReadyTicketMrs(c, auditingHooks(c)), false);
+    assert.equal(pushes, 1);
+    assert.equal(probes, 4);
+    assert.equal(c.store.why(row.id).some((e) => e.event_type === 'auto_publish_mr' || e.event_type === 'auto_publish_skip'), false);
+    const key = `auto_catchup_mr_attempt:${JSON.stringify([row.id, row.revision, sha, behind])}`;
+    assert.equal(c.store.getMetaJson(key), null);
+  } finally { c.store.db.close(); }
+});
+
 test('branch catch-up separates aligned, fast-forward and diverged on both runners and never force-pushes', async (t) => {
   const { dir, git, base, commit } = repo(t);
   const origin = path.join(tmp(t), 'origin.git');

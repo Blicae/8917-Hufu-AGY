@@ -1,4 +1,4 @@
-const HARD_GIT_BLOCK_RE = /^(?:GITLAB_TOKEN|GLAB_TOKEN|GH_TOKEN|GITHUB_TOKEN|CI_JOB_TOKEN|GIT_ASKPASS|GITLAB_PRIVATE_TOKEN|GL_TOKEN|GITHUB_PAT|GH_ENTERPRISE_TOKEN|GIT_CONFIG_COUNT|GIT_CONFIG_KEY_\d+|GIT_CONFIG_VALUE_\d+|GIT_CONFIG_PARAMETERS)$/i;
+const HARD_GIT_BLOCK_RE = /^(?:GITLAB_TOKEN|GLAB_TOKEN|GH_TOKEN|GITHUB_TOKEN|CI_JOB_TOKEN|GIT_ASKPASS|GITLAB_PRIVATE_TOKEN|GL_TOKEN|GITHUB_PAT|GH_ENTERPRISE_TOKEN|GIT_CONFIG_COUNT|GIT_CONFIG_KEY_\d+|GIT_CONFIG_VALUE_\d+|GIT_CONFIG_PARAMETERS|GIT_HTTP_EXTRAHEADER)$/i;
 const HOST_NEST_RE = /^(?:CLAUDECODE|CLAUDE_CODE_(?!OAUTH_TOKEN$).*|CODEX_(?!HOME$).*|ANTIGRAVITY_.*|AGENT_AUTOLOOP_.*|HUFU_RUNNER_.*)$/i;
 const SAFE_ENV_KEY_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
 
@@ -24,7 +24,7 @@ export function buildWorkerEnv(base: NodeJS.ProcessEnv = process.env, passthroug
       if (SAFE_ENV_KEY_RE.test(k) && !HARD_GIT_BLOCK_RE.test(k) && !/ASKPASS|^SSH_AUTH_SOCK$/i.test(k) && typeof v === 'string') env[k] = v;
     }
   }
-  Object.assign(env, { GIT_TERMINAL_PROMPT: '0', GIT_SSH_COMMAND: 'false', ForwardAgent: 'no', GIT_CONFIG_PARAMETERS: "'core.sshCommand=false' 'ssh.forwardAgent=false'", HUFU_WORKER: '1', HUFU_DISABLE_HOOKS: '1' });
+  Object.assign(env, { GIT_TERMINAL_PROMPT: '0', GIT_SSH_COMMAND: 'false', ForwardAgent: 'no', GIT_CONFIG_PARAMETERS: "'core.sshCommand=false' 'ssh.forwardAgent=false' 'credential.helper=' 'credential.interactive=never'", GCM_INTERACTIVE: 'never', HUFU_WORKER: '1', HUFU_DISABLE_HOOKS: '1' });
   return env;
 }
 

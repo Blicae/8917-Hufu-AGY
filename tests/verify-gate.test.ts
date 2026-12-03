@@ -10,7 +10,7 @@ import { redactCommandArgv } from '../src/env.ts';
 import { computeFolderMerkleSnapshot, computeGitSnapshot } from '../src/snapshot-provider.ts';
 import { HufuStore } from '../src/store.ts';
 import type { HufuConfig, TicketRecord, WorkflowConfig } from '../src/types.ts';
-import { isTestCommand, parseTestAssertionInvariant, parseTestRunnerCounts, replayVerifyPatch, runVerifyCommand, verifyPatchBudgetMs, verifyPatchResponse, type VerifyBudget, type VerifyPatchCall, type VerifyPatchDetail, type VerifyGitPort } from '../src/verify-gate.ts';
+import { isTestCommand, parseTestAssertionInvariant, parseTestRunnerCounts, replayVerifyPatch, resolveVerifyBin, runVerifyCommand, verifyPatchBudgetMs, verifyPatchResponse, type VerifyBudget, type VerifyPatchCall, type VerifyPatchDetail, type VerifyGitPort } from '../src/verify-gate.ts';
 
 const IDENT = { GIT_AUTHOR_NAME: 'Hufu Test', GIT_AUTHOR_EMAIL: 'hufu-test@example.com', GIT_COMMITTER_NAME: 'Hufu Test', GIT_COMMITTER_EMAIL: 'hufu-test@example.com' };
 const FAMILIES: Record<string, string> = { 'coder-a': 'minimax', codex: 'openai' };
@@ -128,6 +128,25 @@ test('assertion invariant flags zero-test and skipped runs for known runners but
   assert.equal(isTestCommand(['node', '--test']), true);
 });
 
+test('test summaries strip ANSI, ignore prose and aggregate every suite without hiding a zero-run segment', () => {
+  assert.equal(parseTestRunnerCounts('Tests for auth\n'), null);
+  assert.deepEqual(parseTestAssertionInvariant(['npm', 'test'], 'Tests for auth\n'), { run: 0, skipped: 0, fail: INVARIANT_SILENT });
+  assert.deepEqual(parseTestRunnerCounts('\x1b[32mTests  2 passed (2)\x1b[0m\n'), { run: 2, skipped: 0 });
+
+  const node = 'ℹ tests 2\nℹ pass 2\nℹ fail 0\nℹ skipped 0\nℹ todo 0\nℹ tests 0\nℹ pass 0\nℹ fail 0\nℹ skipped 0\nℹ todo 0\n';
+  assert.deepEqual(parseTestRunnerCounts(node), { run: 2, skipped: 0 });
+  assert.deepEqual(parseTestAssertionInvariant(['node', '--test'], node), { run: 2, skipped: 0, fail: INVARIANT_ZERO });
+  const pytest = '2 passed in 0.01s\nno tests ran in 0.00s\n';
+  assert.deepEqual(parseTestRunnerCounts(pytest), { run: 2, skipped: 0 });
+  assert.equal(parseTestAssertionInvariant(['pytest'], pytest)?.fail, INVARIANT_ZERO);
+  const vitest = 'Tests  2 passed (2)\nTests  3 passed | 1 skipped (4)\n';
+  assert.deepEqual(parseTestRunnerCounts(vitest), { run: 5, skipped: 1 });
+  const jest = 'Tests: 2 passed, 2 total\nTests: 1 failed, 3 passed, 4 total\n';
+  assert.deepEqual(parseTestRunnerCounts(jest), { run: 6, skipped: 0 });
+  const zeroTail = 'Tests  2 passed (2)\nTests  0 passed (0)\n';
+  assert.deepEqual(parseTestAssertionInvariant(['vitest', 'run'], zeroTail), { run: 2, skipped: 0, fail: INVARIANT_ZERO });
+});
+
 test('assertion invariant recognizes common test entries and judges by the tests that actually executed', () => {
   // 真实样本（Node 24.18）：仅含 todo 的套件无论成败退出码恒为 0，ℹ pass 0 / ℹ todo 3 —— 没有任何用例真正执行过。
   const NODE_TODO_SAMPLE = ['✔ todo-pass (0.175ms) # TODO', '✖ todo-fail (0.13ms) # TODO', '✔ todo-call (0.1369ms) # TODO', 'ℹ tests 3', 'ℹ suites 0', 'ℹ pass 0', 'ℹ fail 0', 'ℹ cancelled 0', 'ℹ skipped 0', 'ℹ todo 3', 'ℹ duration_ms 206.7586', ''].join('\n');
@@ -192,6 +211,34 @@ test('assertion invariant recognizes common test entries and judges by the tests
   // 终局行之外的普通日志（`1 failed, 1 passed in 0.11s` 属 pytest；`Compiled in 1.5s` 不是汇总）不能冒充汇总。
   assert.deepEqual(parseTestAssertionInvariant(['npm', 'test'], 'Compiled in 1.5s\n      Tests  10 passed (10)\n'), { run: 10, skipped: 0, fail: null });
   assert.deepEqual(parseTestAssertionInvariant(['npm', 'test'], 'Compiled in 1.5s\n'), { run: 0, skipped: 0, fail: INVARIANT_SILENT });
+});
+
+test('resolveVerifyBin resolves Windows relative shims against the verify cwd', async (t) => {
+  if (process.platform !== 'win32') { t.skip('Windows shim behavior'); return; }
+  const dir = tmp(t), entry = path.join(dir, 'node_modules', 'typescript', 'lib', 'tsc.js'), shim = path.join(dir, 'node_modules', '.bin', 'tsc.cmd');
+  fs.mkdirSync(path.dirname(entry), { recursive: true });
+  fs.mkdirSync(path.dirname(shim), { recursive: true });
+  fs.writeFileSync(entry, 'process.stdout.write(JSON.stringify(process.argv.slice(2)));');
+  fs.writeFileSync(shim, '@ECHO off\r\n"%~dp0\\..\\typescript\\lib\\tsc.js" %*\r\n');
+  for (const bin of ['./node_modules/.bin/tsc', 'node_modules/.bin/tsc']) {
+    assert.deepEqual(resolveVerifyBin(bin, ['--noEmit'], dir), { bin: process.execPath, args: [entry, '--noEmit'] });
+  }
+  const run = await runVerifyCommand(dir, ['./node_modules/.bin/tsc', '--noEmit']);
+  assert.equal(run.ok, true, run.ok ? '' : run.output);
+  if (run.ok) assert.deepEqual(JSON.parse(run.output), ['--noEmit']);
+});
+
+test('runVerifyCommand disables inherited color overrides', async () => {
+  const saved = { FORCE_COLOR: process.env.FORCE_COLOR, CLICOLOR_FORCE: process.env.CLICOLOR_FORCE, NO_COLOR: process.env.NO_COLOR };
+  process.env.FORCE_COLOR = '1';
+  process.env.CLICOLOR_FORCE = '1';
+  delete process.env.NO_COLOR;
+  try {
+    const hit = await runVerifyCommand(process.cwd(), [process.execPath, '-e', "if (process.env.NO_COLOR !== '1' || process.env.FORCE_COLOR || process.env.CLICOLOR_FORCE) process.exit(9)"]);
+    assert.equal(hit.ok, true, hit.ok ? '' : hit.output);
+  } finally {
+    for (const [key, value] of Object.entries(saved)) { if (value === undefined) delete process.env[key]; else process.env[key] = value; }
+  }
 });
 
 test('verifyPatchResponse normalizes runner receipts and fails closed on transport errors', () => {
@@ -339,8 +386,8 @@ test('replayVerifyPatch stops at the engine budget, checks scope only when no co
   // 预算内跑不完的命令：按预算耗尽收口（引擎截止时间，不归咎票据），后续命令不再执行，裁判工作树照常清理。
   const cut = await verify([[process.execPath, '-e', 'setTimeout(() => {}, 30_000)'], [process.execPath, '-e', 'process.exit(0)']], { timeoutMs: 1500 });
   assert.equal(cut?.ok, false);
-  assert.equal(cut?.budget_exhausted, true);
-  assert.equal(cut?.verifier_cleaned, true);
+  assert.equal(cut?.budget_exhausted, true, JSON.stringify(cut));
+  assert.equal(cut?.verifier_cleaned, true, JSON.stringify(cut));
   assert.equal(worktreeCount(repo), 1);
   // 被时限掐断的命令带回 timedOut，区别于真实的非零退出。
   const slow = await runVerifyCommand(repo, [process.execPath, '-e', 'setTimeout(() => {}, 5000)'], 300);

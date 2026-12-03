@@ -6,7 +6,7 @@ SHA40_RE = re.compile(r"^[0-9a-f]{40}$")
 ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 SIGNATURE_VALUE_RE = re.compile(r'("(?:signature|thinkingSignature)"\s*:\s*)"[A-Za-z0-9+/_=-]{256,}"')
 STDOUT_PARSE_MAX = 4 * 1024 * 1024
-HARD_GIT_BLOCK = re.compile(r"^(?:GITLAB_TOKEN|GLAB_TOKEN|GH_TOKEN|GITHUB_TOKEN|CI_JOB_TOKEN|GIT_ASKPASS|GITLAB_PRIVATE_TOKEN|GL_TOKEN|GITHUB_PAT|GH_ENTERPRISE_TOKEN|GIT_CONFIG_COUNT|GIT_CONFIG_KEY_\d+|GIT_CONFIG_VALUE_\d+|GIT_CONFIG_PARAMETERS)$", re.I)
+HARD_GIT_BLOCK = re.compile(r"^(?:GITLAB_TOKEN|GLAB_TOKEN|GH_TOKEN|GITHUB_TOKEN|CI_JOB_TOKEN|GIT_ASKPASS|GITLAB_PRIVATE_TOKEN|GL_TOKEN|GITHUB_PAT|GH_ENTERPRISE_TOKEN|GIT_CONFIG_COUNT|GIT_CONFIG_KEY_\d+|GIT_CONFIG_VALUE_\d+|GIT_CONFIG_PARAMETERS|GIT_HTTP_EXTRAHEADER)$", re.I)
 HOST_NEST = re.compile(r"^(?:CLAUDECODE|CLAUDE_CODE_(?!OAUTH_TOKEN$).*|CODEX_(?!HOME$).*|ANTIGRAVITY_.*|AGENT_AUTOLOOP_.*|HUFU_RUNNER_.*)$", re.I)
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
@@ -174,7 +174,8 @@ def build_worker_env(spec: dict, host_cfg: dict) -> dict:
                     env[k] = v
     env["GIT_TERMINAL_PROMPT"] = "0"
     env["GIT_SSH_COMMAND"] = "false"
-    env["GIT_CONFIG_PARAMETERS"] = "'core.sshCommand=false' 'ssh.forwardAgent=false'"
+    env["GIT_CONFIG_PARAMETERS"] = "'core.sshCommand=false' 'ssh.forwardAgent=false' 'credential.helper=' 'credential.interactive=never'"
+    env["GCM_INTERACTIVE"] = "never"
     env["HUFU_WORKER"] = "1"
     env["HUFU_DISABLE_HOOKS"] = "1"
     return env
@@ -1387,7 +1388,7 @@ def _pm_positionals(args) -> list:
     return out
 
 def _test_command(argv) -> bool:
-    # “明显是测试命令”的判定与 verify-gate.ts 同构：node --test、pytest、unittest、vitest、jest、mocha、playwright test、ava，
+    # “明显是测试命令”的判定与 verify-counts.ts 同构：node --test、pytest、unittest、vitest、jest、mocha、playwright test、ava，
     # 以及 npm / pnpm / yarn / npx 的测试脚本与透传入口（npm test、yarn run test:unit、npx jest）；构建、装包命令不在其列。
     if not argv:
         return False
@@ -1410,44 +1411,70 @@ def _count_pairs(text: str) -> dict:
     return {kind.rstrip("s"): int(n) for n, kind in COUNT_RE.findall(text)}
 
 def _test_runner_counts(output: str):
-    # `run` 只数真正执行并有裁决的用例（pass + fail）：skip 未执行，仅含 todo 的套件退出码恒为 0，都不算执行证据。
-    node = {k: int(v) for k, v in NODE_SUMMARY_RE.findall(output)}
-    if "tests" in node:
-        skipped = node.get("skipped", 0)
-        judged = "pass" in node or "fail" in node
-        run = node.get("pass", 0) + node.get("fail", 0) if judged else max(0, node["tests"] - skipped - node.get("todo", 0))
-        return {"run": run, "skipped": skipped}
-    found = PYTEST_SUMMARY_RE.search(output)
+    # 与 verify-counts.ts 同构：先剥 ANSI，再累加所有测试段；任一段零执行都由 zero 标记上抛。
+    output = ANSI_RE.sub("", output)
+    node_segments = []
+    for kind, value in NODE_SUMMARY_RE.findall(output):
+        if kind == "tests" or not node_segments:
+            node_segments.append({})
+        node_segments[-1][kind] = int(value)
+    node_segments = [node for node in node_segments if "tests" in node]
+    if node_segments:
+        total = {"run": 0, "skipped": 0, "zero": False}
+        for node in node_segments:
+            judged = "pass" in node or "fail" in node
+            run = node.get("pass", 0) + node.get("fail", 0) if judged else max(0, node["tests"] - node.get("skipped", 0) - node.get("todo", 0))
+            total["run"] += run
+            total["skipped"] += node.get("skipped", 0)
+            total["zero"] = total["zero"] or run == 0
+        return total
+    found = list(PYTEST_SUMMARY_RE.finditer(output))
     if found:
-        pairs = _count_pairs(found.group(1))
-        # xfailed 是预期失败，`xfail(run=False)` 的用例根本没执行：没有 passed 佐证时（如 `1 xfailed in 0.05s`）不算执行证据。
-        judged = ("passed", "failed", "xpassed", "error") + (("xfailed",) if pairs.get("passed") else ())
-        return {"run": sum(pairs.get(k, 0) for k in judged), "skipped": pairs.get("skipped", 0)}
-    found = VITEST_SUMMARY_RE.search(output) or JEST_SUMMARY_RE.search(output)
-    if found:
-        pairs = _count_pairs(found.group(1))
-        return {"run": pairs.get("passed", 0) + pairs.get("failed", 0), "skipped": pairs.get("skipped", 0)}
+        total = {"run": 0, "skipped": 0, "zero": False}
+        for match in found:
+            pairs = _count_pairs(match.group(1))
+            judged = ("passed", "failed", "xpassed", "error") + (("xfailed",) if pairs.get("passed") else ())
+            run = sum(pairs.get(k, 0) for k in judged)
+            total["run"] += run
+            total["skipped"] += pairs.get("skipped", 0)
+            total["zero"] = total["zero"] or run == 0
+        return total
+    total, claimed = {"run": 0, "skipped": 0, "zero": False}, False
+    for pattern in (VITEST_SUMMARY_RE, JEST_SUMMARY_RE):
+        for match in pattern.finditer(output):
+            pairs = _count_pairs(match.group(1))
+            if not pairs:
+                continue
+            claimed = True
+            run = pairs.get("passed", 0) + pairs.get("failed", 0)
+            total["run"] += run
+            total["skipped"] += pairs.get("skipped", 0)
+            total["zero"] = total["zero"] or run == 0
+    if claimed:
+        return total
     ran, status = UNITTEST_SUMMARY_RE.search(output), UNITTEST_STATUS_RE.search(output)
     if ran and status:
-        # unittest 的 `Ran N tests` 把 skip 也算在内：减掉 skipped 才是实际执行数。
         hit = re.search(r"skipped=(\d+)", status.group(2) or "")
         skipped = int(hit.group(1)) if hit else 0
-        return {"run": 0 if status.group(1) == "NO TESTS RAN" else max(0, int(ran.group(1)) - skipped), "skipped": skipped}
+        run = 0 if status.group(1) == "NO TESTS RAN" else max(0, int(ran.group(1)) - skipped)
+        return {"run": run, "skipped": skipped, "zero": run == 0}
     lines = {}
     for n, label in LINE_SUMMARY_RE.findall(output):
         lines[LINE_LABELS.get(label, re.sub(r"^tests? ", "", label))] = int(n)
     if lines:
-        return {"run": lines.get("passed", 0) + lines.get("failed", 0), "skipped": lines.get("skipped", 0)}
+        run = lines.get("passed", 0) + lines.get("failed", 0)
+        return {"run": run, "skipped": lines.get("skipped", 0), "zero": run == 0}
     return None
 
 def _assertion_invariant(argv, output: str):
     # P-01 断言执行计数不变量：明显的测试命令必须留下可识别的运行器汇总且确有用例执行，skip 视作未执行证据。
-    counts = _test_runner_counts(output)
-    if counts is None:
+    detail = _test_runner_counts(output)
+    if detail is None:
         if not _test_command(argv):
             return None
         return {"run": 0, "skipped": 0, "fail": "assertion_invariant: test command exited 0 without any test summary (0 tests ran)"}
-    if counts["run"] == 0:
+    counts = {"run": detail["run"], "skipped": detail["skipped"]}
+    if detail["zero"]:
         return {**counts, "fail": "assertion_invariant: test command executed 0 tests (exit 0 fake green)"}
     if counts["skipped"] > 0:
         return {**counts, "fail": f"assertion_invariant: {counts['skipped']} test(s) skipped; every test must execute"}
@@ -1472,22 +1499,66 @@ def _budget_exhausted() -> dict:
     # 耗尽的是引擎截止预算而非票据问题：门禁据此按 stale_or_busy 收口，不记 verify_failed。
     return {"ok": False, "exit_code": 1, "summary": "verify_patch: verify budget exhausted", "budget_exhausted": True}
 
-def _run_verify_commands(verifier: str, commands: list, deadline=None) -> dict:
+VERIFY_OUTPUT_MAX = 1024 * 1024
+
+def _run_verify_commands(verifier: str, commands: list, deadline=None, host_cfg=None) -> dict:
     # 每条命令的时限取 120s 与剩余预算的较小者；deadline 为 None 表示没有引擎预算。
-    env = build_worker_env({}, {})
+    env = build_worker_env({}, host_cfg if isinstance(host_cfg, dict) else {})
     env.pop("HUFU_WORKER", None)
     env.pop("HUFU_DISABLE_HOOKS", None)
+    env.pop("FORCE_COLOR", None)
+    env.pop("CLICOLOR_FORCE", None)
+    env["NO_COLOR"] = "1"
     run_total, skipped_total, counted = 0, 0, False
     for argv in commands:
         window = VERIFY_CMD_TIMEOUT_S if deadline is None else min(VERIFY_CMD_TIMEOUT_S, deadline - time.monotonic())
         if window <= 0:
             return _budget_exhausted()
+        proc = subprocess.Popen(argv, cwd=verifier, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True, shell=False, creationflags=NO_WINDOW)
+        chunks = {"stdout": [], "stderr": []}
+        sizes = {"stdout": 0, "stderr": 0}
+        overflow = threading.Event()
+
+        def collect(name, stream) -> None:
+            while True:
+                chunk = stream.read(65536)
+                if not chunk:
+                    return
+                room = max(0, VERIFY_OUTPUT_MAX - sizes[name])
+                if room:
+                    chunks[name].append(chunk[:room])
+                sizes[name] += len(chunk)
+                if sizes[name] > VERIFY_OUTPUT_MAX:
+                    overflow.set()
+
+        readers = [threading.Thread(target=collect, args=(name, stream), daemon=True) for name, stream in (("stdout", proc.stdout), ("stderr", proc.stderr))]
+        for reader in readers:
+            reader.start()
+        timed_out = False
+        end_at = time.monotonic() + window
+        while (proc.poll() is None or any(reader.is_alive() for reader in readers)):
+            if overflow.is_set():
+                break
+            left = end_at - time.monotonic()
+            if left <= 0:
+                timed_out = True
+                break
+            time.sleep(min(0.05, left))
+        if timed_out or overflow.is_set():
+            kill_tree(proc.pid)
         try:
-            proc = subprocess.run(argv, cwd=verifier, env=env, shell=False, creationflags=NO_WINDOW, capture_output=True, text=True, errors="replace", timeout=window)
+            proc.wait(timeout=2.0)
         except subprocess.TimeoutExpired:
+            kill_tree(proc.pid)
+            proc.wait(timeout=2.0)
+        for reader in readers:
+            reader.join(timeout=2.0)
+        output = "\n".join(text for text in (b"".join(chunks["stdout"]).decode("utf-8", "replace"), b"".join(chunks["stderr"]).decode("utf-8", "replace")) if text)
+        if overflow.is_set():
+            return {"ok": False, "exit_code": proc.returncode if proc.returncode is not None else 1, "summary": f"verify_patch: verify command output exceeded {VERIFY_OUTPUT_MAX} bytes", "command": argv}
+        if timed_out:
             # 时限被预算压短后掐断：耗尽的是引擎截止时间，不是票据问题。
             return _budget_exhausted() if window < VERIFY_CMD_TIMEOUT_S else {"ok": False, "exit_code": 1, "summary": "verify_patch: verify command timed out", "command": argv}
-        output = "\n".join(x for x in (proc.stdout or "", proc.stderr or "") if x)
         if proc.returncode != 0:
             return {"ok": False, "exit_code": proc.returncode, "summary": _clip_failure(output), "command": argv}
         inv = _assertion_invariant(argv, output)
@@ -1633,7 +1704,7 @@ def handle_verify_patch(payload: dict) -> dict:
                 result = fail("verify_patch: patch_replay_failed: " + err.strip()[:300])
             else:
                 _link_shared_deps(main_res, verifier)
-                result = _run_verify_commands(str(verifier), commands, deadline)
+                result = _run_verify_commands(str(verifier), commands, deadline, host_cfg)
     except _BudgetSpent:
         result = _budget_exhausted()
     except subprocess.TimeoutExpired:

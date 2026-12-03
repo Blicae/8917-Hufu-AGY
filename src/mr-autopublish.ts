@@ -102,14 +102,10 @@ export async function reconcileReadyTicketMrs(c: Ctx, { bindMr, skipAuditDedup, 
     if (row.state !== 'ready_to_merge' || !isSha40(sha) || !adapter.publishMr) continue;
     const guard = pushAuthorized(c, cfg, current);
     const key = `auto_publish_mr_attempt:${JSON.stringify([row.id, row.revision, sha])}`;
-    if (c.store.getMetaJson(key) || !guard()) continue;
-    // MCP 与 autopilot 共享库。先认领一次尝试，再在事务外调用执行器。
-    const claimed = c.store.tx(() => {
-      if (c.store.getMetaJson(key) || !matchesRow()) return false;
-      c.store.setMetaJson(key, true);
-      return true;
-    });
-    if (!claimed) continue;
+    if (isClaimed(c.store, key) || !guard()) continue;
+    // MCP 与 autopilot 共享库。TTL 认领在事务内，推送在事务外；瞬时失败释放后允许恢复重试。
+    if (!claimAttempt(c.store, key, () => current() === true)) continue;
+    const release = () => c.store.tx(() => { c.store.db.prepare('DELETE FROM meta WHERE key=?').run(key); });
     const { title, body } = ticketText(row);
     let res: PublishMrResult;
     try { res = await adapter.publishMr(row.host, row.worktree, project, row.branch, row.target_branch, sha, title, body, guard); }
@@ -118,7 +114,10 @@ export async function reconcileReadyTicketMrs(c: Ctx, { bindMr, skipAuditDedup, 
       if (current()) await bindMr(c, row.id, res.iid, res.url);
       c.store.audit(row.id, 'auto_publish_mr', `#${res.iid}`);
       changed = true;
-    } else if (skipAuditDedup(c, row.id, row.revision, 'auto_publish_skip', oneLine(redactViewText(`${res.code || 'failed'}${res.guidance ? `: ${res.guidance}` : ''}`), 500))) changed = true;
+    } else {
+      release();
+      if (skipAuditDedup(c, row.id, row.revision, 'auto_publish_skip', oneLine(redactViewText(`${res.code || 'failed'}${res.guidance ? `: ${res.guidance}` : ''}`), 500))) changed = true;
+    }
   }
   return changed;
 }
@@ -163,12 +162,14 @@ async function catchUpBehindMr(c: Ctx, hooks: Pick<MrHooks, 'skipAuditDedup' | '
   // 分叉对同一远端头不会自愈，认领保留；其余失败（脏工作树、网络、撤权）在条件恢复后允许再试。
   if (!res.ok && res.code !== 'diverged') release();
   if (res.ok) {
-    // 以绑定 MR 的源提交对齐为准，而不是以 git push 的回执为准。
-    const after = await adapter.probeTracker(project, iid).catch(() => null);
-    if (!current() || after?.source_sha !== sha) {
-      release();
-      return hooks.skipAuditDedup(c, row.id, row.revision, 'auto_publish_skip', `catchup_unconfirmed: #${iid} source ${String(after?.source_sha ?? '').slice(0, 8)} != reviewed`);
+    // 以绑定 MR 的源提交对齐为准；tracker 异步刷新时短退避复核，仍不对齐则释放认领且不留永久阻断标记。
+    let after = null;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      after = await adapter.probeTracker(project, iid).catch(() => null);
+      if (!current() || after?.source_sha === sha) break;
+      if (attempt < 2) await new Promise((resolve) => setTimeout(resolve, 250 * (attempt + 1)));
     }
+    if (!current() || after?.source_sha !== sha) { release(); return false; }
     c.store.audit(row.id, 'auto_publish_mr', `catch-up #${iid} ${res.sync} ${tr.source_sha.slice(0, 8)}->${sha.slice(0, 8)}`, null, { mr_iid: iid, from_sha: tr.source_sha, sha, sync: res.sync });
     // 合入门禁的 15s 探测缓存仍指向旧头：作废后下一轮轮询按新提交重取 CI。
     for (const k of [...(c.probeCache?.keys() ?? [])]) if (k.endsWith(`:${iid}`)) c.probeCache!.delete(k);

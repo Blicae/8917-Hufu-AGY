@@ -137,6 +137,7 @@ export function defaultSshExec(bin: string, args: string[], opts: { stdinText?: 
     child.stderr?.on('data', (c) => { stderr += typeof c === 'string' ? c : errDec.write(c); });
     child.on('error', (err) => { if (timer) clearTimeout(timer); finish({ code: null, stdout, stderr: stderr + (err as Error).message, errCode: (err as NodeJS.ErrnoException).code }); });
     child.on('close', (code) => { if (timer) clearTimeout(timer); finish({ code, stdout, stderr }); });
+    child.stdin?.on('error', () => {});
     if (opts.stdinText !== undefined) child.stdin?.write(opts.stdinText);
     child.stdin?.end();
   });
@@ -181,6 +182,7 @@ export async function runSshOp(op: string, req: Record<string, any>, runnerEnv: 
     ...(hostCfg.repo_dir ? { repo_dir: hostCfg.repo_dir } : {}),
     ...(typeof hostCfg.timeout_ms === 'number' ? { timeout_ms: hostCfg.timeout_ms } : {}),
     ...((op === 'ensure-worktree' || op === 'verify-patch') && hostCfg.worktrees_root ? { worktrees_root: hostCfg.worktrees_root } : {}),
+    ...(op === 'verify-patch' && hostCfg.env && Object.keys(hostCfg.env).length ? { env: hostCfg.env } : {}),
   };
   const call = (payload: Record<string, unknown>, timeoutMs: number) => execFn('ssh', sshArgsFor(hostCfg, sshTarget), { stdinText: JSON.stringify(payload), timeoutMs });
   let startExecutors: Record<string, ExecutorSpec> | undefined, startFamilies: Record<string, string> | undefined, launch: Record<string, unknown> | undefined, inlineReady = false;
