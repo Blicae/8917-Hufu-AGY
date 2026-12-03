@@ -21,6 +21,12 @@ export const PLUGIN_FILES = [
   'dist/app.html',
 ] as const;
 
+export const RETIRED_PLUGIN_FILES = ['dist/remote-worker.py'] as const;
+
+export function retiredPluginFiles(dir: string): string[] {
+  return RETIRED_PLUGIN_FILES.filter((rel) => fs.lstatSync(path.join(dir, rel), { throwIfNoEntry: false }) !== undefined);
+}
+
 function normForCompare(p: string): string {
   const abs = path.resolve(p);
   let real = abs;
@@ -107,6 +113,19 @@ function main(): void {
 
   if (mismatches > 0) {
     throw new Error(`Verification failed: ${mismatches}/${PLUGIN_FILES.length} files differ in ${dest}`);
+  }
+
+  const retired = retiredPluginFiles(dest);
+  if (check && retired.length) {
+    throw new Error(`Verification failed in ${dest}: retired file present: ${retired.join(', ')}`);
+  }
+  for (const rel of retired) {
+    const dst = path.join(dest, rel);
+    const parent = path.relative(normForCompare(dest), normForCompare(path.dirname(dst)));
+    if (path.isAbsolute(parent) || parent === '..' || parent.startsWith(`..${path.sep}`)) {
+      throw new Error(`Refusing to remove retired file outside the plugin directory: ${rel}`);
+    }
+    fs.rmSync(dst, { force: true });
   }
 
   const mode = check ? 'check' : 'installed';

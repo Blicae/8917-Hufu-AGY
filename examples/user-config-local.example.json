@@ -1,5 +1,6 @@
 {
   "schema_version": 1,
+  "telemetry": { "command": "builtin" },
   "active_profile": "local-default",
   "trusted_workspaces": [],
   "profiles": {

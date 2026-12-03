@@ -4,6 +4,7 @@ import { readAllLedgerEntries } from './ledger-tiering.ts';
 import type { HufuStore } from './store.ts';
 import type { TokenLedgerEntry } from './token-ledger.ts';
 import type { TicketRecord } from './types.ts';
+import { normFsPath } from './workspace.ts';
 
 /** 终态票据的 runs 目录收缩与 TTL 清理：永久保留 receipt.json 与 review-summary.md，只动大流日志与临时文件。 */
 export interface RunsGcOptions {
@@ -61,11 +62,16 @@ export function ledgerSettled(store: HufuStore, ticketId: string, state: string,
 export function pruneTerminalRuns(store: HufuStore, opts: RunsGcOptions): RunsGcResult {
   const ttlDays = opts.ttlDays ?? DEFAULT_RUNS_TTL_DAYS, now = opts.now ?? Date.now();
   const res: RunsGcResult = { dry_run: opts.dryRun, ttl_days: ttlDays, reclaimable_bytes: 0, shrunk: [], deleted: [], skipped: [] };
-  const runsRoot = path.resolve(store.dbDir, 'runs');
-  const runDirs = new Map<string, string[]>();
+  const resolveRunDir = process.platform === 'win32' ? normFsPath : path.resolve;
+  const runsRoot = resolveRunDir(path.join(store.dbDir, 'runs'));
+  const runDirs = new Map<string, Set<string>>();
   for (const d of store.db.prepare('SELECT ticket_id, receipt_path FROM dispatches').all() as Array<{ ticket_id: string; receipt_path: string }>) {
-    const dir = path.resolve(path.dirname(d.receipt_path));
-    if (dir.startsWith(`${runsRoot}${path.sep}`)) runDirs.set(d.ticket_id, [...(runDirs.get(d.ticket_id) ?? []), dir]);
+    const dir = resolveRunDir(path.dirname(d.receipt_path));
+    const rel = path.relative(runsRoot, dir);
+    if (!rel || rel === '..' || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) continue;
+    let dirs = runDirs.get(d.ticket_id);
+    if (!dirs) runDirs.set(d.ticket_id, dirs = new Set());
+    dirs.add(dir);
   }
   const openCards = new Set(store.listOpenCards().map((card) => card.ticket_id));
   const ledgerEntries = readAllLedgerEntries(store.dbDir);
@@ -80,7 +86,7 @@ export function pruneTerminalRuns(store: HufuStore, opts: RunsGcOptions): RunsGc
   const change = (list: RunsGcChange[], c: RunsGcChange): void => { list.push(c); res.reclaimable_bytes += c.bytes; };
   for (const t of store.listTickets()) {
     if (!SHRINKABLE.has(t.state) || (opts.ticketIds && !opts.ticketIds.includes(t.id))) continue;
-    const dirs = runDirs.get(t.id) ?? [];
+    const dirs = [...(runDirs.get(t.id) ?? [])];
     const ticketDir = opts.ticketDirOf?.(t.id) ?? null;
     if (!dirs.length && !ticketDir) continue;
     if (!shrinkable(t, dirs)) continue;
@@ -91,7 +97,7 @@ export function pruneTerminalRuns(store: HufuStore, opts: RunsGcOptions): RunsGc
         const size = sizeOf(file);
         if (size === null) continue;
         if (expired(t) && (TEMP_FILE_RE.test(name) || STREAM_LOG_RE.test(name))) {
-          if (!opts.dryRun) fs.unlinkSync(file);
+          if (!opts.dryRun) fs.rmSync(file, { force: true });
           change(res.deleted, { ticket_id: t.id, file, bytes: size });
         } else if (STREAM_LOG_RE.test(name) && size > RUNS_LOG_TAIL_BYTES) {
           const after = opts.dryRun ? RUNS_LOG_TAIL_BYTES : trimLog(file, size, now);
@@ -103,7 +109,7 @@ export function pruneTerminalRuns(store: HufuStore, opts: RunsGcOptions): RunsGc
     for (const file of ticketDir ? listFiles(ticketDir) : []) {
       const name = path.basename(file), size = sizeOf(file);
       if (size !== null && expired(t) && (name === 'context.json' || /\.jsonl$/.test(name) || /\.log$/.test(name))) {
-        if (!opts.dryRun) fs.unlinkSync(file);
+        if (!opts.dryRun) fs.rmSync(file, { force: true });
         change(res.deleted, { ticket_id: t.id, file, bytes: size });
       }
     }

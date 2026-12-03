@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from 'node:
 import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
-import { openCtx, SERVER_VERSION, snapshot } from '../src/mcp-snapshot.ts';
+import { autoMergeEvidenceOk, maybeReloadConfig, openCtx, probeIdentityOf, SERVER_VERSION, snapshot, ticketDetail } from '../src/mcp-snapshot.ts';
 import { collectBuiltinOrcaTelemetry } from '../src/orca-telemetry.ts';
 import type { TicketRecord } from '../src/types.ts';
 
@@ -37,6 +37,69 @@ const seedCurrent = (c: ReturnType<typeof isolate>) => {
   c.store.putTicket(ticket({ id: 'P-2', state: 'running', branch: 'feat/p2', stream_id: 'core', wave: 2, updated_at: '2026-12-03T02:00:00.000Z' }));
   c.store.putTicket(ticket({ id: 'P-3', state: 'queued', branch: 'feat/p3', stream_id: 'core', wave: 2, updated_at: '2026-12-03T03:00:00.000Z' }));
 };
+
+test('auto merge binds to the detected project and accepts public tracker host aliases', (t) => {
+  const c = isolate(t);
+  assert.equal(c.cfg.tracker.kind, 'auto');
+  assert.equal(c.cfg.tracker.project, '');
+  c.cfg.workflow = { ...c.engine.workflow, review_mode: 'single' };
+  const row = ticket({ state: 'ready_to_merge', author_family: 'openai', mr_iid: 42 });
+  c.store.putTicket(row);
+  const round = `${row.reviewed_sha}#1`;
+  c.store.insertDispatch({ dispatch_id: 'D-42', ticket_id: row.id, revision: 1, role: 'review', executor: 'gemini', family: 'google', host: 'local', state: 'pass', remote_handle: round, exit_code: 0, error_code: null, retry_after_at: null, receipt_path: 'review.json', created_at: c.store.now(), finished_at: c.store.now() });
+  for (const [kind, origin, urlHost, mrPath] of [
+    ['github', 'ssh.github.com', 'github.com', 'pull'],
+    ['github', 'github.com', 'www.github.com', 'pull'],
+    ['gitlab', 'www.gitlab.com', 'gitlab.com', '-/merge_requests'],
+  ] as const) {
+    c.detectedTracker = { kind, project: 'example/demo', cli: kind === 'github' ? 'gh' : 'glab', cli_ready: true };
+    c.originHostMemo = origin;
+    c.store.audit(row.id, 'review_bound', 'enter', null, { head_sha: row.reviewed_sha, round_handle: round, executors: ['gemini'], review_mode: 'single', project: 'example/demo', tracker_kind: kind, mr_iid: 42, mr_host: urlHost, target_branch: 'main' });
+    assert.equal(autoMergeEvidenceOk(c, { ...row, mr_url: `https://${urlHost}/example/demo/${mrPath}/42` }), true, origin);
+    assert.equal(autoMergeEvidenceOk(c, { ...row, mr_url: `https://${urlHost}/example/other/${mrPath}/42` }), false);
+    assert.equal(autoMergeEvidenceOk(c, { ...row, mr_url: `https://${urlHost}.example/example/demo/${mrPath}/42` }), false);
+  }
+});
+
+test('workflow-only config reload invalidates MR lookup backoff', (t) => {
+  const c = isolate(t);
+  c.probeIdentity = probeIdentityOf(c);
+  c.mrLookupAt = new Map([['T-1', { mark: 'same', at: Date.now() }]]);
+  writeFileSync(process.env.HUFU_USER_CONFIG!, JSON.stringify({ workflow: { auto_publish_mr: true } }));
+  assert.equal(maybeReloadConfig(c), true);
+  assert.equal(c.cfg.workflow?.auto_publish_mr, true);
+  assert.equal(c.mrLookupAt.size, 0);
+});
+
+test('ticket detail redacts sensitive command arguments in live activity', async (t) => {
+  const c = isolate(t), row = ticket();
+  c.store.putTicket(row);
+  const id = 'D-live';
+  c.store.insertDispatch({ dispatch_id: id, ticket_id: row.id, revision: 1, role: 'impl', executor: 'codex', family: 'openai', host: 'local', state: 'running', remote_handle: null, exit_code: null, error_code: null, retry_after_at: null, receipt_path: 'live.json', created_at: c.store.now(), finished_at: null });
+  c.store.updateDispatchActivity(id, 'demo --credential "fixture only" status');
+  const result = await ticketDetail(c, { ticket_id: row.id });
+  assert.match(result.content[0]!.text, /demo --credential \[REDACTED_SECRET\] status/);
+  assert.doesNotMatch(result.content[0]!.text, /fixture only/);
+  assert.equal(snapshot(c).flying.find((item) => item.id === row.id)?.live_activity, 'demo --credential [REDACTED_SECRET] status');
+});
+
+test('stale running autopilot refreshes actual progress and completes when the last ticket stops', (t) => {
+  const c = isolate(t);
+  seedCurrent(c);
+  c.store.putTicket(ticket({ id: 'P-3', state: 'waiting_human' }));
+  const old = { owner: 'fixture', pid: process.pid, status: 'running', expires_at: Date.now() - 1, ticket_ids: CURRENT, merged_count: 0, parked_count: 1, parked_tickets: [{ id: 'P-3', reason: 'waiting_human' }], chain_waiting: 1 };
+  c.store.setMetaJson('autopilot_state', old);
+  const stale = snapshot(c).autopilot;
+  assert.deepEqual([stale?.status, stale?.merged_count, stale?.parked_count], ['stale', 1, 1]);
+  c.store.putTicket(ticket({ id: 'P-2', state: 'merged' }));
+  c.store.putTicket(ticket({ id: 'P-3', state: 'stopped' }));
+  const done = snapshot(c).autopilot;
+  assert.deepEqual([done?.status, done?.merged_count, done?.parked_count, done?.chain_waiting, done?.active], ['completed', 2, 0, 0, false]);
+  assert.deepEqual(done?.parked_tickets, []);
+  assert.deepEqual(c.store.getMetaJson('autopilot_state'), old);
+  c.store.setMetaJson('autopilot_state', { ...old, status: 'verifying' });
+  assert.equal(snapshot(c).autopilot?.status, 'stale');
+});
 
 test('current plan reusing a stream name from an old campaign keeps its own denominator', (t) => {
   const c = isolate(t);

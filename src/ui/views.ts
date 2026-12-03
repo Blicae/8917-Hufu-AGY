@@ -475,7 +475,7 @@ function matrixProgressHTML(scopeRows: Row[], label: string, archivedN: number, 
 type OverviewOptions = {
   lang: Lang; t: Translate; showDone: boolean; guardPinned: boolean | null; debtOpen: boolean;
   briefOpen: boolean; showRel: boolean; openTasks: ReadonlySet<string>; connLost?: boolean; canLink?: boolean;
-  docButtons: string; todayLabel: string; controls: string; panorama: string | null; runtime?: string; routes?: string;
+  docButtons: string; todayLabel: string; controls: string; panorama: string | null; runtime?: string; routes?: string; selectedDetail?: string;
   workloadOpen?: boolean; parkedOpen?: boolean;
   streamId: string | null; taskDetailHTML: (r: Row) => string;
 };
@@ -629,7 +629,7 @@ export function overviewHTML(s: Snap, rows: Row[], opts: OverviewOptions): strin
 
   const goalText = s.plan?.goal ? clean(s.plan.goal) : '尚未登记当前战役目标';
   const workloadOpen = opts.workloadOpen === true;
-  const head = `<header class="campaign-goal"><small>当前战役目标</small><h2>${goalText}</h2>${trackerBindingHTML(s, lang, opts.canLink)}</header>
+  const head = `${opts.selectedDetail ?? ''}<header class="campaign-goal"><small>当前战役目标</small><h2>${goalText}</h2>${trackerBindingHTML(s, lang, opts.canLink)}</header>
 <div class="workload-fold"><button type="button" class="workload-sum" data-act="workload" aria-expanded="${workloadOpen ? 'true' : 'false'}">今日工作量摘要 ${workloadOpen ? '▴' : '▾'}</button><div class="acc ${workloadOpen ? 'open' : ''}"><div class="acc-in">${todayWorkloadHTML(s, rows, lang)}</div></div></div>${apBar}${note ? `<p class="editorial-lead">${note}</p>` : ''}`;
   const taskThenRoutes = `<section class="waves-sec">${opts.controls}${bodyWaves}</section>${opts.routes ?? ''}`;
   if (opts.runtime) return `${head}${opts.runtime}${decisionCard}${releaseHTML(s.release, showRel)}${taskThenRoutes}`;

@@ -80,6 +80,45 @@ test('a late entry for an already compacted month is merged, never dropped', (t)
   assert.deepEqual(readAllLedgerEntries(dir), [first, late]);
 });
 
+for (const code of ['EBUSY', 'EPERM', 'EACCES']) {
+  test(`an empty writer lock blocked by ${code} does not fail a committed append`, (t) => {
+    const dir = tmpDir(t), lock = path.join(dir, 'ledger', '.writer.lock');
+    const rmdir = fs.rmdirSync;
+    const fault = t.mock.method(fs, 'rmdirSync', (file: fs.PathLike) => {
+      if (file === lock) throw Object.assign(new Error('writer lock busy'), { code });
+      rmdir(file);
+    });
+    let marked = false;
+    assert.equal(appendLedgerOnce(dir, entry(), () => { marked = true; }), 'written');
+    fault.mock.restore();
+    assert.ok(marked);
+    assert.deepEqual(fs.readdirSync(lock), []);
+
+    assert.equal(appendLedgerOnce(dir, entry(), () => {}), 'duplicate');
+    assert.equal(fs.existsSync(lock), false);
+    assert.deepEqual(ids(dir), ['d-1']);
+  });
+}
+
+test('failed gzip publication removes its temporary file and keeps the plain shard', (t) => {
+  const dir = tmpDir(t);
+  appendTieredLedgerEntry(dir, entry());
+  const error = new Error('interrupted before publishing gzip');
+  const rename = fs.renameSync;
+  const fault = t.mock.method(fs, 'renameSync', (from: fs.PathLike, to: fs.PathLike) => {
+    if (String(to).endsWith('.jsonl.gz')) throw error;
+    rename(from, to);
+  });
+  assert.throws(() => compactClosedMonths(dir, NEXT_AT), error);
+  fault.mock.restore();
+  assert.deepEqual(ledgerFiles(dir), [`${CURRENT}.jsonl`, 'rollup.json']);
+  assert.deepEqual(ids(dir), ['d-1']);
+
+  assert.equal(compactClosedMonths(dir, NEXT_AT), 1);
+  assert.deepEqual(ledgerFiles(dir), [`${CURRENT}.jsonl.gz`, 'rollup.json']);
+  assert.deepEqual(ids(dir), ['d-1']);
+});
+
 test('two processes recovering an abandoned lock cannot lose a late row during compaction', async (t) => {
   const dir = tmpDir(t), ledger = path.join(dir, 'ledger');
   fs.mkdirSync(ledger, { recursive: true });
@@ -266,6 +305,7 @@ test('retry repairs a stale rollup before restoring the SQLite marker', (t) => {
   });
   assert.throws(() => appendLedgerOnce(dir, second, () => assert.fail('premature marker')), /interrupted before publishing rollup/);
   fault.mock.restore();
+  assert.deepEqual(ledgerFiles(dir), [`${CURRENT}.jsonl`, 'rollup.json']);
   assert.deepEqual(ids(dir), ['d-1', 'after-crash']);
   const stale = readLedgerRollup(dir)!;
   assert.notDeepEqual(stale.months, buildLedgerRollup(readAllLedgerEntries(dir), stale.generated_at).months);

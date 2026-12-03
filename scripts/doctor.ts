@@ -5,7 +5,7 @@ import { createRequire } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { PLUGIN_FILES } from './install-plugin.ts';
+import { PLUGIN_FILES, retiredPluginFiles } from './install-plugin.ts';
 import { explicitPath, isUncPath, NODE_SCRIPT, parseConfigObject, resolveLocalLaunch, userConfigPath } from '../src/init-scaffold.ts';
 import { detectMcpDrift, mcpDriftReloadText } from '../src/mcp-drift.ts';
 import { remoteQuotaSnapshotProbes } from '../src/orca-telemetry.ts';
@@ -104,15 +104,18 @@ function installedPluginRoot(): string | null {
   return !fs.existsSync(path.join(root, 'scripts', 'doctor.ts')) && fs.existsSync(path.join(root, 'dist', 'hooks.mjs')) ? root : null;
 }
 
+const retiredPluginDetails = (dir: string): string[] => retiredPluginFiles(dir).map((rel) => `retired file present: ${rel}`);
+
 /** Running from the installed plugin itself: report its own completeness, never source drift. */
 export function checkInstalledPlugin(dir: string): DoctorCheck {
   const missing = PLUGIN_FILES.filter((rel) => !fs.existsSync(path.join(dir, rel)));
-  if (missing.length) {
+  const retired = retiredPluginDetails(dir);
+  if (missing.length || retired.length) {
     return {
       id: 'plugin',
       status: 'warn',
-      summary: `installed plugin incomplete at ${dir} (${PLUGIN_FILES.length - missing.length}/${PLUGIN_FILES.length} present)`,
-      detail: missing.join('\n'),
+      summary: missing.length ? `installed plugin incomplete at ${dir} (${PLUGIN_FILES.length - missing.length}/${PLUGIN_FILES.length} present)` : `retired files remain in installed plugin at ${dir}`,
+      detail: [...missing, ...retired].join('\n'),
     };
   }
   return { id: 'plugin', status: 'ok', summary: `installed plugin ready at ${dir} (${PLUGIN_FILES.length}/${PLUGIN_FILES.length} present)` };
@@ -394,16 +397,19 @@ function sshHostLines(alias: string, spec: SshHostSpec): { status: DoctorStatus;
 }
 
 const SSH_PROBE_OPTS = ['-o', 'BatchMode=yes', '-o', 'StrictHostKeyChecking=yes', '-o', 'ConnectTimeout=5'];
+const quoteSh = (value: string): string => `'${value.replaceAll("'", "'\"'\"'")}'`;
 
 /** One read-only round trip; the quota probe tests permissions without reading the snapshot. */
 export function sshProbeArgs(spec: SshHostSpec, target: string, snapshot?: string): string[] {
+  const remotePath = spec.env?.PATH;
   const probe = [
+    ...(remotePath ? [`export PATH=${quoteSh(remotePath)}`] : []),
     'printf "node=%s\\n" "$(node --version 2>/dev/null)"',
     'printf "user=%s\\n" "$(id -un)"',
     'loginctl show-user "$(id -u)" --property=Linger 2>/dev/null || true',
   ];
   if (snapshot) {
-    const quoted = `'${snapshot.replaceAll("'", "'\"'\"'")}'`;
+    const quoted = quoteSh(snapshot);
     probe.push(`if [ -f ${quoted} ] && [ -r ${quoted} ]; then echo quota=readable; else echo quota=unreadable; fi`);
   }
   return [...SSH_PROBE_OPTS, ...(spec.ssh_args ?? []), '--', target, probe.join('; ')];
@@ -431,7 +437,7 @@ function sshCheck(cfg: HufuConfig, exec: DoctorExec, offline: boolean): DoctorCh
     if (offline || !probeable) lines.push(...syntax);
     if (spec.quota_snapshot_path && !snapshot) lines.push({ status: 'warn', line: `${alias}: quota_snapshot_path must be an absolute Linux path using letters, digits, ".", "_", "-", and "/", with no ".."` });
     if (probeable) {
-      const key = JSON.stringify([target, spec.ssh_args ?? [], snapshot]);
+      const key = JSON.stringify([target, spec.ssh_args ?? [], snapshot, spec.env?.PATH]);
       if (!probes.has(key)) probes.set(key, { alias, target, spec, snapshot });
     }
     if (repoDir && inspectSshTarget(target).ok && inspectRepoDir(repoDir).ok) {
@@ -473,6 +479,8 @@ function sshCheck(cfg: HufuConfig, exec: DoctorExec, offline: boolean): DoctorCh
   return { id: 'ssh', status, summary, detail: lines.map((line) => line.line).join('\n') };
 }
 
+const BUILTIN_TELEMETRY_POOLS = new Set(['claude', 'codex', 'gemini', 'grok', 'kimi', 'zcode', 'mcode']);
+
 function telemetryCheck(cfg: HufuConfig): DoctorCheck | null {
   const hasTopLevel = (() => {
     try { return Object.hasOwn(parseConfigObject(fs.readFileSync(userConfigPath(), 'utf8')), 'telemetry'); }
@@ -484,10 +492,12 @@ function telemetryCheck(cfg: HufuConfig): DoctorCheck | null {
   if (cfg.telemetry?.mode === 'off' && !setup) return null;
   const names = [...new Set([...cfg.runner.coding_executors, ...engineReviewPool(cfg)])];
   const execs = effectiveExecutors(cfg.runner.executors, cfg.runner.ssh_hosts, cfg.runner.target_host);
-  const missing = cfg.telemetry && cfg.telemetry.mode !== 'off' ? names.filter((name) => !execs[name]?.telemetry_pool) : [];
+  const builtin = cfg.telemetry?.command === 'builtin';
+  const poolFor = (name: string): string | undefined => execs[name]?.telemetry_pool ?? (builtin && BUILTIN_TELEMETRY_POOLS.has(name) ? name : undefined);
+  const missing = cfg.telemetry && cfg.telemetry.mode !== 'off' ? names.filter((name) => !poolFor(name)) : [];
   if (setup) return { id: 'telemetry', status: 'warn', summary: 'top-level telemetry missing or incomplete', detail: [setup, missing.length ? `Configure executors[name].telemetry_pool for ${missing.join(', ')}.` : ''].filter(Boolean).join('\n') };
   if (missing.length) return { id: 'telemetry', status: 'warn', summary: 'active executors missing telemetry_pool', detail: `Configure executors[name].telemetry_pool for ${missing.join(', ')}.` };
-  const mapped = names.map((name) => `${name}=${execs[name]?.telemetry_pool ?? ''}`).filter((item) => !item.endsWith('=')).join(', ');
+  const mapped = names.map((name) => `${name}=${poolFor(name) ?? ''}`).filter((item) => !item.endsWith('=')).join(', ');
   return { id: 'telemetry', status: 'ok', summary: 'active executors have telemetry pools', ...(mapped ? { detail: mapped } : {}) };
 }
 
@@ -617,12 +627,13 @@ export function checkPluginParity(root: string, dest: string): DoctorCheck {
     const dst = sha256File(path.join(dest, rel));
     if (!src || !dst || src !== dst) drifted.push(rel);
   }
-  if (drifted.length) {
+  const retired = retiredPluginDetails(dest);
+  if (drifted.length || retired.length) {
     return {
       id: 'plugin',
       status: 'warn',
-      summary: `plugin drift at ${dest} (${drifted.length}/${PLUGIN_FILES.length} differ)`,
-      detail: drifted.join('\n'),
+      summary: drifted.length ? `plugin drift at ${dest} (${drifted.length}/${PLUGIN_FILES.length} differ)` : `retired files remain in installed plugin at ${dest}`,
+      detail: [...drifted, ...retired].join('\n'),
     };
   }
   return { id: 'plugin', status: 'ok', summary: `plugin matches ${dest} (${PLUGIN_FILES.length}/${PLUGIN_FILES.length})` };

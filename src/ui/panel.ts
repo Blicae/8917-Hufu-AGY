@@ -7,7 +7,7 @@ import {
   safeHttpUrl, stLabel, tokenPair, translate, uiTerms, visibleBulletinsOf as filterBulletins,
   type Lang, type Row, type Snap, type Ticket,
 } from './views.ts';
-import { createPanorama, overviewControls, panoramaHTML, streamsOf, routeTicket } from './panorama.ts';
+import { overviewControls, panoramaHTML, streamsOf } from './panorama.ts';
 import { guardDockHTML, planHTML, policyHTML, routeStagesHTML, runtimeHTML, scoreHTML } from './views-tabs.ts';
 import { copyLaunchCommand, createWizardState, launchCommand, reduceWizard, wizardHTML } from './wizard.ts';
 
@@ -106,7 +106,7 @@ const brandLogoHtml = typeof __HUFU_LOGO_URI__ === 'string' && __HUFU_LOGO_URI__
 board.innerHTML = `<div class="hufu"><header class="hdr"><div class="brand">${brandLogoHtml}<h1>虎符</h1><span class="ver-pill" id="ver-pill">v${esc(PANEL_VERSION)}</span><span class="ap-pill" id="ap-pill" hidden></span><span class="repo" id="repo"></span></div><div class="hdr-right"><button type="button" class="launch-btn" data-act="wizard-open">30 秒发车</button><button type="button" class="surface-btn" id="surface-btn" data-act="surface-toggle">切屏</button><button type="button" class="host-pill" id="host-pill" data-act="host-health" hidden></button><span class="hdr-meta" id="hdr-meta">连接中</span><span class="sync-clock-bar"><span id="now-clock">现在 --:--:--</span><span class="sync-live" id="sync-live" hidden></span><span class="sync-ts" id="sync-ts">上次刷新 --:--:--</span><button type="button" class="refresh-btn" id="refresh-btn" data-act="refresh" title="立即对账刷新" aria-label="刷新">↻</button></span><button type="button" class="lang-btn" id="lang-btn" data-act="lang" title="中文 / English">中</button><button type="button" class="theme-btn" id="theme-btn" data-act="theme" title="切换主题：跟随宿主/系统 / 暖白 / 暖暗"></button></div></header>
 <div class="host-pop" id="ws-pop" hidden></div><div class="host-pop" id="host-pop" hidden></div>
 <div class="conn-banner hidden" id="conn-banner"></div><p class="link-note" id="link-note"></p><div class="guard-dock" id="guard-dock"></div>
-<div class="workspace-shell" id="workspace-shell"><section class="canvas-pane" id="canvas-pane" aria-label="多战线合流无限画板"></section><aside class="side-drawer" id="side-drawer"><nav class="tabs-bar" id="tabs" role="tablist"><button type="button" class="tab on" data-tab="0" role="tab" aria-selected="true"><span class="tab-label">总览</span></button><button type="button" class="tab" data-tab="1" role="tab" aria-selected="false"><span class="tab-label">计划书</span></button><button type="button" class="tab" data-tab="2" role="tab" aria-selected="false"><span class="tab-label">战报</span> <span id="tl-badge" class="tab-badge"></span><span id="tl-dot" class="tab-dot hidden"></span></button><button type="button" class="tab" data-tab="3" role="tab" aria-selected="false"><span class="tab-label">评分</span> <span id="sc-num" class="tab-badge"></span></button><button type="button" class="tab" data-tab="4" role="tab" aria-selected="false"><span class="tab-label">策略</span></button></nav><main class="body" id="view" role="tabpanel"></main></aside><button type="button" class="drawer-ear" id="drawer-ear" data-act="drawer-toggle">收起侧栏</button></div><div id="wizard-root"></div><div id="doc-root"></div></div>`;
+<div class="workspace-shell" id="workspace-shell"><section class="canvas-pane" id="canvas-pane" aria-label="路线与波次矩阵" hidden></section><aside class="side-drawer" id="side-drawer"><nav class="tabs-bar" id="tabs" role="tablist"><button type="button" class="tab on" data-tab="0" role="tab" aria-selected="true"><span class="tab-label">总览</span></button><button type="button" class="tab" data-tab="1" role="tab" aria-selected="false"><span class="tab-label">计划书</span></button><button type="button" class="tab" data-tab="2" role="tab" aria-selected="false"><span class="tab-label">战报</span> <span id="tl-badge" class="tab-badge"></span><span id="tl-dot" class="tab-dot hidden"></span></button><button type="button" class="tab" data-tab="3" role="tab" aria-selected="false"><span class="tab-label">评分</span> <span id="sc-num" class="tab-badge"></span></button><button type="button" class="tab" data-tab="4" role="tab" aria-selected="false"><span class="tab-label">策略</span></button></nav><main class="body" id="view" role="tabpanel"></main></aside><button type="button" class="drawer-ear" id="drawer-ear" data-act="drawer-toggle" hidden>收起侧栏</button></div><div id="wizard-root"></div><div id="doc-root"></div></div>`;
 const need = (id: string): HTMLElement => { const n = document.getElementById(id); if (!n) throw new Error(`missing #${id}`); return n; };
 const repoEl = need('repo'), verEl = need('ver-pill'), apEl = need('ap-pill'), hostPillEl = need('host-pill'), hostPopEl = need('host-pop'), wsPopEl = need('ws-pop'), metaEl = need('hdr-meta'), liveEl = need('sync-live'), syncEl = need('sync-ts'), nowEl = need('now-clock'), connEl = need('conn-banner'), refreshEl = need('refresh-btn'), langBtn = need('lang-btn'), themeEl = need('theme-btn'), linkEl = need('link-note'), tabsEl = need('tabs'), viewEl = need('view'), tlBadgeEl = need('tl-badge'), dotEl = need('tl-dot'), scEl = need('sc-num');
 const surfaceBtn = need('surface-btn'), guardDockEl = need('guard-dock'), canvasEl = need('canvas-pane'), sideDrawerEl = need('side-drawer'), drawerEarEl = need('drawer-ear'), wizardRootEl = need('wizard-root'), docRootEl = need('doc-root');
@@ -266,7 +266,7 @@ function accept(snap: PanelSnap): void {
     boardTicket = null; scoreKey = null; hostPopOpen = false; seenSeq = bulletinMax(snap);
     docPreview = null;
     wizard = createWizardState();
-    selectedStream = panoramaTicket = progressTicket = null; camera.reset();
+    selectedStream = panoramaTicket = progressTicket = null;
     docSeq += 1;
   }
   if (first && !isPartial) { seenSeq = bulletinMax(snap); booted = true; }
@@ -297,12 +297,10 @@ function docPreviewHTML(): string {
   const note = docPreview.err ? `<p class="doc-err">${esc(docPreview.err)}</p>` : '';
   return `<div class="modal-veil doc-veil"><section class="doc-pop" role="dialog" aria-modal="true" aria-label="${esc(docPreview.title)}"><div class="doc-pop-hd"><b>${esc(docPreview.title)}</b><button type="button" data-act="doc-close">${esc(t('close'))}</button></div>${note}<pre class="doc-pre">${esc(docPreview.text)}</pre></section></div>`;
 }
-const camera = createPanorama();
-let overviewMode: 'list' | 'panorama' | null = null, selectedStream: string | null = null, panoramaTicket: string | null = null, panTall = false;
+let selectedStream: string | null = null, panoramaTicket: string | null = null;
 let progressTicket: string | null = null;
 let showHistory = false, workloadOpen = false, parkedOpen = false, showDrafts = false;
-const wideSurface = () => surfacePreference === 'wide' || (surfacePreference === 'auto' && (isGlobalSurface || window.innerWidth > 900));
-const currentMode = () => overviewMode ?? (wideSurface() ? 'panorama' : 'list');
+const wideSurface = () => window.innerWidth > 520 && (surfacePreference === 'wide' || (surfacePreference === 'auto' && (isGlobalSurface || window.innerWidth > 900)));
 function stateDocButtons(s: Snap): string {
   const ho = s.guard?.handoff, file = String(ho?.file_path ?? '').replace(/\\/g, '/');
   const owner = ho?.owner && /^[0-9a-f]{6,24}$/i.test(ho.owner) && file.startsWith('.hufu/handoffs/') ? ho.owner.toLowerCase() : '';
@@ -315,35 +313,31 @@ function guardIsOpen(): boolean {
   return guardPinned ?? (num0(guard.prior_debt) > 0 || band.level === 'critical');
 }
 function panoramaDetailHTML(active: Row): string {
-  return `<article class="grp-card pan-detail canvas-detail" data-task-id="${esc(active.id)}"><div class="grp-hd"><b><code class="tk-id">${esc(active.id)}</code> ${clean(active.title)}</b><button type="button" class="text-link" data-act="pan-close">${esc(t('close'))}</button></div>${taskDetailHTML(active)}</article>`;
+  return `<article class="grp-card canvas-detail" id="pan-ticket-detail" data-task-id="${esc(active.id)}"><div class="grp-hd"><b><code class="tk-id">${esc(active.id)}</code> ${clean(active.title)}</b><button type="button" class="text-link" data-act="pan-close">${esc(t('close'))}</button></div>${taskDetailHTML(active)}</article>`;
 }
 function canvasHTML(s: Snap): string {
   if (!wideSurface() || s.unbound) return '';
   const scoped = canvasRows(s, showHistory);
   const streams = streamsOf(s, scoped), streamId = streams.some((stream) => stream.id === selectedStream) ? selectedStream : null;
-  const active = scoped.find((row) => row.id === panoramaTicket && (streamId === null || row.streamId === streamId));
-  const detail = active && openTasks.has(active.id) ? panoramaDetailHTML(active) : '';
-  return `${overviewControls('panorama', streams, streamId, lang, panTall, showHistory, historyTicketCount(s))}${panoramaHTML(s, scoped, streams, streamId, panoramaTicket ?? undefined, lang, panTall, showHistory)}${detail}`;
+  return `${overviewControls(streams, streamId, lang, showHistory, historyTicketCount(s))}${panoramaHTML(s, scoped, streams, streamId, tab === 0 && drawerOpen ? panoramaTicket ?? undefined : undefined, lang, showHistory)}`;
 }
 function overview(s: Snap, rows: Row[]): string {
-  const mode = currentMode();
   if (s.unbound) {
     const wsList = s.workspaces ?? [];
     const projects = wsList.length ? `<div class="ws-grid" role="group" aria-label="已登记工作区">${workspaceButtons(wsList)}</div>` : '';
-    const empty = mode === 'panorama' && !wideSurface() ? panoramaHTML({}, [], [], null, undefined, lang, panTall) : '';
-    return `<div class="ov-id"><b>未绑定项目工作区</b></div><p class="editorial-lead">${projects ? '请选择要观测的项目。' : '请在当前项目会话调用一次虎符工具以绑定工作区。'}</p>${projects}${wideSurface() ? '' : overviewControls(mode, [], null, lang, panTall)}${empty}`;
+    return `<div class="ov-id"><b>未绑定项目工作区</b></div><p class="editorial-lead">${projects ? '请选择要观测的项目。' : '请在当前项目会话调用一次虎符工具以绑定工作区。'}</p>${projects}`;
   }
+  const wide = wideSurface();
   const scoped = canvasRows(s, showHistory);
   const streams = streamsOf(s, scoped), streamId = streams.some((stream) => stream.id === selectedStream) ? selectedStream : null;
   const active = scoped.find((r) => r.id === panoramaTicket && (streamId === null || r.streamId === streamId));
-  const detail = active && openTasks.has(active.id) ? panoramaDetailHTML(active) : '';
-  const panorama = !wideSurface() && mode === 'panorama' ? panoramaHTML(s, scoped, streams, streamId, active?.id, lang, panTall, showHistory) + detail : null;
   return overviewHTML(s, rows, {
     lang, t, showDone, guardPinned, debtOpen, briefOpen, showRel, openTasks, docButtons: stateDocButtons(s), streamId, taskDetailHTML,
     canLink, connLost: connState !== 'ok', todayLabel: lang === 'zh' ? '今日推进' : 'Moved today', workloadOpen, parkedOpen,
-    controls: wideSurface() ? '' : overviewControls(mode, streams, streamId, lang, panTall, showHistory, historyTicketCount(s)), panorama,
+    controls: wide ? '' : overviewControls(streams, streamId, lang, showHistory, historyTicketCount(s)), panorama: null,
+    selectedDetail: active ? panoramaDetailHTML(active) : '',
     runtime: runtimeHTML(s, progressRows(s, showHistory), { lang, openTasks, taskDetailHTML, streamId, showHistory, progressTicket }),
-    routes: routeStagesHTML(scoped, streamId),
+    routes: wide ? '' : routeStagesHTML(scoped, streamId),
   });
 }
 function viewHTML(rows: Row[]): string {
@@ -358,15 +352,26 @@ function viewHTML(rows: Row[]): string {
   else body = overview(last, rows);
   return body;
 }
-function captureFocus(): (() => void) | null {
+function captureFocus(root: HTMLElement): (() => void) | null {
   const ae = document.activeElement;
-  if (!(ae instanceof HTMLElement) || !viewEl.contains(ae)) return null;
-  if (ae.id) { const id = ae.id; return () => { const n = document.getElementById(id); if (n instanceof HTMLElement && viewEl.contains(n)) n.focus({ preventScroll: true }); }; }
+  if (!(ae instanceof HTMLElement) || !root.contains(ae)) return null;
+  if (ae.id) { const id = ae.id; return () => { const n = document.getElementById(id); if (n instanceof HTMLElement && root.contains(n)) n.focus({ preventScroll: true }); }; }
   const attrs = (['data-act', 'data-id', 'data-wave', 'data-key', 'data-ticket', 'data-tab', 'data-mode', 'data-stream', 'data-ws'] as const)
     .map((k) => [k, ae.getAttribute(k)] as const).filter((pair): pair is readonly [typeof pair[0], string] => pair[1] !== null);
   if (!attrs.length) return null;
   const sel = ae.tagName.toLowerCase() + attrs.map(([k, v]) => `[${k}="${CSS.escape(v)}"]`).join('');
-  return () => { viewEl.querySelector<HTMLElement>(sel)?.focus({ preventScroll: true }); };
+  return () => { root.querySelector<HTMLElement>(sel)?.focus({ preventScroll: true }); };
+}
+function replaceScrollContent(root: HTMLElement, html: string): void {
+  const selectors = ['.pan-viewport', '.ov-controls > .ov-routes'];
+  const positions = selectors.map((selector) => {
+    const el = root.querySelector<HTMLElement>(selector);
+    return { selector, left: el?.scrollLeft ?? 0, top: el?.scrollTop ?? 0 };
+  });
+  const restoreFocus = captureFocus(root);
+  root.innerHTML = html;
+  for (const { selector, left, top } of positions) root.querySelector<HTMLElement>(selector)?.scrollTo(left, top);
+  restoreFocus?.();
 }
 const stripElapsed = (html: string): string => html.replace(/<span class="tick-elapsed" data-elapsed="\d+">[^<]*<\/span>/g, '<span class="tick-elapsed"></span>');
 function render(): void {
@@ -378,16 +383,15 @@ function render(): void {
   sideDrawerEl.classList.toggle('closed', wide && !drawerOpen);
   drawerEarEl.textContent = drawerOpen ? '收起侧栏' : '展开侧栏';
   drawerEarEl.hidden = !wide;
+  canvasEl.hidden = !wide;
   if (booted && tab === 2) seenSeq = Math.max(seenSeq, bulletinMax(last));
   const rows = rowsOf(last);
   syncChrome(rows);
   guardDockEl.innerHTML = guardDockHTML(last, stateDocButtons(last), guardIsOpen());
-  const nextHtml = viewHTML(rows), restoreFocus = captureFocus();
-  if (stripElapsed(nextHtml) !== stripElapsed(lastViewHtml)) { lastViewHtml = nextHtml; viewEl.innerHTML = nextHtml; }
+  const nextHtml = viewHTML(rows);
+  if (stripElapsed(nextHtml) !== stripElapsed(lastViewHtml)) { lastViewHtml = nextHtml; replaceScrollContent(viewEl, nextHtml); }
   const nextCanvas = canvasHTML(last);
-  if (stripElapsed(nextCanvas) !== stripElapsed(lastCanvasHtml)) { lastCanvasHtml = nextCanvas; canvasEl.innerHTML = nextCanvas; }
-  camera.mount((wide ? canvasEl : viewEl).querySelector<HTMLElement>('.pan-viewport'));
-  restoreFocus?.();
+  if (nextCanvas !== lastCanvasHtml) { lastCanvasHtml = nextCanvas; replaceScrollContent(canvasEl, nextCanvas); }
   const nextWizard = wizardHTML(last, wizard, rows);
   if (nextWizard !== lastWizardHtml) { lastWizardHtml = nextWizard; wizardRootEl.innerHTML = nextWizard; }
   const nextDoc = docPreviewHTML();
@@ -520,25 +524,13 @@ window.addEventListener('focus', (): void => {
 });
 let resizeFrame = 0;
 window.addEventListener('resize', () => {
-  if (surfacePreference !== 'auto') return;
   cancelAnimationFrame(resizeFrame); resizeFrame = requestAnimationFrame(render);
-});
-board.addEventListener('pointerover', (ev: MouseEvent): void => {
-  const target = ev.target instanceof Element ? ev.target.closest<HTMLElement>('[data-pan-focus], .pan-node') : null;
-  if (!target || (ev.relatedTarget instanceof Node && target.contains(ev.relatedTarget))) return;
-  const id = target.dataset.panFocus ?? target.dataset.stream;
-  if (target.classList.contains('pan-node')) { camera.centerElement(target); camera.spotlight(target.dataset.stream ?? null); }
-  else if (id) { camera.center(`.pan-zone[data-stream="${CSS.escape(id)}"]`); camera.spotlight(id); }
-});
-board.addEventListener('pointerout', (ev: MouseEvent): void => {
-  const target = ev.target instanceof Element ? ev.target.closest<HTMLElement>('[data-pan-focus], .pan-node') : null;
-  if (target && !(ev.relatedTarget instanceof Node && target.contains(ev.relatedTarget))) camera.spotlight(null);
 });
 function closeTopLayer(): boolean {
   if (wizard.planOpen) { wizard = reduceWizard(wizard, 'plan-close', '', last, rowsOf(last)); return true; }
   if (wizard.open) { wizard = reduceWizard(wizard, 'wizard-close', '', last, rowsOf(last)); return true; }
   if (docPreview) { docPreview = null; docSeq += 1; return true; }
-  if (panoramaTicket) { openTasks.delete(panoramaTicket); panoramaTicket = null; return true; }
+  if (panoramaTicket) { panoramaTicket = null; return true; }
   if (hostPopOpen || wsPopOpen) { hostPopOpen = false; wsPopOpen = false; return true; }
   return false;
 }
@@ -565,7 +557,7 @@ board.addEventListener('click', (ev: MouseEvent): void => {
   const btn = t.closest('[data-act], .tab');
   if (!(btn instanceof HTMLElement) || !board.contains(btn)) {
     if (panoramaTicket && t.closest('#canvas-pane, .panorama') && !t.closest('.canvas-detail')) {
-      openTasks.delete(panoramaTicket); panoramaTicket = null; render();
+      panoramaTicket = null; render();
     }
     return;
   }
@@ -617,46 +609,28 @@ board.addEventListener('click', (ev: MouseEvent): void => {
     return;
   }
   if (act === 'link') { const url = btn.dataset.url; if (canLink && url) void openMr(url); return; }
-  if (act === 'ov-mode') { overviewMode = btn.dataset.mode === 'panorama' ? 'panorama' : 'list'; render(); return; }
   if (act === 'ov-stream') {
     selectedStream = btn.dataset.stream ?? null;
-    if (currentMode() === 'panorama') {
-      const r = selectedStream === null ? undefined : routeTicket(canvasRows(last, showHistory), selectedStream);
-      panoramaTicket = r?.id ?? null;
-      if (r) openTasks.add(r.id);
-      if (r && !detailCache.get(r.id)?.data && !detailCache.get(r.id)?.loading) void loadDetail(r.id);
-      else render();
-    } else render();
-    if (selectedStream === null) camera.fit(true);
-    else camera.center(`.pan-zone[data-stream="${CSS.escape(selectedStream)}"]`);
+    panoramaTicket = null;
+    render();
     return;
   }
-  if (act === 'pan-fit') { camera.fit(true); return; }
-  if (act === 'pan-zoom-in') { camera.zoom(1.18); return; }
-  if (act === 'pan-zoom-out') { camera.zoom(1 / 1.18); return; }
-  if (act === 'pan-focus-active') {
-    const visible = canvasRows(last, showHistory).filter((item) => selectedStream === null || item.streamId === selectedStream);
-    const row = visible.find((item) => HOT.has(item.state)) ?? visible[0];
-    if (row) { panoramaTicket = row.id; camera.center(`[data-act="pan-ticket"][data-id="${CSS.escape(row.id)}"]`); }
-    return;
-  }
-  if (act === 'pan-tall') { panTall = !panTall; render(); return; }
   if (act === 'pan-history') { showHistory = !showHistory; if (!showHistory) progressTicket = null; render(); return; }
   if (act === 'workload') { workloadOpen = !workloadOpen; render(); return; }
   if (act === 'parked') { parkedOpen = !parkedOpen; render(); return; }
   if (act === 'draft-caps') { showDrafts = !showDrafts; render(); return; }
   if (act === 'pan-close' && panoramaTicket) {
-    openTasks.delete(panoramaTicket); panoramaTicket = null; render(); return;
+    panoramaTicket = null; render(); return;
   }
-  if (act === 'pan-ticket' || (act === 'focus-task' && currentMode() === 'panorama')) {
+  if (act === 'pan-ticket') {
     const id = btn.dataset.id ?? '';
     const r = canvasRows(last, showHistory).find((row) => row.id === id);
     if (!r) return;
     if (selectedStream !== null && r.streamId !== selectedStream) selectedStream = r.streamId;
-    panoramaTicket = id; openTasks.add(id); tab = 0;
+    panoramaTicket = id; drawerOpen = true; tab = 0;
     if (!detailCache.get(id)?.data && !detailCache.get(id)?.loading) void loadDetail(id);
     else render();
-    camera.center(`[data-act="pan-ticket"][data-id="${CSS.escape(id)}"]`);
+    viewEl.scrollTop = 0;
     return;
   }
   if (act === 'debt') { debtOpen = !debtOpen; render(); return; }

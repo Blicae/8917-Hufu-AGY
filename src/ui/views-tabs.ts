@@ -1,7 +1,7 @@
 import type { ModelScoreDay as Day, ModelScoreItem as Model } from '../types.ts';
 import {
   ACTIVE, HOLD, HOT, MODE, TRACK, bulletinTodayOf, clamp, clean, contextBand, dur, elapsedHtml, esc, execPill,
-  hostTxt, mark, num, num0, planMemberIds, poolFor, rawTitle, resetTxt, stLabel, taskEffectsHTML, taskVisualClass, todayWorkloadHTML,
+  historyTicketCount, hostTxt, mark, num, num0, planMemberIds, poolFor, rawTitle, resetTxt, stLabel, taskEffectsHTML, taskVisualClass, todayWorkloadHTML, uiTerms,
   type Lang, type Row, type Snap, type Stream, type Translate,
 } from './views.ts';
 
@@ -13,11 +13,12 @@ const unfinished = (row: Row) => row.state !== 'merged' && row.state !== 'stoppe
 function eliminationHTML(s: Snap, rows: Row[], { lang, showHistory, progressTicket, taskDetailHTML }: RuntimeOptions): string {
   const merged = rows.filter((row) => row.state === 'merged').length;
   const members = planMemberIds(s);
-  const shown = showHistory ? rows : rows.filter((row) => members?.has(row.id) || unfinished(row));
+  const shown = showHistory || !members ? rows : rows.filter((row) => members.has(row.id) || unfinished(row));
   const selected = shown.find((row) => row.id === progressTicket);
   const detail = selected ? `<div><b>${clean(rawTitle(selected.title))}</b>${taskDetailHTML(selected)}</div>` : '';
   const lane = (host: 'local' | 'remote', list: Row[]) => `<div class="elimination-lane"><span>${host === 'local' ? '本机' : '远端'}</span><div class="dual-grid host-${host}">${list.map((row) => `<button type="button" class="dual-cell host-${host} ${taskVisualClass(row)}" data-act="progress-ticket" data-id="${esc(row.id)}" aria-expanded="${row === selected}" title="${esc(`${row.id} · ${rawTitle(row.title)} · ${stLabel(row.state, lang)}`)}"><span class="dc-core ${coreState(row.state)}"></span></button>`).join('') || '<i class="slot-empty">待命</i>'}</div></div>`;
-  const toggle = `<button type="button" class="text-link" data-act="pan-history" aria-pressed="${showHistory ? 'true' : 'false'}">${showHistory ? '收起历史' : `展开全部历史 (已合 ${merged} / 共 ${rows.length})`}</button>`;
+  const historyN = historyTicketCount(s);
+  const toggle = showHistory || historyN > 0 ? `<button type="button" class="text-link" data-act="pan-history" aria-pressed="${Boolean(showHistory)}">${showHistory ? '仅当前计划' : `含历史 (+${historyN})`}</button>` : '';
   return `<section class="matrix-panel">${sectionHead('', '任务进度', toggle)}<div class="elim-progress"><span style="width:${rows.length ? Math.round(merged * 100 / rows.length) : 0}%"></span></div>${lane('local', shown.filter((row) => row.host === 'local'))}${lane('remote', shown.filter((row) => row.host !== 'local'))}<div class="mp-legend"><span>已合 ${merged} / 共 ${rows.length}</span><span>${esc(lang === 'zh' ? '颜色表示状态，已合格不再写字' : 'Color marks state')}</span></div>${detail}</section>`;
 }
 
@@ -174,7 +175,7 @@ export function policyHTML(s: PolicySnap, rawCfgOpen: boolean, t: Translate, sho
   const visible = capsules.filter((capsule) => showDrafts || !draft(capsule));
   const hidden = capsules.filter(draft).length;
   const rules = visible.map((capsule) => `<article class="capsule-card" data-mode="${ruleMode(capsule)}"><b>${esc(capsule.title || capsule.summary || capsule.capsule_id)}</b><p>${esc(ruleStatus(capsule))} · ${ruleModeLabel(capsule)}</p></article>`).join('');
-  const stats = s.runbook_stats, runbookTerm = s.terms?.runbook ?? '值守手册', capsuleTerm = s.terms?.capsules ?? '经验规则';
+  const stats = s.runbook_stats, { runbook: runbookTerm, capsules: capsuleTerm } = uiTerms(s);
   const growth = stats ? `<section class="rt-box">${sectionHead('', `${runbookTerm}成长轨迹`)}<p>${esc(runbookTerm)}规则数 ${num0(stats.rules_count)} · 累计为你自动免打断 ${num0(stats.auto_hits)} 次 · 待沉淀候选 ${num0(stats.pending_candidates)} 条</p></section>` : '';
   return `<article class="paper-card"><div class="pol-hd"><h3>${esc(t('whoCodes'))}</h3></div>${codingTiers}<div class="route-list">${routePolicyHTML(s, coding, s.policy?.coding_pin, s.busy_executors, s.telemetry, capPct)}</div></article><article class="paper-card"><div class="pol-hd"><h3>${esc(t('whoReviews'))}</h3><span class="pol-hint">严禁同族自审</span></div>${reviewTiers}<div class="route-list">${routePolicyHTML(s, review, s.policy?.review_pin, s.busy_executors, s.telemetry, capPct)}</div></article><section class="rt-box">${growth}${sectionHead('', `${capsuleTerm}与护栏`)}<div class="capsule-list">${rules || '<p class="empty">暂无经验规则</p>'}</div>${hidden ? `<button type="button" class="text-link" data-act="draft-caps">${showDrafts ? '折叠零样本草稿' : `展开零样本草稿 (${hidden})`}</button>` : ''}</section><article class="paper-card"><div class="pol-hd"><h3>${esc(t('policyTitle'))}</h3></div><div class="spec-list"><div class="spec-row"><span class="spec-k">代码仓</span><span class="spec-v">${esc(TRACK[s.tracker_kind ?? 'auto'])}</span></div><div class="spec-row"><span class="spec-k">复核策略</span><span class="spec-v">${esc(MODE[s.workflow?.review_mode ?? 'single'])}</span></div><div class="spec-row"><span class="spec-k">自动合入</span><span class="spec-v">${s.auto_merge ? '全绿自动合入' : '等待人工确认'}</span></div><div class="spec-row"><span class="spec-k">自动清理</span><span class="spec-v">${s.gc_auto_delete ? '安全回收工作树' : '手动确认清理'}</span></div></div><button type="button" class="dim-toggle" data-act="rawcfg">${rawCfgOpen ? '收起原始配置 ▴' : '查看原始配置 ▸'}</button><div class="acc ${rawCfgOpen ? 'open' : ''}"><div class="acc-in"><pre class="raw-cfg">${esc(JSON.stringify({ workflow: s.workflow, routing: s.routing, policy: s.policy }, null, 2))}</pre></div></div></article><section class="rt-box">${sectionHead('', '编排模板')}<div class="ov-routes">${slots || '暂无编排模板'}</div></section>`;
 }

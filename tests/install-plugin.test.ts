@@ -55,6 +55,20 @@ test('install-plugin copies all verified files, supports --check, and blocks sel
       windowsHide: true,
     });
     assert.match(checkOut, /check .*\(14\/14 files verified\)/);
+
+    const retired = path.join(tmpDir, 'dist', 'remote-worker.py');
+    const extra = path.join(tmpDir, 'dist', 'local-note.txt');
+    fs.writeFileSync(retired, 'retired worker');
+    fs.writeFileSync(extra, 'keep');
+    assert.throws(
+      () => execFileSync(process.execPath, [script, '--check', '--dest', tmpDir], { cwd: root, encoding: 'utf8', windowsHide: true, stdio: 'pipe' }),
+      /retired file present: dist\/remote-worker\.py/,
+    );
+    assert.equal(fs.readFileSync(retired, 'utf8'), 'retired worker');
+    execFileSync(process.execPath, [script, '--dest', tmpDir], { cwd: root, encoding: 'utf8', windowsHide: true });
+    assert.equal(fs.existsSync(retired), false);
+    assert.equal(fs.readFileSync(extra, 'utf8'), 'keep');
+
     const source = fs.readFileSync(script, 'utf8');
     assert.match(source, /const tmp = `\$\{dst\}\.tmp\.\$\{process\.pid\}`/);
     assert.match(source, /fs\.copyFileSync\(src, tmp\)/);
