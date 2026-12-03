@@ -92,7 +92,7 @@ function detachLinks(root: string, tracked: Set<string>): string | null {
 }
 /** 内置缓存文件与用户显式追加的名称可为文件；放行后根级与 Monorepo 子目录下的同名路径都算预期缓存。 */
 const CACHE_FILE_NAMES = ['.coverage', '.eslintcache'];
-export function extraIgnored(payload: string, allow: readonly string[], root: string, fileAllow: readonly string[] = []): string[] {
+function extraIgnored(payload: string, allow: readonly string[], root: string, fileAllow: readonly string[] = []): string[] {
   const found: string[] = [], allowBuildInfo = ['dist', 'build', '.cache'].some((name) => allow.includes(name));
   for (const rec of payload.split('\0')) {
     if (!rec.startsWith('!! ')) continue;

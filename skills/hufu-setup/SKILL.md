@@ -30,10 +30,10 @@ description: Guide users through installing Hufu, scanning native headless CLIs,
 - 先跑一条只读、非登录 shell 冒烟，不用登录 shell 掩盖环境缺失：
 
 ```bash
-ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=8 <ssh_host> 'echo "PATH=$PATH"; command -v node git claude codex gemini grok; node -v; ls -ld "<repo_dir>" "${CODEX_HOME:-$HOME/.codex}" 2>&1'
+ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=8 <ssh_host> 'echo "PATH=$PATH"; command -v node git python3 claude codex gemini grok; node -v; python3 --version; ls -ld "<repo_dir>" "${CODEX_HOME:-$HOME/.codex}" 2>&1'
 ```
 
-- 核对远端 `node`（虎符远端执行机为纯 TS 单文件，要求 >= 20）、`git`、目标 CLI 与已信任的 `known_hosts`。非登录 shell 找不到 CLI 时，把目录写进宿主级 `runner.ssh_hosts.<host>.env.PATH`，不要逐执行器复制。
+- 核对远端 `node >= 24`、`git`、`python3`、目标 CLI 与已信任的 `known_hosts`。非登录 shell 找不到 CLI 时，把目录写进宿主级 `runner.ssh_hosts.<host>.env.PATH`，不要逐执行器复制。
 - 对每个入选 CLI，再以该子账号执行一次其官方最小无头登录态冒烟：确认命令退出为 0、出现正常助手响应且没有登录提示。只用无敏感内容的最小提示，不打印环境变量或凭据；失败时先修登录态，不派真实工单。
 - 若启用自动发布 / 合入，核验执行主机的 `git push` 权限和控制端 `gh auth status` / `glab auth status`；缺权限时保留手工推送与 `hufu_bind_mr`。
 

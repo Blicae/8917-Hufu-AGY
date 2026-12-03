@@ -4,10 +4,10 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import type { Readable } from 'node:stream';
-import { extraIgnored } from './adapter.ts';
-import { BAD_BRANCH, HUFU_DIRTY_OK, parseWtEntry } from './adapter-tracker.ts';
+import { LocalRunnerAdapter } from './adapter.ts';
+import { BAD_BRANCH, parseWtEntry } from './adapter-tracker.ts';
 import { buildWorkerEnv, redactSecrets } from './env.ts';
-import { fileMatchesAllowed, isSha40 } from './types.ts';
+import { fileMatchesAllowed, isSha40, normalizeRepoPath, type HufuConfig } from './types.ts';
 import { parseTestAssertionInvariant } from './verify-counts.ts';
 import { finalizeRawResult, type RemoteRawResult } from './ssh-runner.ts';
 /** 远端无状态哑执行器（Node >= 20，不依赖任何数据库模块）：只管子进程托管与流式采样，裁决与脱敏一律由控制面的同一份 `finalizeRawResult` 收口。 */
@@ -303,15 +303,10 @@ function handleCommit(payload: Json): Json {
   atomicJson(runFile(rdir, 'receipt.json'), obs);
   return obs;
 }
-function inspectWt(wt: string, allow: readonly string[]): Json {
-  if (!isDir(wt)) return { clean: false, missing: true, head_sha: null, stash_count: -1, extra_ignored: [], status_text: 'missing worktree' };
-  const g = (...a: string[]) => git(['-C', wt, ...a]);
-  const st = g('status', '--porcelain', '--untracked-files=all'), hd = g('rev-parse', 'HEAD'), br = g('rev-parse', '--abbrev-ref', 'HEAD'), sh = g('stash', 'list', '--format=%gs'), ig = g('status', '--porcelain', '--ignored=matching', '-z');
-  const h = hd.code === 0 ? hd.stdout.trim() : '', curBr = br.code === 0 ? br.stdout.trim() : '', lines = sh.stdout.split(/\r?\n/).filter((l) => l.trim());
-  const ok = st.code === 0 && hd.code === 0 && sh.code === 0 && ig.code === 0;
-  const stashCount = sh.code !== 0 ? -1 : curBr && curBr !== 'HEAD' ? lines.filter((l) => l.startsWith(`On ${curBr}:`) || l.startsWith(`WIP on ${curBr}:`)).length : lines.length;
-  return { clean: ok && st.stdout.trim() === '', head_sha: isSha40(h) ? h : null, stash_count: stashCount, extra_ignored: ig.code === 0 ? extraIgnored(ig.stdout, allow, wt) : [], status_text: st.stdout };
-}
+const localAdapter = (wt: string, allow: readonly string[] = []): LocalRunnerAdapter => new LocalRunnerAdapter({ gc: { allowed_ignored_dirs: allow, extra_allowed_ignored_dirs: [] } } as unknown as HufuConfig, {
+  exec: async (bin, args, opts) => run(bin, args, opts), baseEnv: process.env, repoDir: wt,
+});
+const inspectWt = (wt: string, allow: readonly string[]): Promise<Json> => localAdapter(wt, allow).inspectWorktree('local', wt, [...allow]);
 function handleDiffOverlap(payload: Json): Json {
   const req: Json = payload.req, base = req.base_sha, a = req.head_a, b = req.head_b;
   if (![base, a, b].every(isSha40)) return { overlap: null };
@@ -332,29 +327,9 @@ function handleMergeBase(payload: Json): Json {
   if (req.mr_iid != null && git(['-C', wt, 'fetch', 'origin', `refs/merge-requests/${Number(req.mr_iid)}/head`], { timeoutMs: 15_000 }).code === 0) out.mr_head_contains = git(['-C', wt, 'merge-base', '--is-ancestor', hsha, 'FETCH_HEAD']).code === 0;
   return out;
 }
-function handleMergeLocal(payload: Json): Json {
-  const req: Json = payload.req, wt = req.worktree, br = req.branch, tb = req.target_branch, esha = req.expected_sha;
-  const no = (error: string): Json => ({ merged: false, error });
-  if (gitHead(wt) !== esha) return no('worktree head mismatch');
-  const cr = git(['-C', wt, 'rev-parse', '--path-format=absolute', '--git-common-dir']);
-  if (cr.code !== 0) return no(cr.stderr.trim() || 'git-common-dir failed');
-  const common = cr.stdout.trim(), at = (args: string[]) => git(['--git-dir', common, ...args], { cwd: path.dirname(common) });
-  const lr = at(['worktree', 'list', '--porcelain']);
-  if (lr.code !== 0) return no(lr.stderr.trim() || 'worktree list failed');
-  const mainDir = parseWorktrees(common).find((e) => e.main)?.dir ?? '', entry = parseWtEntry(lr.stdout, wt);
-  if (!mainDir || !entry.registered || entry.isMain) return no(entry.isMain ? 'refuses main worktree' : 'worktree not registered');
-  if (entry.branch !== br) return no('worktree branch mismatch');
-  const bs = at(['rev-parse', '--verify', `refs/heads/${br}`]);
-  if (bs.code !== 0 || bs.stdout.trim() !== esha) return no('branch head mismatch');
-  const st = git(['-C', mainDir, 'status', '--porcelain', '-uall', '--', '.']);
-  if (st.code !== 0) return no('status failed');
-  if (st.stdout.split(/\r?\n/).some((ln) => ln.trim() && !HUFU_DIRTY_OK.test(ln))) return no('main worktree is dirty');
-  const mbr = git(['-C', mainDir, 'rev-parse', '--abbrev-ref', 'HEAD']);
-  if (mbr.code !== 0 || mbr.stdout.trim() !== tb) return no('target branch mismatch');
-  const mg = git(['-C', mainDir, 'merge', '--no-ff', '-m', `Merge branch '${br}'`, '--', esha]);
-  if (mg.code === 0) return { merged: true };
-  if (exists(path.join(common, 'MERGE_HEAD'))) git(['-C', mainDir, 'merge', '--abort']);
-  return no(red(mg.stderr || mg.stdout) || 'merge failed');
+async function handleMergeLocal(payload: Json): Promise<Json> {
+  const req: Json = payload.req, out = await localAdapter(req.worktree).mergeLocal('local', req.worktree, req.branch, req.target_branch, req.expected_sha);
+  return out.error ? { ...out, error: red(out.error) } : out;
 }
 /** 脱链：删除工作树里未被跟踪的软链 / junction，让 `git worktree remove` 不被共享依赖链接绊住。 */
 function detachLinks(root: string, tracked: Set<string>): void {
@@ -369,7 +344,7 @@ function dropBranch(branch: string, list: () => Run, del: () => Run, deferListFa
   const dr = del();
   return dr.code === 0 ? null : { removed: false, deferred: true, error: dr.stderr.trim() || 'branch drop failed' };
 }
-function handleGc(payload: Json): Json {
+async function handleGc(payload: Json): Promise<Json> {
   const req: Json = payload.req, hostCfg: Json = payload.host_cfg ?? {}, wt = req.worktree, br = req.branch, esha = req.expected_sha, ref = `refs/heads/${br}`;
   const keep = Boolean(req.keep_branch), allow: string[] = Array.isArray(req.allowed_ignored_dirs) ? req.allowed_ignored_dirs : [];
   if (!isDir(wt)) {
@@ -389,7 +364,7 @@ function handleGc(payload: Json): Json {
     if (at(['merge-base', '--is-ancestor', bsha, `refs/heads/${req.target_branch || 'main'}`]).code !== 0) return { removed: false, missing: true, error: 'worktree directory not found' };
     return dropBranch(br, () => at(['worktree', 'list', '--porcelain']), () => at(['update-ref', '-d', ref, bsha]), false) ?? { removed: true, already_gone: true };
   }
-  const force = Boolean(req.force_dirty), view = inspectWt(wt, allow);
+  const force = Boolean(req.force_dirty), view = await inspectWt(wt, allow);
   if (!view.head_sha || (esha && view.head_sha !== esha) || (!force && (!view.clean || view.stash_count !== 0 || view.extra_ignored.length))) return { removed: false, error: 'blocked by worktree inspection' };
   const cr = git(['-C', wt, 'rev-parse', '--path-format=absolute', '--git-common-dir']);
   if (cr.code !== 0) return { removed: false, error: cr.stderr.trim() || 'git-common-dir failed' };
@@ -403,12 +378,12 @@ function handleGc(payload: Json): Json {
   if (keep) return { removed: true };
   return dropBranch(br, () => at(['worktree', 'list', '--porcelain']), () => at(['update-ref', '-d', ref, view.head_sha]), true) ?? { removed: true };
 }
-function handlePublishBranch(payload: Json): Json {
+async function handlePublishBranch(payload: Json): Promise<Json> {
   const req: Json = payload.req, wt = req.worktree, branch = req.branch, expected = req.expected_sha, ref = `refs/heads/${branch}`;
   const fail = (error: string, code?: string): Json => ({ ok: false, ...(code ? { code } : {}), error });
   if (typeof wt !== 'string' || !wt || typeof branch !== 'string' || !branch || branch.startsWith('-') || !isSha40(expected)) return fail('invalid worktree, branch or expected_sha', 'failed');
   if (git(['check-ref-format', ref]).code !== 0) return fail('invalid branch', 'failed');
-  const view = inspectWt(wt, []);
+  const view = await inspectWt(wt, []);
   if (!view.clean) return fail('worktree is not clean', 'dirty');
   const source = git(['-C', wt, 'rev-parse', '--verify', ref]);
   if (view.head_sha !== expected || gitHead(wt) !== expected || source.code !== 0 || source.stdout.trim() !== expected) return fail('worktree HEAD or branch differs from reviewed SHA', 'head_mismatch');
@@ -573,7 +548,7 @@ export function dropVerifier(verifier: string, holder: string, wt: string, creat
 /** 净室裁判：先判 base..head 全量变更未越界，再基于 base 新建 detached 临时工作树、仅重放白名单补丁并执行校验命令。 */
 async function handleVerifyPatch(payload: Json): Promise<Json> {
   const req: Json = payload.req ?? {}, hostCfg: Json = payload.host_cfg ?? {}, wt = str(req.worktree), base = str(req.base_sha), head = str(req.head_sha);
-  const allowed: string[] = (Array.isArray(req.allowed_files) ? req.allowed_files : []).filter((x: unknown) => typeof x === 'string');
+  const allowed: string[] = (Array.isArray(req.allowed_files) ? req.allowed_files : []).map(normalizeRepoPath).filter((x: unknown): x is string => typeof x === 'string');
   const commands: string[][] = (Array.isArray(req.verify_commands) ? req.verify_commands : []).filter((c: unknown) => Array.isArray(c) && c.length > 0 && c.every((a: unknown) => typeof a === 'string')).slice(0, 8);
   // 引擎剩余预算随 req.timeout_ms 送到远端，ssh 侧按同一预算硬超时：预算尾部必须留给掐断命令与清理裁判工作树，
   // 否则客户端会先一步掐死 worker，净室登记与命令进程一并泄漏。没有预算时取各步自身的上限。
