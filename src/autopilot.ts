@@ -403,7 +403,7 @@ export async function runAutopilot(argv: string[]): Promise<number> {
       ? rawTickets.split(',').map((s) => s.trim()).filter(Boolean)
       : plan?.ticket_ids !== undefined
         ? plan.ticket_ids.map((s) => String(s).trim()).filter(Boolean)
-        : c.store.listTickets().filter((t) => !DONE.has(t.state) && t.state !== 'ready_to_merge' && (!streamSet || Boolean(t.stream_id && streamSet.has(t.stream_id)))).map((t) => t.id);
+        : c.store.listTickets().filter((t) => !DONE.has(t.state) && (!streamSet || Boolean(t.stream_id && streamSet.has(t.stream_id)))).map((t) => t.id);
     const ticketIds = [...new Set(candidateIds)].filter((id) => Boolean(c.store.getTicket(id)));
     if (!ticketIds.length) { process.stderr.write('[hufu] empty_autopilot_scope\n'); return 1; }
 

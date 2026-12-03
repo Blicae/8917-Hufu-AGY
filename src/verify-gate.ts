@@ -9,7 +9,7 @@ import { buildWorkerEnv, redactCommandArgv, redactInlineDiff, redactSecrets } fr
 import { distillGateIncident } from './capsules.ts';
 import { fileMatchesAllowed, isSha40, normalizeRepoPath, type GcRecord, type RemoveWorktreeResult, type Sha40, type TicketRecord, type TrackerSnapshot, type VerifyPatchResult, type WorktreeInspection } from './types.ts';
 import { normWtKey } from './workspace.ts';
-import { parseWtEntry } from './adapter-tracker.ts';
+import { closeGcBlocked, isDecommissionedHost, mergeBaseBlocker, parseWtEntry, recordedMerge, trackerMergedTicket } from './adapter-tracker.ts';
 import { isVerifyInfraFailure, unlinkSharedDepPaths } from './shared-deps.ts';
 import { parseTestAssertionInvariant } from './verify-counts.ts';
 export { isTestCommand, parseTestAssertionInvariant, parseTestRunnerCounts } from './verify-counts.ts';
@@ -259,7 +259,7 @@ export async function replayVerifyPatch(port: VerifyGitPort, worktree: string, b
   return result;
 }
 
-type GateHost = Pick<HufuEngine, 'store' | 'adapter' | 'project' | 'trackerKind' | 'allowedIgnored' | 'deadlineMs'>;
+type GateHost = Pick<HufuEngine, 'store' | 'adapter' | 'project' | 'trackerKind' | 'allowedIgnored' | 'deadlineMs' | 'sshHosts'>;
 type LinkShellAdapter = { clearLinkShell?(host: string, worktree: string, names: string[]): Promise<'cleared' | 'kept'> };
 type RepoDirAdapter = { repoDirFor?(host: string, worktree: string): string };
 
@@ -528,7 +528,7 @@ export class EngineGates {
       if (tr.state !== 'opened') return 'mr_state';
       if (tr.ci_state !== 'success' || tr.ci_head_sha !== expectedSha) return 'ci';
       if (tr.target_branch && tr.target_branch !== t.target_branch) return 'target_branch';
-      if (!isSha40(tr.target_tip)) return 'merge_base';
+      if (!isSha40(tr.target_tip)) return 'merge_base_unavailable';
       return tr.source_sha !== expectedSha ? 'source_sha' : null;
     };
     const insp = await this.adapter.inspectWorktree(t.host, t.worktree), tr = await inspectMr();
@@ -537,13 +537,14 @@ export class EngineGates {
     if (reason) return { ok: false, reason };
     const bound = this.store.lastPayload(id, 'review_bound');
     if (typeof bound?.target_branch === 'string' && bound.target_branch && (bound.target_branch !== t.target_branch || (tr.target_branch && bound.target_branch !== tr.target_branch))) return { ok: false, reason: 'target_branch' };
-    if (!bound || !isSha40(bound.merge_base)) return { ok: false, reason: 'merge_base' };
+    if (!bound || !isSha40(bound.merge_base)) return { ok: false, reason: 'merge_base_unavailable' };
     if (guard && !guard()) return { ok: false, reason: 'auth_revoked' };
     return this.runClaimedMerge(id, expectedRev, expectedSha, async () => {
       const latest = await inspectMr();
       const reason = blockedBy(latest);
       if (reason) return { merged: false, error: reason };
-      if (!isSha40(latest.target_tip) || !(await this.mergeBaseAllows(t, bound.merge_base, expectedSha, latest.target_tip))) return { merged: false, error: 'merge_base' };
+      const baseReason = isSha40(latest.target_tip) ? await mergeBaseBlocker(this.adapter, t, bound.merge_base, expectedSha, latest.target_tip) : 'merge_base_unavailable';
+      if (baseReason) return { merged: false, error: baseReason };
       return this.adapter.mergeMr ? await this.adapter.mergeMr(this.engine.project, iid, expectedSha, guard) : { merged: false, error: 'mergeMr_unsupported' };
     });
   }
@@ -594,9 +595,9 @@ export class EngineGates {
         rm.deferred ? 'deferred' : rm.error === 'auth_revoked' ? 'ready' : rm.removed ? 'done' : 'blocked',
         rm.deferred ? (rm.error ?? 'deferred') : rm.error === 'auth_revoked' ? 'auth_revoked' : rm.removed ? null : (rm.error ?? 'remove_failed'),
         () => {
-          if (!rm.removed && rm.pending_drop) persistDrop(rm.pending_drop);
+          if (rm.removed) closeGcBlocked(this.store, id, 'self_healed');
+          else if (rm.pending_drop) persistDrop(rm.pending_drop);
           else this.store.db.prepare('DELETE FROM meta WHERE key=?').run(`gc_drop:${id}`);
-          if (rm.removed) this.store.db.prepare(`UPDATE cards SET decision='self_healed', decided_at=? WHERE ticket_id=? AND kind='gc_blocked' AND decision IS NULL`).run(this.store.now(), id);
         },
       );
     };
@@ -609,12 +610,16 @@ export class EngineGates {
         if (await (this.adapter as LinkShellAdapter).clearLinkShell?.(t.host, t.worktree, shell).catch(() => 'kept') !== 'cleared') return releaseLockPatch('blocked', 'link_shell');
       }
       return releaseLockPatch('done', 'self_healed_missing_worktree', () => {
-        this.store.db.prepare('DELETE FROM meta WHERE key=?').run(`gc_drop:${id}`);
-        this.store.db.prepare(`UPDATE cards SET decision='self_healed', decided_at=? WHERE ticket_id=? AND kind='gc_blocked' AND decision IS NULL`).run(this.store.now(), id);
+        closeGcBlocked(this.store, id, 'self_healed');
         this.audit(id, 'gc_self_healed', t.worktree);
       });
     };
     try {
+      if (isDecommissionedHost(t.host, this.engine.sshHosts)) {
+        const merged = recordedMerge(this.store, t) || (t.mr_iid != null && trackerMergedTicket(await this.adapter.probeTracker(this.engine.project, t.mr_iid).catch(() => null), t));
+        if (merged && isDecommissionedHost(t.host, this.engine.sshHosts)) return releaseLockPatch('done', 'decommissioned_host_pruned', () => closeGcBlocked(this.store, id, 'self_healed'));
+        return releaseLockPatch('blocked', 'decommissioned_host_unverified');
+      }
       const local = await this.isLocalMode(t);
       const shellOnly = prevGc.state === 'ready' && prevGc.reason === 'link_shell';
       if (!healMissingOnly && !shellOnly && t.host === 'local' && isSha40(t.reviewed_sha) && (this.adapter.hasPendingDrop?.(t.worktree, t.branch, t.reviewed_sha) || this.restoreGcDrop(t))) {
@@ -626,7 +631,7 @@ export class EngineGates {
         } else {
           const tr = t.mr_iid == null ? null : await this.adapter.probeTracker(this.engine.project, t.mr_iid);
           if (!tr || tr.state !== 'merged') return releaseLockPatch('blocked', 'mr_state');
-          const anc = tr.target_tip ? await this.adapter.checkMergeBase?.(t.host, checkDir, t.reviewed_sha, tr.target_tip, t.mr_iid ?? undefined) : undefined;
+          const anc = tr.target_tip ? await this.adapter.checkMergeBase?.(t.host, checkDir, t.reviewed_sha, tr.target_tip, t.mr_iid ?? undefined, t.target_branch) : undefined;
           if (!(tr.source_sha === t.reviewed_sha || anc?.mr_head_contains === true)) return releaseLockPatch('blocked', 'not_ancestor');
         }
         const g1 = guard ? guard() : true;
@@ -635,18 +640,7 @@ export class EngineGates {
       }
       const insp = await this.adapter.inspectWorktree(t.host, t.worktree, allow0);
       if (insp.missing === true) {
-        const mergeEv = this.store.db.prepare(`SELECT seq, event_type, summary, payload_json FROM audit_log WHERE ticket_id=? AND event_type IN ('merged','reconcile_merge','reconcile_indirect_merge','reconcile_manual','manual_close') ORDER BY seq DESC LIMIT 1`).get(id) as { seq: number; event_type: string; summary: string; payload_json: string } | undefined;
-        const maxWorkSeq = (this.store.db.prepare(`SELECT COALESCE(MAX(seq), 0) AS s FROM audit_log WHERE ticket_id=? AND event_type IN ('upsert','append','impl_done','review_bound')`).get(id) as { s: number }).s;
-        let manualMerged = false;
-        if (mergeEv && mergeEv.seq > maxWorkSeq && mergeEv.summary !== 'manual_close') {
-          try {
-            const p = JSON.parse(mergeEv.payload_json || '{}') as { revision?: number; sha?: string | null; merged?: boolean };
-            const revOk = p.revision === undefined || p.revision === t.revision;
-            const shaOk = !p.sha || !(t.reviewed_sha || t.head_sha) || p.sha === (t.reviewed_sha || t.head_sha);
-            const evOk = mergeEv.event_type === 'reconcile_indirect_merge' || mergeEv.event_type === 'reconcile_merge' || mergeEv.event_type === 'merged' || p.merged === true || (mergeEv.event_type === 'reconcile_manual' && mergeEv.summary !== 'manual_close');
-            manualMerged = revOk && shaOk && p.merged !== false && evOk;
-          } catch { manualMerged = false; }
-        }
+        const manualMerged = recordedMerge(this.store, t);
         const shell = (insp as WorktreeInspection & { link_shell?: string[] }).link_shell;
         // 主仓定位只看 host；local Tracker 模式只决定合入证据链，不再决定是否改用主仓。
         const home = t.host === 'local' ? this.localRepoHome(t.worktree) : null;
@@ -714,15 +708,6 @@ export class EngineGates {
     }
     return false;
   }
-  // Read the target under the merge claim so a sibling merge cannot stale the comparison.
-  private async mergeBaseAllows(t: TicketRecord, base: unknown, head: Sha40, tip: Sha40): Promise<boolean> {
-    const mb = await this.adapter.checkMergeBase?.(t.host, t.worktree, head, tip, t.mr_iid ?? undefined).catch(() => null);
-    if (!mb || !isSha40(mb.merge_base)) return false;
-    if (base == null || mb.merge_base === base) return true;
-    if (!isSha40(base) || !isSha40(tip) || !this.adapter.isAncestor || !this.adapter.changedFilesOverlap) return false;
-    if (!(await this.adapter.isAncestor(t.host, t.worktree, base, tip).catch(() => false))) return false;
-    return (await this.adapter.changedFilesOverlap(t.host, t.worktree, base, head, tip).catch(() => null)) === false;
-  }
   private async approveMergeLocal(id: string, expectedRev: number, expectedSha: string, guard?: () => boolean): Promise<{ ok: boolean; reason?: string }> {
     const t = this.store.getTicket(id);
     if (!t || t.state !== 'ready_to_merge' || t.revision !== expectedRev || t.reviewed_sha !== expectedSha) return { ok: false, reason: 'stale_view' };
@@ -735,9 +720,10 @@ export class EngineGates {
       if (!cur) return { merged: false, error: 'missing' };
       const bound = this.store.lastPayload(id, 'review_bound');
       const resolved = isSha40(t.target_branch) ? t.target_branch : await this.adapter.resolveRef?.(t.host, t.worktree, t.target_branch).catch(() => null);
-      if (!isSha40(resolved) && bound?.merge_base != null) return { merged: false, error: 'merge_base' };
+      if (!isSha40(resolved) && bound?.merge_base != null) return { merged: false, error: 'merge_base_unavailable' };
       const tip = resolved ?? (isSha40(bound?.target_tip) ? bound.target_tip : t.base_sha);
-      if (!(await this.mergeBaseAllows(t, bound?.merge_base, expectedSha, tip))) return { merged: false, error: 'merge_base' };
+      const reason = await mergeBaseBlocker(this.adapter, t, bound?.merge_base, expectedSha, tip);
+      if (reason) return { merged: false, error: reason };
       return this.adapter.mergeLocal ? await this.adapter.mergeLocal(cur.host, cur.worktree, cur.branch, cur.target_branch, expectedSha, guard) : { merged: false, error: 'mergeLocal_unsupported' };
     });
   }
@@ -780,7 +766,7 @@ export class EngineGates {
       if (!this.adapter.isAncestor || !(await this.adapter.isAncestor(t.host, t.worktree, t.reviewed_sha, t.target_branch))) reason = 'not_ancestor';
     } else {
       const tr = t.mr_iid == null ? null : await this.adapter.probeTracker(this.engine.project, t.mr_iid);
-      const ancestry = insp.head_sha && tr?.target_tip ? await this.adapter.checkMergeBase?.(t.host, t.worktree, insp.head_sha, tr.target_tip, t.mr_iid ?? undefined) : undefined;
+      const ancestry = insp.head_sha && tr?.target_tip ? await this.adapter.checkMergeBase?.(t.host, t.worktree, insp.head_sha, tr.target_tip, t.mr_iid ?? undefined, t.target_branch) : undefined;
       if (!tr || tr.state !== 'merged') reason = 'mr_state';
       else if (!(tr.source_sha === t.reviewed_sha || ancestry?.mr_head_contains === true)) reason = 'not_ancestor';
     }

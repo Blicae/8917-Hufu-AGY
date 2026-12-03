@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import type { Readable } from 'node:stream';
 import { LocalRunnerAdapter } from './adapter.ts';
-import { BAD_BRANCH, parseWtEntry } from './adapter-tracker.ts';
+import { BAD_BRANCH, parseWtEntry, readReviewDiffBytes } from './adapter-tracker.ts';
 import { buildWorkerEnv, redactSecrets } from './env.ts';
 import { fileMatchesAllowed, isSha40, normalizeRepoPath, type HufuConfig } from './types.ts';
 import { appendRepoExclude, discoverSharedDepPaths, linkSharedDepPaths, unlinkSharedDepPaths } from './shared-deps.ts';
@@ -311,12 +311,13 @@ function handleCommit(payload: Json): Json {
   atomicJson(runFile(rdir, 'receipt.json'), obs);
   return obs;
 }
-const localAdapter = (wt: string, allow: readonly string[] = []): LocalRunnerAdapter => new LocalRunnerAdapter({ gc: { allowed_ignored_dirs: allow, extra_allowed_ignored_dirs: [] } } as unknown as HufuConfig, {
+const localAdapter = (wt: string, allow: readonly string[] = [], extra: readonly string[] = []): LocalRunnerAdapter => new LocalRunnerAdapter({ gc: { allowed_ignored_dirs: allow, extra_allowed_ignored_dirs: extra } } as unknown as HufuConfig, {
   exec: async (bin, args, opts) => run(bin, args, opts), baseEnv: process.env, repoDir: wt,
 });
-const inspectWt = (wt: string, allow: readonly string[]): Promise<Json> => localAdapter(wt, allow).inspectWorktree('local', wt, [...allow]);
+const inspectWt = (wt: string, allow: readonly string[], extra: readonly string[] = []): Promise<Json> => localAdapter(wt, allow, extra).inspectWorktree('local', wt);
 function handleDiffOverlap(payload: Json): Json {
   const req: Json = payload.req, base = req.base_sha, a = req.head_a, b = req.head_b;
+  if (req.measure_only === true) return { diff_bytes: readReviewDiffBytes(str(req.worktree), base, a) };
   if (![base, a, b].every(isSha40)) return { overlap: null };
   const paths = (head: string): string[] | null => { const r = git(['-C', req.worktree, 'diff', '--no-renames', '--name-only', '-z', `${base}..${head}`, '--']); return r.code === 0 ? r.stdout.split('\0').filter(Boolean) : null; };
   const pa = paths(a), pb = paths(b);
@@ -328,12 +329,9 @@ function handleIsAncestor(payload: Json): Json {
   const cands = tref.startsWith('refs/') || isSha40(tref) || /^(?:HEAD|FETCH_HEAD|ORIG_HEAD|MERGE_HEAD)/.test(tref) ? [tref] : [`refs/heads/${tref}`, `refs/remotes/origin/${tref}`];
   return { is_ancestor: cands.some((ref) => git(['-C', gitDir, 'merge-base', '--is-ancestor', req.sha, ref]).code === 0) };
 }
-function handleMergeBase(payload: Json): Json {
-  const req: Json = payload.req, wt = req.worktree, hsha = req.head_sha, ttip = req.target_tip;
-  const mb = git(['-C', wt, 'merge-base', hsha, ttip]), anc = git(['-C', wt, 'merge-base', '--is-ancestor', ttip, hsha]), msha = mb.code === 0 ? mb.stdout.trim() : '';
-  const out: Json = { merge_base: isSha40(msha) ? msha : null, is_ancestor: anc.code === 0 };
-  if (req.mr_iid != null && git(['-C', wt, 'fetch', 'origin', `refs/merge-requests/${Number(req.mr_iid)}/head`], { timeoutMs: 15_000 }).code === 0) out.mr_head_contains = git(['-C', wt, 'merge-base', '--is-ancestor', hsha, 'FETCH_HEAD']).code === 0;
-  return out;
+async function handleMergeBase(payload: Json): Promise<Json> {
+  const req: Json = payload.req, wt = str(req.worktree);
+  return localAdapter(wt).checkMergeBase('local', wt, req.head_sha, req.target_tip, Number.isSafeInteger(req.mr_iid) ? req.mr_iid : undefined, str(req.target_branch) || 'main');
 }
 async function handleMergeLocal(payload: Json): Promise<Json> {
   const req: Json = payload.req, out = await localAdapter(req.worktree).mergeLocal('local', req.worktree, req.branch, req.target_branch, req.expected_sha);
@@ -372,7 +370,7 @@ async function handleGc(payload: Json): Promise<Json> {
     if (at(['merge-base', '--is-ancestor', bsha, `refs/heads/${req.target_branch || 'main'}`]).code !== 0) return { removed: false, missing: true, error: 'worktree directory not found' };
     return dropBranch(br, () => at(['worktree', 'list', '--porcelain']), () => at(['update-ref', '-d', ref, bsha]), false) ?? { removed: true, already_gone: true };
   }
-  const force = Boolean(req.force_dirty), view = await inspectWt(wt, allow);
+  const force = Boolean(req.force_dirty), view = await inspectWt(wt, allow, strList(req.extra_allowed_ignored_dirs) ?? []);
   if (!view.head_sha || (esha && view.head_sha !== esha) || (!force && (!view.clean || view.stash_count !== 0 || view.extra_ignored.length))) return { removed: false, error: 'blocked by worktree inspection' };
   const cr = git(['-C', wt, 'rev-parse', '--path-format=absolute', '--git-common-dir']);
   if (cr.code !== 0) return { removed: false, error: cr.stderr.trim() || 'git-common-dir failed' };
@@ -398,7 +396,7 @@ async function handlePublishBranch(payload: Json): Promise<Json> {
   const env: NodeJS.ProcessEnv = { ...process.env, GIT_TERMINAL_PROMPT: '0', GIT_TRACE2_EVENT: '2' };
   delete env.HUFU_WORKER; delete env.HUFU_DISABLE_HOOKS;
   const r = run('git', ['-C', wt, 'push', '-u', 'origin', `${ref}:${ref}`], { env, timeoutMs: 120_000 });
-  if (r.timedOut) return fail('git push timed out');
+  if (r.timedOut) return { ...fail(red(r.stderr) || 'git push timed out'), exit_code: null, timed_out: true };
   if (r.code === 0) return { ok: true };
   // pre-push 钩子拒绝要能点名：按 trace2 的 (sid, child_id) 配对，区分钩子失败与远端拒绝。
   const hooks = new Set<string>(), diagnostics: string[] = [];
@@ -412,7 +410,7 @@ async function handlePublishBranch(payload: Json): Promise<Json> {
     if (event.event === 'child_exit' && typeof event.child_id === 'number' && hooks.has(child) && event.code !== 0) refused = true;
   }
   const message = red(diagnostics.join('\n')) || red(r.stdout);
-  return fail(refused ? `pre-push hook declined\n${message}`.trim() : message || 'git push failed');
+  return { ...fail(refused ? `pre-push hook declined\n${message}`.trim() : message || 'git push failed'), exit_code: r.code };
 }
 function handleHostProbe(payload: Json): Json {
   const req: Json = payload.req ?? {}, hostCfg: Json = payload.host_cfg ?? {}, host = str(req.host), gib = (n: number): number => Math.round((n / 1024 ** 3) * 10) / 10;
@@ -611,7 +609,7 @@ async function handleVerifyPatch(payload: Json): Promise<Json> {
 }
 const HANDLERS: Record<string, (payload: Json) => Json | Promise<Json>> = {
   start: (p) => (p.phase === 'diff' ? handleDiff(p) : handleStart(p)), status: handleStatus, cancel: handleCancel, 'commit-receipt': handleCommit,
-  inspect: (p) => { const req: Json = p.req; return inspectWt(req.worktree, Array.isArray(req.allowed_ignored_dirs) ? req.allowed_ignored_dirs : []); },
+  inspect: (p) => { const req: Json = p.req; return inspectWt(req.worktree, strList(req.allowed_ignored_dirs) ?? [], strList(req.extra_allowed_ignored_dirs) ?? []); },
   'merge-base': handleMergeBase, 'is-ancestor': handleIsAncestor, 'merge-local': handleMergeLocal, gc: handleGc, 'host-probe': handleHostProbe, 'resolve-ref': handleResolveRef,
   'ensure-worktree': handleEnsureWorktree, 'diff-overlap': handleDiffOverlap, 'publish-branch': handlePublishBranch, 'verify-patch': handleVerifyPatch,
 };

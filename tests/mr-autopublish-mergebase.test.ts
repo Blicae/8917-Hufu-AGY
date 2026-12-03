@@ -1,0 +1,348 @@
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import test, { type TestContext } from 'node:test';
+import { defaultExec, LocalRunnerAdapter, parseGlabMrOutput, type RunnerExec, type RunResult } from '../src/adapter.ts';
+import { classifyPlanScope } from '../src/autopilot.ts';
+import { loadConfig } from '../src/config.ts';
+import { runGcPrune, runReconcile, syncInflight } from '../src/mcp-reconcile.ts';
+import { openCtx, probeIdentityOf, type Ctx } from '../src/mcp-snapshot.ts';
+import { defaultSshExec, runSshOp } from '../src/ssh-runner.ts';
+import { DEFAULT_ALLOWED_IGNORED_DIRS, type TicketRecord, type TrackerSnapshot } from '../src/types.ts';
+
+const project = 'fixture/repo', url = 'https://gitlab.example.test/fixture/repo/-/merge_requests/42';
+const A = 'a'.repeat(40), B = 'b'.repeat(40), C = 'c'.repeat(40);
+const ok = (stdout = '') => ({ code: 0, stdout, stderr: '' });
+const failure = (stderr: string, code: number | null = 1, timedOut = false) => ({ code, stdout: '', stderr, timedOut });
+const git = (dir: string, ...args: string[]) => execFileSync('git', ['-C', dir, '-c', 'core.hooksPath=', '-c', 'commit.gpgsign=false', ...args], { encoding: 'utf8', shell: false, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+function repo(t: TestContext, close?: () => void) {
+  const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'hufu-mrfix-')));
+  t.after(() => { close?.(); fs.rmSync(dir, { recursive: true, force: true }); });
+  git(dir, 'init', '-b', 'main');
+  git(dir, 'config', 'user.name', 'Fixture');
+  git(dir, 'config', 'user.email', 'fixture@example.test');
+  git(dir, 'commit', '--allow-empty', '-m', 'base');
+  return dir;
+}
+
+test('glab warning lines preserve MR JSON and detailed merge status', () => {
+  const doc = { iid: 42, state: 'opened', sha: A, merge_status: 'can_be_merged', detailed_merge_status: 'checking' };
+  assert.equal(parseGlabMrOutput(`warning: checking configuration\n${JSON.stringify(doc)}\n`).merge_status, 'checking');
+  assert.equal(parseGlabMrOutput(JSON.stringify({ ...doc, detailed_merge_status: null })).merge_status, 'can_be_merged');
+  assert.equal(parseGlabMrOutput('warning only').iid, 0);
+});
+
+test('glab retries unrouted API then falls back to mr create, while 401 and 403 stop immediately', async (t) => {
+  const dir = repo(t);
+  git(dir, 'remote', 'add', 'origin', 'ssh://git@gitlab.example.test:2222/fixture/repo.git');
+  const scenarios = [
+    { name: 'unrouted', responses: [failure('HTTP 404 Not Found'), ok(`warning: configuration\n${JSON.stringify({ iid: 42, web_url: url })}`)], expected: { ok: true, iid: 42, url } },
+    { name: 'cli', responses: [failure('HTTP 404 Not Found'), failure('HTTP 502 Bad Gateway'), ok(`Creating merge request for feature into main\n${url}\n`)], expected: { ok: true, iid: 42, url } },
+    { name: 'auth', responses: [failure('HTTP 401 Unauthorized: token=fixture-secret-value', 9)], expected: { ok: false, code: 'tracker_auth', exit_code: 9, prefix: 'api_create:' } },
+    { name: 'forbidden', responses: [failure('HTTP 403 Forbidden')], expected: { ok: false, code: 'tracker_auth', exit_code: 1, prefix: 'api_create:' } },
+    { name: 'timeout', responses: [failure('connection closed', null, true), failure('connection closed', null, true), failure('connection closed', null, true)], expected: { ok: false, code: 'failed', exit_code: null, prefix: 'timeout:' } },
+    { name: 'parse', responses: [ok('unrecognized output')], expected: { ok: false, code: 'failed', exit_code: 0, prefix: 'parse_response:' } },
+  ];
+  for (const { name, responses, expected } of scenarios) {
+    const calls: string[][] = [];
+    const adapter = publishAdapter(dir, async (_bin, args) => {
+      if (args[1] === 'list') return ok('[]');
+      calls.push(args);
+      return responses[calls.length - 1] ?? failure('unexpected request');
+    });
+    const actual = await publish(adapter, dir);
+    if (expected.ok) assert.deepEqual(actual, expected, name);
+    else {
+      assert.equal(actual.code, expected.code, name);
+      assert.equal(actual.exit_code, expected.exit_code, name);
+      assert.ok(actual.error?.startsWith(expected.prefix!), actual.error);
+      assert.doesNotMatch(actual.error ?? '', /fixture-secret-value/);
+    }
+    assert.equal(calls.length, responses.length, name);
+    assert.deepEqual(calls[0]!.slice(-2), ['--hostname', 'gitlab.example.test']);
+    if (calls[1]) assert.ok(!calls[1].includes('--hostname'));
+    if (calls[2]) assert.deepEqual(calls[2], ['mr', 'create', '--source-branch', 'feature', '--target-branch', 'main', '--title', 'Review', '--description', 'Body', '--yes']);
+  }
+});
+
+function publishAdapter(dir: string, glab: RunnerExec, pushResult: RunResult = ok()) {
+  const cfg = loadConfig(dir);
+  cfg.tracker = { ...cfg.tracker, kind: 'gitlab', cli: 'glab' };
+  const ad = new LocalRunnerAdapter(cfg, { repoDir: dir, exec: async (bin, args, opts) => bin === 'git' ? args[2] === 'push' ? pushResult : ok(A) : glab(bin, args, opts) });
+  ad.inspectWorktree = async () => ({ clean: true, head_sha: A, stash_count: 0, extra_ignored: [], status_text: '' });
+  return ad;
+}
+const publish = (ad: LocalRunnerAdapter, dir: string) => ad.publishMr('local', dir, project, 'feature', 'main', A, 'Review', 'Body');
+
+test('409 reuses a branch MR after one backoff and push failure never reaches glab', async (t) => {
+  const dir = repo(t);
+  let posts = 0, lists = 0;
+  const adapter = publishAdapter(dir, async (_bin, args) => {
+    if (args[0] === 'api') { posts++; return failure('HTTP 409 Conflict'); }
+    return ++lists < 4 ? ok('[]') : ok(JSON.stringify([{ iid: 42, web_url: url, sha: A }]));
+  });
+  assert.deepEqual(await publish(adapter, dir), { ok: true, iid: 42, url });
+  assert.deepEqual([posts, lists], [1, 4]);
+  const refused = await publish(publishAdapter(dir, async () => assert.fail('glab after failed push'), failure('remote: Permission denied', 128)), dir);
+  assert.deepEqual({ code: refused.code, exit: refused.exit_code, error: refused.error }, { code: 'push_auth', exit: 128, error: 'push: remote: Permission denied' });
+});
+
+function context(t: TestContext, kind: 'local' | 'gitlab' | 'github' = 'gitlab') {
+  let c: Ctx | undefined;
+  const old = process.env.HUFU_USER_CONFIG;
+  const dir = repo(t, () => {
+    if (c) { c.stale = true; c.store.db.close(); }
+    if (old === undefined) delete process.env.HUFU_USER_CONFIG;
+    else process.env.HUFU_USER_CONFIG = old;
+  });
+  if (kind !== 'local') git(dir, 'remote', 'add', 'origin', `https://${kind === 'github' ? 'github.com' : 'gitlab.example.test'}/${project}.git`);
+  const config = path.join(dir, '.git', 'fixture-config.json');
+  fs.writeFileSync(config, JSON.stringify({ schema_version: 1, trusted_workspaces: [dir], tracker: { kind, ...(kind !== 'local' ? { project } : {}), target_branch: 'main' }, runner: { families: { reviewer: 'claude' } }, workflow: { review_mode: 'single', auto_publish_mr: true, auto_merge: true }, gc: { auto_delete: true } }));
+  process.env.HUFU_USER_CONFIG = config;
+  return c = openCtx(dir, '');
+}
+
+function ticket(c: Ctx, id: string, fields: Partial<TicketRecord> = {}) {
+  return c.store.putTicket({ id, title: id, state: 'ready_to_merge', revision: 1, host: 'local', worktree: path.join(c.cwd, `.git/wt-${id}`), branch: `feat/${id}`, target_branch: 'main', base_sha: B, head_sha: A, reviewed_sha: A, author_family: 'openai', mr_iid: null, mr_url: null, start_fails: 0, review_fails: 0, hops: 1, pending_input_json: '[]', updated_at: c.store.now(), ...fields });
+}
+
+function snapshotOf(row: TicketRecord, fields: Partial<TrackerSnapshot> = {}): TrackerSnapshot {
+  return { schema_version: 1, iid: row.mr_iid ?? 42, project, url: row.mr_url ?? url, state: 'opened', source_sha: row.reviewed_sha, source_branch: row.branch, result_sha: null, target_branch: 'main', target_tip: C, ci_state: 'success', ci_head_sha: row.reviewed_sha, ...fields };
+}
+
+function reviewed(c: Ctx, row: TicketRecord, kind: 'gitlab' | 'local') {
+  const d = c.engine.blank(row, 'review', 'reviewer', 'claude', 'round');
+  c.store.insertDispatch({ ...d, state: 'pass', finished_at: c.store.now(), head_sha: row.reviewed_sha });
+  c.store.audit(row.id, 'review_bound', 'single', d.dispatch_id, { review_mode: 'single', executors: ['reviewer'], round_handle: 'round', head_sha: row.reviewed_sha, merge_base: row.base_sha, target_tip: row.base_sha, target_branch: row.target_branch, tracker_kind: kind, project: kind === 'local' ? '' : project });
+}
+
+test('publication retries exceptions and transient stderr twice, then audits the terminal diagnostic and exit code', async (t) => {
+  const c = context(t);
+  const row = ticket(c, 'retry');
+  const recovered = ticket(c, 'recovered');
+  const thrown = ticket(c, 'thrown');
+  ticket(c, 'permanent');
+  c.adapter.findMrByBranch = async () => null;
+  const attempts = new Map<string, number>();
+  c.adapter.publishMr = async (_host, _wt, _project, branch) => {
+    const n = (attempts.get(branch) ?? 0) + 1;
+    attempts.set(branch, n);
+    if (branch.endsWith('permanent')) return { ok: false, code: 'tracker_auth', exit_code: 1, error: 'api_create: HTTP 403 Forbidden' };
+    if (branch === recovered.branch && n === 2) return { ok: true, iid: 42, url };
+    if (branch === thrown.branch) throw new Error('tracker stream closed unexpectedly');
+    if (n === 1) throw new Error('temporary connection failure');
+    return { ok: false, code: 'failed', exit_code: 128, error: 'push: token=fixture-secret-value Connection reset by peer' };
+  };
+  c.adapter.probeTracker = async () => snapshotOf(recovered);
+  for (const r of [row, recovered]) reviewed(c, r, 'gitlab');
+  c.adapter.mergeMr = async () => ({ merged: false, error: 'ci' });
+  c.adapter.isAncestor = async () => false;
+  await syncInflight(c, 'autopilot');
+  assert.deepEqual([attempts.get(row.branch), attempts.get(recovered.branch), attempts.get('feat/permanent')], [3, 2, 1]);
+  assert.equal(c.store.getTicket(recovered.id)?.mr_iid, 42);
+  const event = c.store.why(row.id).find((x) => x.event_type === 'auto_publish_skip')!;
+  assert.match(event.summary, /failed.*exit_code=128.*Connection reset by peer/);
+  assert.doesNotMatch(event.summary + event.payload_json, /fixture-secret-value/);
+  assert.deepEqual(JSON.parse(event.payload_json), { rev: 1, code: 'failed', exit_code: 128, error: 'push: token=[REDACTED_SECRET] Connection reset by peer' });
+  assert.equal(classifyPlanScope(c, [row.id]).dead.get(row.id), event.summary);
+  assert.equal(attempts.get(thrown.branch), 3);
+  assert.match(c.store.why(thrown.id).find((x) => x.event_type === 'auto_publish_skip')?.summary ?? '', /exit_code=null: tracker stream closed unexpectedly/);
+});
+
+function sshLoopbackExec(bin: string, args: string[], opts: Parameters<RunnerExec>[2]) {
+  if (bin !== process.execPath || !args.includes('--request')) return defaultExec(bin, args, opts);
+  const req = JSON.parse(fs.readFileSync(args.at(-1)!, 'utf8'));
+  const op = args.at(-3)!;
+  return runSshOp(op, req, { sshHosts: { runner: {} } }, async (_ssh, argv, runOpts) => {
+    const code = argv.at(-1)?.match(/^node --input-type=module -e "([\s\S]+)"$/)?.[1];
+    assert.ok(code);
+    return defaultSshExec(process.execPath, ['--input-type=module', '-e', code], runOpts);
+  }).then((r) => ({ code: r.code, stdout: JSON.stringify(r.out), stderr: '' }));
+}
+
+test('merge-base fetches the exact missing target commit locally and through the remote worker without moving refs', async (t) => {
+  const origin = repo(t), work = repo(t);
+  const base = git(origin, 'rev-parse', 'HEAD');
+  git(work, 'remote', 'add', 'origin', origin);
+  git(work, 'fetch', 'origin', 'main');
+  git(work, 'switch', '-C', 'feature', base);
+  git(work, 'commit', '--allow-empty', '-m', 'feature');
+  const head = git(work, 'rev-parse', 'HEAD');
+  const cfg = loadConfig(work);
+  cfg.runner = { ...cfg.runner, command: 'builtin', ssh_hosts: { runner: {} } };
+  const ad = new LocalRunnerAdapter(cfg, { repoDir: work, exec: sshLoopbackExec });
+  for (const host of ['local', 'runner']) {
+    git(origin, 'commit', '--allow-empty', '-m', host);
+    const tip = git(origin, 'rev-parse', 'HEAD'), refs = git(work, 'show-ref');
+    const result = await ad.checkMergeBase(host, work, head, tip, undefined, 'main');
+    assert.equal(result.merge_base, base, host);
+    assert.equal(result.is_ancestor, false, host);
+    assert.equal(git(work, 'rev-parse', 'HEAD'), head);
+    assert.equal(git(work, 'show-ref'), refs);
+    assert.equal(git(work, 'status', '--porcelain'), '');
+    assert.equal((await ad.checkMergeBase(host, work, head, tip, undefined, 'missing-target')).merge_base, base);
+    assert.equal((await ad.checkMergeBase(host, work, head, C, undefined, 'missing-target')).error, 'merge_base_fetch_failed');
+    assert.equal((await ad.checkMergeBase(host, work, head, C, undefined, 'main')).error, 'merge_base_fetch_failed', 'fetch did not obtain the exact snapshot');
+  }
+});
+
+test('merge gate retries fetch failures and requires a confirmed nonoverlap when the reviewed base changes', async (t) => {
+  const c = context(t);
+  const row = ticket(c, 'gate', { mr_iid: 42, mr_url: url });
+  reviewed(c, row, 'gitlab');
+  c.adapter.inspectWorktree = async () => ({ clean: true, head_sha: A, stash_count: 0, extra_ignored: [], status_text: '' });
+  c.adapter.probeTracker = async () => snapshotOf(row);
+  c.adapter.checkMergeBase = async () => ({ merge_base: null, is_ancestor: false, error: 'merge_base_fetch_failed' as const });
+  c.adapter.isAncestor = async () => true;
+  let merges = 0;
+  c.adapter.mergeMr = async () => { merges++; return { merged: true }; };
+  assert.deepEqual(await c.engine.approveMerge(row.id), { ok: false, reason: 'merge_base_fetch_failed' });
+  c.store.audit(row.id, 'auto_merge_skip', 'merge_base_fetch_failed', null, { rev: 1 });
+  assert.equal(classifyPlanScope(c, [row.id], { mergeTries: new Map() }).dead.has(row.id), false);
+  c.adapter.checkMergeBase = async () => ({ merge_base: C, is_ancestor: true });
+  for (const overlap of [true, null, false]) {
+    c.adapter.changedFilesOverlap = async () => overlap;
+    const res = await c.engine.approveMerge(row.id);
+    assert.equal(res.ok, overlap === false);
+    if (overlap === true) assert.equal(res.reason, 'merge_base');
+    if (overlap === null) assert.equal(res.reason, 'merge_base_unavailable');
+  }
+  assert.equal(merges, 1);
+});
+
+for (const kind of ['gitlab', 'github'] as const) test(`${kind} reconciles rebase/squash via manual and tracker sync only for matching branches`, async (t) => {
+  const c = context(t, kind);
+  c.adapter.isAncestor = async () => false;
+  c.adapter.inspectWorktree = async () => ({ clean: false, head_sha: null, stash_count: 0, extra_ignored: [], status_text: '' });
+  const manual = ticket(c, 'manual', { mr_iid: 42, mr_url: url });
+  const sync = ticket(c, 'sync', { mr_iid: 43, mr_url: url });
+  const source = ticket(c, 'source', { mr_iid: 44, mr_url: url });
+  const target = ticket(c, 'target', { mr_iid: 45, mr_url: url });
+  const snaps = [snapshotOf(manual, { state: 'merged', source_sha: C }), snapshotOf(sync, { state: 'merged', source_sha: C, source_branch: null }), snapshotOf(source, { state: 'merged', source_sha: A, source_branch: 'feat/other' }), snapshotOf(target, { state: 'merged', source_sha: C, target_branch: 'other' })];
+  c.adapter.probeTracker = async (_p, iid) => snaps.find((s) => s.iid === iid)!;
+  await runReconcile(c, { ticket_ids: [manual.id, source.id, target.id] }, { mutated: false });
+  const ident = c.probeIdentity = probeIdentityOf(c);
+  c.probeCache = new Map(snaps.map((snap) => [`${ident}:${snap.iid}`, { snap, at: Date.now() }]));
+  await syncInflight(c, 'autopilot');
+  for (const row of [manual, sync]) {
+    assert.equal(c.store.getTicket(row.id)?.state, 'merged');
+    assert.equal(c.store.why(row.id).find((e) => e.event_type === 'reconcile_indirect_merge')?.summary, `MR !${row.mr_iid} 已在远端合入（rebase/squash）`);
+  }
+  for (const row of [source, target]) assert.equal(c.store.getTicket(row.id)?.state, 'ready_to_merge');
+});
+
+function queueGc(c: Ctx, row: TicketRecord) {
+  c.store.putGc({ ticket_id: row.id, host: row.host, worktree: row.worktree, branch: row.branch, state: 'blocked', reason: 'missing_worktree', attempts: 1, updated_at: c.store.now() });
+  c.store.putCard({ id: `card:${row.id}:gc`, ticket_id: row.id, expected_revision: row.revision, kind: 'gc_blocked', title: 'GC', body: 'GC', options_json: null, decision: null, decided_at: null });
+}
+const gcOf = (c: Ctx, id: string) => c.store.db.prepare('SELECT state, reason FROM gc_queue WHERE ticket_id=?').get(id);
+
+test('GC acknowledges retired hosts only with evidence, and explicit prune_missing closes confirmed queue entries', async (t) => {
+  const c = context(t, 'local');
+  const retired = ticket(c, 'retired', { host: 'retired', state: 'merged' });
+  const unverified = ticket(c, 'unverified', { host: 'retired', state: 'merged' });
+  const missing = ticket(c, 'missing', { state: 'merged' });
+  const unmerged = ticket(c, 'unmerged', { host: 'retired' });
+  for (const row of [retired, unverified, missing, unmerged]) queueGc(c, row);
+  c.store.audit(retired.id, 'reconcile_indirect_merge', 'merged', null, { revision: 1, sha: A, merged: true });
+  c.adapter.inspectWorktree = async (host) => {
+    assert.equal(host, 'local', 'retired hosts are not contacted');
+    return { clean: false, missing: true, head_sha: null, stash_count: -1, extra_ignored: [], status_text: 'missing' };
+  };
+  c.adapter.resolveRef = async () => null;
+  c.adapter.isAncestor = async () => false;
+  c.adapter.removeWorktreeSafe = async () => assert.fail('metadata-only GC must not delete files');
+  assert.equal((await c.engine.gcWorktree(retired.id)).reason, 'decommissioned_host_pruned');
+  assert.equal((await c.engine.gcWorktree(unverified.id)).state, 'blocked');
+  for (const args of [{ prune_missing: true, confirm: true }, { prune_missing: true, dry_run: false }, { dry_run: false, confirm: true }]) {
+    await runGcPrune(c, { ...args, ticket_ids: [missing.id, unverified.id] }, { mutated: false });
+    assert.ok(c.store.listGc().filter((g) => [missing.id, unverified.id].includes(g.ticket_id)).every((g) => g.state === 'blocked'));
+  }
+  const flag = { mutated: false };
+  await runGcPrune(c, { dry_run: false, confirm: true, prune_missing: true }, flag);
+  assert.equal(flag.mutated, true);
+  for (const row of [unverified, missing]) {
+    assert.equal(gcOf(c, row.id)?.state, 'done');
+    assert.equal(gcOf(c, row.id)?.reason, 'pruned_missing');
+  }
+  assert.equal(gcOf(c, retired.id)?.reason, 'decommissioned_host_pruned');
+  assert.equal(gcOf(c, unmerged.id)?.state, 'blocked');
+  assert.deepEqual(c.store.listOpenCards().map((card) => card.ticket_id), [unmerged.id]);
+  assert.ok(c.store.why(missing.id).some((e) => e.event_type === 'gc_pruned'));
+});
+
+test('remote inspect and GC preserve configured ignored files and still block unexpected ignored files', async (t) => {
+  const dir = repo(t), wt = path.join(dir, '.git', 'fixture-worktree');
+  fs.writeFileSync(path.join(dir, '.gitignore'), '.hypothesis/\n.fixture-cache\n.extra\n');
+  git(dir, 'add', '.gitignore');
+  git(dir, 'commit', '-m', 'ignore caches');
+  const sha = git(dir, 'rev-parse', 'HEAD');
+  git(dir, 'worktree', 'add', '-b', 'feature', wt);
+  fs.mkdirSync(path.join(wt, '.hypothesis'));
+  fs.writeFileSync(path.join(wt, '.hypothesis', 'samples'), 'cache');
+  fs.writeFileSync(path.join(wt, '.fixture-cache'), 'cache');
+  fs.writeFileSync(path.join(wt, '.extra'), 'cache');
+  const cfg = loadConfig(dir);
+  cfg.runner = { ...cfg.runner, command: 'builtin', ssh_hosts: { runner: {} } };
+  cfg.gc = { ...cfg.gc, allowed_ignored_dirs: [...DEFAULT_ALLOWED_IGNORED_DIRS, '.fixture-cache'], extra_allowed_ignored_dirs: ['.fixture-cache'] };
+  const ad = new LocalRunnerAdapter(cfg, { repoDir: dir, exec: sshLoopbackExec });
+  assert.deepEqual((await ad.inspectWorktree('runner', wt)).extra_ignored, ['.extra']);
+  assert.equal((await ad.removeWorktreeSafe('runner', wt, 'feature', sha)).removed, false);
+  fs.unlinkSync(path.join(wt, '.extra'));
+  assert.equal((await ad.removeWorktreeSafe('runner', wt, 'feature', sha)).removed, true);
+});
+
+test('large review diff promotes full coverage without admitting the author family', async (t) => {
+  const c = context(t, 'local'), dir = c.cwd;
+  const base = git(dir, 'rev-parse', 'HEAD');
+  fs.writeFileSync(path.join(dir, 'large.txt'), 'x'.repeat(8192));
+  git(dir, 'add', 'large.txt'); git(dir, 'commit', '-m', 'large patch');
+  const head = git(dir, 'rev-parse', 'HEAD');
+  c.engine.reviewPool = ['narrow', 'same-family', 'wide', 'worktree'];
+  c.engine.executors = {
+    narrow: { command: process.execPath, family: 'claude', review_diff_mode: 'inline', review_diff_max_bytes: 1024 },
+    'same-family': { command: process.execPath, family: 'openai', review_diff_mode: 'worktree' },
+    wide: { command: process.execPath, family: 'claude', review_diff_mode: 'inline', review_diff_max_bytes: 16384 },
+    worktree: { command: process.execPath, family: 'gemini', review_diff_mode: 'worktree' },
+  };
+  const seen: string[] = [];
+  c.adapter.start = async (r) => { seen.push(r.executor); return { schema_version: 1, dispatch_id: r.dispatch_id, remote: 'alive', kind: 'started' }; };
+  const begin = (id: string, from = base, to = head) => {
+    const wt = path.join(dir, '.git', `review-${id}`);
+    git(dir, 'worktree', 'add', '--detach', wt, to);
+    return c.engine.beginReviews(ticket(c, id, { state: 'queued', worktree: wt, base_sha: from, head_sha: to, reviewed_sha: null }).id);
+  };
+  assert.deepEqual((await begin('wide')).executors, ['wide']);
+  c.engine.executors.wide!.review_diff_max_bytes = 2048;
+  assert.deepEqual((await begin('full')).executors, ['worktree']);
+  fs.writeFileSync(path.join(dir, 'small.txt'), 'small\n');
+  git(dir, 'add', 'small.txt'); git(dir, 'commit', '-m', 'small patch');
+  assert.deepEqual((await begin('small', head, git(dir, 'rev-parse', 'HEAD'))).executors, ['narrow']);
+  assert.deepEqual(seen, ['wide', 'worktree', 'narrow']);
+});
+
+test('autopilot resumes ready tickets within campaign streams and completes merge and GC', (t) => {
+  const c = context(t, 'local'), dir = c.cwd;
+  const base = git(dir, 'rev-parse', 'HEAD');
+  for (const stream of ['in', 'out']) {
+    const wt = path.join(dir, '.git', `ready-${stream}`), branch = `feat/${stream}`;
+    git(dir, 'worktree', 'add', '-b', branch, wt);
+    git(wt, 'commit', '--allow-empty', '-m', stream);
+    const head = git(wt, 'rev-parse', 'HEAD');
+    reviewed(c, ticket(c, stream, { stream_id: stream, worktree: wt, branch, base_sha: base, head_sha: head, reviewed_sha: head }), 'local');
+  }
+  const resume = () => {
+    const out = execFileSync(process.execPath, [path.resolve('dist/hooks.mjs'), 'autopilot', '--cwd', dir, '--interval', '250', '--max-minutes', '1', '--json'], { encoding: 'utf8', shell: false, windowsHide: true, timeout: 45_000, stdio: ['ignore', 'pipe', 'pipe'] });
+    assert.equal(JSON.parse(out.trim().split(/\r?\n/).at(-1)!).outcome, 'completed');
+  };
+  c.store.setMetaJson('campaign_plan', { goal: 'resume', streams: [{ id: 'in' }] });
+  resume();
+  assert.equal(c.store.getTicket('in')?.state, 'merged');
+  assert.equal(c.store.getTicket('out')?.state, 'ready_to_merge');
+  assert.equal(gcOf(c, 'in')?.state, 'done');
+  c.store.setMetaJson('campaign_plan', { goal: 'resume remaining' });
+  resume();
+  assert.equal(c.store.getTicket('out')?.state, 'merged');
+});

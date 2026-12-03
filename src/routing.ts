@@ -7,6 +7,8 @@ import { SANDBOX_INIT, bayesHistory, scorecardHistory } from './scorecard.ts';
 import { effectiveExecutors, isSha40, normalizeFamilyName, resolveExecutorFamily, type DispatchRecord, type DispatchObservation, type RoutingConfig, type SessionPolicy, type Sha40, type TicketRecord } from './types.ts';
 import { pendingLines, redactAuditText, type EngineAudit, type EngineGates } from './verify-gate.ts';
 import { startEscalationArbitration } from './runbook.ts';
+import { readReviewDiffBytes } from './adapter-tracker.ts';
+import { diffCap, executorPreset } from './runner-shared.ts';
 import { reviewCap as runReviewCap, reviewCapDiffStat as readReviewCapDiffStat } from './engine-merge.ts';
 export { DEF_REV_POOL, familyOf, reviewExecutors } from './types.ts';
 export { FULL_SUMMARY_MAX, extractReviewBlockers, trustedSummaryPath } from './review-prompt.ts';
@@ -280,10 +282,10 @@ export class EngineRouting {
     } finally { this.engine.starting.delete(d.dispatch_id); this.engine.unstarted.delete(d.dispatch_id); }
   }
   /** none → []；按家族去重并跳过冷却期与超红线执行器后，standard/matt/single 需 1 个、dual 需 2 个异族审查器。 */
-  selectReviewers(author: string | ReadonlySet<string> | null | undefined, includeFrozen = false, host?: string, tags?: string[], ignoreTelemetry = false, ticket?: TicketRecord, ignoreCooldown = false): string[] {
-    return this.reviewSelection(author, includeFrozen, host, tags, ignoreTelemetry, ticket, ignoreCooldown).executors;
+  selectReviewers(author: string | ReadonlySet<string> | null | undefined, includeFrozen = false, host?: string, tags?: string[], ignoreTelemetry = false, ticket?: TicketRecord, ignoreCooldown = false, diffBytes: number | null = null): string[] {
+    return this.reviewSelection(author, includeFrozen, host, tags, ignoreTelemetry, ticket, ignoreCooldown, diffBytes).executors;
   }
-  private reviewSelection(author: string | ReadonlySet<string> | null | undefined, includeFrozen = false, host?: string, tags?: string[], ignoreTelemetry = false, ticket?: TicketRecord, ignoreCooldown = false) {
+  private reviewSelection(author: string | ReadonlySet<string> | null | undefined, includeFrozen = false, host?: string, tags?: string[], ignoreTelemetry = false, ticket?: TicketRecord, ignoreCooldown = false, diffBytes: number | null = null) {
     const empty = { executors: [] as string[], eligible: [] as string[], concurrencyCapped: [] as string[], cooldownUntil: null as string | null, pin: undefined as string | undefined };
     if (this.engine.workflow.review_mode === 'none') return empty;
     const pol = this.store.getMetaJson<SessionPolicy>(this.engine.policyKey);
@@ -294,6 +296,14 @@ export class EngineRouting {
     const ranked = this.rankCandidates('review', [...(pin ? [pin] : []), ...this.engine.reviewPool], { host, tags, pin, boost, authorFams, includeFrozen, ignoreTelemetry, ignoreCooldown }, ticket);
     let cands = ranked.ordered;
     if (!cands.length && ranked.telCapped.length && this.engine.routing.on_all_capped === 'fallback_lowest') cands = [...ranked.telCapped].sort((a, b) => a.used - b.used).map((x) => x.ex);
+    if (diffBytes != null) {
+      const specs = effectiveExecutors(this.engine.executors, this.engine.sshHosts, host);
+      const truncates = (ex: string) => {
+        const spec = specs[ex] ?? executorPreset(ex);
+        return Number(spec?.review_diff_mode === 'inline' && diffCap(spec) < diffBytes);
+      };
+      cands = [...cands].sort((a, b) => truncates(a) - truncates(b));
+    }
     const seen = new Set<string>(), eligible: string[] = [];
     for (const ex of cands) {
       const fam = this.fam(ex, host);
@@ -414,7 +424,8 @@ export class EngineRouting {
     const resolvedKind = t.mr_iid != null && tr?.kind && tr.kind !== 'local' ? tr.kind : (detected ?? (t.mr_iid == null && !this.engine.project ? 'local' : this.engine.trackerKind));
     const mrHost = t.mr_iid != null ? (urlHostname(tr?.url) ?? urlHostname(t.mr_url)) : null;
     const boundTarget = t.mr_iid != null && tr?.target_branch ? tr.target_branch : t.target_branch;
-    const anchorTip = tr && isSha40(tr.target_tip) ? tr.target_tip : t.base_sha, bound = await this.adapter.checkMergeBase?.(t.host, t.worktree, insp.head_sha, anchorTip, t.mr_iid ?? undefined);
+    const anchorTip = tr && isSha40(tr.target_tip) ? tr.target_tip : t.base_sha, bound = await this.adapter.checkMergeBase?.(t.host, t.worktree, insp.head_sha, anchorTip, undefined, boundTarget);
+    if (bound?.error) return { ok: false, reason: bound.error };
     if (this.engine.workflow.review_mode === 'none') {
       const ready = this.store.tx(() => {
         const cur = this.gates.reviewCandidate(t, rev);
@@ -426,13 +437,22 @@ export class EngineRouting {
       });
       return ready ? { ok: true, executors: [] } : { ok: false, reason: 'stale_or_busy' };
     }
+    const reviewRound = t.review_fails + 1;
+    const fullReviewBase = isSha40(bound?.merge_base) ? bound.merge_base : anchorTip;
+    const isIncremental = Boolean(t.review_fails >= 1 && prevFail?.head && prevFail.head !== insp.head_sha && await this.adapter.isAncestor?.(t.host, t.worktree, prevFail.head, insp.head_sha).catch(() => false));
+    const diffBase = isIncremental ? prevFail!.head! : fullReviewBase;
+    const specs = effectiveExecutors(this.engine.executors, this.engine.sshHosts, t.host);
+    const hasInline = [...this.engine.reviewPool, this.store.getMetaJson<SessionPolicy>(this.engine.policyKey)?.review_pin ?? ''].some((ex) => (specs[ex] ?? executorPreset(ex))?.review_diff_mode === 'inline');
+    const diffBytes = !hasInline ? null : this.adapter.reviewDiffBytes
+      ? await this.adapter.reviewDiffBytes(t.host, t.worktree, diffBase, insp.head_sha).catch(() => null)
+      : t.host === 'local' ? readReviewDiffBytes(t.worktree, diffBase, insp.head_sha) : null;
     const tags = this.ticketTags(t);
     const authorFams = this.implAuthorFamilies(t);
-    const picked = this.reviewSelection(authorFams, false, t.host, tags, false, t);
+    const picked = this.reviewSelection(authorFams, false, t.host, tags, false, t, false, diffBytes);
     const executors = picked.executors;
     if (!executors.length && picked.concurrencyCapped.length) return { ok: false, reason: 'max_concurrency_reached' };
     if (!executors.length) {
-      const structural = this.selectReviewers(authorFams, true, t.host, tags, true, t, true);
+      const structural = this.selectReviewers(authorFams, true, t.host, tags, true, t, true, diffBytes);
       if (structural.length) {
         const untils = structural.map((ex) => this.isFrozen(ex, t.host)).filter((u): u is string => Boolean(u)).sort();
         const until = untils[0] ?? picked.cooldownUntil ?? new Date(Date.now() + 60_000).toISOString();
@@ -453,14 +473,6 @@ export class EngineRouting {
         return true;
       });
       return marked ? { ok: false, reason: 'self_review' } : { ok: false, reason: 'stale_or_busy' };
-    }
-    const reviewRound = t.review_fails + 1;
-    const fullReviewBase = (bound && isSha40(bound.merge_base)) ? bound.merge_base : (isSha40(anchorTip) ? anchorTip : t.base_sha);
-    let isIncremental = false;
-    let diffBase = fullReviewBase;
-    if (t.review_fails >= 1 && prevFail?.head && prevFail.head !== insp.head_sha && this.adapter.isAncestor) {
-      isIncremental = Boolean(await this.adapter.isAncestor(t.host, t.worktree, prevFail.head, insp.head_sha).catch(() => false));
-      if (isIncremental) diffBase = prevFail.head;
     }
     const batchLimit = maxParallel != null && maxParallel >= 1 ? Math.min(executors.length, Math.floor(maxParallel)) : executors.length;
     let actualBatch: string[] = [];

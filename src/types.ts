@@ -176,12 +176,13 @@ export interface TrackSummary {
 export interface TrackerSnapshot {
   schema_version: 1; kind?: 'gitlab' | 'github' | 'local'; project: string; iid: number; url: string; state: 'opened' | 'merged' | 'closed' | 'unknown';
   source_sha: Sha40 | null; result_sha: Sha40 | null; target_tip: Sha40 | null; target_branch?: string | null; source_branch?: string | null;
-  ci_state: 'pending' | 'running' | 'success' | 'failed' | 'unknown'; ci_head_sha: Sha40 | null;
+  ci_state: 'pending' | 'running' | 'success' | 'failed' | 'unknown'; ci_head_sha: Sha40 | null; merge_status?: string | null;
 }
 export interface WorktreeInspection { clean: boolean; head_sha: Sha40 | null; stash_count: number; extra_ignored: string[]; status_text: string; missing?: boolean; }
 export interface RemoveWorktreeResult { removed: boolean; deferred?: boolean; error?: string; pending_drop?: { common: string; branch: string; head: Sha40 }; }
-export type PublishMrCode = 'hook_failed' | 'push_auth' | 'tracker_auth' | 'head_mismatch' | 'dirty' | 'unsupported' | 'failed';
-export interface PublishMrResult { ok: boolean; iid?: number; url?: string; code?: PublishMrCode; error?: string; guidance?: string }
+export interface MergeBaseResult { merge_base: Sha40 | null; is_ancestor: boolean; mr_head_contains?: boolean; error?: 'merge_base_fetch_failed' | 'merge_base_unavailable' }
+export type PublishMrCode = 'hook_failed' | 'push_auth' | 'tracker_auth' | 'head_mismatch' | 'dirty' | 'unsupported' | 'auth_revoked' | 'failed';
+export interface PublishMrResult { ok: boolean; iid?: number; url?: string; code?: PublishMrCode; exit_code?: number | null; error?: string; guidance?: string }
 export interface RunnerAdapter {
   start(req: DispatchRequest): Promise<DispatchObservation>;
   status(dispatchId: string, host: string, receiptPath?: string): Promise<DispatchObservation>;
@@ -198,8 +199,9 @@ export interface RunnerAdapter {
   mergeMr?(project: string, iid: number, expectedSha: Sha40, guard?: () => boolean): Promise<{ merged: boolean; error?: string }>;
   mergeLocal?(host: string, worktree: string, branch: string, targetBranch: string, expectedSha: Sha40, guard?: () => boolean): Promise<{ merged: boolean; error?: string }>;
   isAncestor?(host: string, worktree: string, sha: Sha40, targetRef: string): Promise<boolean>;
-  checkMergeBase?(host: string, worktree: string, headSha: Sha40, targetTip: Sha40, mrIid?: number): Promise<{ merge_base: Sha40 | null; is_ancestor: boolean; mr_head_contains?: boolean }>;
+  checkMergeBase?(host: string, worktree: string, headSha: Sha40, targetTip: Sha40, mrIid?: number, targetBranch?: string): Promise<MergeBaseResult>;
   changedFilesOverlap?(host: string, worktree: string, baseSha: Sha40, headA: Sha40, headB: Sha40): Promise<boolean | null>;
+  reviewDiffBytes?(host: string, worktree: string, base: Sha40, head: Sha40): Promise<number | null>;
   findMrByBranch?(project: string, sourceBranch: string, targetBranch: string): Promise<{ iid: number; url: string; source_sha?: Sha40 | null; target_branch?: string | null } | null>;
   publishMr?(host: string, worktree: string, project: string, branch: string, targetBranch: string, expectedSha: Sha40, title: string, body: string, guard?: () => boolean): Promise<PublishMrResult>;
   fetchMrDetail?(project: string, iid: number): Promise<MrDetail | null>;
@@ -296,7 +298,7 @@ export interface HufuConfig {
   gc: GcConfig; config_meta?: ConfigMeta;
 }
 
-export const DEFAULT_ALLOWED_IGNORED_DIRS = ['.venv', 'node_modules', '.direnv', '__pycache__', 'dist', 'build', '.pytest_cache', '.mypy_cache', '.ruff_cache', '.vitest', 'coverage', '.coverage', 'htmlcov', '.eslintcache', 'test-results', 'playwright-report', '.cache', '.parcel-cache', '.husky', '.next', '.nuxt', '.turbo', 'out'] as const;
+export const DEFAULT_ALLOWED_IGNORED_DIRS = ['.venv', 'node_modules', '.direnv', '__pycache__', 'dist', 'build', '.pytest_cache', '.hypothesis', '.mypy_cache', '.ruff_cache', '.vitest', 'coverage', '.coverage', 'htmlcov', '.eslintcache', 'test-results', 'playwright-report', '.cache', '.parcel-cache', '.husky', '.next', '.nuxt', '.turbo', 'out'] as const;
 export const DEF_DIRS: readonly string[] = DEFAULT_ALLOWED_IGNORED_DIRS;
 
 const PROJECT_RE = /^[A-Za-z0-9._-]+(?:\/[A-Za-z0-9._-]+)+$/;

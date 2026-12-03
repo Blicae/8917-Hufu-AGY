@@ -380,7 +380,7 @@ export class LocalRunnerAdapter extends TrackerOps implements RunnerAdapter {
   async inspectWorktree(host: string, worktree: string, allowedIgnored?: string[]): Promise<WorktreeInspection & { link_shell?: string[] }> {
     const allowed = allowedIgnored ?? this.cfg.gc.allowed_ignored_dirs;
     if (host !== 'local') {
-      const r = await this.runner('inspect', { host, worktree, allowed_ignored_dirs: allowed });
+      const r = await this.runner('inspect', { host, worktree, allowed_ignored_dirs: allowed, extra_allowed_ignored_dirs: this.cfg.gc.extra_allowed_ignored_dirs });
       const d = !r.timedOut && r.code === 0 ? parseJson(r.stdout) : undefined;
       if (!d || typeof d !== 'object') return { clean: false, head_sha: null, stash_count: -1, extra_ignored: [], status_text: (r.stderr || (r.timedOut ? 'inspect timeout' : 'inspect failed')).trim() };
       return { clean: d.clean === true, head_sha: shaOf(d.head_sha), stash_count: typeof d.stash_count === 'number' ? d.stash_count : -1, extra_ignored: Array.isArray(d.extra_ignored) ? d.extra_ignored.map(String) : [], status_text: typeof d.status_text === 'string' ? d.status_text : '', ...(d.missing === true ? { missing: true } : {}) };
@@ -445,7 +445,7 @@ export class LocalRunnerAdapter extends TrackerOps implements RunnerAdapter {
       if (keepBranch && this.cfg.runner.command !== 'builtin') return { removed: false, error: 'external_runner_keep_branch_unsupported' };
       const g0 = guard ? guard() : true;
       if (g0 === false) return { removed: false, error: 'auth_revoked' };
-      const r = await this.runner('gc', { host, worktree, branch, target_branch: this.cfg.tracker.target_branch, ...(expectedSha ? { expected_sha: expectedSha } : {}), ...(forceDirty ? { force_dirty: true } : {}), ...(keepBranch ? { keep_branch: true } : {}), allowed_ignored_dirs: Array.isArray(g0) ? g0 : allowed });
+      const r = await this.runner('gc', { host, worktree, branch, target_branch: this.cfg.tracker.target_branch, ...(expectedSha ? { expected_sha: expectedSha } : {}), ...(forceDirty ? { force_dirty: true } : {}), ...(keepBranch ? { keep_branch: true } : {}), allowed_ignored_dirs: Array.isArray(g0) ? g0 : allowed, extra_allowed_ignored_dirs: this.cfg.gc.extra_allowed_ignored_dirs });
       if (r.timedOut) return { removed: false, deferred: true, error: 'gc timeout' };
       const d = parseJson(r.stdout);
       if (d && typeof d === 'object' && typeof d.removed === 'boolean') return d.removed && r.code === 0 ? { removed: true } : { removed: false, ...(d.deferred ? { deferred: true } : {}), error: typeof d.error === 'string' ? d.error : 'remote gc failed' };
