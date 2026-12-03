@@ -7,7 +7,7 @@ import { readProcessCommand } from './runner-shared.ts';
 import { redactSecrets } from './hooks.ts';
 import type { HufuStore } from './store.ts';
 import { buildTicketSummaryLedger, classifyFailureKind, parseGitShortstat, type LedgerEntry } from './token-ledger.ts';
-import { appendLedgerOnce, dispatchLedgerEntry, ledgerMetaKey } from './ledger-tiering.ts';
+import { appendLedgerOnce, dispatchLedgerEntry, ledgerMetaKey, readBackedLedgerMarkers } from './ledger-tiering.ts';
 import { pruneTerminalRuns } from './runs-gc.ts';
 import { autoMergeReadyTickets, bindMr, markClosed, markMerged, reconcileReadyTicketMrs } from './mr-autopublish.ts';
 import { scopedTickets, syncBoundTrackerIssuesBestEffort } from './tracker-sync.ts';
@@ -371,20 +371,19 @@ function recordDispatchLedger(c: Ctx, row: DispatchRecord, obs?: DispatchObserva
   ));
 }
 /** 补写扫描：以分片实行为准修复终态入库前后的账本中断，包括旧版只有标记的空账。 */
-function backfillLedgerEntries(c: Ctx): void {
+function appendMergedTicketSummaries(c: Ctx): void {
+  let settled: Set<string>;
   try {
-    const rows = c.store.db.prepare(`SELECT dispatch_id FROM dispatches WHERE finished_at IS NOT NULL ORDER BY rowid DESC LIMIT 200`).all() as Array<{ dispatch_id: string }>;
+    settled = readBackedLedgerMarkers(c.store);
+    const rows = c.store.db.prepare('SELECT dispatch_id FROM dispatches WHERE finished_at IS NOT NULL ORDER BY rowid').all() as Array<{ dispatch_id: string }>;
     for (const { dispatch_id } of rows) {
+      if (settled.has(ledgerMetaKey.dispatch(dispatch_id))) continue;
       const row = c.store.dispatch(dispatch_id);
       if (row?.finished_at) recordDispatchLedger(c, row);
     }
-  } catch { /* 账本补写失败不阻塞对账，下一轮重试。 */ }
-}
-
-function appendMergedTicketSummaries(c: Ctx): void {
-  backfillLedgerEntries(c);
+  } catch { return; } // 账本补写失败不阻塞对账，下一轮重试。
   for (const ticket of scopedTickets(c)) {
-    if (ticket.state !== 'merged') continue;
+    if (ticket.state !== 'merged' || settled.has(ledgerMetaKey.ticket(ticket.id))) continue;
     try {
       ledgerOnce(c, ledgerMetaKey.ticket(ticket.id), () => {
         const dispatches = c.store.db.prepare('SELECT * FROM dispatches WHERE ticket_id=? ORDER BY rowid').all(ticket.id) as unknown as DispatchRecord[];
@@ -408,7 +407,7 @@ function appendMergedTicketSummaries(c: Ctx): void {
 async function ingestTerminal(c: Ctx, obs: DispatchObservation): Promise<void> {
   try { await c.engine.ingest(obs); }
   finally {
-    // 两个 MCP 进程可能同时拿到同一条在飞记录；读侧按幂等键去重。SQLite 已完成终态，账本失败不阻塞对账，补写扫描下一轮接管。
+    // SQLite 已完成终态；账本写入以幂等键串行去重，失败由下一轮补写扫描接管。
     try {
       const row = c.store.dispatch(obs.dispatch_id);
       if (row?.finished_at) recordDispatchLedger(c, row, obs);

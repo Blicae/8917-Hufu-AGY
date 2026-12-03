@@ -14,13 +14,14 @@ import { openCtx } from '../src/mcp-snapshot.ts';
 import { readLedgerEntries, type TokenLedgerEntry } from '../src/token-ledger.ts';
 import type { DispatchRecord, TicketRecord } from '../src/types.ts';
 
-const BASE = 'a'.repeat(40), DAY = 86_400_000;
+const BASE = 'a'.repeat(40);
 // 以真实时钟为基准取“前月 / 上月 / 当月 / 下个月”，追加时的自动收口不受测试运行日期影响。
 const NOW = new Date();
 const CURRENT = ledgerMonth(NOW.toISOString());
-const PREV = ledgerMonth(new Date(NOW.getTime() - 30 * DAY).toISOString());
-const EARLIER = ledgerMonth(new Date(NOW.getTime() - 60 * DAY).toISOString());
-const NEXT_AT = new Date(NOW.getTime() + 32 * DAY);
+const monthAt = (offset: number): Date => new Date(Date.UTC(NOW.getUTCFullYear(), NOW.getUTCMonth() + offset, 1));
+const PREV = ledgerMonth(monthAt(-1).toISOString());
+const EARLIER = ledgerMonth(monthAt(-2).toISOString());
+const NEXT_AT = monthAt(1);
 
 function entry(over: Partial<TokenLedgerEntry> = {}): TokenLedgerEntry {
   return {
@@ -79,48 +80,81 @@ test('a late entry for an already compacted month is merged, never dropped', (t)
   assert.deepEqual(readAllLedgerEntries(dir), [first, late]);
 });
 
-test('concurrent processes never lose late rows while compacting a closed month', async (t) => {
+test('two processes recovering an abandoned lock cannot lose a late row during compaction', async (t) => {
   const dir = tmpDir(t), ledger = path.join(dir, 'ledger');
   fs.mkdirSync(ledger, { recursive: true });
-  const rows = Array.from({ length: 8000 }, (_, i) => ({ ...inMonth(PREV, { dispatch_id: `bulk-${i}` }), future_payload: `${i}`.repeat(2048) }));
-  fs.writeFileSync(path.join(ledger, `${PREV}.jsonl`), `${rows.map((e) => JSON.stringify(e)).join('\n')}\n`);
+  const first = inMonth(PREV, { dispatch_id: 'first' }), late = inMonth(PREV, { dispatch_id: 'late' });
+  fs.writeFileSync(path.join(ledger, `${PREV}.jsonl`), `${JSON.stringify(first)}\n`);
   const moduleUrl = pathToFileURL(path.resolve('src/ledger-tiering.ts')).href;
-  const ready = path.join(dir, 'ready'), go = path.join(dir, 'go'), late = inMonth(PREV, { dispatch_id: 'late-during-compaction' });
   const launch = (source: string) => {
-    const child = spawn(process.execPath, ['--input-type=module', '--eval', source], { stdio: ['ignore', 'ignore', 'pipe'] });
+    const child = spawn(process.execPath, ['--input-type=module', '--eval', `
+      import fs from 'node:fs';
+      import path from 'node:path';
+      import { appendLedgerOnce, compactClosedMonths } from ${JSON.stringify(moduleUrl)};
+      const dir = ${JSON.stringify(dir)};
+      const compact = () => compactClosedMonths(dir, new Date(${JSON.stringify(NOW.toISOString())}));
+      const signal = (name) => fs.writeFileSync(path.join(dir, name), '');
+      const pause = (until) => {
+        const end = Date.now() + 5000;
+        while (!fs.existsSync(path.join(dir, until))) {
+          if (Date.now() >= end) throw new Error('timed out waiting for ' + until);
+          Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 5);
+        }
+      };
+      ${source}
+    `], { stdio: ['ignore', 'ignore', 'pipe'] });
+    t.after(() => { if (child.exitCode === null && child.signalCode === null) child.kill(); });
     let stderr = '';
     child.stderr.setEncoding('utf8');
     child.stderr.on('data', (chunk) => { stderr += chunk; });
-    return { child, stderr: () => stderr };
+    return { exit: new Promise<number | null>((resolve, reject) => { child.on('error', reject); child.on('close', resolve); }), stderr: () => stderr };
   };
-  const writer = launch(`
-    import fs from 'node:fs';
-    import { appendTieredLedgerEntry } from ${JSON.stringify(moduleUrl)};
-    appendTieredLedgerEntry(${JSON.stringify(dir)}, ${JSON.stringify(entry({ dispatch_id: 'warm-up' }))});
-    fs.writeFileSync(${JSON.stringify(ready)}, '');
-    const timer = setInterval(() => {
-      if (!fs.existsSync(${JSON.stringify(go)})) return;
-      clearInterval(timer);
-      appendTieredLedgerEntry(${JSON.stringify(dir)}, ${JSON.stringify(late)});
-    }, 2);
+  const crashed = launch(`
+    const write = fs.writeFileSync;
+    fs.writeFileSync = (file, ...args) => {
+      if (String(file).includes('.jsonl.gz.tmp-')) process.exit(42);
+      return write(file, ...args);
+    };
+    compact();
   `);
-  const exited = (child: ReturnType<typeof launch>) => new Promise<number | null>((resolve, reject) => {
-    child.child.on('error', reject);
-    child.child.on('close', resolve);
-  });
-  const writerExit = exited(writer);
-  const waitFor = async (found: () => boolean) => {
-    for (let i = 0; i < 2000 && !found(); i++) await new Promise((resolve) => setTimeout(resolve, 2));
-    assert.ok(found(), 'timed out waiting for child process coordination');
+  assert.equal(await crashed.exit, 42, crashed.stderr());
+  const writer = launch(`
+    const unlink = fs.unlinkSync;
+    fs.unlinkSync = (file) => {
+      if (String(file).includes('.writer.lock')) {
+        fs.unlinkSync = unlink;
+        signal('saw-stale');
+        pause('resume-reap');
+        const wait = Atomics.wait;
+        Atomics.wait = (...args) => { signal('writer-waiting'); return wait(...args); };
+      }
+      return unlink(file);
+    };
+    appendLedgerOnce(dir, ${JSON.stringify(late)}, () => signal('marked'));
+  `);
+  const waitFor = async (...names: string[]) => {
+    const found = () => names.some((name) => fs.existsSync(path.join(dir, name)));
+    const end = Date.now() + 5000;
+    while (!found() && Date.now() < end) await new Promise((resolve) => setTimeout(resolve, 5));
+    assert.ok(found(), `timed out waiting for ${names.join(' or ')}`);
   };
-  await waitFor(() => fs.existsSync(ready));
-  const compactor = launch(`import { compactClosedMonths } from ${JSON.stringify(moduleUrl)}; compactClosedMonths(${JSON.stringify(dir)}, new Date(${JSON.stringify(NOW.toISOString())}));`);
-  const compactorExit = exited(compactor);
-  await waitFor(() => fs.readdirSync(ledger).some((name) => name.startsWith(`${PREV}.jsonl.gz.tmp-`)));
-  fs.writeFileSync(go, '');
-  assert.equal(await writerExit, 0, writer.stderr());
-  assert.equal(await compactorExit, 0, compactor.stderr());
-  assert.equal(readAllLedgerEntries(dir).filter((e) => e.dispatch_id === 'late-during-compaction').length, 1);
+  await waitFor('saw-stale');
+  const compactor = launch(`
+    const rename = fs.renameSync;
+    fs.renameSync = (from, to) => {
+      if (String(to).endsWith('.jsonl.gz')) { signal('snapshot-taken'); pause('publish'); }
+      return rename(from, to);
+    };
+    compact();
+  `);
+  await waitFor('snapshot-taken');
+  fs.writeFileSync(path.join(dir, 'resume-reap'), '');
+  await waitFor('writer-waiting', 'marked');
+  fs.writeFileSync(path.join(dir, 'publish'), '');
+  assert.equal(await compactor.exit, 0, compactor.stderr());
+  assert.equal(await writer.exit, 0, writer.stderr());
+  assert.ok(fs.existsSync(path.join(dir, 'marked')));
+  assert.deepEqual(ids(dir), ['first', 'late']);
 });
 
 test('legacy single file, plain shard and gzip shard merge with idempotent dedup', (t) => {
@@ -222,6 +256,29 @@ test('appendLedgerOnce writes the file before the marker and only restores the m
   assert.equal(readAllLedgerEntries(dir).length, 2);
 });
 
+test('retry repairs a stale rollup before restoring the SQLite marker', (t) => {
+  const dir = tmpDir(t), second = entry({ dispatch_id: 'after-crash' });
+  appendTieredLedgerEntry(dir, entry());
+  const rename = fs.renameSync;
+  const fault = t.mock.method(fs, 'renameSync', (from: fs.PathLike, to: fs.PathLike) => {
+    if (String(to).endsWith('rollup.json')) throw new Error('interrupted before publishing rollup');
+    rename(from, to);
+  });
+  assert.throws(() => appendLedgerOnce(dir, second, () => assert.fail('premature marker')), /interrupted before publishing rollup/);
+  fault.mock.restore();
+  assert.deepEqual(ids(dir), ['d-1', 'after-crash']);
+  const stale = readLedgerRollup(dir)!;
+  assert.notDeepEqual(stale.months, buildLedgerRollup(readAllLedgerEntries(dir), stale.generated_at).months);
+  let marked = false;
+  assert.equal(appendLedgerOnce(dir, second, () => {
+    const disk = readLedgerRollup(dir)!;
+    assert.deepEqual(disk, buildLedgerRollup(readAllLedgerEntries(dir), disk.generated_at));
+    marked = true;
+  }), 'duplicate');
+  assert.ok(marked);
+  assert.equal(readLedgerEntries(path.join(dir, 'ledger', `${CURRENT}.jsonl`)).length, 2);
+});
+
 function workspace(t: TestContext) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hufu-tier-ctx-'));
   const env = { HUFU_DB_PATH: path.join(dir, 'hufu.sqlite'), HUFU_USER_CONFIG: path.join(dir, 'user.json') };
@@ -290,4 +347,25 @@ test('restart backfills a terminal dispatch whose ledger write was lost, and hea
   assert.deepEqual(ids(dir).sort(), healthy);
   assert.ok(fs.readFileSync(shard, 'utf8').endsWith('\n'));
   assert.ok(c.store.db.prepare('SELECT 1 FROM meta WHERE key=?').get(marker), 'marker restored');
+});
+
+test('reconciliation repairs marked and unmarked gaps behind 200 newer terminal dispatches', async (t) => {
+  const { c, dir } = workspace(t);
+  const at = NOW.toISOString();
+  runningTicket(c, dir, 'old-marked');
+  const base = c.store.dispatch('old-marked')!;
+  c.store.db.prepare("UPDATE dispatches SET state='done', finished_at=? WHERE dispatch_id=?").run(at, base.dispatch_id);
+  c.store.insertDispatch({ ...base, dispatch_id: 'old-unmarked', state: 'done', finished_at: at });
+  const mark = c.store.db.prepare('INSERT INTO meta(key,value) VALUES (?,?)');
+  mark.run(ledgerMetaKey.dispatch(base.dispatch_id), JSON.stringify(at));
+  const newer = Array.from({ length: 200 }, (_, i) => entry({ dispatch_id: `newer-${i}` }));
+  c.store.tx(() => {
+    for (const row of newer) {
+      c.store.insertDispatch({ ...base, dispatch_id: row.dispatch_id, state: 'done', finished_at: at });
+      mark.run(ledgerMetaKey.dispatch(row.dispatch_id), JSON.stringify(at));
+    }
+  });
+  fs.writeFileSync(path.join(dir, 'usage-ledger.jsonl'), newer.map((row) => `${JSON.stringify(row)}\n`).join(''));
+  await syncInflight(c);
+  assert.deepEqual(ids(dir), [...newer.map((row) => row.dispatch_id), 'old-marked', 'old-unmarked']);
 });
