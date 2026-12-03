@@ -386,8 +386,8 @@ test('replayVerifyPatch stops at the engine budget, checks scope only when no co
   // 预算内跑不完的命令：按预算耗尽收口（引擎截止时间，不归咎票据），后续命令不再执行，裁判工作树照常清理。
   const cut = await verify([[process.execPath, '-e', 'setTimeout(() => {}, 30_000)'], [process.execPath, '-e', 'process.exit(0)']], { timeoutMs: 1500 });
   assert.equal(cut?.ok, false);
-  assert.equal(cut?.budget_exhausted, true);
-  assert.equal(cut?.verifier_cleaned, true);
+  assert.equal(cut?.budget_exhausted, true, JSON.stringify(cut));
+  assert.equal(cut?.verifier_cleaned, true, JSON.stringify(cut));
   assert.equal(worktreeCount(repo), 1);
   // 被时限掐断的命令带回 timedOut，区别于真实的非零退出。
   const slow = await runVerifyCommand(repo, [process.execPath, '-e', 'setTimeout(() => {}, 5000)'], 300);
