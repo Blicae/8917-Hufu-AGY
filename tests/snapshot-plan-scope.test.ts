@@ -141,6 +141,18 @@ test('snapshot passes through mcp_drift, coding tiers, today events and empty re
   assert.equal(s.today_events_count, (c.store.db.prepare(`SELECT COUNT(*) AS c FROM audit_log WHERE created_at>=?`).get(todayStart) as { c: number }).c);
 });
 
+test('today_events_count stays inside the local day while events_total keeps older audit rows', (t) => {
+  const c = isolate(t);
+  const before = snapshot(c);
+  const insert = c.store.db.prepare(`INSERT INTO audit_log(ticket_id,dispatch_id,event_type,summary,payload_json,created_at) VALUES(?,?,?,?,?,?)`);
+  insert.run('T-old', null, 'note', 'yesterday', '{}', new Date(Date.now() - 36 * 3_600_000).toISOString());
+  insert.run('T-new', null, 'note', 'today', '{}', new Date().toISOString());
+  const s = snapshot(c);
+  assert.equal(s.today_events_count, before.today_events_count + 1);
+  assert.equal(s.events_total, before.events_total + 2);
+  assert.ok(s.events_total > s.today_events_count);
+});
+
 test('capsule digest carries title, mode and fitness, and the cache drops once an outcome rewrites the page', (t) => {
   const c = isolate(t), rootDir = mkdtempSync(path.join(os.tmpdir(), 'hufu-capsule-view-'));
   const previous = process.env.HUFU_CAPSULES_DIR;

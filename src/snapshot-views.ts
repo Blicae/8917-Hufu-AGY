@@ -1,3 +1,4 @@
+/** 本票只产出快照字段；`src/ui/views.ts` 归下游 T15-W4-UI，`scripts/doctor.ts` 归下游 T15-W4-ONBOARD，消费侧不在此改。 */
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';

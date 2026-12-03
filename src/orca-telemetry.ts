@@ -1,3 +1,4 @@
+/** 遥测只补 `source_label` 与 `error_code`；看板文案归 T15-W4-UI（`src/ui/views.ts`），doctor 提示归 T15-W4-ONBOARD（`scripts/doctor.ts`）。 */
 import { execFile } from 'node:child_process';
 import { buildRemoteRunnerEnv } from './env.ts';
 import type { Ctx } from './mcp-snapshot.ts';
