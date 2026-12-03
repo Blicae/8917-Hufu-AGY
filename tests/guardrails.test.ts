@@ -76,11 +76,26 @@ test('unsafe regexes fail closed to advisory/unknown; valid rules scan only adde
   assert.equal(evaluateGuardrail(forbid('advisory'), { phase: 'pre_merge', diff: '-dangerous_call()\n+safe_call()' }).action, 'allow');
   assert.equal(evaluateGuardrail(forbid('advisory'), { phase: 'pre_merge', diff: '+++ b/dangerous_call()' }).action, 'allow');
   assert.equal(evaluateGuardrail(forbid('advisory'), { phase: 'pre_merge', diff: '+++dangerous_call()' }).action, 'advise');
-  // 超长行不求值也不短路：同批其余正常行命中照常拦截，全部正常行未命中且含超长行才记 unknown。
+  // 超长行不切片也不跳过，整行精确求值：明确命中仍是命中，已授权的 enforce 照常硬拦；不短路同批其余行。
   const output = { ...forbid('advisory'), predicate: 'verify_output_regex_forbid' as const };
-  assert.equal(evaluateGuardrail(forbid('advisory'), { phase: 'pre_merge', diff: `+${'a'.repeat(5000)}dangerous_call()` }).action, 'unknown');
-  assert.equal(evaluateGuardrail(forbid('advisory'), { phase: 'pre_merge', diff: `+${'a'.repeat(5000)}` }).action, 'unknown');
+  assert.equal(evaluateGuardrail(forbid('advisory'), { phase: 'pre_merge', diff: `+${'a'.repeat(5000)}dangerous_call()` }).action, 'advise');
+  assert.match(evaluateGuardrail(forbid('advisory'), { phase: 'pre_merge', diff: `+${'a'.repeat(5000)}dangerous_call()` }).reason ?? '', /^forbidden_line:a{150}/);
+  assert.equal(evaluateGuardrail(forbid('advisory'), { phase: 'pre_merge', diff: `+${'a'.repeat(5000)}` }).action, 'allow');
   assert.equal(evaluateGuardrail(forbid('advisory'), { phase: 'pre_merge', diff: `+${'a'.repeat(4096)}` }).action, 'allow');
+  assert.equal(evaluateGuardrail(output, { phase: 'pre_merge', verify_output: `${'a'.repeat(9000)}dangerous_call()` }).action, 'advise');
+  {
+    const key = generateCapsuleKeyPair(), c = signed(capsule(), key.private_key);
+    const late = { phase: 'pre_merge' as const, diff: `+${'a'.repeat(5000)}dangerous_call()` };
+    assert.equal(evaluateGuardrail(forbid(), late, trustFor(c, key.public_key)).action, 'block');
+    assert.equal(evaluateGuardrail(forbid(), { ...late, diff: `+${'a'.repeat(5000)}` }, trustFor(c, key.public_key)).action, 'allow');
+    // 带锚点规则同样精确：真实行首行尾对齐即命中并硬拦，中段出现或行尾不符则确定放行。
+    const anchored = { ...forbid(), regex: '^BEGIN.*END$' }, anchoredTrust = trustFor(signed(capsule(anchored), key.private_key), key.public_key);
+    assert.equal(evaluateGuardrail(anchored, { ...late, diff: `+BEGIN ${'a'.repeat(5000)} END` }, anchoredTrust).action, 'block');
+    assert.equal(evaluateGuardrail(anchored, { ...late, diff: `+pad BEGIN ${'a'.repeat(5000)} END` }, anchoredTrust).action, 'allow');
+    assert.equal(evaluateGuardrail(anchored, { ...late, diff: `+BEGIN ${'a'.repeat(5000)} only` }, anchoredTrust).action, 'allow');
+    assert.equal(evaluateGuardrail(anchored, { ...late, diff: '+pad BEGIN ok only' }, anchoredTrust).action, 'allow');
+    assert.equal(evaluateGuardrail(anchored, { ...late, diff: '+BEGIN ok END' }, anchoredTrust).action, 'block');
+  }
   assert.equal(evaluateGuardrail(output, { phase: 'pre_merge', verify_output: `${'a'.repeat(9000)}\ndangerous_call()\n` }).action, 'advise');
   assert.equal(evaluateGuardrail(output, { phase: 'pre_merge', verify_output: `${'a'.repeat(9000)}\ndangerous_call()\n` }).reason, 'forbidden_line:dangerous_call()');
   assert.equal(evaluateGuardrail(output, { phase: 'pre_merge', verify_output: 'ok\ndangerous_call()\n' }).action, 'advise');
@@ -92,17 +107,20 @@ test('anchored regexes keep whole-line semantics: oversized lines neither fake a
   const long = `pad ${'a'.repeat(5000)} ERROR: late`;
   // `^ERROR:` 只认真实行首：超长行中段的 ERROR 不是行首，不误停。
   assert.equal(validateGuardrailRule(rule('^ERROR:')), null);
-  assert.equal(at('^ERROR:', long).action, 'unknown');
+  assert.equal(at('^ERROR:', long).action, 'allow');
   assert.equal(at('^ERROR:', `ERROR: now\n${long}`).action, 'advise');
   assert.equal(at('^ERROR:', `ok ERROR: inline\nfine`).action, 'allow');
   assert.equal(at('^ERROR:', `+${'a'.repeat(4000)} ERROR: late`).action, 'allow');
-  // `^BEGIN.*END$` 超长整行无法判定时既不误报也不放行，同批短行照常求值。
+  assert.equal(at('^ERROR:', `${'a'.repeat(5000)}\nERROR: now`).action, 'advise');
+  // `^BEGIN.*END$` 对超长整行同样精确判定：首尾齐备即命中，否则放行，同批短行照常求值。
   assert.equal(validateGuardrailRule(rule('^BEGIN.*END$')), null);
-  assert.equal(at('^BEGIN.*END$', `BEGIN ${'a'.repeat(6000)} END`).action, 'unknown');
+  assert.equal(at('^BEGIN.*END$', `BEGIN ${'a'.repeat(6000)} END`).action, 'advise');
   assert.equal(at('^BEGIN.*END$', `BEGIN ${'a'.repeat(6000)} END\nBEGIN ok END`).action, 'advise');
   assert.equal(at('^BEGIN.*END$', `BEGIN ok END\n${long}`).action, 'advise');
-  assert.equal(at('^BEGIN.*END$', `BEGIN short\n${long}`).action, 'unknown');
+  assert.equal(at('^BEGIN.*END$', `BEGIN short\n${long}`).action, 'allow');
+  assert.equal(at('^BEGIN.*END$', `pad BEGIN ${'a'.repeat(6000)} END`).action, 'allow');
   assert.equal(at('^BEGIN.*END$', `BEGIN ${'a'.repeat(4000)} END`).action, 'advise');
+  assert.equal(at('^ERROR:.*$', long).action, 'allow');
 });
 
 test('explicit repo+digest+mode authorization enables a signed enforce block and revocation unloads it', () => {

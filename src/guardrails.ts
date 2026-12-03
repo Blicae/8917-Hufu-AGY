@@ -128,18 +128,14 @@ const globHit = (globs: readonly string[], files: readonly string[]): boolean =>
   try { return globRe(g).test(f.replace(/\\/g, '/')); } catch { return false; }
 }));
 /**
- * 单行扫描结果：正常行按整行语义求值（不切片，`^`/`$` 始终对齐真实行首行尾）；
- * 超过 4096 字符的行不求值、只标记，不短路同批其余行。
+ * 单行扫描结果：每行都用原模式整行精确求值，不切片也不按行长跳过。
+ * `^`/`$` 始终对齐真实行首行尾；正则已过静态 ReDoS 防呆（无嵌套量词、至多 1 个无界量词），
+ * 求值与行长成线性关系，因此超长行里的明确命中仍是命中，带锚点未命中也是确定放行，不产生 unknown。
  */
-const MAX_REGEX_LINE = 4096;
-interface LineScan { hit?: string; oversized: boolean }
+interface LineScan { hit?: string }
 const scanLines = (re: RegExp, lines: readonly string[]): LineScan => {
-  let oversized = false;
-  for (const line of lines) {
-    if (line.length > MAX_REGEX_LINE) { oversized = true; continue; }
-    if (re.test(line)) return { hit: line, oversized };
-  }
-  return { oversized };
+  for (const line of lines) if (re.test(line)) return { hit: line };
+  return {};
 };
 /** 只取新增行：`+++ ` 仅在 hunk 外（文件头）才丢弃，hunk 内以 `++ ` 开头的新增代码在 diff 中呈现为 `+++ `，必须保留。 */
 const addedLines = (diff: string): string[] => {
@@ -165,7 +161,7 @@ function matched(rule: GuardrailRule, context: GuardrailContext): Pick<Guardrail
     const source = rule.predicate === 'diff_regex_forbid' ? addedLines(context.diff ?? '') : (context.verify_output ?? '').split(/\r?\n/);
     const scan = scanLines(re, source);
     if (scan.hit !== undefined) return { action: 'advise', reason: `forbidden_line:${scan.hit.slice(0, 160)}` };
-    return scan.oversized ? { action: 'unknown', reason: 'oversized_line' } : { action: 'allow' };
+    return { action: 'allow' };
   }
   if (rule.predicate !== 'same_error_fingerprint_escalate') return { action: 'unknown', reason: 'unknown_predicate' };
   if (!context.error_text || context.revision === undefined) return { action: 'unknown', reason: 'error_revision_unavailable' };
