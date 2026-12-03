@@ -52,29 +52,29 @@ function applyHostTiers(hostExecs: Record<string, ExecutorSpec> | undefined, bas
     if (spec.coding_tier == null && base?.coding_tier != null) spec.coding_tier = base.coding_tier;
     if (spec.review_tier == null && base?.review_tier != null) spec.review_tier = base.review_tier;
   }
-  const fill = (names: string[] | undefined, has: (s: ExecutorSpec) => boolean, set: (s: ExecutorSpec) => void) => {
-    for (const name of names ?? []) { const s = hostExecs[name]; if (s && !has(s)) set(s); }
+  const fill = (names: string[] | undefined, set: (s: ExecutorSpec) => void) => {
+    for (const name of names ?? []) { const s = hostExecs[name]; if (s) set(s); }
   };
-  fill(coding?.tier1, (s) => s.coding_tier != null, (s) => { s.coding_tier = 1; });
-  fill(coding?.tier2, (s) => s.coding_tier != null, (s) => { s.coding_tier = 2; });
-  fill(coding?.escalation, (s) => s.coding_tier != null, (s) => { s.coding_tier = 'escalation'; });
-  fill(review?.tier1, (s) => s.review_tier != null, (s) => { s.review_tier = 1; });
-  fill(review?.tier2, (s) => s.review_tier != null, (s) => { s.review_tier = 2; });
+  fill(coding?.tier1, (s) => { s.coding_tier = 1; });
+  fill(coding?.tier2, (s) => { s.coding_tier = 2; });
+  fill(coding?.escalation, (s) => { s.coding_tier = 'escalation'; });
+  fill(review?.tier1, (s) => { s.review_tier = 1; });
+  fill(review?.tier2, (s) => { s.review_tier = 2; });
 }
 function applyExecutorTiers(executors: Record<string, ExecutorSpec> | undefined, coding?: CodingTierMap, review?: ReviewTierMap): Record<string, ExecutorSpec> | undefined {
   if (!coding && !review) return executors;
   const out: Record<string, ExecutorSpec> = { ...(executors ?? {}) };
-  const fill = (names: string[] | undefined, has: (spec: ExecutorSpec) => boolean, set: (spec: ExecutorSpec) => void) => {
+  const fill = (names: string[] | undefined, set: (spec: ExecutorSpec) => void) => {
     for (const name of names ?? []) {
       const spec = out[name];
-      if (spec && !has(spec)) set(spec);
+      if (spec) set(spec);
     }
   };
-  fill(coding?.tier1, (s) => s.coding_tier != null, (s) => { s.coding_tier = 1; });
-  fill(coding?.tier2, (s) => s.coding_tier != null, (s) => { s.coding_tier = 2; });
-  fill(coding?.escalation, (s) => s.coding_tier != null, (s) => { s.coding_tier = 'escalation'; });
-  fill(review?.tier1, (s) => s.review_tier != null, (s) => { s.review_tier = 1; });
-  fill(review?.tier2, (s) => s.review_tier != null, (s) => { s.review_tier = 2; });
+  fill(coding?.tier1, (s) => { s.coding_tier = 1; });
+  fill(coding?.tier2, (s) => { s.coding_tier = 2; });
+  fill(coding?.escalation, (s) => { s.coding_tier = 'escalation'; });
+  fill(review?.tier1, (s) => { s.review_tier = 1; });
+  fill(review?.tier2, (s) => { s.review_tier = 2; });
   return Object.keys(out).length ? out : undefined;
 }
 const execMap = (v: unknown, allowPartial = false): Record<string, ExecutorSpec> | undefined => {

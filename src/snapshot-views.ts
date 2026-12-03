@@ -8,7 +8,8 @@ import { capsulesRoot } from './capsules-crypto.ts';
 import { detectMcpDrift, type McpDriftInfo } from './mcp-drift.ts';
 import { oneLine, readDocPreview, redactViewText } from './mcp-bulletin.ts';
 import { localDayKey, localDayStartMs, tzOff } from './scorecard.ts';
-import { isStreamId, type CampaignPlan, type CapabilityItem, type HufuConfig, type ModelScoreDay, type StreamSummary, type TicketRecord, type TicketState } from './types.ts';
+import { isStreamId, type AutopilotState, type CampaignPlan, type CapabilityItem, type HufuConfig, type ModelScoreDay, type StreamSummary, type TicketRecord, type TicketState } from './types.ts';
+import { readRunbookRules } from './runbook.ts';
 import type { Ctx } from './mcp-snapshot.ts';
 
 /** 只读面板的派生视图：计划归属、战线进度、胶囊摘要、漂移与当日事件数。全部纯读，不触发任何外部调用。 */
@@ -198,6 +199,12 @@ export function readPanelHtml(_cwd: string, uiToken: string): string {
   if (!hit) throw new Error('missing built app.html');
   const inject = `<script>window.__HUFU_UI_TOKEN__=${JSON.stringify(uiToken)};</script>`, html = fs.readFileSync(hit, 'utf8');
   return html.includes('</head>') ? html.replace('</head>', `${inject}</head>`) : `${inject}${html}`;
+}
+
+export function runbookStats(c: Pick<Ctx, 'store'>): { rules_count: number; auto_hits: number; pending_candidates: number } {
+  const row = c.store.db.prepare(`SELECT COUNT(*) AS n FROM audit_log WHERE event_type='runbook_auto'`).get() as { n: number | bigint } | undefined;
+  const state = c.store.getMetaJson<AutopilotState>('autopilot_state');
+  return { rules_count: readRunbookRules().length, auto_hits: Number(row?.n ?? 0), pending_candidates: Array.isArray(state?.runbook_candidates) ? state.runbook_candidates.length : 0 };
 }
 
 export type StateDocSummary = { text: string; lines: string[]; bytes: number; truncated: boolean; version: number | null };

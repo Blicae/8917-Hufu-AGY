@@ -75,9 +75,26 @@ test('custom display.terms pass through the unified config', () => {
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });
 
-test('the default autopilot display term is 自动推进', () => {
-  assert.equal(resolveDisplayTerms().autopilot, '自动推进');
+test('the default display terms use the finalized runbook vocabulary', () => {
+  assert.equal(resolveDisplayTerms().autopilot, '无人值守');
+  assert.equal(resolveDisplayTerms().capsules, '经验规则');
   assert.equal(resolveDisplayTerms({ autopilot: '自定义推进' }).autopilot, '自定义推进');
+});
+
+test('explicit coding_tiers and review_tiers override stale executor tier fields', () => {
+  const dir = tempWorkspace();
+  try {
+    withUserConfig(path.join(dir, 'user.json'), {
+      runner: {
+        executors: { codex: { command: 'codex', coding_tier: 2, review_tier: 2 } },
+        coding_tiers: { tier1: ['codex'] }, review_tiers: { tier1: ['codex'] },
+      },
+    }, () => {
+      const spec = loadConfig(dir).runner.executors?.codex;
+      assert.equal(spec?.coding_tier, 1);
+      assert.equal(spec?.review_tier, 1);
+    });
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });
 
 test('config schema is valid JSON and covers the core configuration', () => {

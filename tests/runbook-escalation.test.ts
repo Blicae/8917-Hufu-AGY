@@ -89,11 +89,11 @@ function escalationFixture(rounds: 0 | 1 | 2, priorEscalation = false, asyncArbi
 
 test('resolveDisplayTerms merges locale defaults and plain custom labels', () => {
   assert.deepEqual(resolveDisplayTerms(), {
-    autopilot: '自动推进', report: '战报', capsules: '兵书残页', sparks: '灵感匣', counsel: '虎符参谋', runbook: '值守手册',
+    autopilot: '无人值守', report: '战报', capsules: '经验规则', sparks: '灵感匣', counsel: '虎符参谋', runbook: '值守手册',
   });
   assert.equal(resolveDisplayTerms({}, 'en').autopilot, 'Autopilot');
   assert.deepEqual(resolveDisplayTerms({ autopilot: '守夜人', report: '简报', unknown: 'ignored' } as never, 'zh'), {
-    autopilot: '守夜人', report: '简报', capsules: '兵书残页', sparks: '灵感匣', counsel: '虎符参谋', runbook: '值守手册',
+    autopilot: '守夜人', report: '简报', capsules: '经验规则', sparks: '灵感匣', counsel: '虎符参谋', runbook: '值守手册',
   });
 });
 

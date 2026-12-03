@@ -155,6 +155,7 @@ export function writeStateDocument(c: Ctx, readSnapshot: typeof snapshot): void 
       binding ? oneLine(`- 远端绑定: ${[binding.mode, [binding.kind, binding.project].filter(Boolean).join(':'), binding.milestone].filter(Boolean).join(' · ')}`, 120) : '',
       s.tracks.length ? oneLine(`- 方向: ${s.tracks.length}（已合 ${trMerged} · 待合 ${trReady} · 推进 ${trActive} · 待裁 ${trHold}）${wStr ? `| 波次: ${wStr}` : ''}`, 120) : '',
       s.guard.prior_debt > 0 ? oneLine(`- 前轮欠账: ${s.guard.prior_debt} 项未收口（${s.guard.prior_debt_ids.slice(0, 4).join(', ')}）`, 120) : '',
+      s.runbook_stats && (s.runbook_stats.auto_hits > 0 || s.runbook_stats.pending_candidates > 0) ? oneLine(`- ${s.terms.runbook}: 自动免打断 ${s.runbook_stats.auto_hits} 次 | 待沉淀候选 ${s.runbook_stats.pending_candidates} 条`, 120) : '',
     ].filter(Boolean);
     const activeTracks = s.tracks.filter((x) => !['merged', 'ready_to_merge', 'failed', 'stopped'].includes(x.state));
     // Priority order matters: the byte-budget loop below drops from the tail (GC first, cards last).
@@ -271,6 +272,26 @@ export function formatWhy(events: Array<{ event_type?: string; summary?: string;
   return chars.length <= 800 ? text : `${chars.slice(0, 799).join('')}…`;
 }
 
+function boardTicketDetails(s: ReturnType<typeof snapshot>, rawWave: unknown): string {
+  const current = s.waves.find((w) => w.total > w.merged + (w.stopped ?? 0))?.wave ?? s.waves.at(-1)?.wave;
+  const wave = typeof rawWave === 'number' && Number.isInteger(rawWave) && rawWave > 0 ? rawWave : current;
+  if (!wave) return '';
+  const rows = s.tracks.filter((track) => track.wave === wave), groups = [
+    ['待拍板', new Set(['waiting_human', 'cancel_uncertain'])], ['待合入', new Set(['ready_to_merge'])],
+    ['执行中', new Set(['launching', 'running', 'reviewing', 'merging'])], ['排队中', new Set(['queued'])],
+  ] as const;
+  const lines = groups.flatMap(([label, states]) => {
+    const tickets = rows.filter((track) => states.has(track.state)).slice(0, 20);
+    if (!tickets.length) return [];
+    return [`${label}（W${wave}）`, ...tickets.map((track) => {
+      const live = s.flying.find((ticket) => ticket.id === track.active_id), exec = track.executor ? ` · ${track.executor}` : '';
+      const host = live?.host ? `@${live.host}` : '', elapsed = typeof live?.elapsed_s === 'number' ? ` · ${Math.max(0, Math.floor(live.elapsed_s))}s` : '';
+      return oneLine(`- ${track.active_id} · ${track.title}${exec}${host}${elapsed}`, 180);
+    })];
+  });
+  return lines.join('\n');
+}
+
 export function boardPresentation(c: Ctx, args: Record<string, any>, s: ReturnType<typeof snapshot>) {
   const trMerged = s.tracks.filter((x) => x.state === 'merged').length;
   const trReady = s.tracks.filter((x) => x.state === 'ready_to_merge').length;
@@ -291,6 +312,8 @@ export function boardPresentation(c: Ctx, args: Record<string, any>, s: ReturnTy
     s.cards.length ? `待处理卡=${s.cards.slice(0, 5).map((x) => `${x.id}(${x.ticket_id}:${x.kind})`).join('; ')}` : '',
   ].filter(Boolean).join('\n');
   const { bulletin_total: _bulletinTotal, bulletin_today: _bulletinToday, scorecard_by_host: _scorecardByHost, ...boardSnap } = s;
-  const body = args.compact === true ? { workspace_id: s.workspace_id, state_version: s.state_version, repo: s.repo, target_branch: s.target_branch, ...(safeCfgMeta ? { config_meta: safeCfgMeta } : {}), detected_tracker: s.detected_tracker, today_workload: s.today_workload, plan: s.plan, autopilot: s.autopilot, release: s.release, waves: s.waves, streams: s.streams, tracks: s.tracks, cards: s.cards, ready: s.ready, flying: s.flying, gc_queue: s.gc_queue, guard: s.guard, auto_merge: s.auto_merge, gc_auto_delete: s.gc_auto_delete } : boardSnap;
-  return okRes(body, brief);
+  const body = args.compact === true ? { workspace_id: s.workspace_id, state_version: s.state_version, repo: s.repo, target_branch: s.target_branch, ...(safeCfgMeta ? { config_meta: safeCfgMeta } : {}), detected_tracker: s.detected_tracker, today_workload: s.today_workload, plan: s.plan, autopilot: s.autopilot, runbook_stats: s.runbook_stats, release: s.release, waves: s.waves, streams: s.streams, tracks: s.tracks, cards: s.cards, ready: s.ready, flying: s.flying, gc_queue: s.gc_queue, guard: s.guard, auto_merge: s.auto_merge, gc_auto_delete: s.gc_auto_delete } : boardSnap;
+  const stats = s.runbook_stats, growth = stats && (stats.auto_hits > 0 || stats.pending_candidates > 0) ? `${s.terms.runbook}：累计自动免打断 ${stats.auto_hits} 次 · 待沉淀候选 ${stats.pending_candidates} 条` : '';
+  const details = args.compact === true ? '' : boardTicketDetails(s, args.wave);
+  return okRes(body, [brief, growth, details].filter(Boolean).join('\n'));
 }

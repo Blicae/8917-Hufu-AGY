@@ -24,6 +24,7 @@ const CODING_DISCIPLINE = `
 ## 平台级轻自测纪律（强制）
 - 编码期只运行与本票改动直接相关的定向单测与类型检查，严禁全仓 \`npm test\` 或无关重型集成测试。
 - 每轮改动后立即跑定向验证，不积攒到最后。
+- 严禁无头编码 Worker 自起嵌套审查 CLI 或长驻后台任务；独立审查与后续看护由虎符引擎接管。
 - 定向验证通过后立刻 \`git add\` / \`git commit\`，保持 \`git status\` 干净。
 - 提交后直接结束退出，不追加复跑；全量回归由虎符门禁统一接管。`;
 export const DEF_CODE_POOL = ['claude', 'codex'] as const;
@@ -720,6 +721,7 @@ export class EngineRouting {
       }
       const implPay = this.store.lastPayload(id, 'impl_done');
       const implNote = typeof implPay?.full_summary === 'string' && implPay.full_summary ? implPay.full_summary : (typeof implPay?.summary === 'string' ? implPay.summary : '');
+      const downstreamTickets = this.store.listTickets().filter((ticket) => skillList(ticket.depends_on_json).includes(id)).map((ticket) => ({ id: ticket.id, title: ticket.title }));
       for (const d of dispatches) {
         try {
           if (this.store.dispatch(d.dispatch_id)?.finished_at) continue;
@@ -729,7 +731,8 @@ export class EngineRouting {
           }
           let prompt_path = '';
           try {
-            prompt_path = writeRunFile(path.join(path.dirname(d.receipt_path), 'review-prompt.md'), buildReviewPrompt(this.prompts, t, d, base, implNote, reviewBase, headSha, mergeBase, roundMeta));
+            const reviewDiffMode = effectiveExecutors(this.engine.executors, this.engine.sshHosts, t.host)[d.executor]?.review_diff_mode ?? 'worktree';
+            prompt_path = writeRunFile(path.join(path.dirname(d.receipt_path), 'review-prompt.md'), buildReviewPrompt(this.prompts, t, d, base, implNote, reviewBase, headSha, mergeBase, { ...roundMeta, reviewDiffMode, downstreamTickets }));
           } catch (e) {
             await this.engine.ingest(this.spawnFailObs(d.dispatch_id, e));
             continue;
