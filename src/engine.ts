@@ -34,6 +34,11 @@ const explicitReviewAsk = (summary?: string, summaryPath?: string | null): boole
 };
 const SEV_RANK: Record<Exclude<ReviewSeverity, 'none'>, number> = { P0: 5, BLOCK: 4, P1: 3, P2: 2, SUGGEST: 1 };
 const blockerTag = String.raw`(?:\[(?:P[01]|BLOCK)\]|\b(?:P[01]|BLOCK)\b)`;
+const enBlocker = String.raw`(?:${blockerTag}|\b(?:blocking|blockers?|critical)\b)`;
+const enNegatedBlocker = new RegExp(
+  String.raw`\bno[ \t]+${enBlocker}(?:[ \t]*(?:/|\bor\b|\band\b)[ \t]*${enBlocker})*` +
+  String.raw`(?:[ \t]+(?:blocking[ \t]+)?(?:issues?|bugs?|defects?|findings?|items?|blockers?)\b)?(?:[ \t]+(?:found|detected|remaining)\b)?`, 'gi',
+);
 const zhNegatedBlocker = new RegExp(
   String.raw`(?:未发现|未见|没有|不存在|不含|无|非|零)[ \t]*(?:(?:任何|明显|新)的?[ \t]*)?(?:合并[ \t]*)?` +
   String.raw`(?:${blockerTag}(?:[ \t]*[/／、][ \t]*${blockerTag})*(?:[ \t]*(?:级别?)?[ \t]*(?:阻塞|阻断|问题|项)(?:问题|项)?)?|(?:阻塞|阻断)(?:问题|项)?)`, 'gi',
@@ -43,7 +48,7 @@ export function extractReviewSeverity(text: string | null | undefined): ReviewSe
   const assertions = String(text ?? '')
     .replace(/（完整审查摘要：[^\r\n]*）[ \t]*(?=\r?$)/gm, '')
     .replace(zhNegatedBlocker, '')
-    .replace(/\bno[ \t]+(?:\[?(?:P[01]|BLOCK)\b|blocking\b|blockers?\b|critical\b)(?:(?!\b(?:but|however|only|except)\b)[^\r\n,.;!?，。；！？])*/gi, '');
+    .replace(enNegatedBlocker, '');
   const re = /\[(P0|P1|P2|BLOCK|SUGGEST)\]/gi;
   let max: ReviewSeverity = 'none', rank = 0, has_blocker = false;
   for (const m of assertions.matchAll(re)) {

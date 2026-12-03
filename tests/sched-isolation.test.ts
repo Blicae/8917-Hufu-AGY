@@ -7,7 +7,7 @@ import test, { type TestContext } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { extractReviewSeverity } from '../src/engine.ts';
 import { decideCardAction } from '../src/mcp-cards.ts';
-import { syncInflight } from '../src/mcp-reconcile.ts';
+import { implDispatchArmed, reviewTriggerReady, syncInflight } from '../src/mcp-reconcile.ts';
 import { openCtx, setKickPending } from '../src/mcp-snapshot.ts';
 import type { DispatchRequest, TicketRecord, WorkflowConfig } from '../src/types.ts';
 
@@ -81,6 +81,10 @@ test('negated blockers do not shadow real blockers or structured severity tags',
     '[P0]', '[P1]', '[BLOCK]', '存在合并阻塞项', '合并阻塞', '阻断发布', '必须修',
     '未发现合并阻塞项，但存在阻断发布的问题', '未发现P0，但 P1 仍存在',
   ]) assert.equal(extractReviewSeverity(text).has_blocker, true, text);
+  for (const text of ['No P0/P1 blockers, only [P2]', 'No [P0]/[P1] blocking issues found, only [P2]']) {
+    assert.deepEqual(extractReviewSeverity(text), { has_blocker: false, max_severity: 'P2' }, text);
+  }
+  assert.deepEqual(extractReviewSeverity('No blockers [P1] auth bypass, only [P2]'), { has_blocker: true, max_severity: 'P1' });
 });
 
 test('two clean rooms advance independently while all 11 coding slots are occupied', async (t) => {
@@ -209,8 +213,9 @@ for (const kind of ['same_head', 'no_reviewer'] as const) {
   });
 }
 
-for (const mode of ['advisor note', 'guardrail advice', 'mixed input'] as const) {
-  test(`retrying a stuck review with ${mode} never dispatches coding`, async (t) => {
+for (const mode of ['no input', 'advisor note', 'guardrail advice', 'append only', 'mixed input'] as const) {
+  const needsImpl = mode === 'append only' || mode === 'mixed input';
+  test(`retrying a stuck review with ${mode} dispatches ${needsImpl ? 'coding' : 'review'}`, async (t) => {
     const { c, ready, starts } = fixture(t);
     const row = ready('stuck');
     const impl = c.engine.blank(row, 'impl', 'grok', 'grok');
@@ -220,12 +225,23 @@ for (const mode of ['advisor note', 'guardrail advice', 'mixed input'] as const)
     await c.engine.finishStuckReview(starts[0]!.dispatch_id, 'SPAWN_FAIL');
     const card = c.store.listOpenCards().find((item) => item.id === `card:${row.id}:review_stuck:1`);
     assert.ok(card);
-    const annotation = { note: '只看并发用例', ...(mode === 'mixed input' ? { append_text: '补并发用例' } : {}) };
-    assert.deepEqual(decideCardAction(c.store, card.id, 'retry_review', 'advisor', 8, 2, undefined, annotation), { ok: true, annotated: true });
+    const annotation = {
+      note: mode === 'no input' || mode === 'append only' ? undefined : '只看并发用例',
+      append_text: needsImpl ? '补并发用例' : undefined,
+    };
+    assert.deepEqual(decideCardAction(c.store, card.id, 'retry_review', 'advisor', 8, 2, undefined, annotation),
+      mode === 'no input' ? { ok: true } : { ok: true, annotated: true });
     if (mode === 'guardrail advice') c.store.audit(row.id, 'guardrail_decision', 'fixture:advise', null, { phase: 'pre_review', revision: 2, head_sha: head, action: 'advise' });
+    const queued = c.store.getTicket(row.id)!;
+    assert.equal(reviewTriggerReady(c, queued), !needsImpl);
+    assert.equal(implDispatchArmed(c, queued), needsImpl);
     starts.length = 0;
     await syncInflight(c);
-    assert.deepEqual(starts.map(({ role, revision }) => ({ role, revision })), mode === 'mixed input' ? [] : [{ role: 'review', revision: 2 }]);
+    assert.deepEqual(starts.map(({ role, revision }) => ({ role, revision })), [{ role: needsImpl ? 'impl' : 'review', revision: 2 }]);
+    if (needsImpl) {
+      const context = JSON.parse(fs.readFileSync(starts[0]!.context_path!, 'utf8'));
+      assert.ok(context.pending_inputs.includes('补并发用例'));
+    }
   });
 }
 
