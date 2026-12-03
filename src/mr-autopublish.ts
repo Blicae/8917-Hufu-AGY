@@ -1,15 +1,16 @@
 import { execFileSync } from 'node:child_process';
+import { setTimeout as delay } from 'node:timers/promises';
 import { oneLine, redactViewText } from './mcp-bulletin.ts';
 import { autoMergeEvidenceOk, liveAuthorizedConfig, probeIdentityOf, repoOriginHost, sameTarget, type Ctx } from './mcp-snapshot.ts';
 import type { HufuStore } from './store.ts';
 import { catchUpTargetError, readOrigin, scopedTickets, ticketText, trackerProjectForAdapter } from './tracker-sync.ts';
-import { TrackerOps, type PushBranchResult } from './adapter-tracker.ts';
-import { isSha40, type HufuConfig, type PublishMrResult, type TicketRecord } from './types.ts';
+import { redactPublishDiagnostic, TrackerOps, type PushBranchResult } from './adapter-tracker.ts';
+import { isSha40, type AuditRecord, type HufuConfig, type PublishMrResult, type TicketRecord } from './types.ts';
 
 /** MR 协作段单一出处：绑定、缺 MR 自动发布、落后 MR 补推、就绪票自动合入。推送权只认 `workflow.auto_publish_mr`，`auto_merge` 单开不授予。 */
 export type MrHooks = {
   bindMr: typeof bindMr;
-  skipAuditDedup: (c: Ctx, id: string, revision: number, event: string, reason: string) => boolean;
+  skipAuditDedup: (c: Ctx, id: string, revision: number, event: string, reason: string, payload?: Record<string, unknown>) => boolean;
   expired: () => boolean;
 };
 
@@ -71,7 +72,22 @@ function pushAuthorized(c: Ctx, cfg: HufuConfig, current: () => unknown): () => 
   };
 }
 
-/** 缺 MR 自动发布 + 落后 MR 补推。每张票每个 reviewed SHA 各认领一次尝试，认领在事务内、推送在事务外。 */
+const PERM_PUBLISH_SKIPS = new Set(['auth_revoked', 'dirty', 'head_mismatch', 'tracker_auth', 'unsupported', 'push_auth', 'hook_failed']);
+const MAX_PUBLISH_ATTEMPTS = 3;
+
+export function latestPublishSkip(audit: AuditRecord[], revision: number, lastBindSeq = audit.findLast((e) => e.event_type === 'bind_mr')?.seq ?? 0) {
+  for (let i = audit.length - 1; i >= 0; i--) {
+    const event = audit[i]!;
+    if (event.seq <= lastBindSeq || event.event_type !== 'auto_publish_skip') continue;
+    try {
+      const p = JSON.parse(event.payload_json) as { rev?: unknown; revision?: unknown; code?: string; parked?: boolean };
+      if ((typeof p.rev === 'number' || typeof p.revision === 'number') && p.rev !== revision && p.revision !== revision) continue;
+      return { event, parked: PERM_PUBLISH_SKIPS.has(p.code ?? '') ? true : p.parked };
+    } catch { return { event, parked: undefined }; }
+  }
+}
+
+/** 缺 MR 自动发布 + 落后 MR 补推。同一 reviewed SHA 共享认领，重试也在事务外。 */
 export async function reconcileReadyTicketMrs(c: Ctx, { bindMr, skipAuditDedup, expired }: MrHooks): Promise<boolean> {
   const adapter = c.adapter, cfg = c.cfg, project = trackerProjectForAdapter(cfg, c.detectedTracker);
   if (!project || cfg.tracker.kind === 'local' || !adapter.findMrByBranch) return false;
@@ -84,7 +100,10 @@ export async function reconcileReadyTicketMrs(c: Ctx, { bindMr, skipAuditDedup, 
     if (row.state !== 'ready_to_merge' && row.state !== 'queued') { lookup.delete(row.id); continue; }
     const mark = JSON.stringify([row.state, row.revision, sha]);
     const last = lookup.get(row.id);
-    if (last?.mark === mark && Date.now() - last.at < 30_000) continue;
+    if (last?.mark === mark && c.autopilotParked?.has(row.id)) continue;
+    const coolingDown = last?.mark === mark && Date.now() - last.at < 30_000;
+    const skip = row.state === 'ready_to_merge' ? latestPublishSkip(c.store.why(row.id), row.revision) : undefined;
+    if (coolingDown && skip?.parked !== false) continue;
     const matchesRow = () => {
       const t = c.store.getTicket(row.id);
       return t && t.mr_iid == null && t.state === row.state && t.revision === row.revision && t.reviewed_sha === sha &&
@@ -98,8 +117,9 @@ export async function reconcileReadyTicketMrs(c: Ctx, { bindMr, skipAuditDedup, 
       if ((await bindMr(c, row.id, hit.iid, hit.url)).ok) changed = true;
       continue;
     }
+    if (coolingDown) continue;
     lookup.set(row.id, { mark, at: Date.now() });
-    if (row.state !== 'ready_to_merge' || !isSha40(sha) || !adapter.publishMr) continue;
+    if (row.state !== 'ready_to_merge' || skip?.parked === true || !isSha40(sha) || !adapter.publishMr) continue;
     const guard = pushAuthorized(c, cfg, current);
     const key = `auto_publish_mr_attempt:${JSON.stringify([row.id, row.revision, sha])}`;
     if (isClaimed(c.store, key) || !guard()) continue;
@@ -107,16 +127,32 @@ export async function reconcileReadyTicketMrs(c: Ctx, { bindMr, skipAuditDedup, 
     if (!claimAttempt(c.store, key, () => current() === true)) continue;
     const release = () => c.store.tx(() => { c.store.db.prepare('DELETE FROM meta WHERE key=?').run(key); });
     const { title, body } = ticketText(row);
-    let res: PublishMrResult;
-    try { res = await adapter.publishMr(row.host, row.worktree, project, row.branch, row.target_branch, sha, title, body, guard); }
-    catch { res = { ok: false, code: 'failed' }; }
+    let res: PublishMrResult = { ok: false, code: 'auth_revoked' };
+    let attempts = 0;
+    while (attempts < MAX_PUBLISH_ATTEMPTS && guard()) {
+      attempts++;
+      try { res = await adapter.publishMr(row.host, row.worktree, project, row.branch, row.target_branch, sha, title, body, guard); }
+      catch (e) { res = { ok: false, code: 'failed', error: e instanceof Error ? e.message : String(e) }; }
+      if (res.ok || PERM_PUBLISH_SKIPS.has(res.code ?? '') || res.error === 'auth_revoked') break;
+      if (attempts < MAX_PUBLISH_ATTEMPTS) await delay(200 * attempts);
+    }
+    const exhausted = !res.ok && attempts === MAX_PUBLISH_ATTEMPTS;
+    if (res.ok && res.iid && res.url && current()) {
+      const result = await bindMr(c, row.id, res.iid, res.url).catch((e) => ({ ok: false as const, err: e instanceof Error ? e.message : String(e) }));
+      if (!result.ok) res = { ok: false, code: 'failed', error: `parse_response: ${result.err}` };
+    }
     if (res.ok && res.iid && res.url) {
-      if (current()) await bindMr(c, row.id, res.iid, res.url);
       c.store.audit(row.id, 'auto_publish_mr', `#${res.iid}`);
       changed = true;
     } else {
       release();
-      if (skipAuditDedup(c, row.id, row.revision, 'auto_publish_skip', oneLine(redactViewText(`${res.code || 'failed'}${res.guidance ? `: ${res.guidance}` : ''}`), 500))) changed = true;
+      const code = res.error === 'auth_revoked' ? 'auth_revoked' : res.code ?? 'failed';
+      const exit_code = res.exit_code ?? null;
+      const error = oneLine(redactPublishDiagnostic(res.error || code), 400);
+      const parked = PERM_PUBLISH_SKIPS.has(code) || exhausted;
+      // 审计按摘要去重，同一错误的待重试和终态必须各自可见。
+      const summary = oneLine(`${code}${parked ? '' : ' (retry pending)'} exit_code=${exit_code}: ${error}${res.guidance ? ` · ${redactViewText(res.guidance)}` : ''}`, 500);
+      if (skipAuditDedup(c, row.id, row.revision, 'auto_publish_skip', summary, { code, exit_code, error, parked })) changed = true;
     }
   }
   return changed;

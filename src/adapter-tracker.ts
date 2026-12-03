@@ -1,21 +1,30 @@
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
-import { isSha40, isValidTrackerProject, SHA40_RE, type HufuConfig, type MrDetail, type PublishMrResult, type Sha40, type TrackerSnapshot, type WorktreeInspection } from './types.ts';
+import { setTimeout as delay } from 'node:timers/promises';
+import { isSha40, isValidTrackerProject, SHA40_RE, type HufuConfig, type MergeBaseResult, type MrDetail, type PublishMrCode, type PublishMrResult, type Sha40, type TrackerSnapshot, type WorktreeInspection, type RunnerAdapter, type SshHostSpec, type TicketRecord } from './types.ts';
 import { redactRunnerText } from './runner-shared.ts';
+import { redactInlineDiff } from './env.ts';
 import { parseOriginTracker, remoteHost } from './workspace.ts';
 import type { RunResult, RunnerExec } from './adapter.ts';
+import type { HufuStore } from './store.ts';
 
 // Tracker 与 MR/合入操作：GitHub/GitLab 探针、MR 发布/合入、本地 tracker 合入，以及合入门禁依赖的 git 祖先关系查询。
 const CI_MAP: Record<string, TrackerSnapshot['ci_state']> = { created: 'pending', pending: 'pending', waiting_for_resource: 'pending', preparing: 'pending', scheduled: 'pending', manual: 'pending', running: 'running', success: 'success', failed: 'failed', canceled: 'failed', cancelled: 'failed' };
 /** probeTracker 的来源补充：源仓库路径与是否来自 fork；tracker 未回报时为 undefined / null。 */
 export type TrackerProbe = TrackerSnapshot & { source_project?: string | null; forked?: boolean };
-const shaOf = (v: unknown): Sha40 | null => (isSha40(v) ? v : null), parseJson = (t: string): any => { try { return JSON.parse(t); } catch { return undefined; } };
+const shaOf = (v: unknown): Sha40 | null => (isSha40(v) ? v : null);
+function parseJson(t: string): any {
+  try { return JSON.parse(t); } catch { /* glab may prepend warnings */ }
+  const last = t.trimEnd().split(/\r?\n/).at(-1);
+  if (last && /^\s*[{\[]/.test(last)) { try { return JSON.parse(last); } catch { /* invalid response */ } }
+  return undefined;
+}
 export function parseGlabMrOutput(jsonText: string, targetTip?: string): TrackerSnapshot {
-  const doc = parseJson(jsonText), pipe = doc?.head_pipeline ?? doc?.pipeline ?? {}, st = doc?.state;
+  const doc = parseJson(jsonText), pipe = doc?.head_pipeline ?? doc?.pipeline ?? {}, st = doc?.state, mergeStatus = doc?.detailed_merge_status ?? doc?.merge_status;
   return {
     schema_version: 1, kind: 'gitlab', project: String(doc?.references?.full ?? doc?.project_path ?? ''), iid: Number(doc?.iid ?? 0), url: String(doc?.web_url ?? ''),
-    state: st === 'opened' || st === 'merged' || st === 'closed' ? st : 'unknown',
+    state: st === 'opened' || st === 'merged' || st === 'closed' ? st : 'unknown', merge_status: typeof mergeStatus === 'string' ? mergeStatus : null,
     source_sha: doc ? shaOf(doc.diff_refs?.head_sha) ?? shaOf(doc.sha) : null, result_sha: doc ? shaOf(doc.squash_commit_sha) ?? shaOf(doc.merge_commit_sha) ?? shaOf(doc.rebase_commit_sha) : null,
     target_tip: shaOf(targetTip) ?? shaOf(doc?.target_tip) ?? shaOf(doc?.target_branch_sha), ci_state: doc ? CI_MAP[String(pipe.status ?? '')] ?? 'unknown' : 'unknown', ci_head_sha: doc ? shaOf(pipe.sha) : null,
   };
@@ -67,8 +76,11 @@ export function parseWtEntry(porcelain: string, target: string): { registered: b
 /** 引擎自己落在仓库里的状态文件不算脏：STATE.md 旁的 signals.json 是同一写入方一并归档的看板事实。 */
 const HUFU_DIRTY_OK = /^\?\? \.hufu\/(?:(?:STATE|HANDOFF)\.md|signals\.json|handoffs\/[0-9a-f]{6,24}\.md|states\/[A-Za-z0-9._-]{1,48}\.md)$/;
 /** 分支同步回执：`aligned` 远端已是 reviewed 提交（未推）、`fast_forward` 同源快进补推、`created` 远端分支新建。 */
-export type PushBranchResult = { ok: true; sync: 'aligned' | 'fast_forward' | 'created' } | { ok: false; code: string; error?: string; guidance?: string };
+export type PushBranchResult = { ok: true; sync: 'aligned' | 'fast_forward' | 'created' } | { ok: false; code: PublishMrCode | 'diverged'; error?: string; guidance?: string; exit_code?: number | null; timedOut?: boolean };
 const NON_FAST_FORWARD = /non-fast-forward|fetch first|stale info/i;
+const TRACKER_AUTH = /\b(?:401|403|unauthorized|forbidden)\b|bad credentials|authentication failed|auth login/i;
+const MR_EXISTS = /\b409\b|already (?:exists|open|been taken)/i;
+export const redactPublishDiagnostic = (text: string): string => redactRunnerText(text.replace(/:\/\/[^/\s@]+@/g, '://[REDACTED_SECRET]@'));
 const DIVERGED: Extract<PushBranchResult, { ok: false }> = { ok: false, code: 'diverged', error: 'remote branch is not an ancestor of the reviewed SHA', guidance: '远端分支与审查提交已分叉：请在工作树 rebase 后重新走审查，或手工处理远端分支后调用 hufu_bind_mr。' };
 
 /** Tracker/MR 操作所需的执行底座，由 LocalRunnerAdapter 提供；方法体原样迁入，调用链不变。 */
@@ -102,8 +114,8 @@ export abstract class TrackerOps {
     this.originHosts.set(cwd, host);
     return host;
   }
-  private tRun(args: string[], cli = this.cfg.tracker.cli, timeoutMs?: number, cwd = this.repoDir) {
-    const host = this.originHost(cwd), routed = host && host !== 'github.com' && host !== 'gitlab.com';
+  private tRun(args: string[], cli = this.cfg.tracker.cli, timeoutMs?: number, cwd = this.repoDir, routeHost = true) {
+    const host = routeHost ? this.originHost(cwd) : '', routed = host && host !== 'github.com' && host !== 'gitlab.com';
     const fullArgs = routed ? args.map((arg, i) => i > 0 && args[i - 1] === '-R' ? `${host}/${arg}` : arg) : [...args];
     if (routed && args[0] === 'api') fullArgs.push('--hostname', host);
     const [bin, full] = cliOf(cli, fullArgs);
@@ -211,22 +223,25 @@ export abstract class TrackerOps {
     const message = diagnostics.join('\n').trim() || stdout.trim();
     return refused ? `pre-push hook declined${message ? `\n${message}` : ''}` : message;
   }
-  private pushFailureResult(pushError: string): PushBranchResult {
-    const error = redactRunnerText(pushError).slice(0, 500);
-    if (/pre-push|hook declined/i.test(pushError)) return { ok: false, code: 'hook_failed', error };
+  private pushFailureResult(pushError: string, exit_code: number | null, timedOut?: boolean): Extract<PushBranchResult, { ok: false }> {
+    const error = redactPublishDiagnostic(pushError).slice(0, 500);
+    const run = { exit_code, timedOut };
+    if (timedOut) return { ok: false, code: 'failed', error, ...run };
+    if (/pre-push|hook declined/i.test(pushError)) return { ok: false, code: 'hook_failed', error, ...run };
     if (/permission (?:to .* )?denied|authentication failed|could not read username/i.test(pushError)) {
-      return { ok: false, code: 'push_auth', error, guidance: '运行 doctor 或 hufu-setup 配置执行主机的 Git 推送权限，或手工推送后调用 hufu_bind_mr。' };
+      return { ok: false, code: 'push_auth', error, ...run, guidance: '运行 doctor 或 hufu-setup 配置执行主机的 Git 推送权限，或手工推送后调用 hufu_bind_mr。' };
     }
-    return NON_FAST_FORWARD.test(pushError) ? { ...DIVERGED, error } : { ok: false, code: 'failed', error };
+    return NON_FAST_FORWARD.test(pushError) ? { ...DIVERGED, error, ...run } : { ok: false, code: 'failed', error, ...run };
   }
   /** 标准推送 `refs/heads/<branch>`（绝不 --force / --no-verify）。本机直推，远端交给执行底座的 publish-branch。 */
-  private async pushReviewedBranch(host: string, worktree: string, branch: string, expectedSha: Sha40, guard?: () => boolean): Promise<{ pushed: true } | { pushed: false; result: PushBranchResult }> {
+  private async pushReviewedBranch(host: string, worktree: string, branch: string, expectedSha: Sha40, guard?: () => boolean): Promise<{ pushed: true } | { pushed: false; result: Extract<PushBranchResult, { ok: false }> }> {
     const env: NodeJS.ProcessEnv = this.gitReadEnv(), ref = `refs/heads/${branch}`;
     delete env.HUFU_WORKER;
     delete env.HUFU_DISABLE_HOOKS;
     if (host === 'local') {
       const source = await this.exec('git', ['-C', worktree, 'rev-parse', '--verify', ref], { env, timeoutMs: this.timeoutMs });
-      if (source.code !== 0 || source.stdout.trim() !== expectedSha) return { pushed: false, result: { ok: false, code: 'head_mismatch', error: 'branch differs from reviewed SHA' } };
+      if (source.timedOut) return { pushed: false, result: this.pushFailureResult(source.stderr || 'git rev-parse timed out', source.code, true) };
+      if (source.code !== 0 || source.stdout.trim() !== expectedSha) return { pushed: false, result: { ok: false, code: 'head_mismatch', exit_code: source.code, error: source.stderr || 'branch differs from reviewed SHA' } };
     }
     if (guard && !guard()) return { pushed: false, result: { ok: false, code: 'auth_revoked' } };
     if (host !== 'local') {
@@ -234,10 +249,12 @@ export abstract class TrackerOps {
       const pushed = r.timedOut ? null : parseJson(r.stdout);
       if (r.code === 0 && (pushed?.code === 'dirty' || pushed?.code === 'head_mismatch')) return { pushed: false, result: { ok: false, code: pushed.code, error: pushed.error } };
       if (r.code === 0 && pushed?.ok === true) return { pushed: true };
-      return { pushed: false, result: this.pushFailureResult(String(pushed?.error || r.stderr || (r.timedOut ? 'remote git push timed out' : 'remote git push failed'))) };
+      const timedOut = r.timedOut || pushed?.timed_out === true;
+      const exit = pushed?.exit_code === null || Number.isInteger(pushed?.exit_code) ? pushed.exit_code : r.code;
+      return { pushed: false, result: this.pushFailureResult(String(pushed?.error || r.stderr || (timedOut ? 'remote git push timed out' : 'remote git push failed')), exit, timedOut) };
     }
     const r = await this.exec('git', ['-C', worktree, 'push', '-u', 'origin', `${ref}:${ref}`], { env: { ...env, GIT_TRACE2_EVENT: '2' }, timeoutMs: this.timeoutMs ?? 120_000 });
-    return r.code === 0 ? { pushed: true } : { pushed: false, result: this.pushFailureResult(this.pushFailure(r.stderr, r.stdout) || (r.timedOut ? 'git push timed out' : 'git push failed')) };
+    return r.code === 0 && !r.timedOut ? { pushed: true } : { pushed: false, result: this.pushFailureResult(this.pushFailure(r.stderr, r.stdout) || (r.timedOut ? 'git push timed out' : 'git push failed'), r.code, r.timedOut) };
   }
   /** 落后 MR 补推：把远端分支同步到已审查提交。已一致则不推；远端头不是 reviewed 祖先即分叉冲突，绝不强推。 */
   async pushMrBranch(host: string, worktree: string, branch: string, expectedSha: Sha40, guard?: () => boolean): Promise<PushBranchResult> {
@@ -271,21 +288,24 @@ export abstract class TrackerOps {
       : { ok: false, code: 'failed', error: 'remote branch did not settle on the reviewed SHA' };
   }
   async publishMr(host: string, worktree: string, project: string, branch: string, targetBranch: string, expectedSha: Sha40, title: string, body: string, guard?: () => boolean): Promise<PublishMrResult> {
-    const revoked = { ok: false, code: 'failed', error: 'auth_revoked' } as const;
+    const revoked = { ok: false, code: 'auth_revoked', error: 'push: authorization revoked' } as const;
     const kind = await this.detectTracker(this.repoDir);
-    if (kind === 'local') return { ok: false, code: 'unsupported', error: 'local tracker does not support merge requests' };
+    if (kind === 'local') return { ok: false, code: 'unsupported', error: 'api_create: local tracker does not support merge requests' };
     if (!isValidTrackerProject(project) || BAD_BRANCH.test(branch) || BAD_BRANCH.test(targetBranch) || !isSha40(expectedSha)) {
-      return { ok: false, code: 'failed', error: 'invalid project, branch or expected_sha' };
+      return { ok: false, code: 'failed', error: 'push: invalid project, branch or expected_sha' };
     }
     if (guard && !guard()) return revoked;
     const view = await this.inspectWorktree(host, worktree);
-    if (!view.clean) return { ok: false, code: 'dirty', error: 'worktree is not clean' };
-    if (view.head_sha !== expectedSha) return { ok: false, code: 'head_mismatch', error: 'worktree HEAD differs from reviewed SHA' };
+    if (!view.clean) return { ok: false, code: 'dirty', error: 'push: worktree is not clean' };
+    if (view.head_sha !== expectedSha) return { ok: false, code: 'head_mismatch', error: 'push: worktree HEAD differs from reviewed SHA' };
     const push = await this.pushReviewedBranch(host, worktree, branch, expectedSha, guard);
     // publishMr 的对外回执不扩码：分叉在首发语境下仍是普通失败。
-    if (!push.pushed) return push.result.ok ? push.result : { ...push.result, code: push.result.code === 'diverged' ? 'failed' : push.result.code } as PublishMrResult;
+    if (!push.pushed) {
+      const { code, error, timedOut, ...details } = push.result;
+      return { ...details, code: code === 'diverged' ? 'failed' : code, error: `${timedOut ? 'timeout: push:' : 'push:'} ${redactPublishDiagnostic(error ?? code).slice(0, 500)}` };
+    }
 
-    const mrHeadMismatch = { ok: false, code: 'head_mismatch', error: 'merge request source differs from reviewed SHA' } as const;
+    const mrHeadMismatch = { ok: false, code: 'head_mismatch', error: 'parse_response: merge request source differs from reviewed SHA' } as const;
     const find = async () => {
       const hit = await this.findMrByBranch(project, branch, targetBranch);
       if (hit?.source_sha && hit.source_sha !== expectedSha) return mrHeadMismatch;
@@ -298,21 +318,37 @@ export abstract class TrackerOps {
     const endpoint = gh ? `repos/${this.encProject(project)}/pulls` : `projects/${encodeURIComponent(project)}/merge_requests`;
     const args = gh ? ['-f', `title=${title}`, '-f', `head=${branch}`, '-f', `base=${targetBranch}`, '-f', `body=${body}`]
       : ['-f', `source_branch=${branch}`, '-f', `target_branch=${targetBranch}`, '-f', `title=${title}`, '-f', `description=${body}`];
-    const res = await this.tRun(['api', '-X', 'POST', endpoint, ...args], this.trackerCli(kind), undefined, this.repoDir);
-    if (res.code === 0) {
-      const data = parseJson(res.stdout), iid = gh ? data?.number : data?.iid, url = gh ? data?.html_url : data?.web_url;
-      const sourceSha = gh ? shaOf(data?.head?.sha) : shaOf(data?.diff_refs?.head_sha) ?? shaOf(data?.sha);
-      if (sourceSha && sourceSha !== expectedSha) return mrHeadMismatch;
-      if (Number.isInteger(iid) && iid > 0 && typeof url === 'string' && url) return { ok: true, iid, url };
-      return { ok: false, code: 'failed', error: 'invalid tracker response' };
+    const cli = this.trackerCli(kind), api = ['api', '-X', 'POST', endpoint, ...args];
+    const create = ['mr', 'create', '--source-branch', branch, '--target-branch', targetBranch, '--title', title, '--description', body, '--yes'];
+    const origin = this.originHost(this.repoDir);
+    const attempts = gh ? [api] : origin && origin !== 'gitlab.com' ? [api, api, create] : [api, create];
+    let duplicateChecked = false, failed: PublishMrResult = revoked;
+    for (const [index, argv] of attempts.entries()) {
+      if (guard && !guard()) return { ...revoked, error: 'api_create: authorization revoked' };
+      const res = await this.tRun(argv, cli, undefined, this.repoDir, index === 0);
+      const failure = [res.stderr, res.stdout].filter(Boolean).join('\n').trim();
+      if (res.code === 0 && !res.timedOut) {
+        const data = parseJson(res.stdout);
+        const link = argv === create ? failure.match(/(https?:\/\/[^\s<>]+\/merge_requests\/(\d+))(?=\s|$)/) : null;
+        const iid = gh ? data?.number : data?.iid ?? Number(link?.[2]), url = gh ? data?.html_url : data?.web_url ?? link?.[1];
+        const sourceSha = gh ? shaOf(data?.head?.sha) : shaOf(data?.diff_refs?.head_sha) ?? shaOf(data?.sha);
+        if (sourceSha && sourceSha !== expectedSha) return { ...mrHeadMismatch, exit_code: res.code };
+        if (Number.isInteger(iid) && iid > 0 && typeof url === 'string' && url) return { ok: true, iid, url };
+        return { ok: false, code: 'failed', exit_code: res.code, error: `parse_response: ${redactPublishDiagnostic(res.stderr).trim().slice(0, 500) || 'invalid tracker response'}` };
+      }
+      const diagnostic = redactPublishDiagnostic(failure).slice(0, 500) || (res.timedOut ? 'tracker request timed out' : 'tracker request failed');
+      const error = `${res.timedOut ? 'timeout: api_create:' : 'api_create:'} ${diagnostic}`;
+      if (TRACKER_AUTH.test(failure)) return { ok: false, code: 'tracker_auth', exit_code: res.code, error, guidance: `在控制面执行 ${cli} auth login 后重试。` };
+      const duplicate = MR_EXISTS.test(failure);
+      if ((!gh && argv === api) || (duplicate && !duplicateChecked)) {
+        duplicateChecked ||= duplicate;
+        if (duplicate || res.timedOut || /\b5\d\d\b/.test(failure)) await delay(150);
+        const hit = await find();
+        if (hit) return hit;
+      }
+      failed = { ok: false, code: 'failed', exit_code: res.code, error };
     }
-    const failure = [res.stderr, res.stdout].filter(Boolean).join('\n').trim();
-    if (/already (?:exists|open|been taken)/i.test(failure)) { const hit = await find(); if (hit) return hit; }
-    const error = redactRunnerText(failure).slice(0, 500) || 'tracker API request failed';
-    if (/\b(?:401|403|unauthorized|forbidden)\b|bad credentials|authentication failed|auth login/i.test(failure)) {
-      return { ok: false, code: 'tracker_auth', error, guidance: `在控制面执行 ${gh ? 'gh' : 'glab'} auth login 后重试。` };
-    }
-    return { ok: false, code: 'failed', error };
+    return failed;
   }
   async fetchMrDetail(project: string, iid: number): Promise<MrDetail | null> {
     const kind = await this.detectTracker(this.repoDir);
@@ -412,16 +448,29 @@ export abstract class TrackerOps {
     }
     return false;
   }
-  async checkMergeBase(host: string, worktree: string, headSha: Sha40, targetTip: Sha40, mrIid?: number) {
+  async checkMergeBase(host: string, worktree: string, headSha: Sha40, targetTip: Sha40, mrIid?: number, targetBranch = this.cfg.tracker?.target_branch ?? 'main'): Promise<MergeBaseResult> {
+    const unavailable: MergeBaseResult = { merge_base: null, is_ancestor: false, error: 'merge_base_unavailable' };
+    if (!isSha40(headSha) || !isSha40(targetTip)) return unavailable;
     if (host !== 'local') {
-      const r = await this.runner('merge-base', { host, worktree, head_sha: headSha, target_tip: targetTip, ...(mrIid != null ? { mr_iid: mrIid } : {}) });
+      const r = await this.runner('merge-base', { host, worktree, head_sha: headSha, target_tip: targetTip, target_branch: targetBranch, ...(mrIid != null ? { mr_iid: mrIid } : {}) });
       const d = !r.timedOut && r.code === 0 ? parseJson(r.stdout) : undefined;
-      return { merge_base: shaOf(d?.merge_base), is_ancestor: d?.is_ancestor === true, ...(typeof d?.mr_head_contains === 'boolean' ? { mr_head_contains: d.mr_head_contains } : {}) };
+      if (d?.error === 'merge_base_fetch_failed') return { ...unavailable, error: d.error };
+      if (d?.error === 'merge_base_unavailable' || typeof d?.is_ancestor !== 'boolean') return unavailable;
+      return { merge_base: shaOf(d.merge_base), is_ancestor: d.is_ancestor, ...(typeof d.mr_head_contains === 'boolean' ? { mr_head_contains: d.mr_head_contains } : {}) };
     }
-    const mb = await this.exec('git', ['-C', worktree, 'merge-base', headSha, targetTip], { env: this.wEnv() });
-    const anc = await this.exec('git', ['-C', worktree, 'merge-base', '--is-ancestor', targetTip, headSha], { env: this.wEnv() });
+    const git = (args: string[], fetch = false) => this.exec('git', ['-C', worktree, ...args], { env: fetch ? this.gitReadEnv() : this.wEnv(), timeoutMs: this.timeoutMs ?? (fetch ? 8_000 : 4_000) });
+    const hasTip = async () => (await git(['cat-file', '-e', `${targetTip}^{commit}`])).code === 0;
+    if (!await hasTip()) {
+      // An empty refmap keeps remote-tracking refs intact while fetching the target object.
+      const fetch = BAD_BRANCH.test(targetBranch) ? null : await git(['fetch', '--no-tags', '--refmap=', '--no-write-fetch-head', 'origin', `refs/heads/${targetBranch}`], true);
+      if (fetch?.code !== 0 || fetch.timedOut || !await hasTip()) return { ...unavailable, error: 'merge_base_fetch_failed' };
+    }
+    const mb = await git(['merge-base', headSha, targetTip]);
+    if (mb.timedOut || (mb.code !== 0 && mb.code !== 1)) return unavailable;
+    const anc = await git(['merge-base', '--is-ancestor', targetTip, headSha]);
+    if (anc.timedOut || (anc.code !== 0 && anc.code !== 1)) return unavailable;
     let mrContains: boolean | undefined;
-    if (mrIid != null) { const f = await this.exec('git', ['-C', worktree, 'fetch', 'origin', `refs/merge-requests/${mrIid}/head`], { env: this.gitReadEnv(), timeoutMs: this.timeoutMs ?? 10000 }); if (f.code === 0) { const a = await this.exec('git', ['-C', worktree, 'merge-base', '--is-ancestor', headSha, 'FETCH_HEAD'], { env: this.wEnv() }); mrContains = a.code === 0; } }
+    if (mrIid != null && (await git(['fetch', '--no-tags', 'origin', `refs/merge-requests/${mrIid}/head`], true)).code === 0) mrContains = (await git(['merge-base', '--is-ancestor', headSha, 'FETCH_HEAD'])).code === 0;
     const mSha = mb.code === 0 ? mb.stdout.trim() : '';
     return { merge_base: isSha40(mSha) ? mSha : null, is_ancestor: anc.code === 0, mr_head_contains: mrContains };
   }
@@ -439,4 +488,55 @@ export abstract class TrackerOps {
     const files = new Set(a.stdout.split('\0').filter(Boolean));
     return b.stdout.split('\0').some((file) => files.has(file));
   }
+  async reviewDiffBytes(host: string, worktree: string, base: Sha40, head: Sha40): Promise<number | null> {
+    if (host === 'local') return readReviewDiffBytes(worktree, base, head);
+    const r = await this.runner('diff-overlap', { host, worktree, base_sha: base, head_a: head, measure_only: true });
+    const bytes = r.code === 0 && !r.timedOut ? parseJson(r.stdout)?.diff_bytes : null;
+    return Number.isSafeInteger(bytes) && bytes >= 0 ? bytes : null;
+  }
+}
+
+export function readReviewDiffBytes(worktree: string, base: Sha40, head: Sha40): number | null {
+  if (!isSha40(base) || !isSha40(head)) return null;
+  const maxBuffer = 1024 * 1024;
+  const result = spawnSync('git', ['-C', worktree, '-c', 'diff.autoRefreshIndex=false', 'diff', '--no-ext-diff', '--no-textconv', `${base}..${head}`], { env: { ...process.env, GIT_OPTIONAL_LOCKS: '0', GIT_TERMINAL_PROMPT: '0' }, shell: false, windowsHide: true, timeout: 4_000, maxBuffer });
+  if ((result.error as NodeJS.ErrnoException | undefined)?.code === 'ENOBUFS' && result.stdout?.length >= maxBuffer) return maxBuffer;
+  return result.status === 0 ? Buffer.byteLength(redactInlineDiff(result.stdout.toString('utf8'))) : null;
+}
+
+/** Re-read the target under the merge claim and require a confirmed disjoint diff for a changed merge base. */
+export async function mergeBaseBlocker(adapter: RunnerAdapter, t: TicketRecord, base: unknown, head: Sha40, tip: Sha40): Promise<string | null> {
+  const mb = await adapter.checkMergeBase?.(t.host, t.worktree, head, tip, undefined, t.target_branch).catch(() => null);
+  if (!mb || mb.error) return mb?.error ?? 'merge_base_unavailable';
+  if (!isSha40(mb.merge_base)) return 'merge_base';
+  if (base == null || mb.merge_base === base) return null;
+  if (!isSha40(base) || !adapter.isAncestor || !adapter.changedFilesOverlap) return 'merge_base_unavailable';
+  const ancestor = await adapter.isAncestor(t.host, t.worktree, base, tip).catch(() => null);
+  if (ancestor !== true) return ancestor === false ? 'merge_base' : 'merge_base_unavailable';
+  const overlap = await adapter.changedFilesOverlap(t.host, t.worktree, base, head, tip).catch(() => null);
+  return overlap === false ? null : overlap === true ? 'merge_base' : 'merge_base_unavailable';
+}
+
+export function isDecommissionedHost(host: string, hosts?: Record<string, SshHostSpec>): boolean {
+  return host !== 'local' && !Object.hasOwn(hosts ?? {}, host);
+}
+
+export function recordedMerge(store: HufuStore, t: TicketRecord): boolean {
+  const ev = store.db.prepare(`SELECT event_type, summary, payload_json FROM audit_log WHERE ticket_id=? AND event_type IN ('merged','reconcile_merge','reconcile_indirect_merge','reconcile_manual','manual_close','upsert','append','impl_done','review_bound') ORDER BY seq DESC LIMIT 1`).get(t.id) as { event_type: string; summary: string; payload_json: string } | undefined;
+  if (!ev || ev.summary === 'manual_close' || ['upsert', 'append', 'impl_done', 'review_bound'].includes(ev.event_type)) return false;
+  try {
+    const p = JSON.parse(ev.payload_json || '{}') as { revision?: number; sha?: string | null; merged?: boolean };
+    const sha = t.reviewed_sha || t.head_sha;
+    return (p.revision === undefined || p.revision === t.revision) && (!p.sha || !sha || p.sha === sha) && p.merged !== false
+      && (ev.event_type !== 'manual_close' || p.merged === true);
+  } catch { return false; }
+}
+
+export function trackerMergedTicket(tr: TrackerSnapshot | null, t: TicketRecord): boolean {
+  return tr?.state === 'merged' && (!tr.target_branch || tr.target_branch === t.target_branch) && (!tr.source_branch || tr.source_branch === t.branch);
+}
+
+export function closeGcBlocked(store: HufuStore, id: string, decision: 'pruned' | 'self_healed'): void {
+  store.db.prepare('DELETE FROM meta WHERE key=?').run(`gc_drop:${id}`);
+  store.db.prepare(`UPDATE cards SET decision=?, decided_at=? WHERE ticket_id=? AND kind='gc_blocked' AND decision IS NULL`).run(decision, store.now(), id);
 }

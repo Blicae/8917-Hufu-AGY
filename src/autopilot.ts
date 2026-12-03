@@ -13,6 +13,7 @@ import { buildEscalationChart, extractIncidentPaths, extractRoundFailurePaths, e
 import type { AuditRecord, CardRecord, RunbookRule, Sha40 } from './types.ts';
 import { pendingLines, runVerifyCommand } from './verify-gate.ts';
 import { writeSetsOverlap } from './slots.ts';
+import { latestPublishSkip } from './mr-autopublish.ts';
 
 const LEASE_TTL_MS = 30_000, LEASE_RENEW_MS = 5_000;
 export const REPO_FREEZE_KEY = 'repo_dispatch_frozen';
@@ -123,21 +124,17 @@ function classifyMergeState(c: Ctx, t: TicketRecord, mergeTries?: Map<string, nu
   if (!autoMergeEvidenceOk(c, t)) return { blocked: 'review_evidence', ciWaiting: false };
   const audit = c.store.why(t.id);
   const lastBindSeq = audit.findLast((e) => e.event_type === 'bind_mr')?.seq ?? 0;
-  const publishSkip = audit.findLast((e) => {
-    if (e.event_type !== 'auto_publish_skip' || e.seq <= lastBindSeq) return false;
-    try {
-      const p = JSON.parse(e.payload_json) as { rev?: unknown; revision?: unknown };
-      return typeof p.rev !== 'number' && typeof p.revision !== 'number' || p.rev === t.revision || p.revision === t.revision;
-    } catch { return true; }
-  });
-  if (publishSkip) {
+  const latestSkip = latestPublishSkip(audit, t.revision, lastBindSeq);
+  if (latestSkip && latestSkip.parked !== false) {
+    const publishSkip = latestSkip.event;
     const published = audit.some((e) => e.event_type === 'auto_publish_mr' && e.seq > publishSkip.seq);
     const authBlocker = /^(?:push_auth|hook_failed|tracker_auth)\b/i.test(publishSkip.summary || '');
     const caughtUp = Boolean(!authBlocker && t.mr_iid != null && t.reviewed_sha && probeCached(c, t.mr_iid)?.source_sha === t.reviewed_sha);
     if (!published && !caughtUp) return { blocked: publishSkip.summary || 'auto_publish_skip', ciWaiting: false };
   }
   const rows = audit.filter((e) => {
-    if (e.event_type !== 'auto_merge_skip' || (e.summary === 'not_ready' && t.mr_iid != null && e.seq < lastBindSeq)) return false;
+    if (e.event_type !== 'auto_merge_skip') return false;
+    if (e.summary === 'not_ready' && (t.mr_iid == null ? latestSkip?.parked === false : e.seq < lastBindSeq)) return false;
     try { const p = JSON.parse(e.payload_json) as { rev?: unknown; revision?: unknown }; return p.rev === t.revision || p.revision === t.revision; } catch { return true; }
   });
   let ciWaiting = false;
@@ -403,7 +400,7 @@ export async function runAutopilot(argv: string[]): Promise<number> {
       ? rawTickets.split(',').map((s) => s.trim()).filter(Boolean)
       : plan?.ticket_ids !== undefined
         ? plan.ticket_ids.map((s) => String(s).trim()).filter(Boolean)
-        : c.store.listTickets().filter((t) => !DONE.has(t.state) && t.state !== 'ready_to_merge' && (!streamSet || Boolean(t.stream_id && streamSet.has(t.stream_id)))).map((t) => t.id);
+        : c.store.listTickets().filter((t) => !DONE.has(t.state) && (!streamSet || Boolean(t.stream_id && streamSet.has(t.stream_id)))).map((t) => t.id);
     const ticketIds = [...new Set(candidateIds)].filter((id) => Boolean(c.store.getTicket(id)));
     if (!ticketIds.length) { process.stderr.write('[hufu] empty_autopilot_scope\n'); return 1; }
 
