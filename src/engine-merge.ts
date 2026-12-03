@@ -255,7 +255,7 @@ export type GuardrailAudit = (ticketId: string, event: string, summary: string, 
 export interface GuardrailRuntimeOptions { root?: string; authorizations?: readonly GuardrailAuthorization[] }
 export interface CapsuleInjection { capsules: Capsule[]; capsule_ids: string[]; markdown: string }
 export interface SameErrorEscalation { fingerprint: string; revisions: number[]; exclude_family: string }
-export interface PreReviewFacts { head_sha: string; verify_output?: string; verified: boolean }
+export interface PreReviewFacts { head_sha: string; verify_output?: string; files?: string[]; diff?: string; verified: boolean }
 interface DecisionRow { capsule_id: string; status: string; revision: number; head_sha: string; capsule_digest: string; gate_id: string; file: string; enforce: boolean }
 const resultOf = (e: GuardrailOutcomeEvidence): GuardrailOutcome['result'] => e.kind === 'approve_override' ? 'false_alarm' : e.verdict === 'fail' ? 'verified_save' : 'false_alarm';
 const MAX_AUTO_REWORK = 2, MAX_DIFF_CHARS = 262_144;
@@ -307,8 +307,11 @@ export class GuardrailRuntime {
     } catch { return empty; }
   }
 
-  injectedCapsules(store: HufuStore, ticketId: string): Capsule[] {
-    const event = store.why(ticketId).findLast((e) => e.event_type === 'capsules_injected');
+  injectedCapsules(store: HufuStore, t: TicketRecord, headSha: string): Capsule[] {
+    const events = store.why(t.id);
+    const done = events.findLast((e) => e.event_type === 'impl_done' && e.dispatch_id && payloadOf(e.payload_json).head_sha === headSha);
+    const impl = done?.dispatch_id ?? (store.db.prepare(`SELECT dispatch_id FROM dispatches WHERE ticket_id=? AND revision=? AND role='impl' AND state='done' AND head_sha=? ORDER BY rowid DESC LIMIT 1`).get(t.id, t.revision, headSha) as { dispatch_id: string } | undefined)?.dispatch_id;
+    const event = impl ? events.findLast((e) => e.event_type === 'capsules_injected' && e.dispatch_id === impl) : undefined;
     const ids = event ? payloadOf(event.payload_json).capsule_ids : null;
     if (!Array.isArray(ids)) return [];
     const out: Capsule[] = [];
@@ -346,10 +349,12 @@ export class GuardrailRuntime {
   preReview(t: TicketRecord, store: HufuStore, audit: GuardrailAudit, facts: PreReviewFacts): { blocked?: GuardrailDecision } {
     const context = this.context(t, store, facts), authorizations = this.authorizations();
     let blocked: GuardrailDecision | undefined;
-    for (const capsule of this.injectedCapsules(store, t.id)) {
+    for (const capsule of this.injectedCapsules(store, t, facts.head_sha)) {
       const rule = capsule.guardrail;
       if (!rule || rule.phase !== 'pre_review') continue;
-      const decision = context.gitUnavailable && rule.predicate === 'diff_regex_forbid' ? unknownDecision(rule, 'git_diff_unavailable') : evaluateGuardrail(rule, context.context, { repo: this.repo, root: this.root, capsule, authorizations });
+      const decision = context.gitUnavailable && rule.predicate === 'diff_regex_forbid' ? unknownDecision(rule, 'git_diff_unavailable')
+        : rule.predicate === 'verify_output_regex_forbid' && facts.verify_output === undefined ? unknownDecision(rule, 'verify_output_unavailable')
+          : evaluateGuardrail(rule, context.context, { repo: this.repo, root: this.root, capsule, authorizations });
       if (decision.action === 'allow') continue;
       const payload = {
         capsule_id: capsule.capsule_id, status: capsule.status, revision: t.revision, head_sha: facts.head_sha,
@@ -369,7 +374,8 @@ export class GuardrailRuntime {
 
   private context(t: TicketRecord, store: HufuStore, facts: PreReviewFacts): { context: GuardrailContext; gitUnavailable: boolean } {
     const base: GuardrailContext = { phase: 'pre_review', revision: t.revision, checks: ticketChecks(t, facts.verified), verify_output: facts.verify_output };
-    if (t.host !== 'local' || !isSha40(t.base_sha) || !isSha40(facts.head_sha)) return { context: base, gitUnavailable: true };
+    if (t.host !== 'local') return { context: { ...base, files: facts.files, diff: facts.diff?.slice(0, MAX_DIFF_CHARS) }, gitUnavailable: !facts.files || facts.diff === undefined };
+    if (!isSha40(t.base_sha) || !isSha40(facts.head_sha)) return { context: base, gitUnavailable: true };
     try {
       const range = `${t.base_sha}..${facts.head_sha}`;
       const files = guardrailGit(t.worktree, ['diff', '--no-renames', '--name-only', '-z', range, '--']).split('\0').filter(Boolean);
@@ -426,6 +432,21 @@ export class GuardrailRuntime {
     return { kind: 'independent_review', id: d.dispatch_id, ticket_id: d.ticket_id, revision: d.revision, head_sha: p.head, decided_at: d.finished_at, reviewer_family, author_family, verdict };
   }
 
+  private reviewConfirms(store: HufuStore, dispatchId: string, row: DecisionRow): boolean {
+    const event = store.db.prepare(`SELECT payload_json FROM audit_log WHERE dispatch_id=? AND event_type='review_verdict' AND summary LIKE '%:fail' ORDER BY seq DESC LIMIT 1`).get(dispatchId) as { payload_json: string } | undefined;
+    const p = payloadOf(event?.payload_json ?? ''), text = String(p.full_summary ?? p.summary ?? '').toLowerCase();
+    return text.includes(row.gate_id.toLowerCase()) || text.includes(row.capsule_id.toLowerCase());
+  }
+
+  private resolvedAt(store: HufuStore, ticketId: string, row: DecisionRow, headSha: string): boolean {
+    const t = store.getTicket(ticketId), capsule = readCapsule(row.file), rule = capsule?.guardrail;
+    if (!t || !rule || rule.phase !== 'pre_review' || rule.gate_id !== row.gate_id) return false;
+    if (rule.predicate === 'verify_output_regex_forbid') return false;
+    const current = this.context(t, store, { head_sha: headSha, verified: true });
+    if (rule.predicate === 'diff_regex_forbid' && current.gitUnavailable) return false;
+    return evaluateGuardrail(rule, current.context).action === 'allow';
+  }
+
   private apply(store: HufuStore, ticketId: string, rows: readonly DecisionRow[], evidenceOf: (row: DecisionRow) => GuardrailOutcomeEvidence, resolveEvidence: (e: GuardrailOutcomeEvidence) => GuardrailEvidenceRecord | null): void {
     for (const row of rows) {
       try {
@@ -438,11 +459,12 @@ export class GuardrailRuntime {
     }
   }
 
-  recordReview(store: HufuStore, ticketId: string, dispatchId: string, verdict: 'pass' | 'fail', notHead?: string): void {
+  recordReview(store: HufuStore, ticketId: string, dispatchId: string, verdict: 'pass' | 'fail', resolvedHead?: string): void {
     try {
       const record = this.reviewRecord(store, dispatchId, verdict);
-      if (!record || record.head_sha === notHead) return;
-      const rows = this.outcomeRows(store, ticketId, record.revision, record.head_sha);
+      if (!record || record.head_sha === resolvedHead) return;
+      const rows = this.outcomeRows(store, ticketId, record.revision, record.head_sha).filter((row) => verdict === 'pass'
+        || (resolvedHead !== undefined && this.reviewConfirms(store, dispatchId, row) && this.resolvedAt(store, ticketId, row, resolvedHead)));
       const { reviewer_family, author_family } = record;
       this.apply(store, ticketId, rows, (row) => ({ kind: 'independent_review', review_dispatch_id: dispatchId, reviewer_family: reviewer_family!, author_family: author_family!, verdict, ticket_id: ticketId, revision: row.revision, head_sha: row.head_sha, decided_at: record.decided_at }), (e) => e.kind === 'independent_review' ? this.reviewRecord(store, e.review_dispatch_id, e.verdict!) : null);
     } catch { /* 结局回写失败不影响主链路。 */ }

@@ -140,6 +140,8 @@ export function verifyPatchResponse(run: RunResult): VerifyPatchDetail {
     ...(doc.budget_exhausted === true ? { budget_exhausted: true } : {}),
     ...(doc.code === 'scope_violation' ? { code: 'scope_violation' as const, outside: stringList(doc.outside), allowed_files: stringList(doc.allowed_files) } : {}),
     ...(Array.isArray(doc.command) ? { command: stringList(doc.command) } : {}),
+    ...(typeof doc.verify_output === 'string' ? { verify_output: doc.verify_output.slice(0, 262_144) } : {}),
+    ...(Array.isArray(doc.files) ? { files: stringList(doc.files) } : {}), ...(typeof doc.diff === 'string' ? { diff: doc.diff.slice(0, 262_144) } : {}),
   };
 }
 
@@ -148,11 +150,13 @@ export interface VerifyGitPort {
   linkDeps(worktree: string): Promise<void>;
 }
 /** 引擎交给净室/远端校验的剩余预算；缺省取 op 自身上限。 */
-export interface VerifyBudget { timeoutMs?: number }
+export interface VerifyBudget { timeoutMs?: number; guardrailFacts?: boolean }
+export interface VerifyFacts { verify_output?: string; files?: string[]; diff?: string }
 
 /** 顺序执行校验命令：任一命令非零退出或触发断言计数不变量即判失败，并带回失败命令与用例计数留痕；每条命令的时限取 120s 与剩余预算的较小者，预算耗尽即止。 */
-async function runInvariantCommands(cwd: string, commands: readonly string[][], deadline: number): Promise<VerifyPatchDetail> {
+async function runInvariantCommands(cwd: string, commands: readonly string[][], deadline: number, collectFacts = false): Promise<VerifyPatchDetail> {
   let run = 0, skipped = 0, counted = false;
+  const outputs: string[] = [];
   for (const argv of commands) {
     const left = Math.floor(deadline - Date.now());
     if (left <= 0) return budgetExhausted();
@@ -160,18 +164,19 @@ async function runInvariantCommands(cwd: string, commands: readonly string[][], 
     // 时限被预算压短后掐断：耗尽的是引擎截止时间，不是票据问题。
     if (!hit.ok && hit.timedOut && left < VERIFY_CMD_TIMEOUT_MS) return budgetExhausted();
     if (!hit.ok) return verifyPatchFail(summarizeVerifyFailure(hit.output), { exit_code: hit.code ?? 1, command: [...argv] });
+    if (collectFacts) outputs.push(hit.output);
     const inv = parseTestAssertionInvariant(argv, hit.output);
     if (inv?.fail) return { ok: false, exit_code: 0, summary: inv.fail, assertions_run: inv.run, assertions_skipped: inv.skipped, command: [...argv] };
     if (inv) { run += inv.run; skipped += inv.skipped; counted = true; }
   }
-  return { ok: true, exit_code: 0, summary: 'verify_patch: ok', ...(counted ? { assertions_run: run, assertions_skipped: skipped } : {}) };
+  return { ok: true, exit_code: 0, summary: 'verify_patch: ok', ...(counted ? { assertions_run: run, assertions_skipped: skipped } : {}), ...(collectFacts ? { verify_output: outputs.join('\n').slice(0, 262_144) } : {}) };
 }
 
 type VerifyGitFn = VerifyGitPort['git'];
 const clipGit = (run: { stdout: string; stderr: string }) => (run.stderr || run.stdout).trim().slice(0, 300);
 
 /** 裁判主体：越界 → 建 detached 工作树 → 仅重放白名单补丁 → 执行校验命令；工作树建成时回调登记。 */
-async function judgeInCleanRoom(git: VerifyGitFn, port: VerifyGitPort, worktree: string, verifier: string, patch: string, baseSha: Sha40, headSha: Sha40, allowedFiles: readonly string[], commands: readonly string[][], deadline: number, onCreated: () => void): Promise<VerifyPatchDetail> {
+async function judgeInCleanRoom(git: VerifyGitFn, port: VerifyGitPort, worktree: string, verifier: string, patch: string, baseSha: Sha40, headSha: Sha40, allowedFiles: readonly string[], commands: readonly string[][], deadline: number, onCreated: () => void, collectFacts: boolean): Promise<VerifyPatchDetail> {
   const names = await git(worktree, ['diff', '--no-renames', '--name-only', '-z', `${baseSha}..${headSha}`, '--']);
   if (names.code !== 0) return verifyPatchFail(`verify_patch: diff_read_failed: ${clipGit(names)}`);
   const outside = allowedFiles.length ? names.stdout.split('\0').filter((f) => f && !fileMatchesAllowed(f, allowedFiles)).sort() : [];
@@ -188,7 +193,7 @@ async function judgeInCleanRoom(git: VerifyGitFn, port: VerifyGitPort, worktree:
   const apply = diff.code !== 0 ? null : fs.statSync(patch).size > 0 ? await git(verifier, ['apply', '--index', '--whitespace=nowarn', patch]) : { code: 0, stdout: '', stderr: '' };
   if (!apply || apply.code !== 0) return verifyPatchFail(`verify_patch: patch_replay_failed: ${clipGit(apply ?? diff)}`);
   await port.linkDeps(verifier);
-  return runInvariantCommands(verifier, commands, deadline);
+  return runInvariantCommands(verifier, commands, deadline, collectFacts);
 }
 
 /** 净室裁判（本地宿主）：先判 `base..head` 全量变更未越界，再基于 baseSha 新建 detached 临时工作树、仅重放白名单补丁并执行校验命令；所有出口都经 finally 物理清理并标记 verifier_cleaned。 */
@@ -208,7 +213,7 @@ export async function replayVerifyPatch(port: VerifyGitPort, worktree: string, b
   };
   let result: VerifyPatchDetail = verifyPatchFail('verify_patch: diff_read_failed'), created = false;
   const safeGit = async (args: string[]) => { try { return await port.git(worktree, args); } catch { return null; } };
-  try { result = await judgeInCleanRoom(boundedGit, port, worktree, verifier, patch, baseSha, headSha, allowedFiles, commands, deadline, () => { created = true; }); }
+  try { result = await judgeInCleanRoom(boundedGit, port, worktree, verifier, patch, baseSha, headSha, allowedFiles, commands, deadline, () => { created = true; }, opts.guardrailFacts === true); }
   catch (e) { result = verifyPatchFail(`verify_patch: ${(e as Error).message.slice(0, 300)}`); }
   finally {
     for (const timer of timers) clearTimeout(timer);
@@ -395,14 +400,14 @@ export class EngineGates {
     return lock?.owner === owner && inspected?.clean && inspected.head_sha === headSha && this.currentVerifyTicket(t, rev) ? null : 'stale_or_busy';
   }
   /** 净室/远端补丁重放：越界走 scope_violation 返修，断言计数不变量、命令失败与清理残留走 verify_failed 并留下计数审计；预算耗尽按 stale_or_busy 收口。 */
-  private async verifyPatchGate(t: TicketRecord, rev: number, headSha: string, owner: string, budget: number): Promise<'scope_violation' | 'scope_unread' | 'verify_failed' | 'stale_or_busy' | 'no_result' | null> {
+  private async verifyPatchGate(t: TicketRecord, rev: number, headSha: string, owner: string, budget: number, facts?: VerifyFacts): Promise<'scope_violation' | 'scope_unread' | 'verify_failed' | 'stale_or_busy' | 'no_result' | null> {
     const live = this.claimVerifySlot(t, rev, owner);
     if (!live) return 'stale_or_busy';
     const commands = live.verify_commands ?? []; // 库内真实命令；占位触发的范围校验为空，只判越界、不建裁判工作树。
     // 重放与远端 op 是一次长调用：校验锁周期续约，停票期间仍能看见校验在进行。
     const renew = setInterval(() => { this.claimVerifySlot(t, rev, owner); }, 60_000);
     let patch: VerifyPatchResult | null;
-    try { patch = await (this.adapter.verifyPatch as VerifyPatchCall)(live.host, live.worktree, live.base_sha, headSha, live.allowed_files ?? [], commands, { timeoutMs: commands.length ? budget : Math.min(budget, VERIFY_SCOPE_TIMEOUT_MS) }).catch((e): VerifyPatchDetail => verifyPatchFail(`verify_patch: ${(e as Error).message}`)); }
+    try { patch = await (this.adapter.verifyPatch as VerifyPatchCall)(live.host, live.worktree, live.base_sha, headSha, live.allowed_files ?? [], commands, { timeoutMs: commands.length ? budget : Math.min(budget, VERIFY_SCOPE_TIMEOUT_MS), guardrailFacts: Boolean(facts) }).catch((e): VerifyPatchDetail => verifyPatchFail(`verify_patch: ${(e as Error).message}`)); }
     finally { clearInterval(renew); }
     if (this.store.getMetaJson<{ owner: string }>(this.verifyLockKey(t.id))?.owner !== owner) return 'stale_or_busy';
     if (!patch) return commands.length ? 'no_result' : (this.noteScopeUnread(t.id, rev, live.base_sha, headSha), 'scope_unread');
@@ -420,19 +425,24 @@ export class EngineGates {
     }
     // 裁判工作树须目录与 Git 登记均已移除：清理失败阻断本次进审，避免残留净室污染后续校验与 GC。
     if (detail.verifier_cleaned !== true) return this.noteVerifyFailed(t, rev, detail.command ?? commands[0] ?? [], 'verify_patch: verifier clean room was left behind') ? 'verify_failed' : 'stale_or_busy';
+    if (facts) {
+      if (detail.verify_output !== undefined) facts.verify_output = detail.verify_output;
+      if (detail.files) facts.files = detail.files;
+      if (detail.diff !== undefined) facts.diff = detail.diff;
+    }
     return this.verifySettled(t, rev, headSha, owner);
   }
   /** 每条命令续约校验锁，停票看见校验锁时转入 cancel_uncertain。adapter 提供 verifyPatch 时走净室/远端重放；远端旧 stub 未提供时平滑退化。 */
-  async blockOnVerify(t: TicketRecord, rev: number, headSha: string): Promise<'verify_failed' | 'scope_violation' | 'scope_unread' | 'stale_or_busy' | null> {
+  async blockOnVerify(t: TicketRecord, rev: number, headSha: string, facts?: VerifyFacts): Promise<'verify_failed' | 'scope_violation' | 'scope_unread' | 'stale_or_busy' | null> {
     const cmds = t.verify_commands ?? [];
-    if (!cmds.length || !t.worktree || (t.host !== 'local' && !this.adapter.verifyPatch) || (!this.adapter.verifyPatch && !fs.existsSync(t.worktree))) return null;
-    const owner = `${process.pid}:${BOOT_ID}:${crypto.randomBytes(4).toString('hex')}`;
+    if ((!cmds.length && !(facts && t.host !== 'local' && this.adapter.verifyPatch)) || !t.worktree || (t.host !== 'local' && !this.adapter.verifyPatch) || (!this.adapter.verifyPatch && !fs.existsSync(t.worktree))) return null;
+    const owner = `${process.pid}:${BOOT_ID}:${crypto.randomBytes(4).toString('hex')}`, outputs: string[] = [];
     try {
       if (this.adapter.verifyPatch) {
         // 与下方逐条命令的旧路径同口径：派发前先核剩余预算，引擎 deadline 已过就不再启动净室/远端校验（单命令可占 120s，远端整次可达十余分钟）。
         const budget = verifyPatchBudgetMs(this.engine.deadlineMs);
         if (budget <= 0) return 'stale_or_busy';
-        const judged = await this.verifyPatchGate(t, rev, headSha, owner, budget);
+        const judged = await this.verifyPatchGate(t, rev, headSha, owner, budget, facts);
         if (judged !== 'no_result') return judged;
         if (t.host !== 'local') return this.noteVerifyFailed(t, rev, cmds[0] ?? [], 'verify_patch: remote runner returned no result') ? 'verify_failed' : 'stale_or_busy';
       }
@@ -445,10 +455,11 @@ export class EngineGates {
         if (!argv) continue;
         const hit = await runVerifyCommand(live.worktree, argv, Math.min(120_000, rem));
         if (this.store.getMetaJson<{ owner?: string }>(this.verifyLockKey(t.id))?.owner !== owner) return 'stale_or_busy';
-        if (hit.ok) continue;
+        if (hit.ok) { outputs.push(hit.output); continue; }
         if (this.engine.deadlineMs && Date.now() >= this.engine.deadlineMs) return 'stale_or_busy';
         return this.noteVerifyFailed(t, rev, hit.argv, hit.output) ? 'verify_failed' : 'stale_or_busy';
       }
+      if (facts) facts.verify_output = outputs.join('\n').slice(0, 262_144);
       // 必须 await：否则 finally 会先于尾检落定释放校验锁，尾检读不到占位而误判 stale_or_busy。
       return await this.verifySettled(t, rev, headSha, owner);
     } finally {

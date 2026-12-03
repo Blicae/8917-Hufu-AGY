@@ -422,12 +422,12 @@ export class LocalRunnerAdapter extends TrackerOps implements RunnerAdapter {
     } catch { return 'kept'; }
     return fs.existsSync(worktree) ? 'kept' : 'cleared';
   }
-  /** 净室/远端补丁校验：本地在独立裁判工作树重放白名单补丁，远端交给 remote-worker 的 verify-patch op；`opts.timeoutMs` 是引擎剩余预算（第 7 参，见 VerifyPatchCall），耗尽即止。空命令只判范围。 */
-  async verifyPatch(host: string, worktree: string, baseSha: Sha40, headSha: Sha40, allowedFiles: string[], verifyCommands: string[][], opts: { timeoutMs?: number } = {}): Promise<VerifyPatchResult | null> {
+  /** 净室/远端补丁校验：`opts.timeoutMs` 是引擎剩余预算，`opts.guardrailFacts` 请求审前所需的真实输出与 diff；空命令只判范围。 */
+  async verifyPatch(host: string, worktree: string, baseSha: Sha40, headSha: Sha40, allowedFiles: string[], verifyCommands: string[][], opts: { timeoutMs?: number; guardrailFacts?: boolean } = {}): Promise<VerifyPatchResult | null> {
     const timeoutMs = opts.timeoutMs && opts.timeoutMs > 0 ? Math.min(VERIFY_PATCH_OP_TIMEOUT_MS, Math.floor(opts.timeoutMs)) : undefined;
-    if (host !== 'local') return verifyPatchResponse(await this.runner('verify-patch', { host, worktree, base_sha: baseSha, head_sha: headSha, allowed_files: allowedFiles, verify_commands: verifyCommands, ...(timeoutMs ? { timeout_ms: timeoutMs } : {}) }, undefined, timeoutMs));
+    if (host !== 'local') return verifyPatchResponse(await this.runner('verify-patch', { host, worktree, base_sha: baseSha, head_sha: headSha, allowed_files: allowedFiles, verify_commands: verifyCommands, ...(timeoutMs ? { timeout_ms: timeoutMs } : {}), ...(opts.guardrailFacts ? { guardrail_facts: true } : {}) }, undefined, timeoutMs));
     const git = async (cwd: string, args: string[]) => this.exec('git', ['-C', cwd, ...args], { env: this.wEnv(), timeoutMs: VERIFY_GIT_TIMEOUT_MS });
-    return replayVerifyPatch({ git, linkDeps: (wt) => this.linkSharedDeps(wt) }, worktree, baseSha, headSha, allowedFiles, verifyCommands, { timeoutMs });
+    return replayVerifyPatch({ git, linkDeps: (wt) => this.linkSharedDeps(wt) }, worktree, baseSha, headSha, allowedFiles, verifyCommands, { timeoutMs, guardrailFacts: opts.guardrailFacts });
   }
   hasPendingDrop(worktree: string, branch: string, expectedSha?: Sha40): boolean {
     const drop = this.pendingDrop.get(path.resolve(worktree));

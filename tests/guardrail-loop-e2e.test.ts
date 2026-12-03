@@ -9,6 +9,7 @@ import { attestCapsuleFitness, capsuleContentDigest, ensureCapsuleKeyPair } from
 import { errorFingerprint, type GuardrailRule } from '../src/guardrails.ts';
 import { HufuEngine } from '../src/engine.ts';
 import { decideCardAction } from '../src/mcp-cards.ts';
+import { reviewTriggerReady } from '../src/mcp-reconcile.ts';
 import { defaultSshExec, runSshOp, type SshExecFn } from '../src/ssh-runner.ts';
 import { HufuStore } from '../src/store.ts';
 import type { DispatchObservation, DispatchRequest, RunnerAdapter, TicketRecord, WorkflowConfig } from '../src/types.ts';
@@ -103,7 +104,9 @@ function workspace(t: { after(fn: () => void): void }) {
 
 test('observation mode lets the ticket through to review and only records the advisory decision', async (t) => {
   const w = workspace(t);
-  const file = saveCapsule(capsule('cap_advise000001', diffRule('advisory')), w.root);
+  const advised = capsule('cap_advise000001', diffRule('advisory'));
+  advised.match.error_regex = 'first-round-only-error';
+  const file = saveCapsule(advised, w.root);
   w.ticket('T-ADVISE');
   const head = w.commit('bad.ts', 'export const bad = dangerous_call(1);\n');
   await w.implRound('T-ADVISE');
@@ -112,6 +115,14 @@ test('observation mode lets the ticket through to review and only records the ad
   assert.equal(injected.length, 1);
   assert.deepEqual(injected[0]!.payload.capsule_ids, ['cap_advise000001']);
   assert.match(fs.readFileSync(w.starts[0]!.prompt_path!, 'utf8'), /cap_advise000001/);
+  // 审查器暂时占满时 advisory 是最后事件；腾出容量后仍必须能再次触发进审。
+  w.engine.executors!.gemini!.max_concurrency = 1;
+  w.ticket('T-REVIEW-BUSY', { worktree: path.join(w.dir, 'other') });
+  const busy = w.engine.blank(w.store.getTicket('T-REVIEW-BUSY')!, 'review', 'gemini', 'gemini');
+  w.store.insertDispatch(busy);
+  assert.equal((await w.engine.beginReviews('T-ADVISE')).reason, 'max_concurrency_reached');
+  assert.equal(reviewTriggerReady({ store: w.store } as Parameters<typeof reviewTriggerReady>[0], w.store.getTicket('T-ADVISE')!), true);
+  w.store.finishDispatch(busy.dispatch_id, 'pass', null, 0, null);
   const begun = await w.engine.beginReviews('T-ADVISE');
   assert.equal(begun.ok, true, begun.reason);
   assert.equal(w.store.getTicket('T-ADVISE')!.state, 'reviewing');
@@ -120,19 +131,66 @@ test('observation mode lets the ticket through to review and only records the ad
   assert.equal(decisions[0]!.payload.action, 'advise');
   assert.equal(decisions[0]!.payload.head_sha, head);
   // 独立审查 FAIL：先不记账，等整票过审时再定账（单次 FAIL 不能证明护栏救了什么）。
-  await w.engine.submitReview('T-ADVISE', 'gemini', 'fail', head, w.openReview('T-ADVISE'));
+  await w.engine.submitReview('T-ADVISE', 'gemini', 'fail', head, w.openReview('T-ADVISE'), 'gate:no-dangerous-call：dangerous_call 必须移除');
   assert.equal(readCapsule(file)!.fitness.verified_saves, 3);
   assert.equal(w.events('T-ADVISE', 'guardrail_outcome').length, 0);
-  // 返修后的新提交仍命中，但整票通过独立审查：过审提交上的 advise 记 false_alarm，被 FAIL 证实并修掉的旧提交记 verified_save。
-  w.commit('fix.ts', 'export const fixed = safe_call(1);\n');
+  // 第二轮换到不匹配胶囊的异族，必须显式记录空注入，不得拿上一轮胶囊评估新 HEAD。
+  w.store.setMetaJson('session_policy', { coding_pin: 'claude' });
+  w.commit('bad.ts', 'export const bad = safe_call(1);\n');
   await w.implRound('T-ADVISE');
+  assert.equal(w.starts.at(-1)!.executor, 'claude');
+  assert.deepEqual(w.events('T-ADVISE', 'capsules_injected').at(-1)!.payload.capsule_ids, []);
   assert.equal((await w.engine.beginReviews('T-ADVISE')).ok, true);
   await w.engine.submitReview('T-ADVISE', 'gemini', 'pass', w.head(), w.openReview('T-ADVISE'));
   assert.equal(w.store.getTicket('T-ADVISE')!.state, 'ready_to_merge');
-  assert.equal(readCapsule(file)!.fitness.false_alarms, 1);
+  assert.equal(readCapsule(file)!.fitness.false_alarms, 0);
   assert.equal(readCapsule(file)!.fitness.verified_saves, 4);
-  assert.deepEqual(w.events('T-ADVISE', 'guardrail_outcome').map((e) => [e.payload.result, e.payload.evidence_kind]).sort(), [['false_alarm', 'independent_review'], ['verified_save', 'independent_review']]);
-  assert.equal(w.events('T-ADVISE', 'guardrail_decision').length, 2);
+  assert.deepEqual(w.events('T-ADVISE', 'guardrail_outcome').map((e) => [e.payload.result, e.payload.evidence_kind]), [['verified_save', 'independent_review']]);
+  assert.equal(w.events('T-ADVISE', 'guardrail_decision').length, 1);
+});
+
+test('an unrelated FAIL earns no save; PASS on a still-matching advisory head records one false alarm', async (t) => {
+  const w = workspace(t);
+  const file = saveCapsule(capsule('cap_passalarm001', diffRule('advisory')), w.root);
+  w.ticket('T-PASS-ALARM');
+  w.commit('bad.ts', 'export const bad = dangerous_call(1);\n');
+  await w.implRound('T-PASS-ALARM');
+  assert.equal((await w.engine.beginReviews('T-PASS-ALARM')).ok, true);
+  await w.engine.submitReview('T-PASS-ALARM', 'gemini', 'fail', w.head(), w.openReview('T-PASS-ALARM'), 'unrelated reviewer failure');
+  w.commit('fix.ts', 'export const fixed = safe_call(1);\n');
+  await w.implRound('T-PASS-ALARM');
+  assert.equal((await w.engine.beginReviews('T-PASS-ALARM')).ok, true);
+  await w.engine.submitReview('T-PASS-ALARM', 'gemini', 'pass', w.head(), w.openReview('T-PASS-ALARM'));
+  assert.equal(readCapsule(file)!.fitness.verified_saves, 3, '旧违规仍在且 FAIL 与规则无关，不得记止损');
+  assert.equal(readCapsule(file)!.fitness.false_alarms, 1);
+  const outcomes = w.events('T-PASS-ALARM', 'guardrail_outcome');
+  assert.deepEqual(outcomes.map((e) => e.payload.result), ['false_alarm']);
+  const dispatch = w.store.db.prepare(`SELECT dispatch_id FROM dispatches WHERE ticket_id='T-PASS-ALARM' AND role='review' AND state='pass'`).get() as { dispatch_id: string };
+  w.engine.guardrails.recordReview(w.store, 'T-PASS-ALARM', dispatch.dispatch_id, 'pass');
+  assert.equal(readCapsule(file)!.fitness.false_alarms, 1);
+});
+
+test('authorized enforce consumes successful verify output and SSH diff facts', async (t) => {
+  const w = workspace(t);
+  const outputRule: GuardrailRule = { schema_version: 1, gate_id: 'gate:verify-output', phase: 'pre_review', mode: 'enforce', predicate: 'verify_output_regex_forbid', regex: 'forbidden diagnostic' };
+  armEnforce(w.root, capsule('cap_verifyoutput', outputRule));
+  w.ticket('T-VERIFY-OUTPUT', { verify_commands: [[process.execPath, '-e', "console.log('forbidden diagnostic')"]] });
+  w.commit('safe.ts', 'export const safe = safe_call(1);\n');
+  await w.implRound('T-VERIFY-OUTPUT');
+  assert.equal((await w.engine.beginReviews('T-VERIFY-OUTPUT')).reason, 'guardrail:gate:verify-output');
+  assert.match(String(w.events('T-VERIFY-OUTPUT', 'guardrail_decision')[0]!.payload.reason), /forbidden diagnostic/);
+
+  const v = workspace(t);
+  armEnforce(v.root, capsule('cap_sshdiff00001', diffRule('enforce')));
+  v.ticket('T-SSH-DIFF', { host: 'box', verify_commands: [['node', '--version']] });
+  v.commit('bad.ts', 'export const bad = dangerous_call(1);\n');
+  await v.implRound('T-SSH-DIFF');
+  v.engine.adapter.verifyPatch = async () => ({
+    ok: true, exit_code: 0, summary: 'verify_patch: ok', verifier_cleaned: true,
+    files: ['src/bad.ts'], diff: 'diff --git a/src/bad.ts b/src/bad.ts\n@@ -0,0 +1 @@\n+export const bad = dangerous_call(1);',
+  });
+  assert.equal((await v.engine.beginReviews('T-SSH-DIFF')).reason, 'guardrail:gate:no-dangerous-call');
+  assert.match(String(v.events('T-SSH-DIFF', 'guardrail_decision')[0]!.payload.reason), /dangerous_call/);
 });
 
 test('authorized enforce blocks before review, returns the ticket to coding once, then parks idempotently', async (t) => {
@@ -183,7 +241,7 @@ test('enforce without owner authorization, or with a broken seal, degrades to ad
   v.ticket('T-TAMPER');
   v.commit('worse.ts', 'export const worse = dangerous_call(2);\n');
   await v.implRound('T-TAMPER');
-  assert.equal(v.events('T-TAMPER', 'capsules_injected').length, 0);
+  assert.deepEqual(v.events('T-TAMPER', 'capsules_injected').at(-1)!.payload.capsule_ids, []);
   assert.equal((await v.engine.beginReviews('T-TAMPER')).ok, true);
   assert.equal(v.events('T-TAMPER', 'guardrail_decision').length, 0);
 });
@@ -257,15 +315,28 @@ test('the same 12-char error fingerprint across revisions switches the coding fa
   assert.match(w.events('T-SAME', 'route')[0]!.summary, /same_error:/);
   // 每票至多 1 次：下一轮派发不再改道，也不再记触发。
   await w.engine.ingest({ schema_version: 1, dispatch_id: kicked.dispatch_id!, remote: 'dead', kind: 'done', exit_code: 0, summary: 'impl finished', head_sha: 'c'.repeat(40) });
-  assert.equal((await w.engine.kick('T-SAME')).ok, true);
+  const repeat = await w.engine.kick('T-SAME');
+  assert.equal(repeat.ok, true);
   assert.equal(w.events('T-SAME', 'same_error_escalate').length, 1);
   assert.doesNotMatch(w.events('T-SAME', 'route').at(-1)!.summary, /same_error:/);
+  await w.engine.ingest({ schema_version: 1, dispatch_id: repeat.dispatch_id!, remote: 'dead', kind: 'done', exit_code: 0, summary: 'impl finished', head_sha: 'c'.repeat(40) });
   // 预算上限：hops 耗尽的票在入口就被熔断，不消耗跳级。
   seed('T-HOPS', w.engine.maxHops);
   const capped = await w.engine.kick('T-HOPS');
   assert.equal(capped.ok, false);
   assert.equal(capped.reason, 'hops');
   assert.equal(w.events('T-HOPS', 'same_error_escalate').length, 0);
+  // 常规池全部并发占满时，只要票据仍有余量且 escalation 可用，就不能在救场选择前提前返回。
+  seed('T-SAME-BUSY', 1);
+  for (const executor of ['codex', 'claude']) {
+    w.engine.executors![executor]!.max_concurrency = 1;
+    w.ticket(`T-BUSY-${executor}`, { worktree: path.join(w.dir, `other-${executor}`) });
+    w.store.insertDispatch(w.engine.blank(w.store.getTicket(`T-BUSY-${executor}`)!, 'impl', executor, FAMILIES[executor as 'codex' | 'claude']));
+  }
+  const rescued = await w.engine.kick('T-SAME-BUSY');
+  assert.equal(rescued.ok, true, rescued.reason);
+  assert.equal(w.starts.at(-1)!.executor, 'kimi-escalation');
+  assert.equal(w.events('T-SAME-BUSY', 'same_error_escalate').length, 1);
 });
 
 test('HUFU_SLOT_PORT travels from SQLite meta through the engine and ssh-runner into the remote worker env', async (t) => {

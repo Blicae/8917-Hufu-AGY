@@ -7,7 +7,7 @@ import { SANDBOX_INIT, bayesHistory, scorecardHistory } from './scorecard.ts';
 import { effectiveExecutors, isSha40, normalizeFamilyName, resolveExecutorFamily, type DispatchRecord, type DispatchObservation, type RoutingConfig, type SessionPolicy, type Sha40, type TicketRecord } from './types.ts';
 import { pendingLines, redactAuditText, type EngineAudit, type EngineGates } from './verify-gate.ts';
 import { startEscalationArbitration } from './runbook.ts';
-import { reviewCap as runReviewCap, reviewCapDiffStat as readReviewCapDiffStat } from './engine-merge.ts';
+import { reviewCap as runReviewCap, reviewCapDiffStat as readReviewCapDiffStat, type PreReviewFacts } from './engine-merge.ts';
 export { DEF_REV_POOL, familyOf, reviewExecutors } from './types.ts';
 export { FULL_SUMMARY_MAX, extractReviewBlockers, trustedSummaryPath } from './review-prompt.ts';
 export type { ReviewSiblingHint } from './review-prompt.ts';
@@ -178,6 +178,7 @@ export class EngineRouting {
     const pol = this.store.getMetaJson<SessionPolicy>(this.engine.policyKey);
     const implPin = executor ? undefined : validPoolId(pol?.coding_pin);
     let chosen: string | undefined, routeReason = '';
+    const sameError = executor ? undefined : this.engine.guardrails.sameErrorEscalation(this.store, t);
     if (executor) {
       const ranked = this.rankCandidates('impl', [executor], { host: t.host, tags }, t);
       chosen = ranked.ordered[0];
@@ -197,6 +198,7 @@ export class EngineRouting {
         chosen = [...ranked.telCapped].sort((a, b) => a.used - b.used)[0]!.ex;
         routeReason = `fallback_lowest:${chosen}`;
       }
+      if (!chosen && sameError) chosen = this.rescueExecutor(t, sameError.exclude_family);
       if (!chosen) {
         if (ranked.concurrencyCapped.length) return { ok: false, reason: 'max_concurrency_reached' };
         const cands = [...new Set([...(pin ? [pin] : []), ...this.engine.codingPool])];
@@ -213,7 +215,6 @@ export class EngineRouting {
       routeReason = routeReason || `pick:${chosen}${ranked.skips.length ? `|skip:${ranked.skips.slice(0, 3).join(',')}` : ''}`;
     }
     // 跨 rev 同错指纹：同一 12 位指纹在 ≥2 个 revision 复现时跳过上次落败的编码家族，换异族或 escalation 救场（每票 1 次；显式点名执行器时不改道）。
-    const sameError = executor ? undefined : this.engine.guardrails.sameErrorEscalation(this.store, t);
     const rescued = sameError ? this.rescueExecutor(t, sameError.exclude_family, chosen) : undefined;
     if (rescued) chosen = rescued;
     const fam = this.fam(chosen, t.host);
@@ -261,8 +262,8 @@ export class EngineRouting {
             if (curD && !curD.finished_at) this.store.finishDispatch(d.dispatch_id, 'cancelled', null, 0, null);
             return false;
           }
-          // 实际注入的残页清单随本次派发落审计：审前评估与结局归因都只认这一份。
-          if (caps.capsule_ids.length) this.audit(id, 'capsules_injected', caps.capsule_ids.join(','), d.dispatch_id, { role: 'impl', capsule_ids: caps.capsule_ids });
+          // 实际注入的残页清单随本次派发落审计（空数组也落）：审前只认产出当前 HEAD 的这次派发。
+          this.audit(id, 'capsules_injected', caps.capsule_ids.join(',') || 'none', d.dispatch_id, { role: 'impl', capsule_ids: caps.capsule_ids });
           return true;
         });
         this.engine.unstarted.delete(d.dispatch_id);
@@ -311,10 +312,10 @@ export class EngineRouting {
     return pool.length ? this.rankCandidates('impl', pool, { host: t.host, tags: this.ticketTags(t) }, t).ordered[0] : undefined;
   }
   /** 同错跳级换道：escalation 梯队优先，其次任一异族主力；无合格异族时返回 undefined，本次触发不消耗。 */
-  private rescueExecutor(t: TicketRecord, excludeFamily: string, current: string): string | undefined {
+  private rescueExecutor(t: TicketRecord, excludeFamily: string, current?: string): string | undefined {
     const expert = this.escalationExpert(t, excludeFamily);
     if (expert) return expert;
-    if (this.fam(current, t.host) !== excludeFamily) return current;
+    if (current && this.fam(current, t.host) !== excludeFamily) return current;
     const pool = this.engine.codingPool.filter((ex) => this.fam(ex, t.host) && this.fam(ex, t.host) !== excludeFamily);
     return pool.length ? this.rankCandidates('impl', pool, { host: t.host, tags: this.ticketTags(t) }, t).ordered[0] : undefined;
   }
@@ -375,14 +376,12 @@ export class EngineRouting {
     }
     const scopeReason = this.gates.blockOnScope(t, rev, insp.head_sha);
     if (scopeReason) return { ok: false, reason: scopeReason };
-    let verified = false;
-    if (t.verify_commands?.length) {
-      const reason = await this.gates.blockOnVerify(t, rev, insp.head_sha);
-      if (reason) return { ok: false, reason };
-      verified = true;
-    }
-    // 审前护栏：空与非空 verify_commands 都过这里。advisory 只记观察事件；授权 enforce 命中才退回编码返修。
-    const guard = this.engine.guardrails.preReview(t, this.store, this.audit, { head_sha: insp.head_sha!, verified });
+    const facts: PreReviewFacts = { head_sha: insp.head_sha!, verified: false };
+    const verifyReason = await this.gates.blockOnVerify(t, rev, insp.head_sha, facts);
+    if (verifyReason) return { ok: false, reason: verifyReason };
+    facts.verified = Boolean(t.verify_commands?.length);
+    // 审前护栏：空与非空 verify_commands 都过这里；本地/SSH 都使用本次真实校验输出与变更事实。
+    const guard = this.engine.guardrails.preReview(t, this.store, this.audit, facts);
     if (guard.blocked) return { ok: false, reason: this.engine.guardrails.blockPreReview(t, guard.blocked, insp.head_sha!, this.store, this.audit) };
     const prevFail = lastFailedReview(this.prompts, id);
     if (prevFail?.head && insp.head_sha === prevFail.head) {
