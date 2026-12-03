@@ -1,18 +1,14 @@
 import assert from 'node:assert/strict';
-import { execFileSync, spawn } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { spawn } from 'node:child_process';
 import { pathToFileURL } from 'node:url';
 import test from 'node:test';
 import { evaluateCapsuleAffinity, matchCapsules, readCapsule, saveCapsule, selectCapsules, type Capsule } from '../src/capsules.ts';
 import { attestCapsuleFitness, attestationMatches, capsuleContentDigest, generateCapsuleKeyPair, readCapsulePublicKey, verifyCapsulePayload } from '../src/capsules-crypto.ts';
 import { errorFingerprint, evaluateGuardrail, recordGuardrailOutcome, replayGuardrails, validateGuardrailRule, type GuardrailRule } from '../src/guardrails.ts';
-import { GuardrailRuntime } from '../src/guardrail-runtime.ts';
-import { HufuEngine } from '../src/engine.ts';
-import { HufuStore } from '../src/store.ts';
-import type { DispatchRecord, RunnerAdapter, TicketRecord } from '../src/types.ts';
 
 const NOW = new Date('2026-12-03T00:00:00.000Z');
 const tmp = (): string => fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'hufu-guardrails-')));
@@ -198,7 +194,6 @@ test('offline replay counts TP/FP/FN/unknown per hundred tickets and applies the
   assert.deepEqual(promoted.per_hundred, { tp: 75, fp: 0, fn: 0, unknown: 0 });
 });
 
-
 test('offline replay binds outcomes to gate, phase, revision and HEAD instead of ticket-level blocks', () => {
   const rule: GuardrailRule = { schema_version: 1, gate_id: 'gate:target', phase: 'pre_merge', mode: 'advisory', predicate: 'diff_regex_forbid', regex: 'dangerous_call\\(' };
   const row = (ticket_id: string, revision: number, head_sha: string, gate_id: string, actual: 'block' | 'allow') => ({
@@ -219,132 +214,6 @@ test('offline replay binds outcomes to gate, phase, revision and HEAD instead of
   const escalation = replayGuardrails([{ ticket_id: 'T4', revision: 2, head_sha: 'e'.repeat(40), gate_id: escalate.gate_id, phase: 'pre_dispatch', actual: 'block', error_text: 'Error: same', error_history: [{ revision: 1, error_text: 'Error: same' }] }], [escalate]);
   assert.deepEqual([escalation.tp, escalation.fn], [0, 1]);
 });
-
-
-function runtimeTicket(p: Partial<TicketRecord> = {}): TicketRecord {
-  return {
-    id: 'T-runtime', title: 'dangerous_call 修复', state: 'queued', revision: 1, host: 'local', worktree: '/wt/missing',
-    branch: 'feat', target_branch: 'main', base_sha: 'a'.repeat(40), head_sha: null, reviewed_sha: null,
-    author_family: 'alpha', mr_iid: null, mr_url: null, start_fails: 0, review_fails: 0, hops: 0,
-    pending_input_json: '[]', updated_at: NOW.toISOString(), allowed_files: ['src/lib/a.ts'], ...p,
-  };
-}
-function runtimeAdapter(head: string, onMerge: () => void = () => {}): RunnerAdapter {
-  return {
-    async start(req) { return { schema_version: 1, dispatch_id: req.dispatch_id, remote: 'alive', kind: 'started' }; },
-    async status(id) { return { schema_version: 1, dispatch_id: id, remote: 'alive' }; },
-    async cancel() { return { remote: 'dead' }; },
-    async probeTracker() { return { schema_version: 1, project: 'repo-a', iid: 1, url: '', state: 'opened', source_sha: null, result_sha: null, target_tip: null, ci_state: 'unknown', ci_head_sha: null }; },
-    async inspectWorktree() { return { clean: true, head_sha: head, stash_count: 0, extra_ignored: [], status_text: '' }; },
-    async removeWorktreeSafe() { return { removed: true }; },
-    async mergeMr() { return { merged: false }; },
-    async mergeLocal() { onMerge(); return { merged: true }; },
-    async detectTracker() { return 'local'; },
-    async checkMergeBase() { return { merge_base: 'a'.repeat(40), is_ancestor: true }; },
-  };
-}
-function installRuntimeCapsule(root: string, original: Capsule, key: ReturnType<typeof generateCapsuleKeyPair>): Capsule {
-  const c = signed(original, key.private_key);
-  fs.mkdirSync(root, { recursive: true });
-  fs.writeFileSync(path.join(root, 'attestation-key.json'), JSON.stringify(key));
-  fs.writeFileSync(path.join(root, `${c.capsule_id}.json`), JSON.stringify(c, null, 2));
-  fs.writeFileSync(path.join(root, 'guardrail-authorizations.json'), JSON.stringify({ schema_version: 1, authorizations: [{ repo: 'repo-a', capsule_digest: capsuleContentDigest(c), mode: 'enforce' }] }));
-  return c;
-}
-function gitFixture(root: string): { worktree: string; base: string; head: string } {
-  const worktree = path.join(root, 'wt');
-  fs.mkdirSync(path.join(worktree, 'src', 'lib'), { recursive: true });
-  const git = (args: string[]): string => execFileSync('git', args, {
-    cwd: worktree, encoding: 'utf8', shell: false,
-    env: { ...process.env, GIT_AUTHOR_NAME: 'Hufu Test', GIT_AUTHOR_EMAIL: 'hufu-test@example.com', GIT_COMMITTER_NAME: 'Hufu Test', GIT_COMMITTER_EMAIL: 'hufu-test@example.com' },
-  }).trim();
-  git(['init', '-b', 'main']);
-  fs.writeFileSync(path.join(worktree, 'src', 'lib', 'a.ts'), 'export const safe = 1;\n');
-  git(['add', '-A']); git(['commit', '-m', 'base']);
-  const base = git(['rev-parse', 'HEAD']);
-  fs.writeFileSync(path.join(worktree, 'src', 'lib', 'a.ts'), 'export const safe = 1;\ndangerous_call();\n');
-  git(['add', '-A']); git(['commit', '-m', 'dangerous']);
-  return { worktree, base, head: git(['rev-parse', 'HEAD']) };
-}
-
-test('real dispatch path applies a signed owner-authorized pre_dispatch block before starting a worker', async (t) => {
-  const root = tmp(), key = generateCapsuleKeyPair();
-  const rule: GuardrailRule = { schema_version: 1, gate_id: 'gate:dispatch-check', phase: 'pre_dispatch', mode: 'enforce', predicate: 'requires_check', file_globs: ['src/**'], check_id: 'typecheck' };
-  const c = installRuntimeCapsule(root, capsule(rule), key), store = new HufuStore(path.join(root, 'hufu.sqlite'));
-  t.after(() => { store.db.close(); fs.rmSync(root, { recursive: true, force: true }); });
-  const ad = runtimeAdapter('a'.repeat(40));
-  const engine = new HufuEngine(store, ad, {
-    project: 'repo-a', codingExecutors: ['coder'], reviewExecutors: ['reviewer'], families: { coder: 'alpha', reviewer: 'beta' },
-    workflow: { review_mode: 'single', review_executors: ['reviewer'], auto_detect_skills: false, enabled_skills: [], extra_instructions: [] },
-    guardrails: { root, authorizations: [{ repo: 'repo-a', capsule_digest: capsuleContentDigest(c), mode: 'enforce' }] },
-  });
-  store.putTicket(runtimeTicket({ verify_commands: [] }));
-  const result = await engine.kick('T-runtime', 'coder');
-  assert.equal(result.reason, 'guardrail:gate:dispatch-check');
-  assert.equal(store.getTicket('T-runtime')!.state, 'waiting_human');
-  assert.equal(store.inflight().length, 0);
-  assert.ok(store.why('T-runtime').some((e) => e.event_type === 'guardrail_decision' && e.summary.endsWith(':block')));
-});
-
-test('real review and merge paths enforce the same capsule against actual Git diff', async (t) => {
-  const root = tmp(), key = generateCapsuleKeyPair(), fixture = gitFixture(root), store = new HufuStore(path.join(root, 'hufu.sqlite'));
-  t.after(() => { store.db.close(); fs.rmSync(root, { recursive: true, force: true }); });
-  let merges = 0;
-  const engine = new HufuEngine(store, runtimeAdapter(fixture.head, () => { merges++; }), {
-    project: 'repo-a', trackerKind: 'local', codingExecutors: ['coder'], reviewExecutors: ['reviewer'], families: { coder: 'alpha', reviewer: 'beta' },
-    workflow: { review_mode: 'single', review_executors: ['reviewer'], auto_detect_skills: false, enabled_skills: [], extra_instructions: [] }, guardrails: { root },
-  });
-  const reviewRule = { ...forbid(), gate_id: 'gate:review-diff', phase: 'pre_review' as const };
-  installRuntimeCapsule(root, capsule(reviewRule), key);
-  store.putTicket(runtimeTicket({ worktree: fixture.worktree, base_sha: fixture.base, head_sha: null }));
-  const review = await engine.beginReviews('T-runtime');
-  assert.equal(review.reason, 'guardrail:gate:review-diff');
-  assert.equal(store.getTicket('T-runtime')!.state, 'waiting_human');
-  assert.equal(store.inflight().length, 0);
-
-  const mergeRule = { ...forbid(), gate_id: 'gate:merge-diff' };
-  installRuntimeCapsule(root, capsule(mergeRule), key);
-  store.saveTicket({ ...store.getTicket('T-runtime')!, state: 'ready_to_merge', head_sha: fixture.head, reviewed_sha: fixture.head });
-  const merge = await engine.approveMerge('T-runtime');
-  assert.equal(merge.reason, 'guardrail:gate:merge-diff');
-  assert.equal(merges, 0);
-  assert.ok(store.why('T-runtime').some((e) => e.event_type === 'guardrail_decision' && e.summary === 'gate:merge-diff:block'));
-});
-
-test('runtime outcome attribution verifies the persisted independent review before counting a save', (t) => {
-  const root = tmp(), key = generateCapsuleKeyPair(), fixture = gitFixture(root), store = new HufuStore(path.join(root, 'hufu.sqlite'));
-  t.after(() => { store.db.close(); fs.rmSync(root, { recursive: true, force: true }); });
-  const runtime = new GuardrailRuntime('repo-a', { root });
-  installRuntimeCapsule(root, capsule({ ...forbid('advisory'), phase: 'pre_review' }), key);
-  const ticket = runtimeTicket({ worktree: fixture.worktree, base_sha: fixture.base, head_sha: fixture.head, state: 'reviewing' });
-  store.putTicket(ticket);
-  const audit = (id: string, event: string, summary: string, dispatchId?: string | null, payload?: unknown): void => store.audit(id, event, summary, dispatchId, payload);
-  const run = runtime.run(ticket, 'pre_review', ticket.title, store, audit, { head_sha: fixture.head, current_family: 'alpha' });
-  assert.equal(run.decisions[0]!.action, 'advise');
-  const dispatch: DispatchRecord = {
-    dispatch_id: 'review-1', ticket_id: ticket.id, revision: 1, role: 'review', executor: 'reviewer', family: 'beta', host: 'local',
-    state: 'inflight', remote_handle: 'round-1', exit_code: null, error_code: null, retry_after_at: null,
-    receipt_path: path.join(root, 'review.json'), created_at: store.now(), finished_at: null,
-  };
-  store.insertDispatch(dispatch);
-  runtime.recordReview(store, ticket, dispatch.dispatch_id, 'beta', 'fail');
-  assert.equal(readCapsule(path.join(root, 'cap_guard.json'))!.fitness.verified_saves, 3, 'unpersisted review evidence is rejected');
-  store.audit(ticket.id, 'review_verdict', 'reviewer:fail', dispatch.dispatch_id, { head: fixture.head, family: 'beta' });
-  runtime.recordReview(store, ticket, dispatch.dispatch_id, 'beta', 'fail');
-  assert.equal(readCapsule(path.join(root, 'cap_guard.json'))!.fitness.verified_saves, 4);
-  runtime.recordReview(store, ticket, dispatch.dispatch_id, 'beta', 'fail');
-  assert.equal(readCapsule(path.join(root, 'cap_guard.json'))!.fitness.verified_saves, 4, 'replay remains idempotent');
-  const checkRule: GuardrailRule = { schema_version: 1, gate_id: 'gate:trusted-check', phase: 'pre_review', mode: 'advisory', predicate: 'requires_check', file_globs: ['src/**'], check_id: 'typecheck' };
-  installRuntimeCapsule(root, capsule(checkRule), key);
-  const checkedTicket = { ...ticket, verify_commands: [['npm', 'run', 'typecheck']] };
-  assert.equal(runtime.run(checkedTicket, 'pre_review', ticket.title, store, audit, { head_sha: fixture.head }).decisions[0]!.action, 'advise', 'configured is not passed');
-  store.audit(ticket.id, 'verify_passed', fixture.head, null, { revision: 1, head_sha: fixture.head, verify_output: 'ok\ndangerous_call()\n' });
-  assert.equal(runtime.run(checkedTicket, 'pre_review', ticket.title, store, audit, { head_sha: fixture.head }).decisions[0]!.action, 'allow');
-  const outputRule: GuardrailRule = { schema_version: 1, gate_id: 'gate:verify-output', phase: 'pre_review', mode: 'advisory', predicate: 'verify_output_regex_forbid', regex: 'dangerous_call\\(' };
-  installRuntimeCapsule(root, capsule(outputRule), key);
-  assert.equal(runtime.run(ticket, 'pre_review', ticket.title, store, audit, { head_sha: fixture.head }).decisions[0]!.action, 'advise');
-});
-
 
 test('outcome journal recovers a crash between capsule and ledger writes without double counting', (t) => {
   const root = tmp(), key = generateCapsuleKeyPair(), file = path.join(root, 'cap_guard.json'), original = signed(capsule(), key.private_key);

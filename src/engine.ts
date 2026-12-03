@@ -11,7 +11,6 @@ import { DEFAULT_ALLOWED_IGNORED_DIRS, isSha40, normalizeFamilyName, type Coding
 import { DEF_CODE_POOL, DEF_REV_POOL, DEF_ROUTING, EngineRouting, executorFreezeKey, FULL_SUMMARY_MAX, extractReviewBlockers, isReviewSandboxInitFailure, reviewErrorCode, trustedSummaryPath, writeRunFile, type ReviewSiblingHint } from './routing.ts';
 import { EngineGates, clipNote, pay, redactAuditText } from './verify-gate.ts';
 import { appendInput, answerCard, approveMerge, gcWorktree, reconcileOnBoot, retryInPlace, stopTicket, type MergeHost } from './engine-merge.ts';
-import { GuardrailRuntime, type GuardrailRuntimeOptions } from './guardrail-runtime.ts';
 
 export { executorFreezeKey, familyOf, reviewExecutors, type ReviewSiblingHint } from './routing.ts';
 
@@ -54,7 +53,7 @@ export interface EngineOpts {
   executors?: Record<string, ExecutorSpec>; sshHosts?: Record<string, SshHostSpec>; routing?: RoutingConfig; codingTiers?: CodingTierMap; reviewTiers?: ReviewTierMap;
   getTelemetry?: () => TelemetrySnapshot | null; telemetryMode?: 'off' | 'display' | 'gate';
   trackerKind?: TrackerKind; workflow?: WorkflowConfig; starting?: Set<string>; unstarted?: Set<string>; sessionId?: string;
-  onQuota429?: (executor: string, host?: string) => void; guardrails?: GuardrailRuntimeOptions;
+  onQuota429?: (executor: string, host?: string) => void;
 }
 
 export class HufuEngine {
@@ -63,7 +62,7 @@ export class HufuEngine {
   executors?: Record<string, ExecutorSpec>; sshHosts?: Record<string, SshHostSpec>; routing: RoutingConfig; codingTiers?: CodingTierMap; reviewTiers?: ReviewTierMap;
   getTelemetry?: () => TelemetrySnapshot | null; telemetryMode: 'off' | 'display' | 'gate';
   trackerKind: TrackerKind; workflow: WorkflowConfig;
-  store: HufuStore; private runnerAdapter!: RunnerAdapter; private readonly portAdapters = new WeakSet<RunnerAdapter>(); readonly starting: Set<string>; readonly unstarted: Set<string>; policyKey: string; deadlineMs?: number; onQuota429?: (executor: string, host?: string) => void; private seq = 0; private readonly gates: EngineGates; private readonly routes: EngineRouting; readonly guardrails: GuardrailRuntime;
+  store: HufuStore; private runnerAdapter!: RunnerAdapter; private readonly portAdapters = new WeakSet<RunnerAdapter>(); readonly starting: Set<string>; readonly unstarted: Set<string>; policyKey: string; deadlineMs?: number; onQuota429?: (executor: string, host?: string) => void; private seq = 0; private readonly gates: EngineGates; private readonly routes: EngineRouting;
   get adapter(): RunnerAdapter { return this.runnerAdapter; }
   set adapter(adapter: RunnerAdapter) {
     if (!this.portAdapters.has(adapter)) {
@@ -75,7 +74,6 @@ export class HufuEngine {
   }
   constructor(store: HufuStore, adapter: RunnerAdapter, opts: EngineOpts = {}) {
     this.store = store; this.adapter = adapter; this.project = opts.project ?? '';
-    this.guardrails = new GuardrailRuntime(this.project, opts.guardrails);
     this.maxStart = Math.max(1, Math.min(opts.maxStartFails ?? 3, 3));
     this.maxReview = Math.max(1, Math.min(opts.maxReviewFails ?? 2, 2));
     this.maxHops = Math.max(1, Math.min(opts.maxHops ?? 8, 8));
@@ -232,7 +230,7 @@ export class HufuEngine {
     if (!t || t.state !== 'reviewing' || t.head_sha !== head || !revFam || this.routes.implAuthorFamilies(t).has(revFam)) return { ok: false };
     const rev = t.revision, roundHandle = String(this.store.lastPayload(id, 'review_bound')?.round_handle ?? head);
     const insp = await this.adapter.inspectWorktree(t.host, t.worktree), dirty = !insp.clean || insp.head_sha !== head;
-    let siblings: Array<{ dispatch_id: string; host: string; receipt_path: string }> = [], superseded = false, failsBefore = 0, escalationExecutor = '', reviewDispatchId = '';
+    let siblings: Array<{ dispatch_id: string; host: string; receipt_path: string }> = [], superseded = false, failsBefore = 0, escalationExecutor = '';
     // 摘要文件只认本次派发运行目录内的 review-summary.md（解析软链后仍在目录内），读文件放在事务外。
     const feedback = verdict === 'fail' ? extractReviewBlockers(note ?? head.slice(0, 8), trustedSummaryPath(summaryPath, dispatchId ? this.store.dispatch(dispatchId)?.receipt_path : null)) : '';
     const capDiff = verdict === 'fail' && t.review_fails + 1 >= this.maxReview ? this.routes.reviewCapDiffStat(t) : '';
@@ -243,7 +241,6 @@ export class HufuEngine {
         ? this.store.db.prepare(`SELECT dispatch_id FROM dispatches WHERE dispatch_id=? AND ticket_id=? AND executor=? AND revision=? AND role='review' AND remote_handle=? AND finished_at IS NULL`).get(dispatchId, id, executor, rev, roundHandle) as { dispatch_id: string } | undefined
         : this.store.db.prepare(`SELECT dispatch_id FROM dispatches WHERE ticket_id=? AND executor=? AND revision=? AND role='review' AND remote_handle=? AND finished_at IS NULL`).get(id, executor, rev, roundHandle) as { dispatch_id: string } | undefined;
       if (!row) return false;
-      reviewDispatchId = row.dispatch_id;
       if (this.roundQuotaFrozen(id, rev, roundHandle)) { this.store.finishDispatch(row.dispatch_id, 'cancelled', 'QUOTA_FREEZE_SIBLING', 0, null, ledger); superseded = true; return false; }
       if (!this.store.finishDispatch(row.dispatch_id, dirty ? 'void' : verdict, dirty ? 'DIRTY' : null, 0, null, ledger)) return false;
       if (dirty || verdict === 'fail' || verdict === 'ask') {
@@ -273,7 +270,6 @@ export class HufuEngine {
     for (const s of siblings) await this.cancelDispatch(s);
     if (escalationExecutor.startsWith('arbitrate:')) await this.routes.arbitrate(id);
     else if (escalationExecutor) await this.kick(id, escalationExecutor);
-    if (!dirty && verdict === 'fail' && !verdictInvalid) this.guardrails.recordReview(this.store, t, reviewDispatchId, revFam, 'fail');
     // 返修后首次过审（review_fails > 0 后 PASS）：事务已提交，此处同步落盘候选兵书残页草稿；失败只吞不影响主链路。
     if (!dirty && verdict === 'pass' && failsBefore > 0) { try { distillCapsuleDraft(collectFixPass(this.store.db, { id, revision: rev, title: t.title, tags: this.routes.ticketTags(t), repo_id: this.project, worktree: t.worktree })); } catch { /* 蒸馏失败不影响主链路 */ } }
     if (!dirty && verdict === 'pass') await this.maybeReady(id, head, rev, roundHandle);
