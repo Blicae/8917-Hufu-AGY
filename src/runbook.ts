@@ -77,6 +77,48 @@ function payloadOf(record: CardAuditLike): Record<string, unknown> {
   catch { return {}; }
 }
 
+function currentFailedReviews(records: readonly AuditRecord[]): AuditRecord[] {
+  const fails = records.filter((record) => record.event_type === 'review_verdict' && record.summary.endsWith(':fail'));
+  const head = fails.length ? payloadOf(fails[fails.length - 1]!).head : undefined;
+  if (typeof head === 'string' && isSha40(head)) return fails.filter((record) => payloadOf(record).head === head);
+  const out: AuditRecord[] = [];
+  for (let i = records.length - 1; i >= 0; i -= 1) {
+    const record = records[i]!;
+    if (record.event_type === 'ready' || record.event_type === 'merged' || record.event_type === 'owner_override' || (record.event_type === 'review_verdict' && record.summary.endsWith(':pass'))) break;
+    if (record.event_type === 'review_verdict' && record.summary.endsWith(':fail')) out.push(record);
+  }
+  return out;
+}
+/** 当前裁决的全部失败审查路径。双审不能只看最后一份，否则生产文件越界会被后一份纯测试摘要盖掉。 */
+export function extractRoundFailurePaths(records: readonly AuditRecord[]): string[] {
+  const out = new Set<string>();
+  for (const record of currentFailedReviews(records)) for (const file of extractIncidentPaths([record], 'review_cap_non_blocker')) out.add(file);
+  return [...out];
+}
+
+const TRIGGERS = new Set<RunbookRule['trigger']>(['review_error', 'scope_violation', 'verify_timeout', 'review_cap_non_blocker', 'test_scope_expand']);
+function coerceRunbookCandidate(value: unknown): RunbookRule | null {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+  const rule = value as Record<string, unknown>, id = typeof rule.id === 'string' ? rule.id.trim() : '';
+  const trigger = String(rule.trigger) as RunbookRule['trigger'], action = String(rule.action) as RunbookRule['action'];
+  if (!id || [...id].length > 128 || !TRIGGERS.has(trigger) || !ACTIONS.has(action)) return null;
+  const path_prefixes = nonEmptyStrings(rule.path_prefixes).slice(0, 32), tags = nonEmptyStrings(rule.tags).slice(0, 32);
+  const maxAuto = typeof rule.max_auto === 'number' && Number.isInteger(rule.max_auto) && rule.max_auto >= 0 ? Math.min(rule.max_auto, 1000) : undefined;
+  return { id, trigger, action, ...(maxAuto !== undefined ? { max_auto: maxAuto } : {}), ...(typeof rule.note === 'string' && rule.note.trim() ? { note: rule.note.trim().slice(0, 2000) } : {}), ...(path_prefixes.length ? { path_prefixes } : {}), ...(tags.length ? { tags } : {}), ...(rule.enabled === false ? { enabled: false } : {}), ...(typeof rule.created_at === 'string' ? { created_at: rule.created_at } : {}) };
+}
+const candidateSignature = (rule: RunbookRule): string => JSON.stringify([rule.trigger, rule.action, (rule.path_prefixes ?? []).map(normPath).sort(), [...(rule.tags ?? [])].sort()]);
+/** 跨轮保留尚未写入值守手册的候选。已有同签名规则视为已采纳，不再占待沉淀名额。 */
+export function retainPendingRunbookCandidates(carried: unknown, fresh: readonly RunbookRule[], adopted: readonly RunbookRule[]): RunbookRule[] {
+  const adoptedKeys = new Set(adopted.map(candidateSignature)), seen = new Set<string>(), out: RunbookRule[] = [];
+  const pending = (Array.isArray(carried) ? carried : []).map(coerceRunbookCandidate).filter((rule): rule is RunbookRule => Boolean(rule) && !adoptedKeys.has(candidateSignature(rule!)));
+  for (const rule of [...pending, ...fresh]) {
+    const key = candidateSignature(rule);
+    if (seen.has(key)) continue;
+    seen.add(key); out.push(rule);
+  }
+  return out;
+}
+
 export function extractIncidentPaths(records: readonly AuditRecord[], trigger: RunbookRule['trigger'] | null): string[] {
   const event = trigger === 'scope_violation' ? 'scope_violation' : trigger === 'verify_timeout' ? 'verify_failed' : trigger === 'review_cap_non_blocker' ? 'review_verdict' : trigger === 'review_error' ? 'review_error' : '';
   const incident = records.findLast((record) => record.event_type === event && (event !== 'review_verdict' || record.summary.endsWith(':fail')));
@@ -117,6 +159,7 @@ export function extractRunbookCandidates(records: readonly CardAuditLike[]): Run
     const baseTrigger = runbookTriggerForCard(id, evidence), path_prefixes = nonEmptyStrings(payload.path_prefixes ?? payload.paths), tags = nonEmptyStrings(payload.tags);
     const testExpand = record.summary === 'retry_impl' && (baseTrigger === 'test_scope_expand' || baseTrigger === 'scope_violation') && onlyTestPaths(path_prefixes);
     const trigger = testExpand ? 'test_scope_expand' as const : baseTrigger;
+    if (payload.production_overreach === true && baseTrigger === 'test_scope_expand') continue;
     if (!trigger || isHardRedlineBlocked(evidence).blocked || (trigger === 'review_cap_non_blocker' && payload.non_blocker !== true)) continue;
     const action = testExpand ? 'expand_test_scope' as const : record.summary as RunbookRule['action'];
     const key = JSON.stringify([trigger, action, path_prefixes, tags]);
