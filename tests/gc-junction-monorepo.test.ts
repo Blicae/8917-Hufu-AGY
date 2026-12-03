@@ -358,3 +358,54 @@ test('a local tracker ticket verifies missing_worktree ancestry from the main re
   assert.equal(healed.reason, 'self_healed_missing_worktree');
   assert.deepEqual(ancestorDirs.map((dir) => path.resolve(dir)), [path.resolve(repo)]);
 });
+
+test('automatic gcWorktree exempts external runner and runner.hosts while still pruning truly decommissioned hosts', async (t) => {
+  const { root, store, sha, seed } = scenario(t);
+  const inspected: string[] = [];
+  const removed: string[] = [];
+  const stub = {
+    async start() { throw new Error('unexpected'); },
+    async status() { throw new Error('unexpected'); },
+    async cancel() { return { remote: 'dead' as const }; },
+    async probeTracker() { return { schema_version: 1 as const, project: 'p', iid: 1, url: '', state: 'merged' as const, source_sha: sha, result_sha: sha, target_tip: sha, ci_state: 'success' as const, ci_head_sha: sha }; },
+    async inspectWorktree(host: string) { inspected.push(host); return { clean: true, head_sha: sha, stash_count: 0, extra_ignored: [], status_text: '' }; },
+    async removeWorktreeSafe(host: string) { removed.push(host); return { removed: true }; },
+    async mergeMr() { return { merged: false }; },
+    async checkMergeBase() { return { merge_base: sha, is_ancestor: true }; },
+    async isAncestor() { return true; },
+  };
+  const addRemote = (id: string, host: string) => {
+    seed(id, path.join(root, id), sha, 'ready');
+    store.putTicket({ ...store.getTicket(id)!, host });
+    store.audit(id, 'merged', sha, null, { revision: 1, sha, merged: true });
+  };
+
+  // 1. 外置 runner（command !== 'builtin'）上的主机绝不能被当成退役主机静默核销，必须真正调用 inspect + remove。
+  addRemote('ext-cmd', 'ext-box');
+  const extEngine = new HufuEngine(store, stub, { trackerKind: 'local', runner: { command: 'custom-runner' } });
+  const extRes = await extEngine.gcWorktree('ext-cmd', { worktree: path.join(root, 'ext-cmd') }, () => true);
+  assert.equal(extRes.state, 'done');
+  assert.notEqual(extRes.reason, 'decommissioned_host_pruned');
+  assert.deepEqual(inspected, ['ext-box']);
+  assert.deepEqual(removed, ['ext-box']);
+
+  // 2. builtin runner 下声明在 runner.hosts 中的主机同样豁免，必须走正常远端回收。
+  inspected.length = 0; removed.length = 0;
+  addRemote('listed-host', 'listed-box');
+  const listedEngine = new HufuEngine(store, stub, { trackerKind: 'local', runner: { command: 'builtin', hosts: ['local', 'listed-box'] } });
+  const listedRes = await listedEngine.gcWorktree('listed-host', { worktree: path.join(root, 'listed-host') }, () => true);
+  assert.equal(listedRes.state, 'done');
+  assert.notEqual(listedRes.reason, 'decommissioned_host_pruned');
+  assert.deepEqual(inspected, ['listed-box']);
+  assert.deepEqual(removed, ['listed-box']);
+
+  // 3. builtin runner 下既不在 sshHosts 也不在 runner.hosts 的已合入旧主机，仍按退役主机安全收口。
+  inspected.length = 0; removed.length = 0;
+  addRemote('retired-host', 'gone-box');
+  const retiredEngine = new HufuEngine(store, stub, { trackerKind: 'local', runner: { command: 'builtin', hosts: ['local'] } });
+  const retiredRes = await retiredEngine.gcWorktree('retired-host', { worktree: path.join(root, 'retired-host') }, () => true);
+  assert.equal(retiredRes.state, 'done');
+  assert.equal(retiredRes.reason, 'decommissioned_host_pruned');
+  assert.deepEqual(inspected, []);
+  assert.deepEqual(removed, []);
+});

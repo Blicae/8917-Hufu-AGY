@@ -35,7 +35,7 @@ test('hooks init previews additions, applies atomically, and preserves custom se
   const preview = run();
   assert.equal(preview.status, 0, preview.stderr);
   assert.match(preview.stdout, /"command": "builtin"/);
-  assert.match(preview.stdout, /"autopilot": "无人值守"/);
+  assert.match(preview.stdout, /"autopilot": "自动推进"/);
   assert.match(preview.stdout, /<repo>\/\.hufu\/config\.json/);
   assert.equal(fs.existsSync(path.dirname(userFile)), false);
   assert.equal(fs.existsSync(path.dirname(repoFile)), false);

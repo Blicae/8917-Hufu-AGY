@@ -373,15 +373,19 @@ test('verify gate spends the engine deadline before dispatching, blocks on a lef
     assert.equal(store.getTicket('cut')!.pending_input_json, '[]');
     assert.equal(auditHas('cut', 'verify_failed'), false);
 
-    // 裁判工作树没清干净：即使命令全绿也阻断进审；缺少清理证明同样不放行。
+    // 裁判工作树没清干净：即使命令全绿也阻断进审并按基础设施故障泊车；缺少清理证明同样不放行。
     verdict = { ok: true, exit_code: 0, summary: 'verify_patch: ok', verifier_cleaned: false };
     queued('leftover');
     assert.deepEqual(await engine.beginReviews('leftover'), { ok: false, reason: 'verify_failed' });
-    assert.match(store.getTicket('leftover')!.pending_input_json, /verifier clean room was left behind/);
-    assert.equal(store.getTicket('leftover')!.state, 'queued');
+    assert.equal(store.getTicket('leftover')!.state, 'waiting_human');
+    assert.equal(store.getTicket('leftover')!.pending_input_json, '[]');
+    assert.equal(auditHas('leftover', 'verify_infra'), true);
+    assert.match(store.listOpenCards().find((c) => c.ticket_id === 'leftover')?.body ?? '', /verifier clean room was left behind/);
     verdict = { ok: true, exit_code: 0, summary: 'verify_patch: ok' };
     queued('unproven');
     assert.deepEqual(await engine.beginReviews('unproven'), { ok: false, reason: 'verify_failed' });
+    assert.equal(store.getTicket('unproven')!.state, 'waiting_human');
+    assert.equal(auditHas('unproven', 'verify_infra'), true);
     assert.equal(reviewCount(store, 'unproven'), 0);
 
     // 只配 allowed_files、未配 verify_commands 的远端票：同样要过范围校验，净室侧按空命令只判越界。

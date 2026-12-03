@@ -71,7 +71,7 @@ const DUAL_WORKFLOW: WorkflowConfig = { review_mode: 'dual', review_executors: [
 export interface EngineOpts {
   project?: string; maxStartFails?: number; maxReviewFails?: number; maxHops?: number; allowedIgnored?: string[];
   codingExecutors?: string[]; reviewExecutors?: string[]; families?: Record<string, string>;
-  executors?: Record<string, ExecutorSpec>; sshHosts?: Record<string, SshHostSpec>; routing?: RoutingConfig; codingTiers?: CodingTierMap; reviewTiers?: ReviewTierMap;
+  executors?: Record<string, ExecutorSpec>; sshHosts?: Record<string, SshHostSpec>; runner?: { command?: string; hosts?: readonly string[] }; routing?: RoutingConfig; codingTiers?: CodingTierMap; reviewTiers?: ReviewTierMap;
   getTelemetry?: () => TelemetrySnapshot | null; telemetryMode?: 'off' | 'display' | 'gate';
   trackerKind?: TrackerKind; workflow?: WorkflowConfig; starting?: Set<string>; unstarted?: Set<string>; sessionId?: string;
   onQuota429?: (executor: string, host?: string) => void; guardrails?: GuardrailRuntimeOptions;
@@ -80,7 +80,7 @@ export interface EngineOpts {
 export class HufuEngine {
   project: string; maxStart: number; maxReview: number; maxHops: number;
   allowedIgnored: Set<string>; codingPool: string[]; reviewPool: string[]; families?: Record<string, string>;
-  executors?: Record<string, ExecutorSpec>; sshHosts?: Record<string, SshHostSpec>; routing: RoutingConfig; codingTiers?: CodingTierMap; reviewTiers?: ReviewTierMap;
+  executors?: Record<string, ExecutorSpec>; sshHosts?: Record<string, SshHostSpec>; runner?: { command?: string; hosts?: readonly string[] }; routing: RoutingConfig; codingTiers?: CodingTierMap; reviewTiers?: ReviewTierMap;
   getTelemetry?: () => TelemetrySnapshot | null; telemetryMode: 'off' | 'display' | 'gate';
   trackerKind: TrackerKind; workflow: WorkflowConfig;
   separateHostSlots?: (host: string) => boolean;
@@ -114,6 +114,7 @@ export class HufuEngine {
     this.families = opts.families;
     this.executors = opts.executors;
     this.sshHosts = opts.sshHosts;
+    this.runner = opts.runner;
     this.routing = opts.routing ?? DEF_ROUTING;
     this.codingTiers = opts.codingTiers; this.reviewTiers = opts.reviewTiers;
     this.getTelemetry = opts.getTelemetry;

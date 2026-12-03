@@ -76,7 +76,7 @@ test('custom display.terms pass through the unified config', () => {
 });
 
 test('the default display terms use the finalized runbook vocabulary', () => {
-  assert.equal(resolveDisplayTerms().autopilot, '无人值守');
+  assert.equal(resolveDisplayTerms().autopilot, '自动推进');
   assert.equal(resolveDisplayTerms().capsules, '经验规则');
   assert.equal(resolveDisplayTerms({ autopilot: '自定义推进' }).autopilot, '自定义推进');
 });

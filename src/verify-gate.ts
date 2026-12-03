@@ -260,7 +260,7 @@ export async function replayVerifyPatch(port: VerifyGitPort, worktree: string, b
   return result;
 }
 
-type GateHost = Pick<HufuEngine, 'store' | 'adapter' | 'project' | 'trackerKind' | 'allowedIgnored' | 'deadlineMs' | 'sshHosts'>;
+type GateHost = Pick<HufuEngine, 'store' | 'adapter' | 'project' | 'trackerKind' | 'allowedIgnored' | 'deadlineMs' | 'sshHosts' | 'runner'>;
 type LinkShellAdapter = { clearLinkShell?(host: string, worktree: string, names: string[]): Promise<'cleared' | 'kept'> };
 type RepoDirAdapter = { repoDirFor?(host: string, worktree: string): string };
 
@@ -616,9 +616,9 @@ export class EngineGates {
     };
     try {
       // 用空路径作为回退值，避免把未知主机返回的 worktree 当成已配置主仓。
-      if (isDecommissionedHost(t.host, this.engine.sshHosts) && !(this.adapter as RepoDirAdapter).repoDirFor?.(t.host, '')) {
+      if (isDecommissionedHost(t.host, this.engine.sshHosts, this.engine.runner) && !(this.adapter as RepoDirAdapter).repoDirFor?.(t.host, '')) {
         const merged = recordedMerge(this.store, t) || (t.mr_iid != null && trackerMergedTicket(await this.adapter.probeTracker(this.engine.project, t.mr_iid).catch(() => null), t));
-        if (merged && isDecommissionedHost(t.host, this.engine.sshHosts)) return releaseLockPatch('done', 'decommissioned_host_pruned', () => closeGcBlocked(this.store, id, 'self_healed'));
+        if (merged && isDecommissionedHost(t.host, this.engine.sshHosts, this.engine.runner)) return releaseLockPatch('done', 'decommissioned_host_pruned', () => closeGcBlocked(this.store, id, 'self_healed'));
         return releaseLockPatch('blocked', 'decommissioned_host_unverified');
       }
       const local = await this.isLocalMode(t);

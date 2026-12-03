@@ -370,12 +370,12 @@ process.stdout.write(JSON.stringify({ schema_version: 1, dispatch_id: req.dispat
   const res = await runAutopilot(['--cwd', repo, '--tickets', 'T-M,T-S', '--interval', '250', '--max-minutes', '1'], { ...env, HUFU_LOCALE: 'zh' }).done;
   assert.equal(res.code, 1, `stdout=${res.stdout}\nstderr=${res.stderr}`);
   const lines = res.stdout.trimEnd().split(/\r?\n/);
-  assert.match(lines[0]!, /^【虎符 · 无人值守战报】PARTIAL_PARKED · 已合 1\/2 · 已停 1$/);
+  assert.match(lines[0]!, /^【虎符 · 自动推进战报】PARTIAL_PARKED · 已合 1\/2 · 已停 1$/);
   assert.doesNotMatch(res.stdout, /已合 1\/1/);
   const payload = JSON.parse(lines.at(-1)!) as { outcome: string; total: number; merged: number; stopped: number; parked_count: number };
   assert.deepEqual([payload.outcome, payload.total, payload.merged, payload.stopped, payload.parked_count], ['partial_parked', 2, 1, 1, 0]);
   const report = fs.readFileSync(path.join(repo, '.git', 'hufu', 'autopilot-report.md'), 'utf8');
-  assert.match(report, /^# 虎符无人值守战报 \(repo\)/);
+  assert.match(report, /^# 虎符自动推进战报 \(repo\)/);
   assert.match(report, /- 推进: 已合入 1\/2（本轮新合 0） · 泊车\/受阻 0 · 已停止 1/);
   {
     const c = openCtx(repo, '');
