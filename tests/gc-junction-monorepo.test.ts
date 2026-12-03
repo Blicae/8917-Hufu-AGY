@@ -68,9 +68,9 @@ function scenario(t: TestContext) {
     store.db.close();
     fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   });
-  const seed = (id: string, worktree: string, reviewedSha: string, reason: string, branch = 'feat/t') => {
-    store.putTicket(ticket({ id, worktree, branch, reviewed_sha: reviewedSha, head_sha: reviewedSha }));
-    store.putGc({ ticket_id: id, host: 'local', worktree, branch, state: 'blocked', reason, attempts: 1, updated_at: store.now() });
+  const seed = (id: string, worktree: string, reviewedSha: string, reason: string, branch = 'feat/t', host = 'local') => {
+    store.putTicket(ticket({ id, host, worktree, branch, reviewed_sha: reviewedSha, head_sha: reviewedSha }));
+    store.putGc({ ticket_id: id, host, worktree, branch, state: 'blocked', reason, attempts: 1, updated_at: store.now() });
     store.db.prepare(`INSERT INTO cards(id,ticket_id,expected_revision,kind,title,body,options_json,decision,decided_at) VALUES(?,?,?,?,?,?,?,?,?)`).run(`card:${id}:gc`, id, 1, 'gc_blocked', 'gc blocked', reason, '[]', null, null);
   };
   return { root, repo, deps, sentinel, store, adapter, engine, sha, unmerged, seed };
@@ -129,6 +129,36 @@ test('missing_worktree verifies ancestry from the git common dir of the store an
   const deletedUnmerged = await engine.gcWorktree('gone-unmerged', { worktree: gone });
   assert.equal(deletedUnmerged.state, 'blocked');
   assert.equal(deletedUnmerged.reason, 'missing_worktree');
+});
+
+test('remote missing_worktree resolves refs and ancestry from the configured repo_dir', async (t) => {
+  const { root, store, sha, sentinel, seed } = scenario(t);
+  const gone = path.join(root, 'remote-wt-gone'), repoDir = '/srv/repo';
+  const calls: Array<{ op: string; payload: Record<string, unknown> }> = [];
+  const remote = createAdapter({
+    ...cfg(),
+    runner: { ...cfg().runner, ssh_hosts: { 'remote-box': { repo_dir: repoDir } } },
+  }, {
+    exec: async (_bin, args) => {
+      const requestIndex = args.indexOf('--request'), op = args[requestIndex - 1] ?? '';
+      const payload = JSON.parse(fs.readFileSync(args[requestIndex + 1]!, 'utf8')) as Record<string, unknown>;
+      calls.push({ op, payload });
+      if (op === 'inspect') return { code: 0, stdout: JSON.stringify({ clean: false, missing: true, head_sha: null, stash_count: -1, extra_ignored: [], status_text: 'missing worktree' }), stderr: '' };
+      if (op === 'resolve-ref') return { code: 0, stdout: JSON.stringify({ sha: null }), stderr: '' };
+      if (op === 'is-ancestor') return { code: 0, stdout: JSON.stringify({ is_ancestor: true }), stderr: '' };
+      return { code: 1, stdout: '', stderr: `unexpected ${op}` };
+    },
+  });
+  const engine = new HufuEngine(store, remote, { trackerKind: 'local', project: 'p' });
+  seed('remote-gone', gone, sha, 'missing_worktree', 'feat/t', 'remote-box');
+
+  const healed = await engine.gcWorktree('remote-gone', { worktree: gone });
+  assert.equal(healed.state, 'done');
+  assert.equal(healed.reason, 'self_healed_missing_worktree');
+  for (const op of ['resolve-ref', 'is-ancestor']) {
+    assert.equal(calls.find((call) => call.op === op)?.payload.worktree, repoDir);
+  }
+  assert.equal(fs.readFileSync(sentinel, 'utf8'), 'keep-me\n');
 });
 
 test('a leftover dependency-link shell is unlinked and cleaned once the merged branch and registration are gone', async (t) => {

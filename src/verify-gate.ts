@@ -235,6 +235,7 @@ export async function replayVerifyPatch(port: VerifyGitPort, worktree: string, b
 
 type GateHost = Pick<HufuEngine, 'store' | 'adapter' | 'project' | 'trackerKind' | 'allowedIgnored' | 'deadlineMs'>;
 type LinkShellAdapter = { clearLinkShell?(host: string, worktree: string, names: string[]): Promise<'cleared' | 'kept'> };
+type RepoDirAdapter = { repoDirFor?(host: string, worktree: string): string };
 
 export class EngineGates {
   private readonly activeGc = new Set<string>();
@@ -616,8 +617,10 @@ export class EngineGates {
           } catch { manualMerged = false; }
         }
         const shell = (insp as WorktreeInspection & { link_shell?: string[] }).link_shell;
-        // `t.worktree` 目录已不存在（或只剩残壳）：本机票改到仍然有效的仓库目录去解析分支与验祖先。
-        const gitDir = local && t.host === 'local' ? (this.localRepoHome(t.worktree) ?? t.worktree) : t.worktree;
+        // `t.worktree` 目录已不存在（或只剩残壳）：本机改查仍有效的仓库主目录，远端改查该主机配置的 repo_dir。
+        const gitDir = t.host === 'local'
+          ? (local ? (this.localRepoHome(t.worktree) ?? t.worktree) : t.worktree)
+          : ((this.adapter as RepoDirAdapter).repoDirFor?.(t.host, t.worktree) || t.worktree);
         const brSha = local && (!manualMerged || shell) ? await this.adapter.resolveRef?.(t.host, gitDir, `refs/heads/${t.branch}`).catch(() => null) : null;
         if (shell && (!this.adapter.resolveRef || brSha)) return releaseLockPatch('blocked', 'missing_worktree');
         if (manualMerged) return await healMissing(shell);

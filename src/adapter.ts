@@ -384,6 +384,9 @@ export class LocalRunnerAdapter extends TrackerOps implements RunnerAdapter {
     if (add.code === 0) { await this.linkSharedDeps(resolved); return { ok: true, worktree: resolved, created: true, branch_created: !branchExists }; }
     return { ok: false, worktree, error: (add.stderr || add.stdout || 'worktree add failed').trim().slice(0, 400) || 'worktree add failed' };
   }
+  repoDirFor(host: string, worktree: string): string {
+    return host === 'local' ? worktree : this.cfg.runner.ssh_hosts?.[host]?.repo_dir?.trim() || worktree;
+  }
   async inspectWorktree(host: string, worktree: string, allowedIgnored?: string[]): Promise<WorktreeInspection & { link_shell?: string[] }> {
     const allowed = allowedIgnored ?? this.cfg.gc.allowed_ignored_dirs;
     if (host !== 'local') {
