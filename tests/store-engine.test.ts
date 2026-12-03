@@ -450,7 +450,7 @@ test('approveMerge rechecks sha, ci, merge_base, source; gc runs eight gates', a
   assert.equal((await mk({ async inspectWorktree() { return insp({ head_sha: OTHER }); } }).engine.approveMerge('t1')).reason, 'head');
   assert.equal((await mk({ async probeTracker() { return { schema_version: 1, project: 'p', iid: 7, url: 'u', state: 'opened', source_sha: HEAD, result_sha: null, target_tip: TIP, ci_state: 'unknown', ci_head_sha: null }; } }).engine.approveMerge('t1')).reason, 'ci');
   assert.equal((await mk({ async probeTracker() { return { schema_version: 1, project: 'p', iid: 7, url: 'u', state: 'opened', source_sha: HEAD, result_sha: null, target_tip: TIP, ci_state: 'success', ci_head_sha: OTHER }; } }).engine.approveMerge('t1')).reason, 'ci');
-  assert.equal((await mk({ async checkMergeBase() { return { merge_base: OTHER, is_ancestor: false }; } }).engine.approveMerge('t1')).reason, 'merge_base');
+  assert.equal((await mk({ async checkMergeBase() { return { merge_base: OTHER, is_ancestor: false }; } }).engine.approveMerge('t1')).reason, 'merge_base_unavailable');
   assert.equal((await mk({ async probeTracker() { return { schema_version: 1, project: 'p', iid: 7, url: 'u', state: 'opened', source_sha: OTHER, result_sha: null, target_tip: TIP, ci_state: 'success', ci_head_sha: HEAD }; } }).engine.approveMerge('t1')).reason, 'source_sha');
   const good = mk();
   assert.equal((await good.engine.approveMerge('t1')).ok, true);
@@ -842,7 +842,7 @@ VALUES ('old','legacy','queued',1,'local','/wt/old','feat','main','${'1'.repeat(
   assert.equal((await locEng.approveMerge('t-loc-d', { revision: 1, sha: HEAD })).reason, 'dirty');
   const mbEng = new HufuEngine(sDual, adapter({ async checkMergeBase() { return { merge_base: OTHER, is_ancestor: true }; }, async mergeLocal() { return { merged: true }; } }), { trackerKind: 'local', project: '' });
   sDual.audit('t-loc-d', 'review_bound', 'enter', null, { merge_base: MB, head_sha: HEAD, round_handle: `${HEAD}#1` });
-  assert.equal((await mbEng.approveMerge('t-loc-d', { revision: 1, sha: HEAD })).reason, 'merge_base');
+  assert.equal((await mbEng.approveMerge('t-loc-d', { revision: 1, sha: HEAD })).reason, 'merge_base_unavailable');
 
   sDual.db.close();
 });
@@ -1896,11 +1896,15 @@ test('P1 hardening: untrusted non-object strip, cross-platform tracker.kind, hos
     await engine.submitReview('SEQ-1', secondRev, 'pass', HEAD);
     assert.equal(store.getTicket('SEQ-1')?.state, 'ready_to_merge');
 
-    // Atomic maxHostInFlight=1 refuses beginReviews when host already has 1 inflight dispatch
+    // The impl already on gpu leaves the review slot free; a running review fills it.
+    store.putTicket(ticket({ id: 'CONC-A', state: 'queued', host: 'gpu', author_family: 'claude', hops: 1, worktree: '/wt/conca' }));
+    assert.equal((await engine.beginReviews('CONC-A', 1, 1)).ok, true);
     store.putTicket(ticket({ id: 'CONC-1', state: 'queued', host: 'gpu', author_family: 'claude', hops: 1, worktree: '/wt/conc1' }));
     const concBlocked = await engine.beginReviews('CONC-1', 1, 1);
     assert.equal(concBlocked.ok, false);
     assert.equal(concBlocked.reason, 'stale_or_busy');
+    assert.equal(store.getTicket('CONC-1')?.state, 'queued');
+    assert.equal(store.inflight().some((d) => d.ticket_id === 'CONC-1'), false);
 
     // Hot-reload changing 2nd reviewer's family to match 1st passed reviewer's family is blocked
     store.putTicket(ticket({ id: 'SEQ-HOT', state: 'queued', host: 'local', author_family: 'claude', hops: 1, worktree: '/wt/seqhot' }));

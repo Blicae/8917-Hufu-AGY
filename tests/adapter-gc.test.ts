@@ -392,7 +392,7 @@ test('non-local host routing preserves roEnv, omits start cwd, and handles inspe
   assert.equal((await ad.removeWorktreeSafe('remote-box', '/srv/wt', 'feat/x')).removed, false);
   mode = 'fail';
   assert.equal((await ad.inspectWorktree('remote-box', '/srv/wt')).clean, false);
-  assert.deepEqual(await ad.checkMergeBase!('remote-box', '/srv/wt', SRC, TIP), { merge_base: null, is_ancestor: false });
+  assert.deepEqual(await ad.checkMergeBase!('remote-box', '/srv/wt', SRC, TIP), { merge_base: null, is_ancestor: false, error: 'merge_base_unavailable' });
   assert.equal((await ad.removeWorktreeSafe('remote-box', '/srv/wt', 'feat/x')).removed, false);
   fs.rmSync(root, { recursive: true, force: true });
 });

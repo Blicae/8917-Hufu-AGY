@@ -578,7 +578,7 @@ describe('route-rank', { concurrency: false }, () => {
     } finally { store.db.close(); }
   });
 
-  test('repo coding_executors shadow warns and coding_tiers backfill without clobbering explicit tiers', () => {
+  test('repo coding_executors shadow warns and coding_tiers override executor tiers', () => {
     const cwd = makeRepo('hufu-rr-cfg-');
     const userFile = path.join(cwd, 'user.json');
     try {
@@ -600,9 +600,9 @@ describe('route-rank', { concurrency: false }, () => {
         const backed = loadConfig(cwd);
         assert.equal(backed.runner.executors?.hot?.coding_tier, 1);
         assert.equal(backed.runner.executors?.hot?.max_concurrency, 4);
-        assert.equal(backed.runner.executors?.warm?.coding_tier, 2);
+        assert.equal(backed.runner.executors?.warm?.coding_tier, 'escalation');
         assert.equal(backed.runner.executors?.warm?.max_concurrency, undefined);
-        assert.equal(backed.runner.executors?.overflow?.coding_tier, 2);
+        assert.equal(backed.runner.executors?.overflow?.coding_tier, 'escalation');
         assert.equal(backed.runner.executors?.overflow?.max_concurrency, undefined);
         assert.equal(backed.runner.executors?.overflow?.review_tier, 2);
         assert.equal(backed.runner.executors?.anchor?.coding_tier, 'escalation');
@@ -712,9 +712,9 @@ describe('route-rank', { concurrency: false }, () => {
           },
         });
         const cfg = loadConfig(cwd);
-        assert.equal(cfg.runner.executors?.warm?.coding_tier, 2);
+        assert.equal(cfg.runner.executors?.warm?.coding_tier, 1);
         assert.equal(cfg.runner.executors?.codex, undefined);
-        assert.equal(cfg.runner.ssh_hosts?.box?.executors?.warm?.coding_tier, 2);
+        assert.equal(cfg.runner.ssh_hosts?.box?.executors?.warm?.coding_tier, 1);
         assert.equal(cfg.runner.ssh_hosts?.box?.executors?.warm?.max_concurrency, 5);
         assert.equal(cfg.runner.ssh_hosts?.box?.executors?.warm?.telemetry_pool, 'pool-warm');
       });

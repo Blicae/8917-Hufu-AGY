@@ -102,7 +102,8 @@ test('target tip advance requires zero changed-file overlap in both merge modes'
         store.audit(row.id, 'review_bound', 'single', null, { head_sha: head, merge_base: reviewedBase, target_branch: 'main' });
         const engine = new HufuEngine(store, adapter, { trackerKind: mode, project: mode === 'local' ? '' : 'fixture/repo' });
         const shouldMerge = scenario === 'disjoint paths merge';
-        assert.deepEqual(await engine.approveMerge(row.id), shouldMerge ? { ok: true } : { ok: false, reason: 'merge_base' });
+        const reason = scenario === 'merge base lookup failure blocks' ? 'merge_base_unavailable' : 'merge_base';
+        assert.deepEqual(await engine.approveMerge(row.id), shouldMerge ? { ok: true } : { ok: false, reason });
         assert.equal(store.getTicket(row.id)?.state, shouldMerge ? 'merged' : 'ready_to_merge');
         assert.equal(mrMerges, mode === 'github' && shouldMerge ? 1 : 0);
         if (mode === 'local') {
@@ -131,7 +132,7 @@ test('local merge blocks when the current target tip cannot be resolved', async 
   const runner = new LocalRunnerAdapter(loadConfig(root), { repoDir: root });
   t.mock.method(runner, 'resolveRef', async () => null);
   const engine = new HufuEngine(store, runner, { trackerKind: 'local' });
-  assert.deepEqual(await engine.approveMerge(row.id), { ok: false, reason: 'merge_base' });
+  assert.deepEqual(await engine.approveMerge(row.id), { ok: false, reason: 'merge_base_unavailable' });
   assert.equal(store.getTicket(row.id)?.state, 'ready_to_merge');
   assert.equal(git(root, 'rev-parse', 'main'), tip);
 });

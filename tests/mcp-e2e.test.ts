@@ -1588,7 +1588,7 @@ if (op === 'status') {
   const realDb = path.join(repo, '.git', 'hufu', 'hufu.sqlite');
   const seed = new HufuStore(realDb);
   seed.putTicket({ id: 'T-GH-BIND', title: '漏绑已合MR', state: 'ready_to_merge', revision: 1, host: 'local', worktree: path.join(root, 'wt-gb'), branch: 'feat/ghost-bind', target_branch: 'main', base_sha: baseSha, head_sha: headSha, reviewed_sha: headSha, author_family: 'grok-rev', mr_iid: null, mr_url: null, start_fails: 0, review_fails: 0, hops: 1, pending_input_json: '[]', updated_at: seed.now(), wave: 1 });
-  seed.putTicket({ id: 'T-GH-MISMATCH', title: '同名分支旧MR不误合', state: 'ready_to_merge', revision: 1, host: 'local', worktree: path.join(root, 'wt-gm'), branch: 'feat/ghost-poll', target_branch: 'main', base_sha: baseSha, head_sha: 'a'.repeat(40), reviewed_sha: 'a'.repeat(40), author_family: 'grok-rev', mr_iid: 89, mr_url: 'https://gitlab.example.com/grp/proj/-/merge_requests/89', start_fails: 0, review_fails: 0, hops: 1, pending_input_json: '[]', updated_at: seed.now(), wave: 1 });
+  seed.putTicket({ id: 'T-GH-MISMATCH', title: '目标分支不符的已合 MR 不误核销', state: 'ready_to_merge', revision: 1, host: 'local', worktree: path.join(root, 'wt-gm'), branch: 'feat/ghost-poll', target_branch: 'release', base_sha: baseSha, head_sha: 'a'.repeat(40), reviewed_sha: 'a'.repeat(40), author_family: 'grok-rev', mr_iid: 89, mr_url: 'https://gitlab.example.com/grp/proj/-/merge_requests/89', start_fails: 0, review_fails: 0, hops: 1, pending_input_json: '[]', updated_at: seed.now(), wave: 1 });
   seed.putTicket({ id: 'T-CU-MERGED', title: 'CU不被已合MR越权覆盖', state: 'cancel_uncertain', revision: 1, host: 'local', worktree: path.join(root, 'wt-cum'), branch: 'feat/ghost-poll', target_branch: 'main', base_sha: baseSha, head_sha: headSha, reviewed_sha: headSha, author_family: 'grok-rev', mr_iid: 89, mr_url: 'https://gitlab.example.com/grp/proj/-/merge_requests/89', start_fails: 0, review_fails: 0, hops: 1, pending_input_json: '[]', updated_at: seed.now(), wave: 2 });
   seed.putTicket({ id: 'T-GH-POLL', title: '轮询已合MR', state: 'ready_to_merge', revision: 1, host: 'local', worktree: path.join(root, 'wt-gp'), branch: 'feat/ghost-poll', target_branch: 'main', base_sha: baseSha, head_sha: headSha, reviewed_sha: headSha, author_family: 'grok-rev', mr_iid: 89, mr_url: 'https://gitlab.example.com/grp/proj/-/merge_requests/89', start_fails: 0, review_fails: 0, hops: 1, pending_input_json: '[]', updated_at: seed.now(), wave: 1 });
   seed.putTicket({ id: 'T-CU-DEAD', title: 'CU确证退出', state: 'cancel_uncertain', revision: 1, host: 'local', worktree: path.join(root, 'wt-cd'), branch: 'feat/cd', target_branch: 'main', base_sha: baseSha, head_sha: null, reviewed_sha: null, author_family: 'grok-rev', mr_iid: null, mr_url: null, start_fails: 0, review_fails: 0, hops: 1, pending_input_json: '[]', updated_at: seed.now(), wave: 2 });
@@ -1607,7 +1607,7 @@ if (op === 'status') {
     const html = (await client.request('resources/read', { uri: 'ui://hufu/panel' })).result.contents[0].text as string;
     const uiToken = html.match(/__HUFU_UI_TOKEN__="([0-9a-f]+)"/)![1]!;
     assert.equal(/<input\b/i.test(html), false);
-    for (const marker of ['来自配置默认', '按执行器汇总', '交付纪要', '全量流水', '主会话防偏移护航', '前轮欠账校验', 'data-act="theme"']) {
+    for (const marker of ['来自配置默认', '按执行器汇总', '交付纪要', '时间轴', '主会话防偏移护航', '前轮欠账校验', 'data-act="theme"']) {
       assert.equal(html.includes(marker), true, `missing UI marker ${marker}`);
     }
     // bind_mr allows already-merged MR and settles immediately to merged + gc ready

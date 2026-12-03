@@ -266,7 +266,7 @@ test('review dispatch injects allowed scope and downstream dependents with the s
     const d = store.dispatch(request.dispatch_id)!, t = store.getTicket('T-upstream')!;
     const inline = buildReviewPrompt({ maxReview: 2, workflow: WORKFLOW, store }, t, d, '原始需求', '', base, base, null, { reviewDiffMode: 'inline' });
     assert.match(inline, /直接基于提示词附带的 `Inline Diff` 审查/);
-    assert.match(fs.readFileSync(path.join(process.cwd(), 'src', 'routing.ts'), 'utf8'), /严禁.*嵌套审查 CLI.*长驻后台/);
+    assert.match(fs.readFileSync(path.join(process.cwd(), 'src', 'routing.ts'), 'utf8'), /严禁自起外部审查 CLI、探测其他 CLI 的 --help、拉起子 Agent 或遗留后台进程/);
   } finally { store.db.close(); fs.rmSync(dir, { recursive: true, force: true }); }
 });
 

@@ -527,7 +527,7 @@ test('adapter.ts re-exports the tracker parsers split into adapter-tracker.ts wi
   const SRC = 'a'.repeat(40), RESULT = 'b'.repeat(40), CI = 'c'.repeat(40), TIP = 'd'.repeat(40);
   const url = 'https://gitlab.example.test/grp/proj/-/merge_requests/9';
   assert.deepEqual(parseGlabMrOutput(JSON.stringify({ iid: 9, state: 'merged', web_url: url, references: { full: 'grp/proj!9' }, sha: SRC, diff_refs: { head_sha: SRC }, merge_commit_sha: RESULT, head_pipeline: { status: 'success', sha: CI } }), TIP), {
-    schema_version: 1, kind: 'gitlab', project: 'grp/proj!9', iid: 9, url, state: 'merged', source_sha: SRC, result_sha: RESULT, target_tip: TIP, ci_state: 'success', ci_head_sha: CI,
+    schema_version: 1, kind: 'gitlab', project: 'grp/proj!9', iid: 9, url, state: 'merged', source_sha: SRC, result_sha: RESULT, target_tip: TIP, ci_state: 'success', ci_head_sha: CI, merge_status: null,
   });
   const ghUrl = 'https://github.example.test/grp/proj/pull/7';
   assert.deepEqual(parseGhPrOutput(JSON.stringify({ number: 7, url: ghUrl, state: 'MERGED', headRefOid: SRC, baseRefOid: RESULT, mergeCommit: { oid: RESULT }, statusCheckRollup: [{ conclusion: 'SUCCESS' }, { state: 'NEUTRAL' }] })), {

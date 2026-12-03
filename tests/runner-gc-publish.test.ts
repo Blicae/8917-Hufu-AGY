@@ -366,7 +366,7 @@ test('remote publish preserves the SSH failure diagnostic and skips the tracker'
   });
   const result = await adapter.publishMr('remote', dir, 'group/project', 'feature', 'main', base, 'Review', 'Body');
   assert.equal(result.code, 'push_auth');
-  assert.equal(result.error, diagnostic);
+  assert.equal(result.error, `push: ${diagnostic}`);
   assert.match(result.guidance ?? '', /doctor.*hufu-setup.*hufu_bind_mr/);
 });
 
@@ -395,7 +395,7 @@ test('controlled publish reports hook, push and tracker auth errors and recovers
     return defaultExec(bin, args, opts);
   }, 'github');
   const publish = (guard?: () => boolean) => adapter.publishMr('local', dir, 'group/project', 'feature', 'main', head, 'Review', 'Body', guard);
-  assert.equal((await publish(() => false)).error, 'auth_revoked');
+  assert.equal((await publish(() => false)).error, 'push: authorization revoked');
   assert.equal((await adapter.publishMr('local', dir, 'group/project', 'unreviewed', 'main', head, 'Review', 'Body')).code, 'head_mismatch');
   assert.equal((await adapter.publishMr('local', dir, 'group/project', 'feature', 'main', base, 'Review', 'Body')).code, 'head_mismatch');
   assert.equal((await publish()).code, 'hook_failed');
@@ -430,7 +430,7 @@ test('linking shared deps adds /<name> to info/exclude when .gitignore only has 
   fs.writeFileSync(exclude, 'local-only.txt'); // 既有内容无结尾换行
   const root = path.join(dir, '.git', 'hufu', 'worktrees');
   const unlink = (wt: string, name: string) => { try { fs.unlinkSync(path.join(wt, name)); } catch { fs.rmdirSync(path.join(wt, name)); } };
-  const expected = 'local-only.txt\n/node_modules\n/.venv\n';
+  const expected = 'local-only.txt\n/.venv\n/node_modules\n';
 
   const local = makeAdapter(dir);
   const wt = path.join(root, 'T-LINK');
@@ -496,16 +496,24 @@ test('first MR publication uses a TTL claim and releases it after a transient fa
   const c = mrContext(t);
   try {
     const good = mrTicket('T-good'), denied = mrTicket('T-denied'), url = 'https://github.com/example/Hufu/pull/42';
-    const publishCalls: string[] = [], events: string[] = [];
+    const publishCalls: string[] = [], events: unknown[] = [];
     c.adapter.findMrByBranch = async () => null;
     c.adapter.publishMr = async (_host, _worktree, _project, branch, _target, _expected, _title, _body, guard) => {
       assert.equal(guard?.(), true);
       assert.equal(c.store.db.isTransaction, false);
       publishCalls.push(branch);
-      return branch === denied.branch ? { ok: false, code: 'push_auth', guidance: 'git push, then hufu_bind_mr' } : { ok: true, iid: 42, url };
+      return branch === denied.branch
+        ? { ok: false, code: 'push_auth', exit_code: 128, error: 'push: terminal prompts disabled', guidance: 'git push, then hufu_bind_mr' }
+        : { ok: true, iid: 42, url };
     };
     c.adapter.probeTracker = async () => ({ schema_version: 1, project: 'example/Hufu', kind: 'github', iid: 42, url, state: 'opened', source_sha: sha, result_sha: null, target_tip: null, ci_state: 'unknown', ci_head_sha: null, source_branch: good.branch, target_branch: 'main' });
-    const hooks = { ...auditingHooks(c), skipAuditDedup: (_c: unknown, _id: string, _rev: number, event: string, reason: string) => { events.push(`${event}/${reason}`); return true; } };
+    const hooks = {
+      ...auditingHooks(c),
+      skipAuditDedup: (_c: unknown, _id: string, _rev: number, event: string, reason: string, payload?: Record<string, unknown>) => {
+        events.push({ event, reason, payload });
+        return true;
+      },
+    };
     c.store.putTicket(good);
     c.store.putTicket(denied);
     assert.equal(await mrAutopublish.reconcileReadyTicketMrs(c, hooks), true);
@@ -520,7 +528,12 @@ test('first MR publication uses a TTL claim and releases it after a transient fa
     assert.deepEqual([...publishCalls.slice(0, 2)].sort(), [denied.branch, good.branch].sort());
     assert.equal(publishCalls[2], denied.branch);
     assert.equal(c.store.getMetaJson(failedKey), null);
-    assert.deepEqual(events, ['auto_publish_skip/push_auth: git push, then hufu_bind_mr', 'auto_publish_skip/push_auth: git push, then hufu_bind_mr']);
+    const skipped = {
+      event: 'auto_publish_skip',
+      reason: 'push_auth exit_code=128: push: terminal prompts disabled · git push, then hufu_bind_mr',
+      payload: { code: 'push_auth', exit_code: 128, error: 'push: terminal prompts disabled', parked: true },
+    };
+    assert.deepEqual(events, [skipped, skipped]);
   } finally { c.store.db.close(); }
 });
 
