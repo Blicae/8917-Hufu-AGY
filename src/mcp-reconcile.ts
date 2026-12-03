@@ -68,17 +68,13 @@ export function quotaFreezeUntilMs(c: Ctx, p: TicketRecord): number {
 }
 const rawLastEvent = (c: Ctx, id: string): string | null => (c.store.db.prepare(`SELECT event_type FROM audit_log WHERE ticket_id=? ORDER BY seq DESC LIMIT 1`).get(id) as { event_type: string } | undefined)?.event_type ?? null;
 function verifyInfraRetry(c: Ctx, id: string): boolean {
-  const rows = c.store.db.prepare(`SELECT event_type,summary,payload_json FROM audit_log WHERE ticket_id=? ORDER BY seq DESC LIMIT 4`).all(id) as Array<{ event_type: string; summary: string; payload_json: string }>;
-  for (const row of rows) {
-    if (row.event_type === 'retry_verify') return true;
-    if (row.event_type === 'decide_card' && row.summary === 'retry_verify' && /:verify_infra:\d+"/.test(row.payload_json)) continue;
-    return false;
-  }
-  return false;
+  const row = c.store.db.prepare(`SELECT event_type FROM audit_log WHERE ticket_id=? AND event_type IN ('retry_verify','retry_impl','append','retry_in_place','review_verdict','review_void','decide_card','impl_done','verify_infra','quota_freeze','start_fail','stop') AND (event_type!='decide_card' OR summary!='retry_verify') ORDER BY seq DESC LIMIT 1`).get(id) as { event_type: string } | undefined;
+  return row?.event_type === 'retry_verify';
 }
 /** 与 syncInflight 的实现派发条件对齐：只把即将或正在编码的同组票当成阻塞。仅 upsert、未 kick 或已冻结的排队票不阻塞同组。`retry_verify` 直接重进审查，不当编码触发。 */
 export function implDispatchArmed(c: Ctx, p: TicketRecord): boolean {
   if (p.hops >= c.engine.maxHops || p.start_fails >= c.engine.maxStart) return false;
+  if (verifyInfraRetry(c, p.id) && pendingOf(p).length === 0) return false;
   // 观察模式的审前决策不是返修信号：审查槽位腾出后进审，不能因此再派一轮编码。
   if (rawLastEvent(c, p.id) === 'guardrail_decision' && pendingOf(p).length === 0 && c.store.lastPayload(p.id, 'guardrail_decision')?.action !== 'block') return false;
   const kp = getKickPending(c, p.id);
@@ -107,9 +103,9 @@ export function implDispatchArmed(c: Ctx, p: TicketRecord): boolean {
 export function reviewTriggerReady(c: Ctx, t: TicketRecord): boolean {
   const pend = pendingOf(t);
   if (t.hops <= 0 || pend.length > 0) return false;
-  // `lastEvent` 的白名单不含 guardrail_decision / retry_verify。后者紧跟着 decide_card，两种落点都认作重验。
+  // 同组等待等调度事件不覆盖尚未执行的重验意图。
   const raw = rawLastEvent(c, t.id);
-  const ev = raw === 'guardrail_decision' ? 'guardrail_decision' : (raw === 'retry_verify' || raw === 'decide_card') && verifyInfraRetry(c, t.id) ? 'retry_verify' : c.store.lastEvent(t.id);
+  const ev = verifyInfraRetry(c, t.id) ? 'retry_verify' : raw === 'guardrail_decision' ? 'guardrail_decision' : c.store.lastEvent(t.id);
   if (ev === 'retry_verify' && pend.length === 0) return true;
   if (ev === 'guardrail_decision') {
     const p = c.store.lastPayload(t.id, 'guardrail_decision');

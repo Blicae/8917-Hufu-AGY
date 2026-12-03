@@ -8,9 +8,10 @@ import { createAdapter } from '../src/adapter.ts';
 import { loadConfig } from '../src/config.ts';
 import { HufuEngine } from '../src/engine.ts';
 import { decideCardAction } from '../src/mcp-cards.ts';
-import { implDispatchArmed, reviewTriggerReady } from '../src/mcp-reconcile.ts';
+import { implDispatchArmed, reviewTriggerReady, syncInflight } from '../src/mcp-reconcile.ts';
+import { openCtx } from '../src/mcp-snapshot.ts';
 import { runSshOp, type SshExecFn } from '../src/ssh-runner.ts';
-import { discoverSharedDepPaths, isVerifyInfraFailure, unlinkSharedDepPaths } from '../src/shared-deps.ts';
+import { discoverSharedDepPaths, isVerifyInfraFailure, linkSharedDepPaths, unlinkSharedDepPaths } from '../src/shared-deps.ts';
 import { HufuStore } from '../src/store.ts';
 import type { HufuConfig, TicketRecord, WorkflowConfig } from '../src/types.ts';
 
@@ -102,13 +103,24 @@ test('isVerifyInfraFailure matches a missing toolchain and ignores user-code err
   assert.equal(isVerifyInfraFailure('ModuleNotFoundError: No module named pkg\n', 1), false);
   assert.equal(isVerifyInfraFailure('ImportError: cannot import name App\n', 1), false);
   assert.equal(isVerifyInfraFailure('AssertionError: expected 1 to equal 2\n', 1), false);
+  assert.equal(isVerifyInfraFailure('AssertionError: expected stderr to contain "command not found"\n', 1), false);
+  assert.equal(isVerifyInfraFailure('AssertionError: expected spawn ENOENT\n', 1), false);
   assert.equal(isVerifyInfraFailure('src/a.ts(1,1): error TS2322: Type number is not assignable\n', 1), false);
 });
 
 test('zero-config discovery links nested deps and the clean room leaves no junction', async (t) => {
   const { root, repo, base, head } = makeMono(t);
+  const outside = path.join(root, 'outside-deps');
+  fs.mkdirSync(outside);
+  fs.mkdirSync(path.join(repo, 'apps', 'external'));
+  fs.symlinkSync(outside, path.join(repo, 'apps', 'external', 'node_modules'), process.platform === 'win32' ? 'junction' : 'dir');
   const auto = discoverSharedDepPaths(repo);
   for (const rel of ['apps/backend/.venv', 'apps/web/node_modules', 'packages/ui/node_modules']) assert.ok(auto.includes(rel), rel);
+  assert.equal(auto.includes('apps/external/node_modules'), false);
+  assert.equal(discoverSharedDepPaths(repo, ['apps/external/node_modules']).includes('apps/external/node_modules'), false);
+  const manualWt = path.join(root, 'manual-wt');
+  fs.mkdirSync(path.join(manualWt, 'apps', 'external'), { recursive: true });
+  assert.deepEqual(await linkSharedDepPaths(repo, manualWt, ['apps/external/node_modules'], async () => true, async () => {}), []);
   assert.equal(auto.includes('services/group/api/.venv'), false);
   const merged = discoverSharedDepPaths(repo, ['services/group/api/.venv', '../outside', path.resolve(repo, 'apps'), '.git/objects', 'apps//web', '', 'apps/missing/node_modules']);
   assert.ok(merged.includes('services/group/api/.venv'));
@@ -209,6 +221,34 @@ test('verify infra parks on the first miss and retry_verify reenters review', as
   assert.equal(decideCardAction(store, 'card:T-ENOENT:verify_infra:1', 'stop').ok, true);
   assert.equal(store.getTicket('T-ENOENT')!.state, 'stopped');
   assert.equal(head.length, 40);
+});
+
+test('retry_verify survives review-group waits and never dispatches implementation', async (t) => {
+  const { root, repo } = makeMono(t);
+  const c = openCtx(repo, 'test');
+  try {
+    c.store.putTicket(ticket({ id: 'T-RETRY', state: 'waiting_human', worktree: path.join(root, 'retry-wt'), review_group: 'serial' }));
+    c.store.putCard({ id: 'card:T-RETRY:verify_infra:1', ticket_id: 'T-RETRY', expected_revision: 1, kind: 'ask', title: '校验环境异常（非代码错误）', body: 'vitest: not found', options_json: JSON.stringify(['retry_verify', 'retry_impl', 'stop']), decision: null, decided_at: null });
+    c.store.putTicket(ticket({ id: 'T-PEER', state: 'launching', hops: 0, worktree: path.join(root, 'peer-wt'), review_group: 'serial' }));
+    assert.equal(decideCardAction(c.store, 'card:T-RETRY:verify_infra:1', 'retry_verify').ok, true);
+    let kicks = 0, reviews = 0;
+    t.mock.method(c.engine, 'kick', async () => { kicks += 1; return { ok: true }; });
+    t.mock.method(c.engine, 'beginReviews', async () => { reviews += 1; return { ok: true }; });
+    await syncInflight(c);
+    assert.ok(c.store.why('T-RETRY').some((e) => e.event_type === 'review_group_wait'));
+    assert.equal(kicks, 0);
+    assert.equal(reviews, 0);
+    c.store.audit('T-RETRY', 'review_group_chain_wait', 'serial', null, { rev: 2 });
+    const waiting = c.store.getTicket('T-RETRY')!;
+    assert.equal(reviewTriggerReady(c, waiting), true);
+    assert.equal(implDispatchArmed(c, waiting), false);
+    const peer = c.store.getTicket('T-PEER')!;
+    peer.state = 'merged';
+    c.store.saveTicket(peer);
+    await syncInflight(c);
+    assert.equal(kicks, 0, 'group wait must not turn retry_verify into coding');
+    assert.equal(reviews, 1, 'the released ticket must reenter review');
+  } finally { c.stale = true; c.store.db.close(); }
 });
 
 test('ssh verify and ensure-worktree forward merged shared_dep_paths', async () => {

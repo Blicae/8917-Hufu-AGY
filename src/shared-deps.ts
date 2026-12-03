@@ -33,16 +33,23 @@ const staysInside = (root: string, abs: string): boolean => {
   const rel = path.relative(path.resolve(root), path.resolve(abs));
   return rel === '' || (rel !== '..' && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel));
 };
+const realDirInside = (rootReal: string, abs: string): string | null => {
+  try {
+    const real = fs.realpathSync.native(abs);
+    return staysInside(rootReal, real) && fs.statSync(real).isDirectory() ? real : null;
+  } catch { return null; }
+};
 
 /** 显式路径（须已存在的仓库内目录）与浅扫发现的 `node_modules` / `.venv` 去重合并。 */
 export function discoverSharedDepPaths(mainDir: string, explicitPaths?: readonly unknown[], maxDepth = 3): string[] {
   const root = path.resolve(mainDir), out: string[] = [], seen = new Set<string>();
+  let rootReal: string;
+  try { rootReal = fs.realpathSync.native(root); } catch { return out; }
   const addIfDir = (rel: string): void => {
     const norm = normalizeSharedDepRel(rel);
     if (!norm || seen.has(norm)) return;
     const abs = path.resolve(root, ...norm.split('/'));
-    if (!staysInside(root, abs) || path.resolve(abs) === root) return;
-    try { if (!fs.statSync(abs).isDirectory()) return; } catch { return; }
+    if (!staysInside(root, abs) || path.resolve(abs) === root || !realDirInside(rootReal, abs)) return;
     seen.add(norm);
     out.push(norm);
   };
@@ -89,19 +96,22 @@ export function appendRepoExclude(commonDir: string, rel: string): void {
 /** 父目录已在、目标尚不存在、且 `git check-ignore` 通过时建 junction / dir 软链。返回实际建出的相对路径。 */
 export async function linkSharedDepPaths(mainDir: string, wtDir: string, paths: readonly string[], gitCheckIgnore: (spec: string) => MaybePromise<boolean>, ensureExclude: (rel: string) => MaybePromise<void>): Promise<string[]> {
   const main = path.resolve(mainDir), wt = path.resolve(wtDir), created: string[] = [];
+  let mainReal: string;
+  try { mainReal = fs.realpathSync.native(main); } catch { return created; }
   const ignored = async (spec: string) => Boolean(await gitCheckIgnore(spec));
   for (const raw of paths) {
     const rel = normalizeSharedDepRel(raw);
     if (!rel) continue;
     const src = path.resolve(main, ...rel.split('/')), dst = path.resolve(wt, ...rel.split('/'));
     if (!staysInside(main, src) || !staysInside(wt, dst) || path.resolve(dst) === wt) continue;
-    try { if (!fs.statSync(src).isDirectory()) continue; } catch { continue; }
+    const srcReal = realDirInside(mainReal, src);
+    if (!srcReal) continue;
     try { if (!fs.statSync(path.dirname(dst)).isDirectory()) continue; } catch { continue; }
     try { if (fs.lstatSync(dst, { throwIfNoEntry: false })) continue; } catch { continue; }
     if (!(await ignored(rel)) && await ignored(`${rel}/`)) await ensureExclude(rel);
     if (!(await ignored(rel))) continue;
     try {
-      fs.symlinkSync(src, dst, process.platform === 'win32' ? 'junction' : 'dir');
+      fs.symlinkSync(srcReal, dst, process.platform === 'win32' ? 'junction' : 'dir');
       created.push(rel);
     } catch { /* ignore fs restriction */ }
   }
@@ -134,10 +144,9 @@ const USER_CODE_RE = /\b(?:ModuleNotFoundError|ImportError|AssertionError)\b|\be
 export function isVerifyInfraFailure(output: string, exitCode?: number | null): boolean {
   if (exitCode === 127) return true;
   const text = output ?? '';
+  if (USER_CODE_RE.test(text)) return false;
   if (/(?:^|\n)exit(?:\s+code)?\s+127\b/.test(text)) return true;
   const spawnMiss = /\bENOENT\b/.test(text) || /Failed to spawn:/.test(text) || /command not found/i.test(text) || /is not recognized as an internal or external command/i.test(text);
   const shellMiss = /Command\s+['"`]?[^\n]+?['"`]?\s+not found/.test(text) || /(?:^|[\s'"`])[\w.+/-]+:\s+not found\b/i.test(text);
-  if (!spawnMiss && !shellMiss) return false;
-  if (USER_CODE_RE.test(text) && !spawnMiss) return false;
-  return true;
+  return spawnMiss || shellMiss;
 }
