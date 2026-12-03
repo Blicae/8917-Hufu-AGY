@@ -124,6 +124,30 @@ describe('doctor', { concurrency: false }, () => {
     assertNoSsh(calls);
   });
 
+  test('doctor reports permission_denied when a built-in SSH quota snapshot is unreadable', (t) => {
+    const cwd = makeRepo('hufu-doctor-quota-denied-');
+    const userFile = path.join(cwd, 'user.json');
+    t.after(() => fs.rmSync(cwd, { recursive: true, force: true }));
+    writeJson(userFile, {
+      runner: {
+        coding_executors: ['coder'],
+        review_executors: ['coder'],
+        executors: { coder: { command: 'coder', telemetry_pool: 'coding' } },
+        ssh_hosts: { box: { ssh_host: 'compute.example', quota_snapshot_path: '/opt/quota/snap.json' } },
+      },
+      telemetry: { mode: 'gate', command: 'builtin' },
+    });
+    const recording = recordingExec(new Set(['coder']));
+    const exec: DoctorExec = (cmd, args) => cmd === 'ssh'
+      ? { ok: false, stdout: '', stderr: 'cat: /opt/quota/snap.json: Permission denied' }
+      : recording.exec(cmd, args);
+    const report = runDoctor({ cwd, exec, env: isolatedEnv({ HUFU_USER_CONFIG: userFile }) }, 'linux');
+    assert.equal(check(report, 'telemetry').status, 'warn');
+    assert.equal(check(report, 'telemetry').summary, 'quota snapshot permission denied');
+    assert.match(check(report, 'telemetry').detail ?? '', /error_code=permission_denied/);
+    assert.match(check(report, 'telemetry').detail ?? '', /quota_snapshot_path/);
+  });
+
   test('SSH warns when aliases share a host and repo directory', (t) => {
     const cwd = makeRepo('hufu-doctor-duplicate-');
     const userFile = path.join(cwd, 'user.json');

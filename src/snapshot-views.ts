@@ -39,31 +39,33 @@ export function resolvePlanScope(plan: CampaignPlan | null, tickets: readonly Ti
 }
 export const planMembers = (scope: PlanScope, tickets: readonly TicketRecord[]): TicketRecord[] => (scope.scoped ? tickets.filter((t) => memberSet(scope).has(t.id)) : [...tickets]);
 
-export type PlanProgress = Counts & { stopped: number; basis: PlanScopeBasis; scoped: boolean; finished: number; pct: number };
+export type StateCounts = Partial<Record<TicketState, number>>;
+export type PlanProgress = Counts & { stopped: number; basis: PlanScopeBasis; scoped: boolean; finished: number; pct: number; by_state: StateCounts };
 const memberSet = (scope: PlanScope): Set<string> => new Set(scope.member_ids);
 /** 计划分母：按成员票全量统计（不经过 `done.slice(0, 200)` 截断），历史旧战役不进分母。 */
 export function planProgress(plan: CampaignPlan | null, tickets: readonly TicketRecord[]): PlanProgress | null {
   if (!plan) return null;
-  const scope = resolvePlanScope(plan, tickets), counts: Counts = emptyCounts();
-  for (const t of planMembers(scope, tickets)) countTicket(counts, t.state);
+  const scope = resolvePlanScope(plan, tickets), counts: Counts = emptyCounts(), by_state: StateCounts = {};
+  for (const t of planMembers(scope, tickets)) { countTicket(counts, t.state); by_state[t.state] = (by_state[t.state] ?? 0) + 1; }
   const stopped = counts.stopped ?? 0, finished = counts.merged + stopped + counts.failed;
-  return { ...counts, stopped, basis: scope.basis, scoped: scope.scoped, finished, pct: counts.total ? Math.round((100 * finished) / counts.total) : 0 };
+  return { ...counts, stopped, basis: scope.basis, scoped: scope.scoped, finished, pct: counts.total ? Math.round((100 * finished) / counts.total) : 0, by_state };
 }
 
-export type StreamView = StreamSummary & { waves: number[] };
+export type StreamView = StreamSummary & { waves: number[]; by_state: StateCounts };
 /** 战线进度：声明顺序保留，`waves` 为该战线出现过的波次（去重升序）。 */
 export function summarizeStreams(plan: CampaignPlan | null, tickets: readonly TicketRecord[]): StreamView[] {
   const streams = new Map<string, StreamView>();
   for (const spec of Array.isArray(plan?.streams) ? plan.streams : []) {
     if (!isStreamId(spec?.id) || typeof spec.label !== 'string' || streams.has(spec.id)) continue;
     const summary = typeof spec.summary === 'string' ? { summary: spec.summary } : {};
-    streams.set(spec.id, { id: spec.id, label: spec.label, ...summary, ...emptyCounts(), waves: [] });
+    streams.set(spec.id, { id: spec.id, label: spec.label, ...summary, ...emptyCounts(), waves: [], by_state: {} });
   }
   for (const t of tickets) {
     const id = t.stream_id;
     if (!id) continue;
-    const counts = streams.get(id) ?? { id, label: id, ...emptyCounts(), waves: [] };
+    const counts = streams.get(id) ?? { id, label: id, ...emptyCounts(), waves: [], by_state: {} };
     countTicket(counts, t.state);
+    counts.by_state[t.state] = (counts.by_state[t.state] ?? 0) + 1;
     const wave = t.wave ?? 1;
     if (!counts.waves.includes(wave)) counts.waves.push(wave);
     streams.set(id, counts);

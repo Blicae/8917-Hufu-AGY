@@ -148,7 +148,7 @@ const defaultRun: OrcaRun = (cmd, args) => new Promise((resolve) => {
 /** One path-like word (no spaces, no shell metacharacters, never a flag): `orca`, `tools/orca`, `/opt/tools/orca`. */
 const SAFE_COMMAND = /^(?!-)(?:\/?[A-Za-z0-9_.-]+\/)*[A-Za-z0-9_-]{1,64}$/, ABS_PATH = /^\/[A-Za-z0-9_./-]{1,256}$/;
 /** `orca_command` runs `account list --json` remotely; `quota_snapshot_path` is only ever `cat`-ed. */
-export function remoteOrcaProbes(cfg: HufuConfig): Array<{ host: string; args: string[] }> {
+function remoteProbes(cfg: HufuConfig, snapshotsOnly: boolean): Array<{ host: string; args: string[] }> {
   const out: Array<{ host: string; args: string[] }> = [];
   const hosts: Partial<Record<string, SshHostSpec | null>> = cfg?.runner?.ssh_hosts ?? {};
   for (const [alias, spec] of Object.entries(hosts)) {
@@ -157,12 +157,15 @@ export function remoteOrcaProbes(cfg: HufuConfig): Array<{ host: string; args: s
     const target = spec.ssh_host?.trim() || alias;
     if (!target || target.startsWith('-') || /[\s\u0000-\u001f\u007f]/.test(target)) continue;
     const orca = spec.orca_command?.trim(), snap = spec.quota_snapshot_path?.trim();
-    const remote = orca && SAFE_COMMAND.test(orca) ? `${orca} account list --json` : snap && ABS_PATH.test(snap) && !snap.includes('..') ? `cat -- ${snap}` : '';
+    const snapshotCmd = snap && ABS_PATH.test(snap) && !snap.includes('..') ? `cat -- ${snap}` : '';
+    const remote = snapshotsOnly ? snapshotCmd : orca && SAFE_COMMAND.test(orca) ? `${orca} account list --json` : snapshotCmd;
     const sshArgs = (spec.ssh_args ?? []).filter((a) => !/[\u0000-\u001f\u007f]/.test(a));
     if (remote) out.push({ host: alias, args: ['-o', 'BatchMode=yes', '-o', 'StrictHostKeyChecking=yes', '-o', 'ConnectTimeout=5', ...sshArgs, '--', target, remote] });
   }
   return out;
 }
+export const remoteOrcaProbes = (cfg: HufuConfig): Array<{ host: string; args: string[] }> => remoteProbes(cfg, false);
+export const remoteQuotaSnapshotProbes = (cfg: HufuConfig): Array<{ host: string; args: string[] }> => remoteProbes(cfg, true);
 /** 远端 `cat` 快照被拒：SSH 回 `Permission denied` 或本地 `EACCES`，只落错误码不落主机别名与路径。 */
 export const quotaPermissionDenied = (res: { ok: boolean; code?: string | null; stderr?: string }): boolean => !res.ok && (res.code === 'EACCES' || /permission denied|\bEACCES\b/i.test(res.stderr ?? ''));
 const parseJson = (text: string): unknown => { try { return JSON.parse(text.replace(/^\uFEFF/, '').trim()); } catch { return undefined; } };

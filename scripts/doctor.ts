@@ -8,6 +8,7 @@ import { fileURLToPath } from 'node:url';
 import { PLUGIN_FILES } from './install-plugin.ts';
 import { effectiveExecutors, loadConfigWithSig, normalizeFamilyName, type ExecutorSpec, type HufuConfig, type SshHostSpec } from '../src/types.ts';
 import { parseOriginTracker, resolveWorkspace } from '../src/workspace.ts';
+import { quotaPermissionDenied, remoteQuotaSnapshotProbes } from '../src/orca-telemetry.ts';
 
 export type DoctorStatus = 'ok' | 'warn' | 'fail';
 
@@ -597,7 +598,15 @@ function sshCheck(cfg: HufuConfig, exec: DoctorExec, offline: boolean): DoctorCh
   return { id: 'ssh', status, summary, detail: lines.map((line) => line.line).join('\n') };
 }
 
-function telemetryCheck(cfg: HufuConfig): DoctorCheck {
+function telemetryCheck(cfg: HufuConfig, exec: DoctorExec, offline: boolean): DoctorCheck {
+  if (!offline && cfg.telemetry?.command === 'builtin') {
+    for (const probe of remoteQuotaSnapshotProbes(cfg)) {
+      if (quotaPermissionDenied(exec('ssh', probe.args))) return {
+        id: 'telemetry', status: 'warn', summary: 'quota snapshot permission denied',
+        detail: 'error_code=permission_denied; grant the SSH user read access to quota_snapshot_path or choose a readable snapshot file.',
+      };
+    }
+  }
   const names = [...new Set([...cfg.runner.coding_executors, ...engineReviewPool(cfg)])];
   const execs = effectiveExecutors(cfg.runner.executors, cfg.runner.ssh_hosts, cfg.runner.target_host);
   const missing = names.filter((name) => !execs[name]?.telemetry_pool);
@@ -812,7 +821,7 @@ export function runDoctor(opts: DoctorOptions, platform = process.platform): Doc
       const loaded = cfg;
       add('executors', () => executorCheck(loaded, exec, platform, homeDir));
       add('ssh', () => sshCheck(loaded, exec, opts.offline === true));
-      add('telemetry', () => (loaded.telemetry && loaded.telemetry.mode !== 'off' ? telemetryCheck(loaded) : null));
+      add('telemetry', () => (loaded.telemetry && loaded.telemetry.mode !== 'off' ? telemetryCheck(loaded, exec, opts.offline === true) : null));
       add('review_args', () => reviewArgsCheck(loaded, platform));
       add('migration', () => migrationCheck(loaded));
       add('tracker_auth', () => trackerAuthCheck(loaded, cwd, exec, opts.offline === true));
