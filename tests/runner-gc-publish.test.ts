@@ -9,7 +9,14 @@ import { LocalRunnerAdapter, defaultExec, type RunResult, type RunnerExec } from
 import type { TrackerProbe } from '../src/adapter-tracker.ts';
 import { openCtx, setCampaign } from '../src/mcp-snapshot.ts';
 import * as mrAutopublish from '../src/mr-autopublish.ts';
-import { finalizeRawResult, runSshOp } from '../src/ssh-runner.ts';
+import { defaultSshExec, finalizeRawResult, runSshOp, type SshExecFn } from '../src/ssh-runner.ts';
+
+/** 把 ssh 命令行里的 Node 引导器交给本机 node 执行、stdin 原样转发。 */
+const localNodeExec: SshExecFn = async (_bin, args, opts) => {
+  const boot = (args.at(-1) ?? '').match(/^node --input-type=module -e "([\s\S]+)"$/)?.[1];
+  assert.ok(boot, `unexpected Node bootstrap: ${args.at(-1)}`);
+  return defaultSshExec(process.execPath, ['--input-type=module', '-e', boot], opts);
+};
 import type { DispatchRequest, HufuConfig, TicketRecord } from '../src/types.ts';
 
 const sha = 'a'.repeat(40);
@@ -67,8 +74,7 @@ test('SSH status saves a recovered raw review on its execution host', async (t) 
   fs.writeFileSync(path.join(remoteDir, 'state.json'), JSON.stringify({ req: { dispatch_id: 'd1' } }));
   fs.writeFileSync(path.join(remoteDir, 'result.json'), JSON.stringify(result));
   const status = await runSshOp('status', { host: 'remote', dispatch_id: 'd1' }, { sshHosts: { remote: { runs_dir: remoteRoot } } }, async (_bin, _args, { stdinText }) => {
-    const py = process.platform === 'win32' ? 'python' : 'python3';
-    return ok(run(py, [path.resolve('src/remote-worker.py')], remoteRoot, stdinText));
+    return ok(run(process.execPath, [path.resolve('dist/remote-worker.mjs')], remoteRoot, stdinText));
   });
   assert.equal((status.out as { summary: string }).summary, reviewText);
   assert.equal(fs.readFileSync(summaryPath, 'utf8'), 'controller fixture');
@@ -104,8 +110,7 @@ test('SSH worker retains the review before a long stream of signed frames', (t) 
     req: { dispatch_id: 'd-long', worktree: dir, head_sha: base, executor: 'grok', role: 'review' },
     launch: { argv: [process.execPath, '-e', 'require("node:fs").createReadStream(process.argv[1]).pipe(process.stdout)', replay], prompt_mode: 'file' },
   }));
-  const py = process.platform === 'win32' ? 'python' : 'python3';
-  run(py, [path.resolve('src/remote-worker.py'), '--worker', state], dir);
+  run(process.execPath, [path.resolve('dist/remote-worker.mjs'), '--worker', state], dir);
   const obs = finalizeRawResult(JSON.parse(fs.readFileSync(path.join(runDir, 'result.json'), 'utf8')));
   assert.equal(obs.summary, reviewText);
   assert.equal(obs.review?.verdict, 'pass');
@@ -165,8 +170,7 @@ test('a reachable SSH host with no record of the dispatch cannot declare it dead
   const req = { host: 'remote', dispatch_id: 'unseen', receipt_path: receipt };
   const env = { sshHosts: { remote: { runs_dir: root } } };
   const exec = async (_bin: string, _args: string[], { stdinText }: { stdinText?: string }) => {
-    const py = process.platform === 'win32' ? 'python' : 'python3';
-    return ok(run(py, [path.resolve('src/remote-worker.py')], root, stdinText));
+    return ok(run(process.execPath, [path.resolve('dist/remote-worker.mjs')], root, stdinText));
   };
   for (const op of ['status', 'cancel']) {
     const res = await runSshOp(op, req, env, exec);
@@ -240,7 +244,7 @@ test('GC accepts cache files and directories while preserving same-named regular
   fs.mkdirSync(path.join(dir, 'ordinary'));
   fs.writeFileSync(path.join(dir, 'ordinary', 'dist'), 'fixture');
   const local = await makeAdapter(dir).inspectWorktree('local', dir);
-  const remote = await makeAdapter(dir, pythonSsh).inspectWorktree('remote', dir);
+  const remote = await makeAdapter(dir, remoteSsh).inspectWorktree('remote', dir);
   for (const view of [local, remote]) {
     assert.equal(view.clean, true);
     assert.deepEqual(view.extra_ignored.sort(), ['dist', 'ordinary/dist', 'unknown.keep']);
@@ -249,21 +253,16 @@ test('GC accepts cache files and directories while preserving same-named regular
   assert.deepEqual(noAllowlist.extra_ignored.sort(), ['.coverage', '.eslintcache', 'dist', 'nested/dist', 'ordinary/dist', 'tsconfig.tsbuildinfo', 'unknown.keep']);
 });
 
-/** 把 ssh-runner op 交给本机 Python 跑 remote-worker.py，模拟一台远端执行机；`host` 为该主机的 ssh_hosts 配置。 */
-function pythonSshWith(host: Record<string, unknown> = {}): RunnerExec {
+/** 把 ssh-runner op 交给本机 Node 跑 dist/remote-worker.mjs，模拟一台远端执行机；`host` 为该主机的 ssh_hosts 配置。 */
+function remoteSshWith(host: Record<string, unknown> = {}): RunnerExec {
   return async (bin, args, opts) => {
     if (!args[0]?.endsWith('ssh-runner.ts') && !args[0]?.endsWith('ssh-runner.mjs')) return defaultExec(bin, args, opts);
     const req = JSON.parse(fs.readFileSync(args.at(-1)!, 'utf8'));
-    const out = await runSshOp(args[1]!, req, { sshHosts: { remote: host } }, async (_bin, _args, { stdinText }) => {
-      const py = process.platform === 'win32' ? 'python' : 'python3';
-      const source = path.resolve('src/remote-worker.py');
-      const res = spawnSync(py, [source], { input: stdinText, encoding: 'utf8', shell: false, windowsHide: true });
-      return { code: res.status, stdout: res.stdout ?? '', stderr: res.stderr || res.error?.message || '' };
-    });
+    const out = await runSshOp(args[1]!, req, { sshHosts: { remote: host } }, localNodeExec);
     return { code: out.code, stdout: JSON.stringify(out.out), stderr: '' };
   };
 }
-const pythonSsh: RunnerExec = pythonSshWith();
+const remoteSsh: RunnerExec = remoteSshWith();
 
 test('same-wave overlap uses exact paths and returns unknown for a failed diff', async (t) => {
   const { dir, base, git, commit } = repo(t);
@@ -274,7 +273,7 @@ test('same-wave overlap uses exact paths and returns unknown for a failed diff',
   git('switch', '-c', 'other', base);
   fs.writeFileSync(path.join(dir, 'other.txt'), 'separate');
   const c = commit('separate');
-  const adapter = makeAdapter(dir, pythonSsh);
+  const adapter = makeAdapter(dir, remoteSsh);
   for (const host of ['local', 'remote']) {
     assert.equal(await adapter.changedFilesOverlap(host, dir, base.toUpperCase(), a, b), true);
     assert.equal(await adapter.changedFilesOverlap(host, dir, base, a, c), false);
@@ -319,7 +318,7 @@ test('controlled publish runs the actual pre-push hook, creates and then reuses 
   const url = 'https://gitlab.example.test/group/project/-/merge_requests/42';
   let created = false, posts = 0;
   const adapter = makeAdapter(dir, async (bin, args, opts) => {
-    if (bin !== 'glab') return pythonSsh(bin, args, opts);
+    if (bin !== 'glab') return remoteSsh(bin, args, opts);
     if (args[0] === 'mr') return ok(JSON.stringify(created ? [{ iid: 42, web_url: url, sha: base, target_branch: 'main' }] : []));
     assert.deepEqual(args, ['api', '-X', 'POST', 'projects/group%2Fproject/merge_requests', '-f', 'source_branch=feature', '-f', 'target_branch=main', '-f', 'title=Review', '-f', 'description=Verbatim body']);
     assert.equal(run('git', ['-C', origin, 'rev-parse', 'refs/heads/feature'], dir), base);
@@ -344,7 +343,7 @@ test('a silent pre-push hook refusal stops publication on both execution hosts',
   fs.writeFileSync(path.join(dir, '.git', 'hooks', 'pre-push'), '#!/bin/sh\nexit 1\n', { mode: 0o755 });
   const adapter = makeAdapter(dir, async (bin, args, opts) => {
     assert.notEqual(bin, 'glab', 'the tracker must not be called after a refused push');
-    return pythonSsh(bin, args, opts);
+    return remoteSsh(bin, args, opts);
   });
   for (const host of ['local', 'remote']) {
     const result = await adapter.publishMr(host, dir, 'group/project', 'feature', 'main', base, 'Review', 'Body');
@@ -360,7 +359,7 @@ test('remote publish preserves the SSH failure diagnostic and skips the tracker'
   const diagnostic = 'Permission denied (publickey).';
   const adapter = makeAdapter(dir, async (bin, args, opts) => {
     assert.notEqual(bin, 'glab');
-    if (!args.includes('publish-branch')) return pythonSsh(bin, args, opts);
+    if (!args.includes('publish-branch')) return remoteSsh(bin, args, opts);
     const req = JSON.parse(fs.readFileSync(args.at(-1)!, 'utf8'));
     const response = await runSshOp('publish-branch', req, { sshHosts: { remote: {} } }, async () => failed(diagnostic));
     return { code: response.code, stdout: JSON.stringify(response.out), stderr: '' };
@@ -451,8 +450,8 @@ test('linking shared deps adds /<name> to info/exclude when .gitignore only has 
   assert.equal((await local.inspectWorktree('local', wt)).clean, true);
   assert.equal(fs.readFileSync(path.join(dir, 'node_modules', 'pkg', 'index.js'), 'utf8'), 'export default 1;\n', 'the shared dependency tree is never touched');
 
-  // 远端执行机（remote-worker.py）同构：同一条 info/exclude 幂等去重，建链后工作树干净。
-  const remote = makeAdapter(dir, pythonSshWith({ repo_dir: dir, worktrees_root: root }));
+  // 远端执行机（dist/remote-worker.mjs）同构：同一条 info/exclude 幂等去重，建链后工作树干净。
+  const remote = makeAdapter(dir, remoteSshWith({ repo_dir: dir, worktrees_root: root }));
   const wt2 = path.join(root, 'T-LINK-R');
   assert.equal((await remote.ensureWorktree!('remote', wt2, 'hufu/T-LINK-R', base)).ok, true);
   assert.equal(fs.readFileSync(exclude, 'utf8'), expected);
@@ -553,7 +552,7 @@ test('branch catch-up separates aligned, fast-forward and diverged on both runne
   git('switch', '-c', 'feature');
   git('push', '-q', 'origin', 'feature');
   const remoteRef = (branch: string) => run('git', ['-C', origin, 'rev-parse', `refs/heads/${branch}`], dir);
-  const adapter = makeAdapter(dir, pythonSsh);
+  const adapter = makeAdapter(dir, remoteSsh);
   const outcome = async (...args: Parameters<typeof adapter.pushMrBranch>) => { const r = await adapter.pushMrBranch(...args); return r.ok ? `ok:${r.sync}` : r.code; };
   // 远端已是 reviewed 提交：已一致，不推。
   assert.deepEqual(await adapter.pushMrBranch('local', dir, 'feature', base), { ok: true, sync: 'aligned' });
