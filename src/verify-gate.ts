@@ -193,7 +193,7 @@ async function judgeInCleanRoom(git: VerifyGitFn, port: VerifyGitPort, worktree:
 
 /** 净室裁判（本地宿主）：先判 `base..head` 全量变更未越界，再基于 baseSha 新建 detached 临时工作树、仅重放白名单补丁并执行校验命令；所有出口都经 finally 物理清理并标记 verifier_cleaned。 */
 export async function replayVerifyPatch(port: VerifyGitPort, worktree: string, baseSha: Sha40, headSha: Sha40, allowedFiles: readonly string[], commands: readonly string[][], opts: VerifyBudget = {}): Promise<VerifyPatchDetail> {
-  const holder = fs.mkdtempSync(path.join(os.tmpdir(), 'hufu-verify-')), verifier = path.join(holder, 'wt'), patch = path.join(holder, 'patch.diff');
+  const holder = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'hufu-verify-'))), verifier = path.join(holder, 'wt'), patch = path.join(holder, 'patch.diff');
   const deadline = Date.now() + (opts.timeoutMs && opts.timeoutMs > 0 ? Math.floor(opts.timeoutMs) : VERIFY_PATCH_OP_TIMEOUT_MS);
   // 净室准备阶段（建裁判树前的 common-dir / worktree add / 重放补丁）的 git 一律受 min(60s, 剩余预算) 约束，不越过引擎 deadline；范围判定的首次 diff 不在此列。
   const timers = new Set<NodeJS.Timeout>();

@@ -38,7 +38,7 @@ function writeJson(file: string, value: unknown): void {
 }
 
 function makeRepo(prefix: string): string {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  const dir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), prefix)));
   execFileSync('git', ['init', '-q'], { cwd: dir, shell: false, windowsHide: true, stdio: 'ignore' });
   return dir;
 }

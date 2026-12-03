@@ -38,7 +38,7 @@ function git(cwd: string, args: string[]): string {
   }).trim();
 }
 function tmp(t: TestContext): string {
-  const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'hufu-vg-')));
+  const dir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'hufu-vg-')));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }));
   return dir;
 }
@@ -84,7 +84,7 @@ const guard = (checks: Array<[expression: string, why: string]>): string[] => [
 ];
 const read = (file: string) => `fs.readFileSync(${JSON.stringify(file)}, 'utf8')`;
 const exists = (file: string) => `fs.existsSync(${JSON.stringify(file)})`;
-const outsideRepo = (repo: string) => `!fs.realpathSync('.').toLowerCase().startsWith(${JSON.stringify(repo.toLowerCase())})`;
+const outsideRepo = (repo: string) => `!fs.realpathSync.native('.').toLowerCase().startsWith(${JSON.stringify(repo.toLowerCase())})`;
 
 test('assertion invariant flags zero-test and skipped runs for known runners but never judges build commands', () => {
   assert.deepEqual(parseTestRunnerCounts(NODE_ZERO_SAMPLE), { run: 0, skipped: 0 });
@@ -271,7 +271,7 @@ test('replayVerifyPatch replays only the allowed patch into a detached clean roo
   const clean = await verify(head, ['src'], [guard([
     [`fs.statSync('.git').isFile()`, 'verifier must be a linked worktree'],
     [outsideRepo(repo), 'verifier must live outside the source worktree'],
-    [`${read('src/ok.ts')} === 'export const v = 2;\\n'`, 'allowed patch must be replayed'],
+    [`${read('src/ok.ts')}.replace(/\\r\\n/g, '\\n') === 'export const v = 2;\\n'`, 'allowed patch must be replayed'],
     [`!${exists('helper.js')}`, 'untracked impl-worktree junk must not leak into the clean room'],
   ])]);
   assert.deepEqual(clean, { ok: true, exit_code: 0, summary: 'verify_patch: ok', verifier_cleaned: true });
@@ -423,7 +423,7 @@ test('replayVerifyPatch stops at the engine budget, checks scope only when no co
 });
 
 test('pre-review gate runs local verify commands through the clean room and records assertion counts', async (t) => {
-  const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'hufu-vg-')));
+  const dir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'hufu-vg-')));
   const { repo, base, head } = buildRepo(dir);
   const store = new HufuStore(path.join(dir, 'hufu.sqlite'));
   t.after(() => { store.db.close(); fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); });

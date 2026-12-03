@@ -15,7 +15,7 @@ function pkgVersion(): string {
 
 /** macOS 的 os.tmpdir() 是 /var/... 软链，而 git / 引擎回报 /private/var/...：期望路径一律取 realpath，断言才两边一致。 */
 function tmpDir(prefix: string): string {
-  return fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), prefix)));
+  return fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), prefix)));
 }
 
 function git(cwd: string, args: string[]): string {
@@ -4112,6 +4112,7 @@ test('depends_on unlock auto-syncs untouched downstream worktree and base_sha wh
   fs.writeFileSync(userCfgPath, JSON.stringify({
     schema_version: 1,
     runner: {
+      admission: { enabled: false },
       executors: {
         claude: { command: process.execPath, args: [mockBin], family: 'claude', prompt_mode: 'stdin' },
       },
@@ -4148,7 +4149,7 @@ test('depends_on unlock auto-syncs untouched downstream worktree and base_sha wh
     assert.equal(git(downWt, ['rev-parse', 'HEAD']), base1);
 
     // Wait for T-DEP-UP mock-coder to finish before closing, then advance main and mark T-DEP-UP merged
-    for (let i = 0; i < 20; i += 1) {
+    for (let i = 0; i < 40; i += 1) {
       await client.request('tools/call', { name: 'hufu_ui_poll', arguments: { _ui_token: uiToken, force: true } });
       const upDet = (await client.request('tools/call', { name: 'hufu_ui_ticket_detail', arguments: { _ui_token: uiToken, ticket_id: 'T-DEP-UP' } })).result.structuredContent;
       if (upDet.ticket.state !== 'launching' && upDet.ticket.state !== 'running') break;
@@ -4162,7 +4163,7 @@ test('depends_on unlock auto-syncs untouched downstream worktree and base_sha wh
     assert.equal(closedUp.result.isError ?? false, false, JSON.stringify(closedUp.result));
 
     let unlocked = false;
-    for (let i = 0; i < 20; i += 1) {
+    for (let i = 0; i < 40; i += 1) {
       await client.request('tools/call', { name: 'hufu_ui_poll', arguments: { _ui_token: uiToken, force: true } });
       const why = await client.request('tools/call', { name: 'hufu_why', arguments: { ticket_id: 'T-DEP-DOWN' } });
       const events = why.result.structuredContent.events as Array<{ event_type: string }>;

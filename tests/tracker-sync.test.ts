@@ -18,9 +18,9 @@ import { detectRepoTracker, syncPlanTracker } from '../src/tracker-sync.ts';
 import type { CampaignPlan, DetectedTracker, DispatchRecord, HufuConfig, TicketRecord, TrackerSnapshot } from '../src/types.ts';
 
 function trackerRepo(t: TestContext) {
-  // macOS 的 os.tmpdir() 是 /var/... 软链，而 git 回报 /private/var/...：取 realpath 保证两边路径一致。
-  const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'hufu-tracker-')));
-  assert.ok(path.resolve(dir).startsWith(fs.realpathSync(os.tmpdir()) + path.sep));
+  // macOS 的 os.tmpdir() 是 /var/... 软链、Windows CI 为 8.3 短路径，取 realpathSync.native 保证两边路径一致。
+  const dir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'hufu-tracker-')));
+  assert.ok(path.resolve(dir).startsWith(fs.realpathSync.native(os.tmpdir()) + path.sep));
   const userFile = path.join(dir, 'user.json');
   const git = (...args: string[]) => execFileSync('git', ['-C', dir, ...args], { shell: false, windowsHide: true, stdio: 'pipe' });
   git('init', '--quiet');
@@ -410,8 +410,8 @@ test('today counts local midnight, includes either dispatch timestamp once and s
 });
 
 test('campaign prompts for remote binding and still uses local merge semantics', (t) => {
-  const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'hufu-tracker-')));
-  const allowedDir = path.resolve(os.tmpdir()) + path.sep;
+  const dir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'hufu-tracker-')));
+  const allowedDir = fs.realpathSync.native(os.tmpdir()) + path.sep;
   assert.ok(path.resolve(dir).startsWith(allowedDir));
   let ctx: ReturnType<typeof openCtx> | undefined;
   t.after(() => {

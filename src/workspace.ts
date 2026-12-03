@@ -12,7 +12,7 @@ export interface WorkspaceInfo {
 export function nearestReal(p: string): string {
   const parts: string[] = [];
   for (let cur = path.resolve(p), prev = ''; cur !== prev; prev = cur, cur = path.dirname(cur)) {
-    try { return path.join(fs.realpathSync(cur), ...parts); } catch { parts.unshift(path.basename(cur)); }
+    try { return path.join(fs.realpathSync.native(cur), ...parts); } catch { parts.unshift(path.basename(cur)); }
   }
   return path.resolve(p);
 }

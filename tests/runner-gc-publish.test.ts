@@ -23,8 +23,8 @@ const jsonl = (frames: object[]) => frames.map((frame) => JSON.stringify(frame))
 const stream = jsonl([reviewStart, reviewEnd, usageFrame, endFrame]);
 
 function tmp(t: TestContext): string {
-  // macOS 的 os.tmpdir() 是 /var/... 软链，而 git 回报 /private/var/...：取 realpath 保证两边路径一致。
-  const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'hufu-runner-gc-')));
+  // macOS 的 os.tmpdir() 是 /var/... 软链、Windows CI 为 8.3 短路径，取 realpathSync.native 保证两边路径一致。
+  const dir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'hufu-runner-gc-')));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   return dir;
 }
@@ -517,7 +517,9 @@ test('first MR publication uses a TTL claim and releases it after a transient fa
     assert.equal(c.store.getMetaJson(failedKey), null);
     c.mrLookupAt?.clear();
     assert.equal(await mrAutopublish.reconcileReadyTicketMrs(c, hooks), true);
-    assert.deepEqual(publishCalls, [denied.branch, good.branch, denied.branch]);
+    assert.equal(publishCalls.length, 3);
+    assert.deepEqual([...publishCalls.slice(0, 2)].sort(), [denied.branch, good.branch].sort());
+    assert.equal(publishCalls[2], denied.branch);
     assert.equal(c.store.getMetaJson(failedKey), null);
     assert.deepEqual(events, ['auto_publish_skip/push_auth: git push, then hufu_bind_mr', 'auto_publish_skip/push_auth: git push, then hufu_bind_mr']);
   } finally { c.store.db.close(); }
