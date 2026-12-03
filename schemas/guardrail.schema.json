@@ -1,0 +1,45 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://hufu-agy.example/schemas/guardrail.schema.json",
+  "title": "Hufu declarative guardrail rule",
+  "description": "版本化闭集护栏契约；不包含也不执行 Shell 或 JavaScript。",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "gate_id", "phase", "mode", "predicate"],
+  "properties": {
+    "schema_version": { "const": 1 },
+    "gate_id": { "type": "string", "minLength": 1, "maxLength": 128 },
+    "phase": { "enum": ["pre_dispatch", "pre_review", "pre_merge", "post_outcome"] },
+    "mode": { "enum": ["advisory", "enforce"] },
+    "predicate": { "enum": ["requires_check", "diff_regex_forbid", "verify_output_regex_forbid", "same_error_fingerprint_escalate"] },
+    "file_globs": {
+      "type": "array",
+      "items": { "type": "string", "minLength": 1 },
+      "minItems": 1,
+      "uniqueItems": true
+    },
+    "check_id": { "type": "string", "minLength": 1, "maxLength": 128 },
+    "regex": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 160,
+      "pattern": "^[^\\r\\n]+$",
+      "description": "运行时另须通过嵌套量词静态检查；只逐行或逐新增 diff 行匹配。"
+    },
+    "threshold": { "type": "integer", "minimum": 2 }
+  },
+  "oneOf": [
+    {
+      "properties": { "predicate": { "const": "requires_check" } },
+      "required": ["file_globs", "check_id"]
+    },
+    {
+      "properties": { "predicate": { "enum": ["diff_regex_forbid", "verify_output_regex_forbid"] } },
+      "required": ["regex"]
+    },
+    {
+      "properties": { "predicate": { "const": "same_error_fingerprint_escalate" } },
+      "required": ["threshold"]
+    }
+  ]
+}
