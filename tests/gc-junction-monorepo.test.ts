@@ -6,6 +6,8 @@ import path from 'node:path';
 import test, { type TestContext } from 'node:test';
 import { createAdapter } from '../src/adapter.ts';
 import { HufuEngine } from '../src/engine.ts';
+import { syncInflight } from '../src/mcp-reconcile.ts';
+import { openCtx } from '../src/mcp-snapshot.ts';
 import { HufuStore } from '../src/store.ts';
 import type { HufuConfig, TicketRecord } from '../src/types.ts';
 
@@ -245,8 +247,8 @@ test('a dependency-link shell parks safely on revoked auth, unknown files, a lin
   assert.equal(fs.readFileSync(sentinel, 'utf8'), 'keep-me\n');
 });
 
-test('healMissingOnly only reconciles records and never removes a dependency-link shell', async (t) => {
-  const { repo, root, deps, sentinel, engine, sha, seed } = scenario(t);
+test('background reconciliation cleans a blocked link shell only while auto_delete is authorized', async (t) => {
+  const { repo, root, deps, sentinel, store, sha, seed } = scenario(t);
   const wt = path.join(root, 'wt-heal-only-shell');
   git(repo, ['worktree', 'add', wt, 'feat/t']);
   fs.symlinkSync(path.join(deps, 'node_modules'), path.join(wt, 'node_modules'), process.platform === 'win32' ? 'junction' : 'dir');
@@ -255,16 +257,41 @@ test('healMissingOnly only reconciles records and never removes a dependency-lin
   git(repo, ['branch', '-d', 'feat/t']);
   seed('heal-only-shell', wt, sha, 'dirty_or_stash');
 
-  const healed = await engine.gcWorktree('heal-only-shell', { worktree: wt, healMissingOnly: true });
-  assert.equal(healed.state, 'blocked');
-  assert.equal(healed.reason, 'dirty_or_stash');
-  assert.equal(fs.existsSync(wt), true);
-  assert.equal(fs.readFileSync(sentinel, 'utf8'), 'keep-me\n');
+  const config = path.join(root, 'operator.json');
+  for (const [key, value] of Object.entries({ HUFU_CONFIG: config, HUFU_DB_PATH: path.join(store.dbDir, 'hufu.sqlite'), HUFU_CAPSULES_DIR: path.join(root, 'capsules') })) {
+    const previous = process.env[key];
+    process.env[key] = value;
+    t.after(() => { if (previous === undefined) delete process.env[key]; else process.env[key] = previous; });
+  }
+  const authorize = (auto_delete: boolean) => fs.writeFileSync(config, JSON.stringify({ tracker: { kind: 'local' }, gc: { auto_delete } }));
+  authorize(false);
+  const c = openCtx(repo, 'test');
+  try {
+    await syncInflight(c);
+    assert.equal(fs.readFileSync(path.join(wt, 'node_modules', 'sentinel.txt'), 'utf8'), 'keep-me\n');
+    assert.ok(store.listOpenCards().some((card) => card.ticket_id === 'heal-only-shell'));
 
-  const authorized = await engine.gcWorktree('heal-only-shell', { worktree: wt }, () => true);
-  assert.equal(authorized.state, 'done');
-  assert.equal(fs.existsSync(wt), false);
-  assert.equal(fs.readFileSync(sentinel, 'utf8'), 'keep-me\n');
+    authorize(true);
+    const isAncestor = c.adapter.isAncestor!;
+    let checked = false;
+    c.adapter.isAncestor = async (...args) => {
+      const merged = await isAncestor.apply(c.adapter, args);
+      checked = true;
+      authorize(false);
+      return merged;
+    };
+    await syncInflight(c);
+    assert.equal(checked, true);
+    assert.equal(fs.readFileSync(path.join(wt, 'node_modules', 'sentinel.txt'), 'utf8'), 'keep-me\n');
+
+    c.adapter.isAncestor = isAncestor;
+    authorize(true);
+    await syncInflight(c);
+    assert.equal(fs.existsSync(wt), false);
+    assert.equal(fs.readFileSync(sentinel, 'utf8'), 'keep-me\n');
+    assert.equal(store.listGc().some((g) => g.ticket_id === 'heal-only-shell'), false);
+    assert.equal(store.listOpenCards().some((card) => card.ticket_id === 'heal-only-shell'), false);
+  } finally { c.store.db.close(); }
 });
 
 test('a local tracker ticket cannot remove a link shell while its branch still exists', async (t) => {
