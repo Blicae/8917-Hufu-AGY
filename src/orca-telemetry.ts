@@ -1,4 +1,7 @@
+/** 遥测只补 `source_label` 与 `error_code`；看板文案归 T15-W4-UI（`src/ui/views.ts`），doctor 提示归 T15-W4-ONBOARD（`scripts/doctor.ts`）。 */
 import { execFile } from 'node:child_process';
+import { buildRemoteRunnerEnv } from './env.ts';
+import type { Ctx } from './mcp-snapshot.ts';
 import type { HufuConfig, SshHostSpec, TelemetryPool, TelemetrySnapshot } from './types.ts';
 
 /**
@@ -133,19 +136,20 @@ function snapshotPools(raw: unknown): Record<string, TelemetryPool> | null {
   return pools;
 }
 
-export type OrcaRun = (cmd: string, args: readonly string[]) => Promise<{ ok: boolean; stdout: string }>;
+/** `stderr` / `code` 只用于本机归类失败原因（如 `Permission denied`），绝不进入快照。 */
+export type OrcaRun = (cmd: string, args: readonly string[]) => Promise<{ ok: boolean; stdout: string; stderr?: string; code?: string | null }>;
 export interface OrcaDeps { run?: OrcaRun; now?: Date }
 const defaultRun: OrcaRun = (cmd, args) => new Promise((resolve) => {
   try {
-    execFile(cmd, args, { shell: false, windowsHide: true, timeout: TIMEOUT_MS, encoding: 'utf8', maxBuffer: 1_048_576 }, (err, stdout) => {
-      resolve({ ok: !err, stdout: !err && typeof stdout === 'string' ? stdout : '' });
+    execFile(cmd, args, { shell: false, windowsHide: true, timeout: TIMEOUT_MS, encoding: 'utf8', maxBuffer: 1_048_576 }, (err, stdout, stderr) => {
+      resolve({ ok: !err, stdout: !err && typeof stdout === 'string' ? stdout : '', stderr: typeof stderr === 'string' ? stderr : '', code: err ? ((err as NodeJS.ErrnoException).code ?? null) : null });
     }).on('error', () => resolve({ ok: false, stdout: '' }));
   } catch { resolve({ ok: false, stdout: '' }); }
 });
 /** One path-like word (no spaces, no shell metacharacters, never a flag): `orca`, `tools/orca`, `/opt/tools/orca`. */
 const SAFE_COMMAND = /^(?!-)(?:\/?[A-Za-z0-9_.-]+\/)*[A-Za-z0-9_-]{1,64}$/, ABS_PATH = /^\/[A-Za-z0-9_./-]{1,256}$/;
 /** `orca_command` runs `account list --json` remotely; `quota_snapshot_path` is only ever `cat`-ed. */
-export function remoteOrcaProbes(cfg: HufuConfig): Array<{ host: string; args: string[] }> {
+function remoteProbes(cfg: HufuConfig, snapshotsOnly: boolean): Array<{ host: string; args: string[] }> {
   const out: Array<{ host: string; args: string[] }> = [];
   const hosts: Partial<Record<string, SshHostSpec | null>> = cfg?.runner?.ssh_hosts ?? {};
   for (const [alias, spec] of Object.entries(hosts)) {
@@ -154,12 +158,17 @@ export function remoteOrcaProbes(cfg: HufuConfig): Array<{ host: string; args: s
     const target = spec.ssh_host?.trim() || alias;
     if (!target || target.startsWith('-') || /[\s\u0000-\u001f\u007f]/.test(target)) continue;
     const orca = spec.orca_command?.trim(), snap = spec.quota_snapshot_path?.trim();
-    const remote = orca && SAFE_COMMAND.test(orca) ? `${orca} account list --json` : snap && ABS_PATH.test(snap) && !snap.includes('..') ? `cat -- ${snap}` : '';
+    const snapshotCmd = snap && ABS_PATH.test(snap) && !snap.includes('..') ? `cat -- ${snap}` : '';
+    const remote = snapshotsOnly ? snapshotCmd : orca && SAFE_COMMAND.test(orca) ? `${orca} account list --json` : snapshotCmd;
     const sshArgs = (spec.ssh_args ?? []).filter((a) => !/[\u0000-\u001f\u007f]/.test(a));
     if (remote) out.push({ host: alias, args: ['-o', 'BatchMode=yes', '-o', 'StrictHostKeyChecking=yes', '-o', 'ConnectTimeout=5', ...sshArgs, '--', target, remote] });
   }
   return out;
 }
+export const remoteOrcaProbes = (cfg: HufuConfig): Array<{ host: string; args: string[] }> => remoteProbes(cfg, false);
+export const remoteQuotaSnapshotProbes = (cfg: HufuConfig): Array<{ host: string; args: string[] }> => remoteProbes(cfg, true);
+/** 远端 `cat` 快照被拒：SSH 回 `Permission denied` 或本地 `EACCES`，只落错误码不落主机别名与路径。 */
+export const quotaPermissionDenied = (res: { ok: boolean; code?: string | null; stderr?: string }): boolean => !res.ok && (res.code === 'EACCES' || /permission denied|\bEACCES\b/i.test(res.stderr ?? ''));
 const parseJson = (text: string): unknown => { try { return JSON.parse(text.replace(/^\uFEFF/, '').trim()); } catch { return undefined; } };
 
 /**
@@ -170,20 +179,78 @@ const parseJson = (text: string): unknown => { try { return JSON.parse(text.repl
  */
 export async function collectBuiltinOrcaTelemetry(cfg: HufuConfig, deps: OrcaDeps = {}): Promise<TelemetrySnapshot> {
   const pools: Record<string, TelemetryPool> = {};
-  let now = new Date(), stale = false;
+  let now = new Date(), stale = false, seen = false, permissionDenied = false;
   try {
     now = clock(deps.now ?? now);
     const run = deps.run ?? defaultRun;
     const attempt = (cmd: string, args: readonly string[]): Promise<{ ok: boolean; stdout: string }> => {
-      try { return Promise.resolve(run(cmd, args)).catch(() => ({ ok: false, stdout: '' })); } catch { return Promise.resolve({ ok: false, stdout: '' }); }
+      const dead = { ok: false, stdout: '' };
+      try { return Promise.resolve(run(cmd, args)).then((r) => ({ ...dead, ...r }), () => dead); } catch { return Promise.resolve(dead); }
     };
     const results = await Promise.all([attempt('orca', ['account', 'list', '--json']), ...remoteOrcaProbes(cfg).map((p) => attempt('ssh', p.args))]);
     for (const res of results) {
-      if (!res?.ok) continue;
+      if (!res?.ok) { if (quotaPermissionDenied(res)) permissionDenied = true; continue; }
       const raw = parseJson(res.stdout), snapshot = snapshotPools(raw), measured = snapshot ?? normalizeOrcaAccounts(raw, now);
       if (snapshot && isRecord(raw) && raw.stale === true) stale = true;
+      // 只有 Orca 真贡献了可用量口才算「检测到 Orca」；非 JSON / 被脱敏清空的应答仍是无来源。
+      if (Object.keys(measured).length) seen = true;
       for (const row of Object.values(measured)) remember(pools, row);
     }
   } catch { /* fails open: whatever was malformed contributes no pool */ }
-  return { source: 'builtin-orca', stale, checked_at: now.toISOString(), pools };
+  return { source: 'builtin-orca', source_label: seen ? 'Orca' : '', stale, checked_at: now.toISOString(), pools, ...(permissionDenied ? { error_code: 'permission_denied' } : {}) };
+}
+
+/** 快照遥测刷新：外部 `telemetry.command` 的快照格式（snapshot_meta + pools），来源标签统一在这里落定。 */
+const isRecordLike = (v: unknown): Record<string, any> => (isRecord(v) ? (v as Record<string, any>) : {});
+const strOr = (v: unknown, fallback = ''): string => (typeof v === 'string' ? v : fallback);
+/** 外部 `telemetry.command` 的快照格式（snapshot_meta + pools）。内置 Orca 走 orca-telemetry.ts，不经此处。 */
+function parseTelemetry(text: string): TelemetrySnapshot | null {
+  let raw: unknown;
+  try { raw = JSON.parse(text); } catch { return null; }
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const obj = raw as Record<string, unknown>, meta = isRecordLike(obj.snapshot_meta), poolsIn = isRecordLike(obj.pools), pools: Record<string, TelemetryPool> = {};
+  for (const [k, rawPool] of Object.entries(poolsIn)) {
+    if (!rawPool || typeof rawPool !== 'object' || Array.isArray(rawPool)) continue;
+    const v = rawPool as Record<string, unknown>;
+    const row: TelemetryPool = { pool: strOr(v.pool, k), decision: strOr(v.decision), used_pct: numOrNull(v.used_pct), cap_pct: numOrNull(v.cap_pct), hours_to_reset: numOrNull(v.hours_to_reset) };
+    if (typeof v.soft_warn === 'boolean') row.soft_warn = v.soft_warn;
+    if (v.burn_pressure !== undefined) row.burn_pressure = numOrNull(v.burn_pressure);
+    if (typeof v.reason === 'string') row.reason = v.reason;
+    pools[k] = row;
+  }
+  return { source: strOr(meta.source) || strOr(obj.source) || 'telemetry', source_label: 'Custom', stale: meta.stale === true || (meta.stale === undefined && obj.stale === true), checked_at: strOr(obj.checked_at) || strOr(obj.checked_at_bj) || new Date().toISOString(), pools };
+}
+function finishTelemetry(c: Ctx, snap: TelemetrySnapshot | null): void {
+  c.telemetryPending = false;
+  c.telemetryAt = Date.now();
+  c.telemetryCache = snap;
+}
+/** 只有显式 `telemetry.command === 'builtin'` 才启用内置 Orca；未配置或 `mode === 'off'` 时连 command 都不解析，绝不拉起外部 `orca`。 */
+function resolveTelemetryCmd(c: Ctx): { command: string; args: string[]; ttl_ms: number } | null {
+  const t = c.cfg.telemetry;
+  return t?.command === 'builtin' && t.mode !== 'off' ? t : t?.command && t.mode !== 'off' ? t : null;
+}
+export function refreshTelemetry(c: Ctx): void {
+  if (c.telemetryPending) return;
+  const tel = resolveTelemetryCmd(c);
+  if (!tel?.command) { if (c.telemetryCache) c.telemetryCache = null; return; }
+  const waitMs = c.telemetryCache ? (tel.ttl_ms ?? 60000) : 15000;
+  if (c.telemetryAt != null && Date.now() - c.telemetryAt < waitMs) return;
+  c.telemetryPending = true;
+  const run = () => {
+    const liveTel = resolveTelemetryCmd(c);
+    if (!liveTel?.command) { finishTelemetry(c, null); return; }
+    if (liveTel.command === 'builtin') { void (c.builtinTelemetry ?? collectBuiltinOrcaTelemetry)(c.cfg).then((snap) => finishTelemetry(c, snap), () => finishTelemetry(c, null)); return; }
+    try {
+      const child = execFile(liveTel.command, liveTel.args, { shell: false, timeout: 10000, windowsHide: true, encoding: 'utf8', env: buildRemoteRunnerEnv(process.env) }, (err, stdout) => {
+        if (err) { finishTelemetry(c, null); return; }
+        try { finishTelemetry(c, parseTelemetry(typeof stdout === 'string' ? stdout : '')); }
+        catch { finishTelemetry(c, null); }
+      });
+      child.on?.('error', () => finishTelemetry(c, null));
+      child.unref?.();
+    } catch { finishTelemetry(c, null); }
+  };
+  const t = setTimeout(run, 50);
+  t.unref?.();
 }
