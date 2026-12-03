@@ -566,7 +566,16 @@ export class EngineGates {
         },
       );
     };
-    const healMissing = (): GcRecord => {
+    const healMissing = async (shell?: string[]): Promise<GcRecord> => {
+      if (shell) {
+        // 残壳要动盘：授权撤销或工作树登记仍在（Git 标记 prunable 的失效登记除外）就只停车，不碰目录。
+        if (guard && guard() === false) return releaseLockPatch('ready', 'auth_revoked');
+        if (t.host === 'local') {
+          const home = this.localRepoHome(t.worktree);
+          if (!home || this.worktreeRegistered(home, t.worktree)) return releaseLockPatch('blocked', 'missing_worktree');
+        }
+        if (await this.adapter.clearLinkShell?.(t.host, t.worktree, shell).catch(() => 'kept') !== 'cleared') return releaseLockPatch('blocked', 'link_shell');
+      }
       return releaseLockPatch('done', 'self_healed_missing_worktree', () => {
         this.store.db.prepare('DELETE FROM meta WHERE key=?').run(`gc_drop:${id}`);
         this.store.db.prepare(`UPDATE cards SET decision='self_healed', decided_at=? WHERE ticket_id=? AND kind='gc_blocked' AND decision IS NULL`).run(this.store.now(), id);
@@ -605,18 +614,21 @@ export class EngineGates {
             manualMerged = revOk && shaOk && p.merged !== false && evOk;
           } catch { manualMerged = false; }
         }
-        if (manualMerged) return healMissing();
+        const shell = insp.link_shell;
+        if (manualMerged) return await healMissing(shell);
+        // `t.worktree` 目录已不存在（或只剩残壳）：本机票改到仍然有效的仓库目录去解析分支与验祖先。
+        const gitDir = local && t.host === 'local' ? (this.localRepoHome(t.worktree) ?? t.worktree) : t.worktree;
         if (local) {
-          const brSha = await this.adapter.resolveRef?.(t.host, t.worktree, `refs/heads/${t.branch}`).catch(() => null);
+          const brSha = await this.adapter.resolveRef?.(t.host, gitDir, `refs/heads/${t.branch}`).catch(() => null);
           const ancSha = brSha ?? t.reviewed_sha ?? t.head_sha;
-          if (!brSha || (isSha40(ancSha) && await this.adapter.isAncestor?.(t.host, t.worktree, ancSha, t.target_branch))) {
-            return healMissing();
+          if (!brSha || (isSha40(ancSha) && await this.adapter.isAncestor?.(t.host, gitDir, ancSha, t.target_branch))) {
+            return await healMissing(shell);
           }
         } else {
           const tr = t.mr_iid == null ? null : await this.adapter.probeTracker(this.engine.project, t.mr_iid).catch(() => null);
           const chkSha = t.reviewed_sha ?? t.head_sha;
-          const isMerged = tr?.state === 'merged' || (isSha40(chkSha) && await this.adapter.isAncestor?.(t.host, t.worktree, chkSha, t.target_branch).catch(() => false));
-          if (isMerged) return healMissing();
+          const isMerged = tr?.state === 'merged' || (isSha40(chkSha) && await this.adapter.isAncestor?.(t.host, gitDir, chkSha, t.target_branch).catch(() => false));
+          if (isMerged) return await healMissing(shell);
         }
         return releaseLockPatch('blocked', 'missing_worktree');
       }
@@ -626,6 +638,29 @@ export class EngineGates {
       return finishRm(await this.adapter.removeWorktreeSafe(t.host, t.worktree, t.branch, t.reviewed_sha!, plan.allow1, guard, persistDrop));
     } catch (e) { return releaseLockPatch('blocked', (e as Error).message); }
     finally { this.activeGc.delete(id); }
+  }
+  /** 工作树目录已消失时另找本机仓库落点验祖先：先试票据工作树，再试库所在的 git common dir（库默认落在 `<common>/hufu/`，其父目录即主仓），最后才是进程 cwd；每个候选都验过 git 可用才算数。 */
+  private localRepoHome(worktree: string): string | null {
+    const dbHome = path.basename(this.store.dbDir) === 'hufu' ? path.dirname(this.store.dbDir) : null;
+    for (const dir of [worktree, dbHome, process.cwd()]) {
+      if (!dir || !fs.existsSync(dir)) continue;
+      const common = (this.gitRead(dir, ['rev-parse', '--path-format=absolute', '--git-common-dir']) ?? '').trim();
+      if (!path.isAbsolute(common) || !fs.existsSync(common)) continue;
+      const main = path.dirname(common);
+      return this.gitRead(main, ['rev-parse', '--verify', '--quiet', 'HEAD']) == null ? common : main;
+    }
+    return null;
+  }
+  /** 工作树是否仍登记在册；Git 自己标为 prunable 的失效登记视同已消失。 */
+  private worktreeRegistered(home: string, worktree: string): boolean {
+    const out = this.gitRead(home, ['worktree', 'list', '--porcelain']);
+    if (out == null) return true;
+    const want = normWtKey(worktree);
+    for (const block of out.split(/\r?\n\r?\n/)) {
+      const lines = block.split(/\r?\n/), at = lines.find((l) => l.startsWith('worktree '));
+      if (at && normWtKey(at.slice(9)) === want) return !lines.includes('prunable');
+    }
+    return false;
   }
   restoreGcDrop(t: TicketRecord): boolean {
     const saved = this.store.getMetaJson<{ common?: string; branch?: string; head?: string }>(`gc_drop:${t.id}`);
