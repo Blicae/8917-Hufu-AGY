@@ -295,7 +295,7 @@ if (args[0] === 'mr' && args[1] === 'view') {
       assert.fail(`T-MERGE not settled: auto_merge=${curPoll.auto_merge} auto_del=${curPoll.gc_auto_delete} state=${curPoll.tracks?.find((t: any) => t.active_id === 'T-MERGE')?.state} wt=${fs.existsSync(wt)} events=${ev}`);
     }
     const glabCalls = fs.readFileSync(glabLog, 'utf8');
-    assert.match(glabCalls, new RegExp(`mr merge 42 -R o/r --sha ${headSha} -y`));
+    assert.match(glabCalls, new RegExp(`mr merge 42 -R (?:127\\.0\\.0\\.1:1/)?o/r --sha ${headSha} -y`));
     assert.equal(fs.existsSync(wt), false);
 
     let stateMd = '';
@@ -482,7 +482,7 @@ if (req.role === 'impl') {
   fs.writeFileSync(userCfgPath, JSON.stringify({
     version: 1,
     tracker: { cli: mockGlab },
-    runner: { command: process.execPath, args: [mockRunner], admission: { enabled: false } },
+    runner: { command: process.execPath, args: [mockRunner], coding_executors: ['qwen-coder', 'deepseek-coder'], review_executors: ['grok-rev', 'openai-rev'], admission: { enabled: false } },
     workflow: { auto_merge: false },
     gc: { auto_delete: false },
   }));
@@ -545,7 +545,7 @@ if (req.role === 'impl') {
     fs.writeFileSync(userCfgPath, JSON.stringify({
       version: 1,
       tracker: { cli: mockGlab },
-      runner: { command: process.execPath, args: [mockRunner], admission: { enabled: false } },
+      runner: { command: process.execPath, args: [mockRunner], coding_executors: ['qwen-coder', 'deepseek-coder'], review_executors: ['grok-rev', 'openai-rev'], admission: { enabled: false } },
       workflow: { auto_merge: true },
       gc: { auto_delete: true },
     }));
@@ -1001,6 +1001,7 @@ test('hufu_set_campaign records plan, release and pins; telemetry refresh stays 
   const userCfgPath = path.join(root, 'user-config.json');
   fs.writeFileSync(userCfgPath, JSON.stringify({
     version: 1,
+    runner: { coding_executors: ['qwen-coder', 'grok-rev'], review_executors: ['openai-rev', 'grok-rev'] },
     telemetry: { command: process.execPath, args: [mockTel], ttl_ms: 5000 },
   }));
   fs.mkdirSync(path.join(repo, '.hufu'), { recursive: true });
@@ -2812,13 +2813,13 @@ test('0.2.9 review_cap approve_override verifies clean worktree, unlocks auto_me
   try {
     for (const [rel, expHost, expSsh] of [
       ['examples/user-config-local.example.json', 'local', false],
-      ['examples/user-config-remote-ssh.example.json', 'gpu-box', true],
+      ['examples/user-config-remote-ssh.example.json', 'remote-linux', true],
       ['examples/user-config.example.json', 'local', false],
     ] as const) {
       process.env.HUFU_USER_CONFIG = path.join(process.cwd(), rel);
       const cfg = loadConfig(tmpCfgRepo);
       assert.equal(cfg.runner.target_host, expHost, rel);
-      assert.equal(Boolean(cfg.runner.ssh_hosts?.['gpu-box']?.env?.PATH), expSsh, rel);
+      assert.equal(Boolean(cfg.runner.ssh_hosts?.['remote-linux']?.env?.PATH), expSsh, rel);
       assert.equal(cfg.budgets.max_review_fails, 2, rel);
       assert.equal(cfg.config_meta?.warnings.length ?? 0, 0, rel);
     }
@@ -3000,23 +3001,24 @@ test('0.2.10 multi-workspace isolation, workspace switcher poll, and roots/list_
 
 test('doc preview whitelist, bulletin counts past 200, and adaptive guard fields', async () => {
   const panelSrc = fs.readFileSync(path.join(process.cwd(), 'src', 'ui', 'panel.ts'), 'utf8');
+  const uiSrc = [panelSrc, fs.readFileSync(path.join(process.cwd(), 'src', 'ui', 'views.ts'), 'utf8'), fs.readFileSync(path.join(process.cwd(), 'src', 'ui', 'views-tabs.ts'), 'utf8')].join('\n');
   assert.equal(panelSrc.includes('BJT_OFFSET'), false);
   assert.equal(panelSrc.includes('360k'), false);
   assert.equal(panelSrc.includes('360000'), false);
-  assert.equal(/<textarea/i.test(panelSrc), false);
-  assert.equal(/<input\b/i.test(panelSrc), false);
-  assert.equal(/<select\b/i.test(panelSrc), false);
-  assert.equal(panelSrc.includes('sendMessage'), false);
+  assert.equal(/<textarea/i.test(uiSrc), false);
+  assert.equal(/<input\b/i.test(uiSrc), false);
+  assert.equal(/<select\b/i.test(uiSrc), false);
+  assert.equal(uiSrc.includes('sendMessage'), false);
   assert.match(panelSrc, /hufu_ui_doc_preview/);
-  assert.match(panelSrc, /今日推进/);
+  assert.match(uiSrc, /今日推进/);
   assert.match(panelSrc, /data-act="lang"/);
-  assert.match(panelSrc, /data-act="doc"/);
-  assert.match(panelSrc, /data-act="shost"/);
+  assert.match(uiSrc, /data-act="doc"/);
+  assert.match(uiSrc, /data-act="shost"/);
   assert.match(panelSrc, /class="doc-pre">\$\{esc\(docPreview\.text\)\}/);
-  assert.match(panelSrc, /x\.delta !== 0/);
-  assert.match(panelSrc, /prevExecScoreMap/);
-  assert.match(panelSrc, /!map\.has\(id\)/);
-  assert.match(panelSrc, /hoFile\.startsWith\('\.hufu\/handoffs\/'\)/);
+  assert.match(uiSrc, /pass_k3/);
+  assert.match(uiSrc, /net_intercept_rate/);
+  assert.match(uiSrc, /mergeModels/);
+  assert.match(panelSrc, /file\.startsWith\('\.hufu\/handoffs\/'\)/);
   assert.match(panelSrc, /prevWs !== snap\.workspace_id\) \{[\s\S]*?docPreview = null/);
 
   const root = tmpDir('hufu-t3-doc-');
@@ -3225,7 +3227,8 @@ test('receipt ingest waits until the worker is gone and keeps a dead done receip
   fs.writeFileSync(unk, JSON.stringify({ schema_version: 1, dispatch_id: 'D-UNK-1', remote: 'unknown', kind: 'error', summary: 'lost start' }));
   fs.writeFileSync(bare, JSON.stringify({ schema_version: 1, dispatch_id: 'D-NOKIND-1', remote: 'dead' }));
   fs.writeFileSync(path.join(liveDir, 'receipt.json'), JSON.stringify({ schema_version: 1, dispatch_id: 'D-LIVE-1', remote: 'dead', kind: 'done', exit_code: 0, summary: 'still running' }));
-  fs.writeFileSync(path.join(liveDir, 'worker.pid'), String(process.pid));
+  const liveWorker = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 20000)', path.join(liveDir, 'state.json')], { shell: false, windowsHide: true, stdio: 'ignore' });
+  fs.writeFileSync(path.join(liveDir, 'worker.pid'), String(liveWorker.pid));
   fs.writeFileSync(doneFile, JSON.stringify({ schema_version: 1, dispatch_id: 'D-DONE-1', remote: 'dead', kind: 'done', exit_code: 0, summary: 'coded' }));
   const seed = new HufuStore(dbPath);
   const now = seed.now();
@@ -3262,6 +3265,7 @@ test('receipt ingest waits until the worker is gone and keeps a dead done receip
     assert.equal(liveEv.some((e) => e.event_type === 'impl_done'), false);
     assert.equal(doneEv.some((e) => e.event_type === 'impl_done'), true);
   } finally {
+    try { liveWorker.kill(); } catch {}
     await client.close();
     await new Promise((r) => setTimeout(r, 150));
     try { fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); } catch {}

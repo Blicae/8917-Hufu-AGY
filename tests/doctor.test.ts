@@ -716,11 +716,11 @@ describe('doctor', { concurrency: false }, () => {
     writeJson(path.join(cwd, '.hufu', 'config.json'), {
       schema_version: 1,
       tracker: { kind: 'local', target_branch: 'main' },
-      workflow: { review_executors: ['\\\\evil-share\\share\\tool.exe'] },
     });
     writeJson(userFile, {
       schema_version: 1,
       runner: { command: shimCmd },
+      workflow: { review_executors: ['\\\\evil-share\\share\\tool.exe'] },
     });
     const statCalls: string[] = [];
     const origStatSync = fs.statSync;

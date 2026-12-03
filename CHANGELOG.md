@@ -2,7 +2,7 @@
 
 本文件按 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.0.0/) 与三段式语义版本（`X.Y.Z`）记录 `hufu-AGY` 的发布变更。
 
-## [0.2.14] - 2026-12-02
+## [0.2.14] - 2026-12-03
 
 ### 新增
 
@@ -17,11 +17,19 @@
 - **新装与存量无损升级统一指南（[hufu-setup](./skills/hufu-setup/SKILL.md)）**：补齐本机 CLI 扫描、SSH 子账号无头登录态冒烟、三梯队配置、永久 `State → Plan → Stream → Ticket` + 横向 `Wave`、60 秒首票闭环与 0.2.11–0.2.13 升级流程；明确 SQLite `schema_version=5` 自动迁移、MCP Server / 面板 / 窗口重载和 doctor 复检。升级时强制清理所有存量执行器的高权限 `review_args`，并明确 Windows 物理只读审查需使用经过验证的隔离执行环境。
 - **遥测与原生 CLI 示例收敛**：四份 JSON 示例默认展示 `hooks.notify_mode: "milestone"`、`telemetry.command: "builtin"`、通用 `orca_command` / `quota_snapshot_path` 和编码三梯队；移除退役包装器、旧外部额度脚本与不安全的审查隔离示例。
 - **14 文件原生插件与 V16 纯只读双形态沙盘**：将 `hufu-counsel` 纳入安装器与 Doctor 共用的唯一 `PLUGIN_FILES` 清单，交付校验由 13 项升为 14 项；文档统一四层 `State → Plan → Stream → Ticket + Wave`、列表 / SVG 水墨合流全景与 `milestone` 零过程噪声口径。
-- **0.2.14 Wave 5 架构与开源门面封版**：中英文 README 按零依赖、四层沙盘、异家族盲审与双树净室、物理三分离、显性参谋、夜巡 / 值守手册 / 5 维评测六项关键设计重排；补齐 3 分钟安装、无损升级与 MCP 重启提醒、60 秒首票、Doctor 动线，同步 [ARCHITECTURE.md](./docs/ARCHITECTURE.md) 的 `runbook.ts`、非原文默契提示、开放词表和 14 文件清单。
+- **0.2.14 架构收官与开源门面升级**：中英文 README 首屏聚焦「你定方向与边界，机制守住并行交付 · 不阻断心智与心流」，按零依赖、四层沙盘、异家族盲审与双树净室、物理三分离、显性参谋、夜巡 / 值守手册 / 5 维评测六项关键设计重排；补齐 3 分钟安装、无损升级与 MCP 重启提醒、60 秒首票、Doctor 动线与 [0.2.15 路线锚点](./docs/ROADMAP.md)，同步 [ARCHITECTURE.md](./docs/ARCHITECTURE.md) 与 14 文件原子安装校验。
+- **灵感匣双层规范与外脑单向兼容**：`hufu-counsel` / `hufu-setup` 确立「结构化提炼 + 原始原话附录」双层记录防二次信息衰减，并支持仅限用户层 `~/.hufu/config.json` 显式授权的纯单向外部知识库导出（默认关闭、项目私密默认 `local_only`）。
+
+### 修复（红蓝对抗全仓扫雷 18 项收净）
+
+- **配置信任边界与内置预设**：`applyExecutorTiers` 不再凭空合成空壳 `ExecutorSpec` 覆写内置 CLI 预设；`stripUntrusted` 强制剥离未信任仓库注入的 `coding_tiers` / `review_tiers` / 未授信执行器并封顶 `hooks.state_md_max_bytes`；`HufuEngine` 与 `EngineRouting` 全链路透传 `coding_tiers` / `review_tiers`。
+- **状态机、SQLite 事务与并发安全**：`HufuStore.tx()` 嵌套事务启用 SQLite `SAVEPOINT` 防止被拒裁决假关单；根治 `hufu_append_input` 命中首轮在飞编码的三连死锁/搁浅；`runbook` 移除无标签 `'none'` 误放行并将 `scope_violation` / `verify_timeout` 严格限定为 `gate_cap`；补齐二阶仲裁 `syncInflight` 收敛、多进程 `merge_lock` 租约、`autopilot` 心跳保护与失租不覆写共享战报。
+- **SSH / 跨平台净室门禁与 12345 实战加固**：修复 `ssh-runner.ts` 大包 stdin 缺失 `error` 监听导致的未捕获 `EPIPE` 崩锁与 `verify-patch` 漏传 `hostCfg.env`；抽离 `src/verify-counts.ts` 拆瘦 `verify-gate.ts` 并修复 ANSI/`Tests ` 假红与多套件覆盖假绿绕过；封堵 Worker 环境 Git HTTPS `credential.helper` 与 `GIT_HTTP_EXTRAHEADER`；修复 `adapter-tracker.ts` 缺 `cwd`/`--hostname` 与 SSH 传输端口混入 HTTPS API 的自建 GitLab 路由缺陷；补齐 `mr-autopublish` 退避复核与 `local-runner` 退出清删 `worker.pid`；删除 1 行空壳 `src/runner-io.ts`。
+- **路由评分、兵书残页与 V16 看板**：修复无 Orca 时 `poolPressure(null)=-1` 导致的贝叶斯排序反转、`CAP_DEC` 补齐 `BLOCKED`、`soft_cap_pct > 80` 与远端快照 `stale` 透传；`mcp-snapshot.ts` 改走 `capsules.ts` 规范扫描，彻底杜绝将私钥文件名 `attestation-key.json` 暴露为残页；修复 V16 全景沙盘每 1.5s 叠加监听器与拖拽断触；节流 `hooks.ts` 参谋陪伴锚并尊重 `quiet`；`install-plugin.ts` 升至 `14/14` 原子替换。
 
 ### 验证
 
-- `node scripts/loc.ts`、`node node_modules/typescript/bin/tsc --noEmit`、`node scripts/build.ts`、`node --test tests/hooks.test.ts`（31/31）与 `node --test tests/hygiene.test.ts`（2/2）全部通过；全部 `src/**/*.ts` 单文件 `<= 800` 行，运行时 `dependencies` 为 `{}`。
+- `npm run loc`（全仓 `src/**/*.ts` 严格 `<= 800` 行，合计 `15,737` 行）、`npm run typecheck`（`0` 错误）、`npm run build`、全量 `npm test`（`500/500` 全绿，0 失败 0 跳过）、`npm run install:plugin`（`14/14` 字节对齐）与 `node dist/hooks.mjs doctor --cwd . --offline --json`（`ok: true`）全部通过；运行时 `dependencies` 为 `{}`。
 
 ## [0.2.13] - 2026-12-02
 

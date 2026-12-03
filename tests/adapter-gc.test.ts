@@ -520,7 +520,7 @@ test('github and local probeTracker and mergeMr use the matching CLI', async () 
   assert.equal(snap.ci_head_sha, SRC);
   assert.equal(calls[0]?.bin, 'gh');
   assert.equal(calls[0]?.token, 'keep-for-gh');
-  assert.deepEqual(calls[0]?.args, ['pr', 'view', '9', '-R', 'org/repo', '--json', 'number,url,state,headRefOid,headRefName,baseRefOid,baseRefName,mergeCommit,statusCheckRollup']);
+  assert.deepEqual(calls[0]?.args, ['pr', 'view', '9', '-R', 'org/repo', '--json', 'number,url,state,headRefOid,headRefName,baseRefOid,baseRefName,mergeCommit,statusCheckRollup,isCrossRepository,headRepository,headRepositoryOwner']);
   assert.equal(calls.length, 1);
 
   calls.length = 0;

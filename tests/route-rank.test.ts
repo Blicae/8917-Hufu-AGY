@@ -809,4 +809,32 @@ describe('route-rank', { concurrency: false }, () => {
       } finally { store.db.close(); }
     } finally { fs.rmSync(cwd, { recursive: true, force: true }); }
   });
+
+  test('HufuEngine honors codingTiers and reviewTiers when runner.executors is omitted', async () => {
+    const runsDir = tmp('hufu-tier-runs-');
+    const store = new HufuStore(path.join(runsDir, 'hufu.sqlite'));
+    const started: string[] = [];
+    const ad = adapter({
+      start: async (req) => { started.push(`${req.role}:${req.executor}`); return { schema_version: 1, dispatch_id: req.dispatch_id, remote: 'alive', kind: 'started', remote_handle: req.dispatch_id }; },
+      inspectWorktree: async () => insp({ head_sha: 'a'.repeat(40) }),
+    });
+    const engine = new HufuEngine(store, ad, {
+      codingExecutors: ['gemini', 'claude', 'grok'],
+      reviewExecutors: ['grok', 'codex'],
+      codingTiers: { tier1: ['claude'], tier2: ['gemini'], escalation: ['grok'] },
+      reviewTiers: { tier1: ['codex'], tier2: ['grok'] },
+      workflow: wf('single'),
+    });
+    try {
+      store.putTicket(ticket({ id: 'tier-builtin', worktree: '/wt/tb' }));
+      const kicked = await engine.kick('tier-builtin');
+      assert.equal(kicked.ok, true);
+      assert.equal(store.dispatch(kicked.dispatch_id!)?.executor, 'claude');
+      store.finishDispatch(kicked.dispatch_id!, 'done', null, 0, null);
+      store.putTicket(ticket({ id: 'rev-builtin', worktree: '/wt/rb', author_family: 'claude' }));
+      const rev = await engine.beginReviews('rev-builtin');
+      assert.deepEqual(rev.executors, ['codex']);
+      assert.deepEqual(started, ['impl:claude', 'review:codex']);
+    } finally { store.db.close(); fs.rmSync(runsDir, { recursive: true, force: true }); }
+  });
 });

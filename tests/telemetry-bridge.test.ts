@@ -677,7 +677,7 @@ test('collectBuiltinOrcaTelemetry merges local Orca and remote hosts on the high
   });
   const snap = await collectBuiltinOrcaTelemetry(cfg, { run, now });
   assert.equal(snap.source, 'builtin-orca');
-  assert.equal(snap.stale, false);
+  assert.equal(snap.stale, true);
   assert.equal(snap.checked_at, '2026-12-01T00:00:00.000Z');
   assert.deepEqual(calls, [
     ['orca', ['account', 'list', '--json']],

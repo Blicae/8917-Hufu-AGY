@@ -363,9 +363,11 @@ test('config accepts short display labels and normalizes escalation_rounds', () 
     assert.equal(cfg.display?.terms?.autopilot, '守夜人');
     assert.equal(cfg.display?.terms?.report, undefined);
     assert.equal(cfg.workflow?.escalation_rounds, 2);
-    fs.writeFileSync(file, JSON.stringify({ schema_version: 1, runner: { coding_tiers: { escalation: ['kimi'] } } }));
+    fs.writeFileSync(user, JSON.stringify({ schema_version: 1, runner: { coding_tiers: { escalation: ['kimi'] } } }));
     cfg = loadConfig(dir);
-    assert.equal(cfg.runner.executors?.kimi?.coding_tier, 'escalation', 'normalized config must arm a built-in escalation executor');
+    assert.deepEqual(cfg.runner.coding_tiers?.escalation, ['kimi'], 'normalized config must preserve built-in escalation tier');
+    assert.equal(cfg.runner.executors?.kimi, undefined, 'built-in tier must not fabricate an empty ExecutorSpec shell');
+    fs.rmSync(user, { force: true });
     fs.writeFileSync(file, JSON.stringify({ schema_version: 1, workflow: { escalation_rounds: 0 } }));
     cfg = loadConfig(dir); assert.equal(cfg.workflow?.escalation_rounds, 0);
     fs.writeFileSync(file, JSON.stringify({ schema_version: 1, workflow: { escalation_rounds: 'invalid' } }));

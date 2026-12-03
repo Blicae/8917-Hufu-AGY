@@ -6,7 +6,7 @@ import { defaultProbePid, toObs } from './adapter.ts';
 import { redactSecrets } from './env.ts';
 import { SANDBOX_INIT } from './scorecard.ts';
 import { HufuStore } from './store.ts';
-import { DEFAULT_ALLOWED_IGNORED_DIRS, isSha40, normalizeFamilyName, type CardRecord, type CodingTierMap, type DispatchObservation, type DispatchRecord, type ExecutorSpec, type GcRecord, type ReviewSeverity, type ReviewSeverityInfo, type RoutingConfig, type RunnerAdapter, type Sha40, type SshHostSpec, type TelemetrySnapshot, type TicketRecord, type TrackerKind, type WorkflowConfig } from './types.ts';
+import { DEFAULT_ALLOWED_IGNORED_DIRS, isSha40, normalizeFamilyName, type CardRecord, type CodingTierMap, type DispatchObservation, type DispatchRecord, type ExecutorSpec, type GcRecord, type ReviewSeverity, type ReviewSeverityInfo, type ReviewTierMap, type RoutingConfig, type RunnerAdapter, type Sha40, type SshHostSpec, type TelemetrySnapshot, type TicketRecord, type TrackerKind, type WorkflowConfig } from './types.ts';
 import { normWtKey } from './workspace.ts';
 import { DEF_CODE_POOL, DEF_REV_POOL, DEF_ROUTING, EngineRouting, executorFreezeKey, FULL_SUMMARY_MAX, extractReviewBlockers, isReviewSandboxInitFailure, reviewErrorCode, trustedSummaryPath, writeRunFile, type ReviewSiblingHint } from './routing.ts';
 import { BOOT_ID, EngineGates, clipNote, pay, redactAuditText } from './verify-gate.ts';
@@ -50,7 +50,7 @@ const DUAL_WORKFLOW: WorkflowConfig = { review_mode: 'dual', review_executors: [
 export interface EngineOpts {
   project?: string; maxStartFails?: number; maxReviewFails?: number; maxHops?: number; allowedIgnored?: string[];
   codingExecutors?: string[]; reviewExecutors?: string[]; families?: Record<string, string>;
-  executors?: Record<string, ExecutorSpec>; sshHosts?: Record<string, SshHostSpec>; routing?: RoutingConfig; codingTiers?: CodingTierMap;
+  executors?: Record<string, ExecutorSpec>; sshHosts?: Record<string, SshHostSpec>; routing?: RoutingConfig; codingTiers?: CodingTierMap; reviewTiers?: ReviewTierMap;
   getTelemetry?: () => TelemetrySnapshot | null; telemetryMode?: 'off' | 'display' | 'gate';
   trackerKind?: TrackerKind; workflow?: WorkflowConfig; starting?: Set<string>; unstarted?: Set<string>; sessionId?: string;
   onQuota429?: (executor: string, host?: string) => void;
@@ -66,7 +66,7 @@ function mergeLockLive(store: HufuStore, t: TicketRecord): boolean {
 export class HufuEngine {
   project: string; maxStart: number; maxReview: number; maxHops: number;
   allowedIgnored: Set<string>; codingPool: string[]; reviewPool: string[]; families?: Record<string, string>;
-  executors?: Record<string, ExecutorSpec>; sshHosts?: Record<string, SshHostSpec>; routing: RoutingConfig; codingTiers?: CodingTierMap;
+  executors?: Record<string, ExecutorSpec>; sshHosts?: Record<string, SshHostSpec>; routing: RoutingConfig; codingTiers?: CodingTierMap; reviewTiers?: ReviewTierMap;
   getTelemetry?: () => TelemetrySnapshot | null; telemetryMode: 'off' | 'display' | 'gate';
   trackerKind: TrackerKind; workflow: WorkflowConfig;
   store: HufuStore; adapter: RunnerAdapter; readonly starting: Set<string>; readonly unstarted: Set<string>; policyKey: string; deadlineMs?: number; onQuota429?: (executor: string, host?: string) => void; private seq = 0; private readonly gates: EngineGates; private readonly routes: EngineRouting;
@@ -82,7 +82,7 @@ export class HufuEngine {
     this.executors = opts.executors;
     this.sshHosts = opts.sshHosts;
     this.routing = opts.routing ?? DEF_ROUTING;
-    this.codingTiers = opts.codingTiers;
+    this.codingTiers = opts.codingTiers; this.reviewTiers = opts.reviewTiers;
     this.getTelemetry = opts.getTelemetry;
     this.telemetryMode = opts.telemetryMode ?? 'gate';
     this.trackerKind = opts.trackerKind ?? 'auto';

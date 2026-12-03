@@ -568,15 +568,18 @@ test('quiet never wakes (flag or config) and --notify-mode overrides hooks.notif
     assert.equal(byFlag.stdout, '');
     assert.equal(byFlag.stderr, '');
 
+    const userCfg = path.join(dir, 'user-config.json');
+    fs.writeFileSync(userCfg, JSON.stringify({ trusted_workspaces: [dir] }), 'utf8');
+    const trustedEnv = { ...childEnv(), HUFU_USER_CONFIG: userCfg };
     fs.mkdirSync(path.join(dir, '.hufu'), { recursive: true });
     fs.writeFileSync(path.join(dir, '.hufu', 'config.json'), JSON.stringify({ hooks: { notify_mode: 'quiet' } }), 'utf8');
-    const byConfig = startWatch(scriptEntry, ['--cwd', dir, '--interval', '1000', '--timeout', '30'], childEnv());
+    const byConfig = startWatch(scriptEntry, ['--cwd', dir, '--interval', '1000', '--timeout', '30'], trustedEnv);
     const configured = await waitDone(byConfig.child, byConfig.done, 10000);
     assert.equal(configured.code, 0, configured.stderr);
     assert.equal(configured.stdout, '');
 
     // The flag wins over the config: verbose still wakes on the open card with the legacy line.
-    const overridden = startWatch(scriptEntry, ['--cwd', dir, '--notify-mode', 'verbose', '--interval', '1000', '--timeout', '30'], childEnv());
+    const overridden = startWatch(scriptEntry, ['--cwd', dir, '--notify-mode', 'verbose', '--interval', '1000', '--timeout', '30'], trustedEnv);
     const verbose = await waitDone(overridden.child, overridden.done, 10000);
     assert.equal(verbose.code, 0, `${verbose.stderr}\n${verbose.stdout}`);
     assert.match(verbose.stdout, /\[hufu-watch\] IMMEDIATE cards=1 ready=0/);

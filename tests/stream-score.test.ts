@@ -212,6 +212,7 @@ test('sync records persisted terminal usage once for disk receipts and adapter s
       ts: row.finished_at, repo: path.basename(c.cwd), host: 'local', ticket_id: row.ticket_id,
       dispatch_id: row.dispatch_id, role: 'impl', executor: 'coder', family: 'coder', model_version: 'demo-model', thinking: 'medium',
       state: 'ask', duration_ms: 12345, input_tokens: 22, output_tokens: 7, cache_read_tokens: 0,
+      entry_kind: 'dispatch', stream_id: null, allowed_files_count: null, failure_kind: null, reasoning_tokens: null, post_commit_linger_ms: null,
     });
   }
   assert.equal(c.store.dispatch('alive')?.finished_at, null);

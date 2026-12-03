@@ -677,13 +677,21 @@ test('the snapshot carries golden slots, read-only capsule digests and the folde
     assert.ok(Number.isInteger(snap.state_doc!.version));
     const capsules = path.join(home, '.hufu', 'capsules');
     fs.mkdirSync(capsules, { recursive: true });
-    fs.writeFileSync(path.join(capsules, 'a.json'), JSON.stringify({ capsule_id: 'cap-a', stack_bucket: 'orchestrator', summary: 'keep waves small ghp_' + 'x'.repeat(36) }));
+    fs.writeFileSync(path.join(capsules, 'attestation-key.json'), JSON.stringify({ key_id: 'secret-key', private_key: 'pem' }));
+    fs.writeFileSync(path.join(capsules, 'cap-a.json'), JSON.stringify({
+      schema_version: 1, capsule_id: 'cap-a', scope: 'orchestrator', status: 'active', stack_bucket: 'orchestrator',
+      match: { engines: [], platforms: [], file_globs: [], error_regex: '', excludes: [] },
+      patch: { coder_hint: 'keep waves small ghp_' + 'x'.repeat(36), reviewer_rule: '', verify_guard_regex: '' },
+      fitness: { confidence: 0.9, verified_saves: 2, false_alarms: 0, last_verified_at: new Date().toISOString(), dep_major: null },
+      provenance_chain: [],
+    }));
     fs.writeFileSync(path.join(capsules, 'broken.json'), '{not json');
     fs.writeFileSync(path.join(capsules, 'notes.txt'), 'ignored');
     snap = snapshot(c) as Snap;
     assert.equal(snap.capsules.length, 1);
+    assert.equal(snap.capsules[0]!.capsule_id, 'cap-a');
     assert.match(String(snap.capsules[0]!.summary), /^keep waves small/);
-    assert.doesNotMatch(JSON.stringify(snap.capsules), /ghp_/);
+    assert.doesNotMatch(JSON.stringify(snap.capsules), /ghp_|attestation-key/);
     assert.equal(Number(snap.capsules[0]!.bytes) > 0, true);
   } finally { restore(); c.store.db.close(); }
 });

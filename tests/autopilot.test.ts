@@ -490,4 +490,7 @@ test('panel auto-reconnects on token_stale without permanent freeze and renders 
   });
   assert.doesNotMatch(htmlLost, /护航推进中/);
   assert.match(htmlLost, /重连核验中/);
+
+  const autopilotSrc = fs.readFileSync(path.join(process.cwd(), 'src', 'autopilot.ts'), 'utf8');
+  assert.match(autopilotSrc, /if \(!leaseLost\)\s*\{\s*const tmp = `\$\{reportPath\}\.tmp\.\$\{process\.pid\}`;/);
 });

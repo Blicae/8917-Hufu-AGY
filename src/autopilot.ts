@@ -60,7 +60,8 @@ function classifyMergeState(c: Ctx, t: TicketRecord, mergeTries?: Map<string, nu
   });
   if (publishSkip) {
     const published = audit.some((e) => e.event_type === 'auto_publish_mr' && e.seq > publishSkip.seq);
-    const caughtUp = Boolean(t.mr_iid != null && t.reviewed_sha && probeCached(c, t.mr_iid)?.source_sha === t.reviewed_sha);
+    const authBlocker = /^(?:push_auth|hook_failed|tracker_auth)\b/i.test(publishSkip.summary || '');
+    const caughtUp = Boolean(!authBlocker && t.mr_iid != null && t.reviewed_sha && probeCached(c, t.mr_iid)?.source_sha === t.reviewed_sha);
     if (!published && !caughtUp) return { blocked: publishSkip.summary || 'auto_publish_skip', ciWaiting: false };
   }
   const rows = audit.filter((e) => {
@@ -412,8 +413,10 @@ export async function runAutopilot(argv: string[]): Promise<number> {
       ...runbookEvents.map((e) => `- ${e.event_type === 'runbook_auto' ? `${terms.runbook}自动处置` : '只读会审仲裁'}: ${e.ticket_id} · ${e.summary}`),
       formatRunbookCandidateSection(candidates, terms.runbook),
     ].filter(Boolean).join('\n') + '\n')).text;
-    const tmp = `${reportPath}.tmp.${process.pid}`;
-    fs.writeFileSync(tmp, reportMd, { mode: 0o600 }); fs.renameSync(tmp, reportPath);
+    if (!leaseLost) {
+      const tmp = `${reportPath}.tmp.${process.pid}`;
+      fs.writeFileSync(tmp, reportMd, { mode: 0o600 }); fs.renameSync(tmp, reportPath);
+    }
     const payload = notifyMode === 'verbose'
       ? { event: 'autopilot_done', outcome, merged: finalCls.merged, merged_in_run: mergedNow.length, total: effTotal, parked: Object.fromEntries(finalCls.dead), report_path: reportPath, summary: sumLine }
       : { event: 'autopilot_done', outcome, merged: finalCls.merged, merged_in_run: mergedNow.length, total: effTotal, parked_count: finalCls.dead.size, report_path: reportPath, summary: sumLine };

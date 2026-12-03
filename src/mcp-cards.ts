@@ -65,9 +65,9 @@ export function decideCardAction(store: HufuStore, cardId: string, decision: str
   if (isRevStuck && decision !== 'retry_review' && decision !== 'stop') return { ok: false, err: 'review_stuck card requires retry_review or stop' };
   if (isCleanOrConflict && decision !== 'retry_impl' && decision !== 'stop') return { ok: false, err: 'card requires retry_impl or stop' };
   const curTicket = meta ? store.getTicket(meta.ticket_id) : undefined;
+  if (curTicket?.state === 'cancel_uncertain' && meta?.kind !== 'cancel_uncertain') return { ok: false, err: 'ticket locked in cancel_uncertain; decide cancel_uncertain card first' };
   if ((isRevCap || isRevStuck || isCleanOrConflict) && meta?.decision == null && curTicket?.state !== 'waiting_human') return { ok: false, err: 'ticket is not waiting_human' };
   if ((isGateCap || isCleanCommit) && meta && store.hasInflight(meta.ticket_id)) return { ok: false, err: 'dispatch still inflight; retry shortly' };
-  if (curTicket?.state === 'cancel_uncertain' && meta?.kind !== 'cancel_uncertain') return { ok: false, err: 'ticket locked in cancel_uncertain; decide cancel_uncertain card first' };
   if (meta?.kind === 'cancel_uncertain') {
     const inFly = (store.db.prepare(`SELECT COUNT(*) c FROM dispatches WHERE ticket_id=? AND finished_at IS NULL`).get(meta.ticket_id) as { c: number | bigint }).c;
     if (Number(inFly) > 0) return { ok: false, err: 'sibling cancel in progress; retry shortly' };
