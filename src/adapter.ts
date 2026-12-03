@@ -90,9 +90,9 @@ function detachLinks(root: string, tracked: Set<string>): string | null {
   }
   return null;
 }
-/** 形如文件而非目录的缓存名：放行后根级与 Monorepo 子目录下的同名文件（`apps/backend/.coverage`）都算预期缓存。 */
+/** 内置缓存文件与用户显式追加的名称可为文件；放行后根级与 Monorepo 子目录下的同名路径都算预期缓存。 */
 const CACHE_FILE_NAMES = ['.coverage', '.eslintcache'];
-function extraIgnored(payload: string, allow: readonly string[], root: string): string[] {
+function extraIgnored(payload: string, allow: readonly string[], root: string, fileAllow: readonly string[] = []): string[] {
   const found: string[] = [], allowBuildInfo = ['dist', 'build', '.cache'].some((name) => allow.includes(name));
   for (const rec of payload.split('\0')) {
     if (!rec.startsWith('!! ')) continue;
@@ -101,7 +101,7 @@ function extraIgnored(payload: string, allow: readonly string[], root: string): 
     const parts = clean.split('/'), name = parts.pop()!;
     if (parts.some((p) => allow.includes(p)) || (allowBuildInfo && raw.endsWith('.tsbuildinfo'))) continue;
     if (allow.includes(name)) {
-      if (raw.endsWith('/') || CACHE_FILE_NAMES.includes(name)) continue;
+      if (raw.endsWith('/') || CACHE_FILE_NAMES.includes(name) || fileAllow.includes(name)) continue;
       // Git can report a directory symlink or junction without a trailing slash.
       try { if (fs.statSync(path.join(root, clean)).isDirectory()) continue; } catch { /* keep unverifiable entries */ }
     }
@@ -406,7 +406,7 @@ export class LocalRunnerAdapter extends TrackerOps implements RunnerAdapter {
     // Git 已认不出这个目录、里面又只剩共享依赖链接（Windows 上 `worktree remove` 不跟随 junction 会留下这种残壳）：按「工作树缺失 + 残壳清单」上报，解除与否交给 GC 流程凭合入证据裁决。
     const shell = ok ? null : linkShell(worktree);
     if (shell) return { clean: false, missing: true, link_shell: shell, head_sha: null, stash_count: -1, extra_ignored: [], status_text: 'dependency link shell' };
-    return { clean: ok && st.stdout.trim() === '', head_sha: isSha40(h) ? h : null, stash_count: stashCnt, extra_ignored: ign.code === 0 ? extraIgnored(ign.stdout, allowed, worktree) : [], status_text: st.stdout };
+    return { clean: ok && st.stdout.trim() === '', head_sha: isSha40(h) ? h : null, stash_count: stashCnt, extra_ignored: ign.code === 0 ? extraIgnored(ign.stdout, allowed, worktree, this.cfg.gc.extra_allowed_ignored_dirs) : [], status_text: st.stdout };
   }
   /** 解除依赖链接残壳：只摘链接本身（`unlink` / `rmdir` 都不跟随目标，绝不递归删），再删空目录；临删前复核目录内容仍恰为这份清单，任何偏差原样保留。 */
   async clearLinkShell(host: string, worktree: string, names: string[]): Promise<'cleared' | 'kept'> {
@@ -487,7 +487,7 @@ export class LocalRunnerAdapter extends TrackerOps implements RunnerAdapter {
     if (ign.code !== 0) return { removed: false, error: 'ignored check failed' };
     const g2 = guard ? guard() : true;
     if (g2 === false) return { removed: false, error: 'auth_revoked' };
-    if (!forceDirty && Array.isArray(g2) && extraIgnored(ign.stdout, g2, worktree).length) return { removed: false, error: 'blocked by worktree inspection' };
+    if (!forceDirty && Array.isArray(g2) && extraIgnored(ign.stdout, g2, worktree, this.cfg.gc.extra_allowed_ignored_dirs).length) return { removed: false, error: 'blocked by worktree inspection' };
     const linkError = detachLinks(worktree, new Set(trk.stdout.split('\0').filter(Boolean))); if (linkError) return { removed: false, deferred: true, error: linkError };
     const pd = { common, branch, head: view.head_sha };
     if (!keepBranch) onPendingDrop?.(pd);

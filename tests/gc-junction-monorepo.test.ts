@@ -82,16 +82,17 @@ test('monorepo ignored cache files and dirs under sub-directories pass the allow
   const repo = path.join(root, 'repo'), wt = path.join(root, 'wt');
   fs.mkdirSync(repo);
   git(repo, ['init', '-b', 'main']);
-  fs.writeFileSync(path.join(repo, '.gitignore'), '.coverage\n.eslintcache\ndist\n');
+  fs.writeFileSync(path.join(repo, '.gitignore'), '.coverage\n.eslintcache\n.custom-cache\ndist\n');
   fs.writeFileSync(path.join(repo, 'README.md'), 'hi\n');
   git(repo, ['add', '-A']);
   git(repo, ['commit', '-m', 'init']);
   git(repo, ['worktree', 'add', '-b', 'feat/mono', wt]);
-  for (const rel of ['.coverage', 'apps/backend/.coverage', 'apps/web/.eslintcache', 'apps/api/.coverage/part-0.dat']) {
+  for (const rel of ['.coverage', 'apps/backend/.coverage', 'apps/web/.eslintcache', 'apps/web/.custom-cache', 'apps/api/.coverage/part-0.dat']) {
     fs.mkdirSync(path.dirname(path.join(wt, rel)), { recursive: true });
     fs.writeFileSync(path.join(wt, rel), 'cache\n');
   }
-  const adapter = createAdapter(cfg(), { repoDir: repo });
+  const baseCfg = cfg();
+  const adapter = createAdapter({ ...baseCfg, gc: { ...baseCfg.gc, allowed_ignored_dirs: [...baseCfg.gc.allowed_ignored_dirs, '.custom-cache'], extra_allowed_ignored_dirs: ['.custom-cache'] } }, { repoDir: repo });
   const view = await adapter.inspectWorktree('local', wt);
   assert.equal(view.clean, true);
   assert.deepEqual(view.extra_ignored, []);
@@ -242,4 +243,68 @@ test('a dependency-link shell parks safely on revoked auth, unknown files, a lin
   assert.equal(deletedUnproven.reason, 'missing_worktree');
   assert.equal(fs.existsSync(wt), true);
   assert.equal(fs.readFileSync(sentinel, 'utf8'), 'keep-me\n');
+});
+
+test('healMissingOnly only reconciles records and never removes a dependency-link shell', async (t) => {
+  const { repo, root, deps, sentinel, engine, sha, seed } = scenario(t);
+  const wt = path.join(root, 'wt-heal-only-shell');
+  git(repo, ['worktree', 'add', wt, 'feat/t']);
+  fs.symlinkSync(path.join(deps, 'node_modules'), path.join(wt, 'node_modules'), process.platform === 'win32' ? 'junction' : 'dir');
+  for (const ent of fs.readdirSync(wt)) if (ent !== 'node_modules') fs.rmSync(path.join(wt, ent), { recursive: true, force: true });
+  git(repo, ['worktree', 'prune']);
+  git(repo, ['branch', '-d', 'feat/t']);
+  seed('heal-only-shell', wt, sha, 'dirty_or_stash');
+
+  const healed = await engine.gcWorktree('heal-only-shell', { worktree: wt, healMissingOnly: true });
+  assert.equal(healed.state, 'blocked');
+  assert.equal(healed.reason, 'dirty_or_stash');
+  assert.equal(fs.existsSync(wt), true);
+  assert.equal(fs.readFileSync(sentinel, 'utf8'), 'keep-me\n');
+
+  const authorized = await engine.gcWorktree('heal-only-shell', { worktree: wt }, () => true);
+  assert.equal(authorized.state, 'done');
+  assert.equal(fs.existsSync(wt), false);
+  assert.equal(fs.readFileSync(sentinel, 'utf8'), 'keep-me\n');
+});
+
+test('a local tracker ticket cannot remove a link shell while its branch still exists', async (t) => {
+  const { repo, root, deps, sentinel, store, adapter, sha, seed } = scenario(t);
+  const engine = new HufuEngine(store, adapter, { trackerKind: 'gitlab', project: 'group/project' });
+  const wt = path.join(root, 'wt-tracker-shell');
+  git(repo, ['worktree', 'add', wt, 'feat/t']);
+  fs.symlinkSync(path.join(deps, 'node_modules'), path.join(wt, 'node_modules'), process.platform === 'win32' ? 'junction' : 'dir');
+  for (const ent of fs.readdirSync(wt)) if (ent !== 'node_modules') fs.rmSync(path.join(wt, ent), { recursive: true, force: true });
+  git(repo, ['worktree', 'prune']);
+  seed('tracker-shell', wt, sha, 'dirty_or_stash');
+  store.putTicket({ ...store.getTicket('tracker-shell')!, mr_iid: 7 });
+  store.audit('tracker-shell', 'merged', sha, null, { revision: 1, sha, merged: true });
+
+  const present = await engine.gcWorktree('tracker-shell', { worktree: wt }, () => true);
+  assert.equal(present.state, 'blocked');
+  assert.equal(present.reason, 'missing_worktree');
+  assert.equal(fs.existsSync(wt), true);
+  assert.equal(fs.readFileSync(sentinel, 'utf8'), 'keep-me\n');
+
+  git(repo, ['branch', '-d', 'feat/t']);
+  const absent = await engine.gcWorktree('tracker-shell', { worktree: wt }, () => true);
+  assert.equal(absent.state, 'done');
+  assert.equal(fs.existsSync(wt), false);
+  assert.equal(fs.readFileSync(sentinel, 'utf8'), 'keep-me\n');
+});
+
+test('a local tracker ticket verifies missing_worktree ancestry from the main repository', async (t) => {
+  const { repo, root, store, adapter, sha, seed } = scenario(t);
+  const ancestorDirs: string[] = [];
+  const isAncestor = adapter.isAncestor!.bind(adapter);
+  adapter.isAncestor = async (host, dir, sha, target) => { ancestorDirs.push(dir); return isAncestor(host, dir, sha, target); };
+  adapter.probeTracker = async () => ({ schema_version: 1, kind: 'gitlab', project: 'group/project', iid: 7, url: '', state: 'unknown', source_sha: null, result_sha: null, target_tip: null, ci_state: 'unknown', ci_head_sha: null });
+  const engine = new HufuEngine(store, adapter, { trackerKind: 'gitlab', project: 'group/project' });
+  const gone = path.join(root, 'wt-tracker-gone');
+  seed('tracker-gone', gone, sha, 'missing_worktree');
+  store.putTicket({ ...store.getTicket('tracker-gone')!, mr_iid: 7 });
+
+  const healed = await engine.gcWorktree('tracker-gone', { worktree: gone });
+  assert.equal(healed.state, 'done');
+  assert.equal(healed.reason, 'self_healed_missing_worktree');
+  assert.deepEqual(ancestorDirs.map((dir) => path.resolve(dir)), [path.resolve(repo)]);
 });

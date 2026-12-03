@@ -617,12 +617,23 @@ export class EngineGates {
           } catch { manualMerged = false; }
         }
         const shell = (insp as WorktreeInspection & { link_shell?: string[] }).link_shell;
-        // `t.worktree` 目录已不存在（或只剩残壳）：本机改查仍有效的仓库主目录，远端改查该主机配置的 repo_dir。
+        if (shell && healMissingOnly) return releaseLockPatch(prevGc.state, prevGc.reason);
+        // 主仓定位只看 host；local Tracker 模式只决定合入证据链，不再决定是否改用主仓。
+        const home = t.host === 'local' ? this.localRepoHome(t.worktree) : null;
         const gitDir = t.host === 'local'
-          ? (local ? (this.localRepoHome(t.worktree) ?? t.worktree) : t.worktree)
+          ? (home ?? t.worktree)
           : ((this.adapter as RepoDirAdapter).repoDirFor?.(t.host, t.worktree) || t.worktree);
-        const brSha = local && (!manualMerged || shell) ? await this.adapter.resolveRef?.(t.host, gitDir, `refs/heads/${t.branch}`).catch(() => null) : null;
-        if (shell && (!this.adapter.resolveRef || brSha)) return releaseLockPatch('blocked', 'missing_worktree');
+        let brSha: Sha40 | null = null, shellBlocked = false;
+        if (shell && t.host === 'local') {
+          shellBlocked = !home || this.localBranchState(home, t.branch) !== 'absent';
+        } else if (!manualMerged || shell) {
+          if (!this.adapter.resolveRef) shellBlocked = Boolean(shell);
+          else {
+            try { brSha = await this.adapter.resolveRef(t.host, gitDir, `refs/heads/${t.branch}`); }
+            catch { shellBlocked = Boolean(shell); }
+          }
+        }
+        if (shell && (shellBlocked || brSha)) return releaseLockPatch('blocked', 'missing_worktree');
         if (manualMerged) return await healMissing(shell);
         if (local) {
           const ancSha = brSha ?? t.reviewed_sha ?? t.head_sha;
@@ -643,6 +654,14 @@ export class EngineGates {
       return finishRm(await this.adapter.removeWorktreeSafe(t.host, t.worktree, t.branch, t.reviewed_sha!, plan.allow1, guard, persistDrop));
     } catch (e) { return releaseLockPatch('blocked', (e as Error).message); }
     finally { this.activeGc.delete(id); }
+  }
+  /** `show-ref` 的 0/1 分别确认分支存在/不存在；其他状态都视为查询失败，残壳继续停车。 */
+  private localBranchState(home: string, branch: string): 'present' | 'absent' | 'unknown' {
+    try {
+      const res = spawnSync('git', ['-C', home, '-c', 'safe.directory=*', 'show-ref', '--verify', '--quiet', `refs/heads/${branch}`], { encoding: 'utf8', shell: false, windowsHide: true, timeout: 10_000, env: gitReadEnv() });
+      if (res.error || res.status == null) return 'unknown';
+      return res.status === 0 ? 'present' : res.status === 1 ? 'absent' : 'unknown';
+    } catch { return 'unknown'; }
   }
   /** 工作树目录已消失时另找本机仓库落点验祖先：先试票据工作树，再试库所在的 git common dir（库默认落在 `<common>/hufu/`，其父目录即主仓），最后才是进程 cwd；每个候选都验过 git 可用才算数。 */
   private localRepoHome(worktree: string): string | null {
