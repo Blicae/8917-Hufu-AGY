@@ -482,7 +482,7 @@ test('panel auto-reconnects on token_stale without permanent freeze and renders 
     briefOpen: false, showRel: false, openTasks: new Set(), docButtons: '', todayLabel: '今日推进',
     controls: '', panorama: null, streamId: null, taskDetailHTML: () => '',
   });
-  assert.match(html, /无人值守 · 护航推进中/);
+  assert.match(html, /自动推进 · 推进中/);
   assert.match(html, /已合 1\/2 · 同域串审 1/);
   assert.match(html, /串审排队/);
 
