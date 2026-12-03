@@ -2,15 +2,59 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
-import { compileSlotWave, getGoldenSlot } from './slots.ts';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { DatabaseSync } from 'node:sqlite';
+import { applySlot, saveSlotPort } from './slots.ts';
 import type { HufuStore } from './store.ts';
 import { isTrackerBinding, syncBoundTrackerIssuesBestEffort, syncPlanTracker } from './tracker-sync.ts';
 import { assertSha40, fileMatchesAllowed, isSha40, isStreamId, normalizeRepoPath, normalizeReviewGroup, normalizeTicketSpec, normalizeTimeoutSeconds, streamIdFromTags, type CampaignPlan, type SessionPolicy, type TicketRecord, type TicketSpec, type TrackerSnapshot } from './types.ts';
-import { isInsideReal, isSelfPluginDir, normFsPath, resolveWorkspace } from './workspace.ts';
+import { isInsideReal, isSelfPluginDir, normFsPath, readRecentWorkspaces, resolveWorkspace } from './workspace.ts';
 import { type Ctx, DONE, admissionCfgFor, admissionFor, asObj, clearKickPending, isAutoMergeActive, depsOf, ensureFreshHostHealth, errRes, getKickPending, isExternalAutopilotLive, maybeReloadConfig, okRes, presentTicket, redactWorkflowForView, setKickPending, setKickPendingDirect, strArr } from './mcp-snapshot.ts';
 
 const submitRes = (data: unknown) => okRes(data, `【虎符 · 派单】\n${JSON.stringify(data)}`);
+
+type CardStore = { db: Pick<DatabaseSync, 'prepare'>; dbDir: string };
+type OpenCardCounts = { repo: string; open_cards: number };
+const countOpenCards = (db: Pick<DatabaseSync, 'prepare'>): number => Number((db.prepare(`SELECT COUNT(*) AS n FROM cards WHERE decision IS NULL`).get() as { n: number }).n);
+const positiveInt = (v: unknown): number | null => typeof v === 'number' && Number.isInteger(v) && v > 0 ? v : null;
+
+/** 配置加载器不认识的新增预算键由派单侧窄读取；显式非法值等同未配置，不阻断旧配置。 */
+function openCardLimit(c: Ctx): number | null {
+  try {
+    const raw = JSON.parse(fs.readFileSync(c.cfgPath, 'utf8')) as { budgets?: { max_open_cards?: unknown } };
+    return positiveInt(raw.budgets?.max_open_cards);
+  } catch { return null; }
+}
+
+/** 跨仓仅只读打开近期工作区数据库；任何条目失败都只跳过，不影响本仓派发。 */
+function foreignOpenCards(selfFile: string): OpenCardCounts[] {
+  const out: OpenCardCounts[] = [], seen = new Set<string>([normFsPath(selfFile)]);
+  for (const entry of readRecentWorkspaces()) {
+    try {
+      const common = resolveWorkspace(entry.root).gitCommonDir;
+      if (!common) continue;
+      const file = path.join(common, 'hufu', 'hufu.sqlite'), key = normFsPath(file);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      const target = !fs.existsSync(`${file}-shm`) ? `${pathToFileURL(file).href}?immutable=1&mode=ro` : file;
+      const db = new DatabaseSync(target, { readOnly: true });
+      try { out.push({ repo: entry.root, open_cards: countOpenCards(db) }); } finally { db.close(); }
+    } catch { /* 跨仓检查不得阻断派单 */ }
+  }
+  return out;
+}
+
+function exceptionBudgetReached(c: Ctx): string | null {
+  const max = openCardLimit(c);
+  if (max === null) return null;
+  const self = countOpenCards(c.store.db);
+  let others: OpenCardCounts[] = [];
+  try { others = foreignOpenCards(path.join(c.store.dbDir, 'hufu.sqlite')); } catch { /* 仅忽略跨仓失败 */ }
+  const total = self + others.reduce((n, o) => n + o.open_cards, 0);
+  if (total < max) return null;
+  const foreign = others.filter((o) => o.open_cards > 0).map((o) => `${o.repo}: ${o.open_cards}`).join(', ');
+  return `exception_budget_reached: 未决裁决卡 ${total} 张已达上限 ${max}（本仓 ${self}${foreign ? `；其他工作区 ${foreign}` : ''}）。先裁决或停止现有卡片后再派新单；stop / 裁决与查询通道不受影响。`;
+}
 
 function withSubmitLock<T>(c: Ctx, fn: (owner: string, lockAtMs: number) => Promise<T>): Promise<T> {
   const prev = c.submitTail ?? Promise.resolve();
@@ -279,22 +323,6 @@ function schedulePacedKick(c: Ctx, ids: string[], paceMs: number): void {
 
 type SubmitKind = 'ticket' | 'wave';
 
-/** 声明式黄金插槽：校验同波写集物理不相交，把插槽规则与错峰端口合并进各票锦囊，并给回执一份编排视图。不改写声明的 host / wave。 */
-function applySlot(c: Ctx, prepped: readonly PreparedTicket[], slotId: unknown): { err?: string; view?: Record<string, unknown> } {
-  if (slotId === undefined || slotId === null || slotId === '') return {};
-  const id = typeof slotId === 'string' ? slotId.trim() : '';
-  const slot = id ? getGoldenSlot(id) : null;
-  if (!slot) return { err: `unknown_slot: ${typeof slotId === 'string' ? slotId : typeof slotId}` };
-  const plan = compileSlotWave(slot.id, prepped.map((p) => ({ id: p.record.id, allowed_files: p.record.allowed_files ?? [], depends_on: p.deps })), { sshHosts: Object.keys(c.cfg.runner.ssh_hosts ?? {}) });
-  if (!plan.ok) return { err: `${plan.error}: ${plan.detail}` };
-  const ports: Record<string, number> = {};
-  for (const p of prepped) {
-    const port = plan.tasks.find((x) => x.id === p.record.id)!.port;
-    ports[p.record.id] = port;
-    p.record.tips = [p.record.tips, ...(slot.rules ?? []), `slot_port: ${port}（插槽 ${slot.id} 错峰端口，需要监听端口的验证只用它）`].filter(Boolean).join('；');
-  }
-  return { view: { id: slot.id, label: slot.label, review_mode: slot.review_mode, max_parallel: plan.parallel, waves: plan.waves, ports, rules: slot.rules ?? [], ...(plan.overflow_to.length ? { overflow_to: plan.overflow_to } : {}) } };
-}
 /** 软提示：绝不拦截，只在成功回执里提醒主会话。 */
 function submitWarnings(c: Ctx, prepped: readonly PreparedTicket[], readyCount?: number): string[] | undefined {
   const out: string[] = [];
@@ -344,6 +372,9 @@ async function ensureSubmissionWorktrees(c: Ctx, items: PreparedTicket[], kind: 
 async function persistSubmission(c: Ctx, items: PreparedTicket[], kind: SubmitKind, owner: string, lockAtMs: number, save: () => void): Promise<string> {
   const preCheck = c.store.tx(() => validateSubmission(c.store, items, kind));
   if (preCheck) return preCheck;
+  // 注意力例外预算：本仓 + 近期工作区的未决裁决卡达到 budgets.max_open_cards 就拒绝新派发；未配置上限时是空操作。
+  const budget = exceptionBudgetReached(c);
+  if (budget) return budget;
   const created: CreatedWorktree[] = [];
   const prompts: string[] = [];
   let committed = false;
@@ -354,6 +385,8 @@ async function persistSubmission(c: Ctx, items: PreparedTicket[], kind: SubmitKi
       if (!c.store.renewMetaLock('submit_lock', owner, 120_000)) return 'submit_busy: submit lock lost';
       const validation = validateSubmission(c.store, items, kind, true);
       if (validation) return validation;
+      const finalBudget = exceptionBudgetReached(c);
+      if (finalBudget) return finalBudget;
       for (const { record, prompt } of items) {
         if (prompt == null) continue;
         const saved = c.engine.savePromptExclusive(record.id, prompt, lockAtMs);
@@ -386,6 +419,7 @@ export async function runSubmitTicket(c: Ctx, args: Record<string, any>, flag: {
     const subErr = await persistSubmission(c, [prep], 'ticket', lockOwner, lockAtMs, () => {
       c.store.saveTicket(record);
       c.store.audit(record.id, 'upsert', record.state);
+      for (const [id, port] of Object.entries(slot.ports ?? {})) saveSlotPort(c.store, id, port);
     });
     if (subErr) return errRes(subErr);
     syncBoundTrackerIssuesBestEffort(c.store, c.cwd, c.cfg, 'upsert', [record]);
@@ -487,6 +521,7 @@ export async function runSubmitWave(c: Ctx, args: Record<string, any>, flag: { m
       const leaseUntil = Date.now() + Math.max(90_000, prepped.length * 60_000);
       for (const p of prepped) {
         c.store.putTicket(p.record);
+        saveSlotPort(c.store, p.record.id, slot.ports?.[p.record.id] ?? 0);
         c.store.audit(p.record.id, 'upsert', p.record.title);
         const blocked = p.deps.some((dep) => c.store.getTicket(dep)?.state !== 'merged');
         if (doKick && !blocked) setKickPendingDirect(c.store, p.record.id, p.executor, leaseUntil);

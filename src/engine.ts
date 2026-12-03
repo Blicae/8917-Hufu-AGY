@@ -2,15 +2,15 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { collectFixPass, distillCapsuleDraft } from './capsules.ts';
-import { defaultProbePid, toObs } from './adapter.ts';
+import { toObs } from './adapter.ts';
 import { redactSecrets } from './env.ts';
 import { SANDBOX_INIT } from './scorecard.ts';
+import { slotPortReq } from './slots.ts';
 import { HufuStore } from './store.ts';
-import { DEFAULT_ALLOWED_IGNORED_DIRS, isSha40, normalizeFamilyName, type CardRecord, type CodingTierMap, type DispatchObservation, type DispatchRecord, type ExecutorSpec, type GcRecord, type ReviewSeverity, type ReviewSeverityInfo, type ReviewTierMap, type RoutingConfig, type RunnerAdapter, type Sha40, type SshHostSpec, type TelemetrySnapshot, type TicketRecord, type TrackerKind, type WorkflowConfig } from './types.ts';
-import { normWtKey } from './workspace.ts';
+import { DEFAULT_ALLOWED_IGNORED_DIRS, isSha40, normalizeFamilyName, type CodingTierMap, type DispatchObservation, type DispatchRecord, type ExecutorSpec, type GcRecord, type ReviewSeverity, type ReviewSeverityInfo, type ReviewTierMap, type RoutingConfig, type RunnerAdapter, type Sha40, type SshHostSpec, type TelemetrySnapshot, type TicketRecord, type TrackerKind, type WorkflowConfig } from './types.ts';
 import { DEF_CODE_POOL, DEF_REV_POOL, DEF_ROUTING, EngineRouting, executorFreezeKey, FULL_SUMMARY_MAX, extractReviewBlockers, isReviewSandboxInitFailure, reviewErrorCode, trustedSummaryPath, writeRunFile, type ReviewSiblingHint } from './routing.ts';
-import { BOOT_ID, EngineGates, clipNote, pay, redactAuditText } from './verify-gate.ts';
-import { stopEscalationArbitration } from './runbook.ts';
+import { EngineGates, clipNote, pay, redactAuditText } from './verify-gate.ts';
+import { appendInput, answerCard, approveMerge, gcWorktree, reconcileOnBoot, retryInPlace, stopTicket, type MergeHost } from './engine-merge.ts';
 
 export { executorFreezeKey, familyOf, reviewExecutors, type ReviewSiblingHint } from './routing.ts';
 
@@ -56,20 +56,22 @@ export interface EngineOpts {
   onQuota429?: (executor: string, host?: string) => void;
 }
 
-const MERGE_LOCK_TTL_MS = 10 * 60_000;
-function mergeLockLive(store: HufuStore, t: TicketRecord): boolean {
-  const lock = store.getMetaJson<{ pid?: unknown; ticket_id?: unknown; ts?: unknown }>(`merge_lock:${t.target_branch}`);
-  const pid = Number(lock?.pid), ts = Number(lock?.ts);
-  return lock?.ticket_id === t.id && Number.isInteger(pid) && pid > 0 && Number.isFinite(ts) && Date.now() - ts < MERGE_LOCK_TTL_MS && defaultProbePid(pid) !== false;
-}
-
 export class HufuEngine {
   project: string; maxStart: number; maxReview: number; maxHops: number;
   allowedIgnored: Set<string>; codingPool: string[]; reviewPool: string[]; families?: Record<string, string>;
   executors?: Record<string, ExecutorSpec>; sshHosts?: Record<string, SshHostSpec>; routing: RoutingConfig; codingTiers?: CodingTierMap; reviewTiers?: ReviewTierMap;
   getTelemetry?: () => TelemetrySnapshot | null; telemetryMode: 'off' | 'display' | 'gate';
   trackerKind: TrackerKind; workflow: WorkflowConfig;
-  store: HufuStore; adapter: RunnerAdapter; readonly starting: Set<string>; readonly unstarted: Set<string>; policyKey: string; deadlineMs?: number; onQuota429?: (executor: string, host?: string) => void; private seq = 0; private readonly gates: EngineGates; private readonly routes: EngineRouting;
+  store: HufuStore; private runnerAdapter!: RunnerAdapter; private readonly portAdapters = new WeakSet<RunnerAdapter>(); readonly starting: Set<string>; readonly unstarted: Set<string>; policyKey: string; deadlineMs?: number; onQuota429?: (executor: string, host?: string) => void; private seq = 0; private readonly gates: EngineGates; private readonly routes: EngineRouting;
+  get adapter(): RunnerAdapter { return this.runnerAdapter; }
+  set adapter(adapter: RunnerAdapter) {
+    if (!this.portAdapters.has(adapter)) {
+      const start = adapter.start.bind(adapter);
+      adapter.start = (req) => start({ ...req, ...slotPortReq(this.store, req.ticket_id) });
+      this.portAdapters.add(adapter);
+    }
+    this.runnerAdapter = adapter;
+  }
   constructor(store: HufuStore, adapter: RunnerAdapter, opts: EngineOpts = {}) {
     this.store = store; this.adapter = adapter; this.project = opts.project ?? '';
     this.maxStart = Math.max(1, Math.min(opts.maxStartFails ?? 3, 3));
@@ -94,6 +96,15 @@ export class HufuEngine {
     const audit = this.audit.bind(this);
     this.gates = new EngineGates(this, audit);
     this.routes = new EngineRouting(this, this.gates, audit, this.cancelDispatch.bind(this), () => ++this.seq);
+  }
+  /** 合入审批与终态收尾搬到 `engine-merge.ts`，这里只交出绑定闭包的窄切面，私有成员不外露。 */
+  private mergeHost(): MergeHost {
+    const { store, adapter, gates, project, deadlineMs } = this;
+    return {
+      project, store, adapter, gates, deadlineMs, audit: this.audit.bind(this), cancelDispatch: this.cancelDispatch.bind(this), ingest: this.ingest.bind(this),
+      lockUncertainById: this.lockUncertainById.bind(this), maybeReady: this.maybeReady.bind(this), noteLivenessUnknown: this.noteLivenessUnknown.bind(this),
+      acquireStopIntent: this.acquireStopIntent.bind(this), releaseStopIntent: this.releaseStopIntent.bind(this),
+    };
   }
   private ticketDirName(id: string): { dir: string; oldSan: string } {
     const sha8 = crypto.createHash('sha256').update(id).digest('hex').slice(0, 8);
@@ -125,15 +136,6 @@ export class HufuEngine {
     const old = path.join(this.store.dbDir, 'tickets', oldSan, 'prompt.md');
     if (old !== flatHashed && fs.existsSync(old) && this.hasUniqueLegacyPromptOwner(oldSan)) return old;
     return next;
-  }
-  private quotaFreezeStillActive(id: string): boolean {
-    if (this.store.lastEvent(id) !== 'quota_freeze') return false;
-    const until = this.store.lastPayload(id, 'quota_freeze')?.until;
-    const ms = typeof until === 'string' ? Date.parse(until) : NaN;
-    return Number.isFinite(ms) && ms > Date.now();
-  }
-  private spawnFailObs(dispatchId: string, err: unknown): DispatchObservation {
-    return { schema_version: 1, dispatch_id: dispatchId, remote: 'dead', kind: 'error', error_code: 'SPAWN_FAIL', summary: err instanceof Error ? err.message : String(err) };
   }
   savePrompt(id: string, text: string): string { return writeRunFile(this.nextPromptPath(id), text); }
   savePromptExclusive(id: string, text: string, lockAtMs?: number): { path: string; created: boolean } {
@@ -531,71 +533,7 @@ export class HufuEngine {
       if (t.state === 'waiting_human' || t.state === 'cancel_uncertain') this.putReviewStuckCard(t, err, dispatchId, plan.rev);
     });
   }
-  async reconcileOnBoot(scope?: ReadonlySet<string>): Promise<void> {
-    this.gates.releaseStaleGcLocks(scope);
-    for (const g of this.store.listGc().filter((x) => (!scope || scope.has(x.ticket_id)) && (x.state === 'deferred' || x.state === 'ready'))) {
-      const tk = this.store.getTicket(g.ticket_id);
-      if (tk) this.gates.restoreGcDrop(tk);
-    }
-    for (const r of this.store.db.prepare(`SELECT id FROM tickets WHERE state='merging'`).all() as { id: string }[]) {
-      if (scope && !scope.has(r.id)) continue;
-      const t = this.store.getTicket(r.id); if (!t) continue;
-      if (mergeLockLive(this.store, t)) continue;
-      const observedLock = JSON.stringify(this.store.getMetaJson(`merge_lock:${t.target_branch}`));
-      let isMerged = false;
-      if (await this.gates.isLocalMode(t)) {
-        isMerged = isSha40(t.reviewed_sha) && Boolean(this.adapter.isAncestor && await this.adapter.isAncestor(t.host, t.worktree, t.reviewed_sha, t.target_branch).catch(() => false));
-      } else {
-        const tr = t.mr_iid != null ? await this.adapter.probeTracker(this.project, t.mr_iid).catch(() => null) : null;
-        isMerged = Boolean(tr?.state === 'merged' && tr.source_sha === t.reviewed_sha);
-      }
-      this.store.tx(() => {
-        const cur = this.store.getTicket(r.id); if (!cur || cur.state !== 'merging') return;
-        if (JSON.stringify(this.store.getMetaJson(`merge_lock:${cur.target_branch}`)) !== observedLock || mergeLockLive(this.store, cur)) return;
-        cur.state = isMerged ? 'merged' : 'ready_to_merge'; this.store.saveTicket(cur); this.audit(r.id, 'reconcile_merge', cur.state);
-        this.store.releaseBranchMerge(r.id, cur.target_branch);
-        if (isMerged) this.store.putGc({ ticket_id: r.id, host: cur.host, worktree: cur.worktree, branch: cur.branch, state: 'ready', reason: null, attempts: 0, updated_at: this.store.now() });
-      });
-    }
-    for (const d of this.store.inflight()) {
-      if (scope && !scope.has(d.ticket_id)) continue;
-      if (this.deadlineMs && Date.now() >= this.deadlineMs) return;
-      const obs = await this.adapter.status(d.dispatch_id, d.host, d.receipt_path), before = this.store.inflight().length;
-      if (obs.remote === 'alive') {
-        this.store.tx(() => {
-          const cur = this.store.dispatch(d.dispatch_id), t = cur ? this.store.getTicket(cur.ticket_id) : undefined;
-          if (!cur || cur.finished_at || !t || t.state === 'stopped' || t.state === 'cancel_uncertain' || t.state === 'reviewing') return;
-          if (t.state === 'launching') { t.state = 'running'; this.store.saveTicket(t); }
-          this.audit(t.id, 'reconcile_alive', cur.dispatch_id, cur.dispatch_id);
-        });
-        if (this.store.inflight().length > before) throw new Error('reconcile alive must not add a dispatch');
-        continue;
-      }
-      if (obs.remote === 'unknown') this.noteLivenessUnknown(d, obs);
-      else await this.ingest(obs);
-    }
-    for (const t of this.store.listTickets().filter((x) => (!scope || scope.has(x.id)) && x.state === 'reviewing')) {
-      const roundHandle = String(this.store.lastPayload(t.id, 'review_bound')?.round_handle ?? t.head_sha ?? '');
-      const q = roundHandle ? this.store.db.prepare(`SELECT executor, retry_after_at FROM dispatches WHERE ticket_id=? AND revision=? AND role='review' AND remote_handle=? AND state='quota' ORDER BY rowid DESC LIMIT 1`).get(t.id, t.revision, roundHandle) as { executor: string; retry_after_at: string | null } | undefined : undefined;
-      if (q) {
-        for (const s of this.store.inflight().filter((d) => d.ticket_id === t.id && d.revision === t.revision && d.role === 'review' && (d.remote_handle ?? '') === roundHandle)) {
-          await this.cancelDispatch(s);
-        }
-        this.store.tx(() => {
-          const cur = this.store.getTicket(t.id);
-          const curRh = cur ? String(this.store.lastPayload(cur.id, 'review_bound')?.round_handle ?? cur.head_sha ?? '') : '';
-          const hasOpen = cur ? this.store.db.prepare(`SELECT 1 FROM dispatches WHERE ticket_id=? AND revision=? AND role='review' AND remote_handle=? AND finished_at IS NULL LIMIT 1`).get(cur.id, cur.revision, curRh) : true;
-          if (cur && cur.state === 'reviewing' && cur.revision === t.revision && curRh === roundHandle && !hasOpen) {
-            cur.state = 'queued'; this.store.saveTicket(cur);
-            this.audit(cur.id, 'quota_freeze', q.executor, null, { executor: q.executor, ...(q.retry_after_at ? { until: q.retry_after_at } : {}), role: 'review', recovered: true });
-          }
-        });
-        continue;
-      }
-      if (!isSha40(t.head_sha) || this.store.inflight().some((d) => d.ticket_id === t.id)) continue;
-      await this.maybeReady(t.id, t.head_sha, t.revision, roundHandle);
-    }
-  }
+  async reconcileOnBoot(scope?: ReadonlySet<string>): Promise<void> { await reconcileOnBoot(this.mergeHost(), scope); }
   /** status 观测到 unknown 时只留痕，不结束在飞 dispatch，等下一次观测。 */
   noteLivenessUnknown(d: DispatchRecord, obs?: DispatchObservation): void {
     this.store.tx(() => {
@@ -615,146 +553,13 @@ export class HufuEngine {
       this.audit(t.id, 'cancel_uncertain', d.dispatch_id, d.dispatch_id);
     });
   }
-  retryInPlace(id: string, note?: string): { ok: boolean; ticket?: TicketRecord; err?: string } {
-    return this.store.tx(() => {
-      const cur = this.store.getTicket(id);
-      if (!cur) return { ok: false, err: 'missing_ticket' };
-      if (cur.state !== 'failed') return { ok: false, err: `ticket state is ${cur.state}, expected failed` };
-      if (this.store.hasInflight(id)) return { ok: false, err: 'ticket has inflight dispatch' };
-      if (this.store.isWorktreeProtected(cur.worktree, cur.host)) return { ok: false, err: 'worktree_busy' };
-      const wtKey = normWtKey(cur.worktree);
-      const conflict = this.store.listTickets().find((x) =>
-        x.id !== id && x.host === cur.host &&
-        x.state !== 'merged' && x.state !== 'stopped' && x.state !== 'failed' &&
-        (normWtKey(x.worktree) === wtKey || (Boolean(cur.branch) && x.branch === cur.branch)),
-      );
-      if (conflict) return { ok: false, err: `worktree_branch_conflict: occupied by ${conflict.id}` };
-      cur.start_fails = 0; cur.review_fails = 0; cur.hops = 0; cur.revision += 1; cur.state = 'queued';
-      const trimmed = note?.trim() ?? '';
-      if (trimmed) {
-        let arr: string[] = [];
-        try {
-          const parsed = JSON.parse(cur.pending_input_json || '[]') as unknown;
-          if (Array.isArray(parsed)) arr = parsed.filter((x): x is string => typeof x === 'string');
-        } catch { arr = []; }
-        arr.push(trimmed);
-        cur.pending_input_json = JSON.stringify(arr);
-      }
-      this.store.saveTicket(cur);
-      this.store.db.prepare(`UPDATE cards SET decision='retried', decided_at=? WHERE ticket_id=? AND decision IS NULL AND kind!='cancel_uncertain'`).run(this.store.now(), id);
-      this.audit(id, 'retry_in_place', trimmed || 'manual_retry', null, { revision: cur.revision });
-      return { ok: true, ticket: this.store.getTicket(id) ?? cur };
-    });
-  }
-  async appendInput(id: string, text: string): Promise<TicketRecord> {
-    return this.store.tx(() => {
-      const t = this.store.getTicket(id)!;
-      if (t.state === 'merging' || t.state === 'merged' || t.state === 'cancel_uncertain') throw new Error(`cannot appendInput in state ${t.state}`);
-      const hasOpen = this.store.db.prepare(`SELECT 1 FROM cards WHERE ticket_id=? AND decision IS NULL LIMIT 1`).get(id);
-      if (hasOpen) throw new Error('cannot appendInput while open card pending; decide card first');
-      const pending = JSON.parse(t.pending_input_json || '[]') as string[];
-      const safeText = /^\s*review_fail:/i.test(text) ? `external:${text.trimStart()}` : text;
-      pending.push(safeText); t.pending_input_json = JSON.stringify(pending); t.revision += 1;
-      if (t.state === 'ready_to_merge' || t.state === 'reviewing' || t.state === 'waiting_human') { t.reviewed_sha = null; t.state = 'queued'; }
-      this.store.saveTicket(t); this.audit(id, 'append', String(t.revision), null, { text: safeText });
-      return t;
-    });
-  }
-  private async cancelTicketInflightPass(id: string): Promise<boolean> {
-    let uncertain = false;
-    const seen = new Set<string>();
-    for (let pass = 0; pass < 3; pass += 1) {
-      const batch = this.store.inflight().filter((x) => x.ticket_id === id && !seen.has(x.dispatch_id));
-      if (!batch.length) break;
-      for (const d of batch) {
-        seen.add(d.dispatch_id);
-        if (!(await this.cancelDispatch(d))) uncertain = true;
-      }
-    }
-    return uncertain;
-  }
+  retryInPlace(id: string, note?: string): { ok: boolean; ticket?: TicketRecord; err?: string } { return retryInPlace(this.mergeHost(), id, note); }
+  async appendInput(id: string, text: string): Promise<TicketRecord> { return appendInput(this.mergeHost(), id, text); }
   /** 通用待裁决卡选 stop：落到 stopped，并清掉在飞标记。取消结果未知时保持 cancel_uncertain，不把票放回排队。 */
-  async answerCard(cardId: string, decision: string): Promise<{ ok: boolean; err?: string }> {
-    const owner = `${process.pid}:${BOOT_ID}:${crypto.randomBytes(4).toString('hex')}`;
-    const pre = this.store.tx(() => {
-      const meta = this.store.db.prepare(`SELECT * FROM cards WHERE id=?`).get(cardId) as CardRecord | undefined;
-      if (!meta || meta.decision) return { err: 'card already decided, missing, or stale revision' } as const;
-      const t0 = this.store.getTicket(meta.ticket_id);
-      if (!t0 || t0.revision !== meta.expected_revision) return { err: 'card already decided, missing, or stale revision' } as const;
-      const isRevCap = /^card:.+:review_cap:\d+$/.test(cardId);
-      const generic = meta.kind === 'ask' || meta.kind === 'error' || meta.kind === 'gc_blocked';
-      const stop = decision === 'stop' || decision === '停止';
-      if (!stop || !generic || isRevCap) return { err: 'unsupported_decision' } as const;
-      if (t0.state === 'merged' || t0.state === 'merging') return { err: `cannot stop in state ${t0.state}` } as const;
-      if (t0.state === 'cancel_uncertain') return { err: 'ticket locked in cancel_uncertain; decide cancel_uncertain card first' } as const;
-      this.acquireStopIntent(t0.id, owner);
-      return { meta } as const;
-    });
-    if ('err' in pre) return { ok: false, err: pre.err };
-    const { meta } = pre;
-    try {
-      const uncertain = await this.cancelTicketInflightPass(meta.ticket_id);
-      const ok = this.store.decideCard(cardId, decision, () => {
-        const t = this.store.getTicket(meta.ticket_id);
-        if (!t || t.revision !== meta.expected_revision || t.state === 'merged' || t.state === 'merging') return false;
-        stopEscalationArbitration(this.store, t.id, 'card stopped');
-        const rows = this.store.db.prepare(`SELECT dispatch_id FROM dispatches WHERE ticket_id=? AND finished_at IS NULL`).all(t.id) as Array<{ dispatch_id: string }>;
-        for (const row of rows) this.store.finishDispatch(row.dispatch_id, 'cancelled', 'stopped', 0, null);
-        if (uncertain || t.state === 'cancel_uncertain') return;
-        if (this.gates.verifyLockActive(t.id)) {
-          this.gates.lockVerifyCancelUncertain(t);
-          return;
-        }
-        t.state = 'stopped';
-        this.store.saveTicket(t);
-        this.store.db.prepare(`UPDATE cards SET decision='cancelled', decided_at=? WHERE ticket_id=? AND decision IS NULL AND id!=? AND kind!='cancel_uncertain'`).run(this.store.now(), t.id, cardId);
-        this.audit(t.id, 'stop', 'card_stop', null, { card_id: cardId });
-      });
-      return ok ? { ok: true } : { ok: false, err: 'card already decided, missing, or stale revision' };
-    } finally {
-      this.releaseStopIntent(meta.ticket_id, owner);
-    }
-  }
-  async stopTicket(id: string): Promise<TicketRecord> {
-    const owner = `${process.pid}:${BOOT_ID}:${crypto.randomBytes(4).toString('hex')}`;
-    const early = this.store.tx(() => {
-      const t0 = this.store.getTicket(id)!;
-      if (t0.state === 'cancel_uncertain' || t0.state === 'merging' || t0.state === 'merged') { stopEscalationArbitration(this.store, id, 'ticket stopped'); return t0; }
-      this.acquireStopIntent(id, owner);
-      return null;
-    });
-    if (early) return early;
-    try {
-      const uncertain = await this.cancelTicketInflightPass(id);
-      return this.store.tx(() => {
-        const cur = this.store.getTicket(id)!;
-        stopEscalationArbitration(this.store, id, 'ticket stopped');
-        if (!uncertain && cur.state !== 'cancel_uncertain' && cur.state !== 'merging' && cur.state !== 'merged') {
-          if (this.gates.verifyLockActive(id)) {
-            this.gates.lockVerifyCancelUncertain(cur);
-            return cur;
-          }
-          const left = this.store.inflight().filter((x) => x.ticket_id === id);
-          if (left.length) {
-            this.lockUncertainById(left[0]!.dispatch_id, null, 'CANCEL_UNKNOWN');
-            return this.store.getTicket(id)!;
-          }
-          cur.state = 'stopped'; this.store.saveTicket(cur);
-          this.store.db.prepare(`UPDATE cards SET decision='cancelled', decided_at=? WHERE ticket_id=? AND decision IS NULL AND kind!='cancel_uncertain'`).run(this.store.now(), id);
-          this.audit(id, 'stop', 'no_more_dispatch');
-        }
-        return cur;
-      });
-    } finally {
-      this.releaseStopIntent(id, owner);
-    }
-  }
-  async approveMerge(id: string, exp?: { revision?: number; sha?: string }, guard?: () => boolean): Promise<{ ok: boolean; reason?: string }> {
-    return this.gates.approveMerge(id, exp, guard);
-  }
-  async gcWorktree(id: string, exp?: { worktree?: string; healMissingOnly?: boolean }, guard?: () => boolean | string[]): Promise<GcRecord> {
-    return this.gates.gcWorktree(id, exp, guard);
-  }
+  async answerCard(cardId: string, decision: string): Promise<{ ok: boolean; err?: string }> { return answerCard(this.mergeHost(), cardId, decision); }
+  async stopTicket(id: string): Promise<TicketRecord> { return stopTicket(this.mergeHost(), id); }
+  async approveMerge(id: string, exp?: { revision?: number; sha?: string }, guard?: () => boolean): Promise<{ ok: boolean; reason?: string }> { return approveMerge(this.mergeHost(), id, exp, guard); }
+  async gcWorktree(id: string, exp?: { worktree?: string; healMissingOnly?: boolean }, guard?: () => boolean | string[]): Promise<GcRecord> { return gcWorktree(this.mergeHost(), id, exp, guard); }
   private dispatchTicketKey(id: string): string {
     if (/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(id)) return id;
     const sha8 = crypto.createHash('sha256').update(id).digest('hex').slice(0, 8);
