@@ -6,14 +6,13 @@ import path from 'node:path';
 import type { Readable } from 'node:stream';
 import { LocalRunnerAdapter } from './adapter.ts';
 import { BAD_BRANCH, parseWtEntry, readReviewDiffBytes } from './adapter-tracker.ts';
-import { buildWorkerEnv, redactSecrets } from './env.ts';
+import { buildWorkerEnv, redactCommandText, redactInlineDiff, redactSecrets } from './env.ts';
 import { fileMatchesAllowed, isSha40, normalizeRepoPath, type HufuConfig } from './types.ts';
 import { appendRepoExclude, discoverSharedDepPaths, linkSharedDepPaths, unlinkSharedDepPaths } from './shared-deps.ts';
 import { parseTestAssertionInvariant } from './verify-counts.ts';
 import { verifyPatchDiffArgs } from './verify-gate.ts';
 import { isSubstantiveProgressLine } from './runner-shared.ts';
-import { finalizeRawResult, type RemoteRawResult } from './ssh-runner.ts';
-/** 远端无状态哑执行器（Node >= 20，不依赖任何数据库模块）：只管子进程托管与流式采样，裁决与脱敏一律由控制面的同一份 `finalizeRawResult` 收口。 */
+import { finalizeRawResult, type RemoteRawResult } from './remote-finalize.ts';
 type Json = Record<string, any>;
 type Run = { code: number; stdout: string; stderr: string; timedOut: boolean };
 type Proc = Run & { overflow: boolean; spawnError: string | null };
@@ -49,7 +48,7 @@ const str = (v: unknown): string => typeof v === 'string' ? v : '';
 const strList = (v: unknown): string[] | null => Array.isArray(v) && v.length > 0 && v.every((x) => typeof x === 'string') ? v : null;
 const strEnv = (v: unknown): Record<string, string> => Object.fromEntries(Object.entries(v && typeof v === 'object' ? v : {}).filter(([, x]) => typeof x === 'string'));
 /** 脱敏后才截断：失败摘要可能带回命令输出里的凭据。 */
-const red = (text: string): string => redactSecrets(text).text.trim();
+const red = (text: string): string => redactInlineDiff(redactSecrets(redactCommandText(text)).text).trim();
 const clip = (text: string, max: number): string => red(text).slice(0, max);
 const slotEnv = (port: unknown): NodeJS.ProcessEnv => Number.isInteger(port) && Number(port) > 0 && Number(port) <= 65535 ? { HUFU_SLOT_PORT: String(port) } : {};
 /** 只摘链接本体（软链 / junction），绝不递归进真实目录。 */
@@ -113,14 +112,18 @@ async function killTree(pid: number | null | undefined): Promise<void> {
   const signal = (sig: NodeJS.Signals) => { if (!WIN) { try { process.kill(-pid, sig); } catch {} } try { process.kill(pid, sig); } catch {} };
   signal('SIGTERM');
   for (let i = 0; i < 10 && (isAlive(pid) || isPgAlive(pid)); i++) await sleep(100);
-  if (isAlive(pid) || isPgAlive(pid)) signal('SIGKILL');
+  if (!isAlive(pid) && !isPgAlive(pid)) return;
+  signal('SIGKILL');
+  for (let i = 0; i < 8 && (isAlive(pid) || isPgAlive(pid)); i++) await sleep(50);
 }
 const END_FRAME_TYPES = new Set(['result', 'turn.completed', 'end', 'exec.result']);
 const jsonFrame = (line: string): Json | null => { const s = line.trim(); if (!s.startsWith('{') || !s.endsWith('}')) return null; try { const v = JSON.parse(s); return v && typeof v === 'object' && !Array.isArray(v) ? v : null; } catch { return null; } };
-/** 通用结束帧：审查结语或 result / turn.completed / end / exec.result。哑执行器只用它收尾，不解析裁决。 */
 export const seesEndMarker = (line: string, role?: string): boolean => { const s = line.trim(); return s ? (role === 'review' && /^VERDICT\x3a\s*(?:PASS|FAIL|ASK)\b/i.test(s)) || END_FRAME_TYPES.has(str(jsonFrame(s)?.type)) : false; };
-export const seesProtocolError = (line: string): boolean => { const o = jsonFrame(line); return !!o && (o.is_error === true || o.type === 'error' || (o.type === 'result' && o.subtype === 'error')); };
-const pickLive = (text: string): string => text.replace(ANSI_RE, '').split(/\r?\n/).reverse().map((ln) => ln.trim().split(/\s+/).join(' ')).find((s) => s && !(s.startsWith('{') && s.endsWith('}')))?.slice(0, 120) ?? '';
+export function seesProtocolError(line: string): boolean {
+  const o = jsonFrame(line), message = typeof o?.message === 'string' ? o.message : str(o?.error?.message);
+  return !!o && !/\b(?:reconnecting|retrying)\b/i.test(message) && (o.is_error === true || o.type === 'error' || (o.type === 'result' && o.subtype === 'error'));
+}
+const pickLive = (text: string): string => red(text.replace(ANSI_RE, '')).split(/\r?\n/).reverse().map((ln) => ln.trim().split(/\s+/).join(' ')).find((s) => s && !(s.startsWith('{') && s.endsWith('}')))?.slice(0, 120) ?? '';
 function runsRoot(hostCfg: Json): string {
   const expanded = expandUser(str(hostCfg.runs_dir) || '~/.hufu/runs');
   if (isLink(expanded)) throw new Error('unsafe runs_root symlink');
@@ -164,7 +167,6 @@ async function runWorker(stateFile: string): Promise<number> {
   const timeout = Math.max(0.5, firstMs / 1000), grace = Math.min(120, Math.max(0.5, timeout / 2)), hardMax = Math.min(timeout * 2, timeout + 900), pollMs = Math.min(1000, Math.max(50, timeout * 250));
   const tailGraceMs = [req.tail_grace_ms, spec.tail_grace_ms, process.env.HUFU_TAIL_GRACE_MS].map(Number).find((ms) => ms >= 200 && ms <= 120_000) ?? 30_000;
   const startedMs = Date.now(), meta = { model_version: str(launch.model_version), thinking: str(launch.thinking), family: str(launch.family), role: str(req.role), want_head: str(req.head_sha), executor: str(req.executor), run_dir: rdir, command: argv[0] };
-  // 原始产物与收口回执一并落盘：收口直接复用控制面的 finalizeRawResult（同一份源码），远端回执随之成为已脱敏的 observation。
   const raw = (o: Json): Json => { const result: Json = { hufu_raw_result: true, schema_version: 1, dispatch_id: did, stdout: '', stderr: '', combined: '', head_sha: null, cancelled: false, timed_out: false, still_alive: false, spawn_error: null, exit_code: null, worker_duration_ms: 0, timeout_s: timeout, ...meta, ...o }; atomicJson(runFile(rdir, 'result.json'), result); try { atomicJson(runFile(rdir, 'receipt.json'), finalizeRawResult(result as RemoteRawResult)); } catch { /* the controller finalizes on status */ } return result; };
   const child = spawn(argv[0]!, argv.slice(1), { cwd: req.worktree, env, shell: false, windowsHide: true, detached: !WIN, stdio: [mode === 'stdin' ? 'pipe' : 'ignore', 'pipe', 'pipe'] });
   const spawnError = await new Promise<string | null>((resolve) => { child.once('spawn', () => resolve(null)); child.once('error', (e) => resolve(e.message)); });
@@ -177,22 +179,30 @@ async function runWorker(stateFile: string): Promise<number> {
   let lastProgressAt = startT, lastFsAt = 0, lastAct = '', lastLiveAt = -Infinity, settleAt = 0, protoErr = false;
   const note = (line: string) => {
     if (isSubstantiveProgressLine(line)) lastProgressAt = performance.now();
-    if (!settleAt && seesEndMarker(line, req.role)) settleAt = performance.now() + tailGraceMs;
+    const end = seesEndMarker(line, req.role);
+    if (end && !settleAt) settleAt = performance.now() + tailGraceMs;
     if (seesProtocolError(line)) protoErr = true;
+    else if (end) protoErr = false;
   };
-  // 按整行识别结束帧与协议错误帧，流结束时的残行同样判定；stdout 另留一份剥掉签名帧的完整副本供控制面解析用量。
   const drain = (stream: Readable | null, keepFull: boolean): Promise<{ tail: string; full: string }> => new Promise((resolve) => {
-    let tail = '', pending = '', full: string | null = keepFull ? '' : null, ended = false;
+    let tail = '', pending = '', full: string | null = keepFull ? '' : null, ended = false, dropping = false;
     const line = (l: string) => { note(l); if (full !== null) { full += `${l.replace(SIGNATURE_VALUE_RE, '$1""')}\n`; if (full.length > STDOUT_PARSE_MAX) full = null; } };
     const chunk = (text: string) => {
-      const now = performance.now();
       tail = tail.length + text.length > 524_288 ? (tail + text).slice(-262_144) : tail + text;
-      lastAct = pickLive(text) || lastAct;
+      // 流式分块可能切在密钥中间，只有完整行可以进入 live.json。
+      if (dropping) { const next = text.indexOf('\n'); if (next < 0) return; text = text.slice(next + 1); dropping = false; }
+      pending += text;
+      const end = pending.lastIndexOf('\n');
+      if (end < 0) { if (pending.length > STDOUT_PARSE_MAX) { full = null; dropping = true; pending = ''; } return; }
+      const complete = pending.slice(0, end); pending = pending.slice(end + 1);
+      for (const l of complete.split('\n')) line(l);
+      const now = performance.now();
+      lastAct = pickLive(complete) || lastAct;
       if (now - lastLiveAt >= 2000) { lastLiveAt = now; try { atomicJson(liveFile, { activity: lastAct || '运行中', updated_at: utcNow() }); } catch { /* best effort */ } }
     };
     const finish = () => { if (ended) return; ended = true; if (pending) line(pending); resolve({ tail, full: full ?? '' }); };
     stream?.setEncoding('utf8');
-    stream?.on('data', (text: string) => { chunk(text); pending += text; for (let i = pending.indexOf('\n'); i >= 0; i = pending.indexOf('\n')) { line(pending.slice(0, i)); pending = pending.slice(i + 1); } if (pending.length > STDOUT_PARSE_MAX) { line(pending); pending = ''; } });
+    stream?.on('data', chunk);
     for (const ev of ['end', 'close', 'error'] as const) stream?.on(ev, finish);
   });
   const outDone = drain(child.stdout, true), errDone = drain(child.stderr, false);
@@ -209,9 +219,7 @@ async function runWorker(stateFile: string): Promise<number> {
   while (!exited) {
     if (exists(runFile(rdir, 'cancel.flag'))) { cancelled = true; await killTree(pid); break; }
     const now = performance.now(), elapsed = (now - startT) / 1000;
-    // 结束帧后的尾部宽限到期仍未退出：收尾并按正常完成处理（协议错误帧除外）。
     if (settleAt && now >= settleAt) { settled = true; await killTree(pid); break; }
-    // 总上限对尾部宽限同样生效：结束帧后挂死太久仍按超时处理，不能无限等。
     if (elapsed >= hardMax) { timedOut = true; await killTree(pid); break; }
     // 结束帧已到：尾部宽限内停用普通超时判断（静默时心跳宽限可能先于尾部宽限到期，误判 INFRA_TIMEOUT），只等 settleAt 或总上限。
     if (!settleAt) {
@@ -231,9 +239,8 @@ async function runWorker(stateFile: string): Promise<number> {
   for (const stale of [liveFile, runFile(rdir, 'child.pid')]) { try { fs.unlinkSync(stale); } catch { /* already gone */ } }
   const stdout = out?.tail ?? '', stderr = err?.tail ?? '', full = out?.full ?? '', combined = [stdout, stderr].filter(Boolean).join('\n').slice(-2_097_152);
   try { writePrivate(runFile(rdir, 'output.log'), combined); } catch { /* disk full */ }
-  // 结束帧后收尾按正常完成处理，除非期间出现协议错误帧。
   raw({ stdout, ...(full && full !== stdout ? { stdout_full: full } : {}), stderr, combined, head_sha: gitHead(req.worktree), cancelled, timed_out: timedOut, still_alive: timedOut ? isAlive(pid) || isPgAlive(pid) : false,
-    exit_code: settled ? (protoErr ? exitCode || 1 : 0) : exitCode, worker_duration_ms: Math.max(0, finishedMs - startedMs) });
+    exit_code: protoErr ? (exitCode || 1) : (settled ? 0 : exitCode), worker_duration_ms: Math.max(0, finishedMs - startedMs) });
   return 0;
 }
 async function handleDiff(payload: Json): Promise<Json> {
@@ -279,6 +286,7 @@ function handleStart(payload: Json): Json {
   // worker 必须真 detached：Windows 上 libuv 会把非 detached 子进程放进随父进程终止的 Job Object，ssh 引导进程一退出它就被连带杀掉。
   const worker = spawn(process.execPath, [workerFile, '--worker', stateFile], { detached: true, stdio: 'ignore', shell: false, windowsHide: true, env: { ...process.env, ...(Object.keys(merged).length ? { HUFU_SPEC_ENV_JSON: JSON.stringify(merged) } : {}) } });
   worker.on('error', () => {});
+  if (!worker.pid) { const failed = dead('SPAWN_FAIL', 'failed to spawn remote worker'); atomicJson(runFile(rdir, 'receipt.json'), failed); return failed; }
   fs.writeFileSync(runFile(rdir, 'worker.pid'), String(worker.pid));
   worker.unref();
   return started;
@@ -336,7 +344,7 @@ function handleDiffOverlap(payload: Json): Json {
   return { overlap: pa && pb ? pa.some((f) => pb.includes(f)) : null };
 }
 function handleIsAncestor(payload: Json): Json {
-  const req: Json = payload.req, hostCfg: Json = payload.host_cfg ?? {}, tref = str(req.target_ref), gitDir = isDir(req.worktree) ? req.worktree : str(hostCfg.repo_dir).trim();
+  const req: Json = payload.req, hostCfg: Json = payload.host_cfg ?? {}, tref = str(req.target_ref), gitDir = isDir(req.worktree) ? req.worktree : expandUser(str(hostCfg.repo_dir).trim());
   if (!gitDir || !isDir(gitDir)) return { is_ancestor: false };
   const cands = tref.startsWith('refs/') || isSha40(tref) || /^(?:HEAD|FETCH_HEAD|ORIG_HEAD|MERGE_HEAD)/.test(tref) ? [tref] : [`refs/heads/${tref}`, `refs/remotes/origin/${tref}`];
   return { is_ancestor: cands.some((ref) => git(['-C', gitDir, 'merge-base', '--is-ancestor', req.sha, ref]).code === 0) };
@@ -366,7 +374,7 @@ async function handleGc(payload: Json): Promise<Json> {
   const req: Json = payload.req, hostCfg: Json = payload.host_cfg ?? {}, wt = req.worktree, br = req.branch, esha = req.expected_sha, ref = `refs/heads/${br}`;
   const keep = Boolean(req.keep_branch), allow: string[] = Array.isArray(req.allowed_ignored_dirs) ? req.allowed_ignored_dirs : [];
   if (!isDir(wt)) {
-    const repoDir = str(hostCfg.repo_dir).trim();
+    const repoDir = expandUser(str(hostCfg.repo_dir).trim());
     if (keep) return { removed: true, already_gone: true };
     if (!repoDir || !isDir(repoDir)) return { removed: false, missing: true, error: 'worktree directory not found' };
     const at = (args: string[]) => git(['-C', repoDir, ...args]), gok = at(['rev-parse', '--git-dir']);
@@ -510,7 +518,6 @@ const clipFailure = (output: string): string => {
   const hit = lines.filter((l) => VERIFY_ERR_RE.test(l)).slice(-8).join(' | '), tail = output.slice(-4000).split(/\s+/).join(' ').trim().slice(-500);
   return (hit && !tail.includes(hit) ? `${hit} || ${tail}` : tail).slice(0, 850);
 };
-/** 顺序执行校验命令：任一命令非零退出或触发断言计数不变量即判失败；每条命令的时限取 120s 与剩余预算的较小者，预算耗尽即止。 */
 export async function runVerifyCommands(verifier: string, commands: string[][], deadline: number | null, hostCfg: Json = {}, cmdTimeoutMs = VERIFY_CMD_TIMEOUT_MS, collectFacts = false): Promise<Json> {
   const env: NodeJS.ProcessEnv = { ...buildWorkerEnv(process.env, undefined, strEnv(hostCfg.env)), NO_COLOR: '1' };
   for (const k of ['HUFU_WORKER', 'HUFU_DISABLE_HOOKS', 'FORCE_COLOR', 'CLICOLOR_FORCE']) delete env[k];
@@ -523,9 +530,9 @@ export async function runVerifyCommands(verifier: string, commands: string[][], 
     if (hit.overflow) return { ok: false, exit_code: hit.code ?? 1, summary: `verify_patch: verify command output exceeded ${VERIFY_OUTPUT_MAX} bytes`, command: argv };
     // 时限被预算压短后掐断：耗尽的是引擎截止时间，不是票据问题。
     if (hit.timedOut) return window < cmdTimeoutMs ? budgetExhausted() : { ok: false, exit_code: 1, summary: 'verify_patch: verify command timed out', command: argv };
-    if (hit.spawnError !== null) throw new Error(hit.spawnError);
+    if (hit.spawnError !== null) return { ok: false, exit_code: hit.code, summary: clip('Failed to spawn: ' + hit.spawnError, 300), command: argv };
     const output = [hit.stdout, hit.stderr].filter(Boolean).join('\n');
-    if (hit.code !== 0) return { ok: false, exit_code: hit.code, summary: red(clipFailure(output)), command: argv };
+    if (hit.code !== 0) return { ok: false, exit_code: hit.code, summary: clipFailure(red(output)), command: argv };
     if (collectFacts) outputs.push(output);
     const inv = parseTestAssertionInvariant(argv, output);
     if (inv?.fail) return { ok: false, exit_code: 0, summary: inv.fail, assertions_run: inv.run, assertions_skipped: inv.skipped, command: argv };

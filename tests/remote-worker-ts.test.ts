@@ -1,10 +1,10 @@
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { defaultSshExec, loadRemoteWorkerSource, runSshOp, type SshExecFn } from '../src/ssh-runner.ts';
+import { defaultSshExec, loadRemoteWorkerSource, REMOTE_BOOT, runSshOp, type SshExecFn } from '../src/ssh-runner.ts';
 import { PLUGIN_FILES } from '../scripts/install-plugin.ts';
 import { isAlive, procState, seesEndMarker, seesProtocolError } from '../src/remote-worker.ts';
 
@@ -89,6 +89,32 @@ test('process helpers reject zombies and recognize generic terminal frames', () 
   assert.deepEqual(lines.map((line) => seesEndMarker(line, 'review')), lines.map((line) => endTypes.includes(jsonType(line) ?? '') || /^VERDICT:\s*(?:PASS|FAIL|ASK)\b/i.test(line)));
   assert.deepEqual(lines.map((line) => seesEndMarker(line, 'impl')), lines.map((line) => endTypes.includes(jsonType(line) ?? '')));
   assert.deepEqual(lines.filter(seesProtocolError), ['{"type":"result","is_error":true}', '{"type":"error"}', '{"type":"result","subtype":"error"}']);
+  assert.equal(seesProtocolError('{"type":"error","error":{"message":"Reconnecting (1/5)"}}'), false);
+});
+
+test('standalone remote worker runs without starting the SSH runner entry point', () => {
+  ensureBuilt();
+  const result = spawnSync(process.execPath, [dist], {
+    input: JSON.stringify({ op: 'resolve-ref', req: {} }), encoding: 'utf8', shell: false, windowsHide: true,
+  });
+  assert.doesNotMatch(result.stderr, /usage: ssh-runner/);
+  assert.equal(result.status, 0);
+  assert.deepEqual(JSON.parse(result.stdout), { sha: null, error: 'missing repo_dir' });
+});
+
+test('SSH bootstrap puts only a safely quoted host PATH before Node', async () => {
+  ensureBuilt();
+  const configured = "/opt/node with spaces/bin:/opt/it's/bin:$(printf fixture)";
+  for (const [value, prefix] of [
+    [configured, "PATH='/opt/node with spaces/bin:/opt/it'\\''s/bin:$(printf fixture)' "],
+    ['', ''], ['/bad\npath', ''], ['/bad\0path', ''], ['/bad\x7fpath', ''],
+  ] as const) {
+    const exec: SshExecFn = async (_bin, args) => {
+      assert.equal(args.at(-1), prefix + REMOTE_BOOT);
+      return { code: 0, stdout: '{}', stderr: '' };
+    };
+    assert.equal((await runSshOp('resolve-ref', { host: 'box' }, { sshHosts: { box: { env: { PATH: value } } } }, exec)).code, 0);
+  }
 });
 
 test('host-probe and resolve-ref execute through the Node bootstrap', async () => {
@@ -112,6 +138,22 @@ test('host-probe and resolve-ref execute through the Node bootstrap', async () =
     assert.equal(out(await runSshOp('resolve-ref', { host: 'box', worktree: repo, ref: 'feat/中文' }, env, localNodeExec)).sha, head);
     assert.equal(out(await runSshOp('resolve-ref', { host: 'box', worktree: repo, ref: 'feat/../x' }, env, localNodeExec)).sha, null);
     assert.equal(out(await runSshOp('resolve-ref', { host: 'box', worktree: repo, ref: 'HEAD' }, { sshHosts: { box: { ssh_host: 'compute.example.test', runs_dir: runs } } }, localNodeExec)).sha, null);
+    const missing = path.join(tmp, 'gone');
+    const invoke = (op: string, req: Out) => defaultSshExec(process.execPath, [dist], {
+      stdinText: JSON.stringify({ op, req: { worktree: missing, ...req }, host_cfg: { repo_dir: '~/repo' } }),
+      timeoutMs: 5000,
+    });
+    const homeKey = process.platform === 'win32' ? 'USERPROFILE' : 'HOME', oldHome = process.env[homeKey];
+    process.env[homeKey] = tmp;
+    try {
+      const ancestor = await invoke('is-ancestor', { sha: head, target_ref: 'main' });
+      assert.deepEqual(JSON.parse(ancestor.stdout), { is_ancestor: true });
+      const gc = await invoke('gc', { branch: 'feat/中文', expected_sha: head });
+      assert.deepEqual(JSON.parse(gc.stdout), { removed: true, already_gone: true });
+      assert.equal(git(repo, ['branch', '--list', 'feat/中文']), '');
+    } finally {
+      if (oldHome === undefined) delete process.env[homeKey]; else process.env[homeKey] = oldHome;
+    }
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
@@ -153,12 +195,24 @@ test('start/status/cancel replay real detached children and preserve slot/env wi
     assert.equal(fs.existsSync(path.join(runDir, 'worker.py')), false);
     assert.equal(fs.existsSync(path.join(runDir, 'finalize.mjs')), false);
 
-    const hangingEnv = { ...env, executors: { node: { command: process.execPath, args: ['-e', "process.stdout.write('ready\\n');setInterval(()=>{},1000)"], prompt_mode: 'stdin' as const } } };
+    const prefix = 'progress '.repeat(11) + 'curl --token ';
+    const progress = "if (process.platform !== 'win32') process.on('SIGTERM', () => {});"
+      + 'process.stdout.write(' + JSON.stringify(prefix + 'fixture-') + ');'
+      + "setTimeout(() => process.stdout.write('value\\n'), 150);setInterval(() => {}, 1000);";
+    const hangingEnv = { ...env, executors: { node: { command: process.execPath, args: ['-e', progress], prompt_mode: 'stdin' as const } } };
     const cancelReq = { ...startReq, dispatch_id: 'd-cancel', receipt_path: path.join(tmp, 'cancel-receipt.json') };
     assert.equal(out(await runSshOp('start', cancelReq, hangingEnv, localNodeExec)).remote, 'alive');
     const childPid = (): number | null => { try { return Number(fs.readFileSync(path.join(runs, fs.readdirSync(runs).find((name) => JSON.parse(fs.readFileSync(path.join(runs, name, 'state.json'), 'utf8')).req.dispatch_id === 'd-cancel')!, 'child.pid'), 'utf8')); } catch { return null; } };
     const pid = await until(async () => { const value = childPid(); return value && value > 0 ? value : null; });
-    assert.equal(out(await runSshOp('cancel', cancelReq, hangingEnv, localNodeExec)).remote, 'dead');
+    try {
+      const livePath = path.join(runs, fs.readdirSync(runs).find((name) => name !== runDirs[0])!, 'live.json');
+      const live = await until(async () => fs.existsSync(livePath) ? JSON.parse(fs.readFileSync(livePath, 'utf8')) : null);
+      const expected = (prefix + '[REDACTED_SECRET]').slice(0, 120);
+      assert.equal(live.activity, expected);
+      assert.equal(out(await runSshOp('status', cancelReq, hangingEnv, localNodeExec)).activity, expected);
+    } finally {
+      assert.equal(out(await runSshOp('cancel', cancelReq, hangingEnv, localNodeExec)).remote, 'dead');
+    }
     assert.equal(isAlive(pid), false, 'cancel must terminate the detached CLI child');
     const final = await until(async () => { const status = out(await runSshOp('status', cancelReq, hangingEnv, localNodeExec)); return status.remote === 'dead' ? status : null; });
     assert.equal(final.remote, 'dead');
@@ -166,6 +220,26 @@ test('start/status/cancel replay real detached children and preserve slot/env wi
     if (savedContext !== undefined) process.env.NODE_TEST_CONTEXT = savedContext;
     fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
+});
+
+test('remote start reports a dead receipt when the worker spawn has no PID', async (t) => {
+  ensureBuilt();
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'hufu-ts-spawn-'));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }));
+  const runs = path.join(tmp, 'runs');
+  const missing = path.join(tmp, 'missing-node');
+  const exec: SshExecFn = async (_bin, args, opts) => {
+    const boot = args.at(-1)!.match(/^node --input-type=module -e "([\s\S]+)"$/)![1];
+    return defaultSshExec(process.execPath, ['--input-type=module', '-e', 'process.execPath = ' + JSON.stringify(missing) + ';' + boot], opts);
+  };
+  const env = { executors: { fixture: { command: process.execPath } }, sshHosts: { box: { runs_dir: runs } } };
+  const req = { host: 'box', executor: 'fixture', worktree: tmp, dispatch_id: 'spawn-failure' };
+  const result = out(await runSshOp('start', req, env, exec));
+  assert.equal(result.remote, 'dead');
+  assert.equal(result.error_code, 'SPAWN_FAIL');
+  const rdir = path.join(runs, fs.readdirSync(runs)[0]!);
+  assert.equal(fs.existsSync(path.join(rdir, 'worker.pid')), false);
+  assert.equal(out(await runSshOp('status', req, env, localNodeExec)).error_code, 'SPAWN_FAIL');
 });
 
 test('inspect uses the adapter monorepo ignored-file rules', async () => {

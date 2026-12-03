@@ -776,6 +776,36 @@ async function workerCase(tmp: string, name: string, repo: string, script: strin
   return JSON.parse(fs.readFileSync(resultFile, 'utf8'));
 }
 
+test('remote worker fails on a terminal protocol error and clears a recovered error', async (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'hufu-rw-proto-'));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }));
+  const script = path.join(tmp, 'fixture.cjs');
+  const error = '{"type":"error","message":"stream interrupted"}';
+  for (const [name, lines, linger, expected] of [
+    ['terminal', [error], false, 1],
+    ['recovered', [error, '{"type":"exec.result"}'], true, 0],
+    ['retrying', ['{"type":"error","message":"Retrying (1/5)"}'], false, 0],
+  ] as const) {
+    fs.writeFileSync(script, 'console.log(' + JSON.stringify(lines.join('\n')) + ');\n' + (linger ? 'setInterval(() => {}, 1000);\n' : ''));
+    const raw = await workerCase(tmp, name, tmp, script, { tail_grace_ms: 250, timeout_ms: 5000 });
+    assert.equal(raw.exit_code, expected, name);
+    assert.equal(finalizeRawResult(raw).kind, expected === 0 ? 'done' : 'error', name);
+  }
+});
+
+test('remote verifier returns a redacted spawn failure with the failed argv', async (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'hufu-rw-spawn-'));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const secret = 'fixture-value-' + 'x'.repeat(500);
+  const argv = [path.join(tmp, 'missing-tool --token ' + secret), '--check'];
+  const hit = await runVerifyCommands(tmp, [argv], null);
+  assert.equal(hit.ok, false);
+  assert.deepEqual(hit.command, argv);
+  assert.match(hit.summary, /Failed to spawn:.*\[REDACTED_SECRET\]/);
+  assert.doesNotMatch(hit.summary, /fixture-value/);
+  assert.ok(hit.summary.length <= 300);
+});
+
 test('remote worker heartbeat counts a late commit, keeps the sliding grace, bounds chatter, and settles on exec.result', async () => {
   const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'hufu-rw-hb-')));
   const write = (name: string, lines: string[]) => { const file = path.join(tmp, name); fs.writeFileSync(file, `${lines.join('\n')}\n`); return file; };

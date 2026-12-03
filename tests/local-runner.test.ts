@@ -1791,7 +1791,8 @@ console.log(JSON.stringify({ type: 'assistant', message: { content: [{ type: 'te
     // 其余 6 个派发只看各自的输出与硬上限，互不影响：随 d-steps 一并发出（hufu-touch.txt 的文件事件只被 d-files 自己用作心跳）。
     const longStarted = Date.now();
     const rLong = start('d-long', 'code-long', 'impl', { silence_ms: 300 });
-    const rFiles = start('d-files', 'code-files', 'impl', { silence_ms: 300, worktree: wtFiles, branch: 'feat/files' });
+    // 12 次定时写入跨过 1.5s 软上限，给并发 Windows 子进程启动留足硬上限余量。
+    const rFiles = start('d-files', 'code-files', 'impl', { silence_ms: 300, hard_timeout_ms: 6000, worktree: wtFiles, branch: 'feat/files' });
     const rHard = start('d-hard', 'code-hard', 'impl', { hard_timeout_ms: 900 });
     const rTail = start('d-tail', 'code-tail', 'impl', { tail_grace_ms: 700 });
     const rVerdict = start('d-verdict', 'rev-verdict', 'review', { tail_grace_ms: 700, head_sha: baseSha });

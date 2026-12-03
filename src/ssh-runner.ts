@@ -4,21 +4,15 @@ import path from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
 import { fileURLToPath } from 'node:url';
 import { redactInlineDiff } from './env.ts';
-import { addModelFlag, compactRunnerSignatures, diffCap, envJson, executorPreset, formatInlinePrompt, launchedModel, parseVerdict, quotaFromStderrTail, readJson, redactRunnerText, resolvedThinking, runnerResultSummary, textField, thinkingFromArgs, writeJsonAtomic } from './runner-shared.ts';
-import { extractCliUsage } from './token-ledger.ts';
+import { addModelFlag, diffCap, envJson, executorPreset, formatInlinePrompt, launchedModel, readJson, resolvedThinking, textField, thinkingFromArgs, writeJsonAtomic } from './runner-shared.ts';
+import { finalizeRawResult, type RemoteRawResult } from './remote-finalize.ts';
 import { normalizeSharedDepList } from './shared-deps.ts';
 import { resolveExecutorFamily, type DispatchObservation, type ExecutorSpec, type SshHostSpec } from './types.ts';
 export { quotaFromStderrTail } from './runner-shared.ts';
+export { finalizeRawResult, type RemoteRawResult } from './remote-finalize.ts';
 
 export type SshExecFn = (bin: string, args: string[], opts: { stdinText?: string; timeoutMs?: number }) => Promise<{ code: number | null; stdout: string; stderr: string; timedOut?: boolean; errCode?: string }>;
 export interface SshRunnerEnv { executors?: Record<string, ExecutorSpec>; families?: Record<string, string>; sshHosts?: Record<string, SshHostSpec>; sharedDepPaths?: string[] }
-export interface RemoteRawResult {
-  hufu_raw_result?: boolean; dispatch_id?: string; stdout?: string; stdout_full?: string; stderr?: string; combined?: string; head_sha?: string | null;
-  cancelled?: boolean; timed_out?: boolean; still_alive?: boolean; spawn_error?: string | null; exit_code?: number | null;
-  worker_duration_ms?: number; timeout_s?: number; model_version?: string; thinking?: string; family?: string; role?: string;
-  want_head?: string; executor?: string; run_dir?: string; command?: string;
-}
-
 const VALID_OPS = new Set(['start', 'status', 'cancel', 'inspect', 'merge-base', 'is-ancestor', 'merge-local', 'gc', 'host-probe', 'resolve-ref', 'ensure-worktree', 'diff-overlap', 'publish-branch', 'verify-patch']);
 const INLINE_DIFF_SSH_TIMEOUT_MS = 26_000;
 // 净室校验：8 条命令 × 120s 加 git 准备/清理余量；须小于 adapter 侧的 op 上限，让远端先收敛。
@@ -70,55 +64,6 @@ export function buildLaunch(req: Record<string, unknown>, spec: ExecutorSpec, ho
 export const buildInlinePrompt = (prompt: string, stat: string, diff: string, range: string, capBytes: number): string =>
   formatInlinePrompt(prompt, stat, diff, range, capBytes, (text) => redactInlineDiff(text).replaceAll('[REDACTED_SECRET]', '[REDACTED]'));
 
-export function finalizeRawResult(raw: RemoteRawResult, writeReviewSummary = (file: string, text: string) => {
-  fs.writeFileSync(file, text, { encoding: 'utf8', mode: 0o600 });
-}): DispatchObservation {
-  const did = String(raw.dispatch_id ?? '');
-  const combined = raw.combined || '', stderr = raw.stderr || '';
-  const output = combined || stderr || raw.stdout || '';
-  const hint = { cli: textField(raw.executor), family: textField(raw.family) };
-  // The worker appends stderr to combined. Keep diagnostics out of review verdicts.
-  const combinedStdout = !stderr ? combined : combined.endsWith(stderr) ? combined.slice(0, -stderr.length) : '';
-  const stdout = raw.stdout_full || raw.stdout?.trim() || combinedStdout;
-  const extracted = extractCliUsage(stdout, hint);
-  const recovered = !extracted.assistant_text?.trim() && combinedStdout && combinedStdout !== stdout ? extractCliUsage(combinedStdout, hint) : null;
-  const assistantText = extracted.assistant_text?.trim() || recovered?.assistant_text?.trim();
-  const cleanText = assistantText ? redactRunnerText(assistantText) : '';
-  const summary = runnerResultSummary(cleanText, output, stderr, raw.exit_code);
-  const usage = extracted.usage ?? recovered?.usage ?? extractCliUsage(stderr, hint).usage ?? undefined;
-  const base: DispatchObservation = { schema_version: 1, dispatch_id: did, remote: 'dead' };
-  let obs: DispatchObservation;
-  if (raw.spawn_error) obs = { ...base, kind: 'error', error_code: 'SPAWN_FAIL', summary: `CLI spawn failed: ${raw.command || 'cli'} (${raw.spawn_error})` };
-  else if (raw.cancelled) obs = { ...base, kind: 'error', summary: 'cancelled' };
-  else if (raw.timed_out) obs = { ...base, remote: raw.still_alive ? 'unknown' : 'dead', kind: 'error', error_code: 'INFRA_TIMEOUT', summary: `worker timeout after ${Math.trunc(Number(raw.timeout_s) || 0)}s` };
-  else if (raw.exit_code !== 0) {
-    const quota = quotaFromStderrTail(raw.stderr || '');
-    obs = { ...base, kind: 'error', exit_code: raw.exit_code, ...(quota ? { error_code: 'QUOTA_FREEZE' as const, retry_after_sec: 120 } : {}), ...(usage ? { usage } : {}), summary };
-  } else if (raw.role === 'review') {
-    const summaryPath = raw.run_dir ? path.join(raw.run_dir, 'review-summary.md') : '';
-    if (summaryPath) {
-      try { writeReviewSummary(summaryPath, cleanText || redactRunnerText(compactRunnerSignatures(raw.stdout || output)) || 'empty review output'); } catch { /* receipt can still be finalized */ }
-    }
-    const real = typeof raw.head_sha === 'string' && /^[0-9a-f]{40}$/i.test(raw.head_sha) ? raw.head_sha.toLowerCase() : '';
-    const want = typeof raw.want_head === 'string' ? raw.want_head : '';
-    if (want && real && want !== real) obs = { ...base, kind: 'error', exit_code: 0, summary: 'worktree HEAD changed during review' };
-    else {
-      const parsed = parseVerdict(assistantText || raw.stdout || '');
-      const passOk = parsed.verdict !== 'pass' || Boolean(real && real === (want || real));
-      obs = real && passOk
-        ? { ...base, kind: 'done', exit_code: 0, ...(usage ? { usage } : {}), summary, review: { family: textField(raw.family), head_sha: real, verdict: parsed.verdict, verdict_invalid: parsed.verdict_invalid, summary_path: summaryPath } }
-        : { ...base, kind: 'error', exit_code: 0, summary: 'missing 40-char head_sha for review' };
-    }
-  } else {
-    const head = typeof raw.head_sha === 'string' && /^[0-9a-f]{40}$/i.test(raw.head_sha) ? raw.head_sha : '';
-    obs = { ...base, kind: 'done', exit_code: 0, ...(head ? { head_sha: head } : {}), ...(usage ? { usage } : {}), summary };
-  }
-  if (textField(raw.model_version)) obs.model_version = textField(raw.model_version);
-  if (textField(raw.thinking)) obs.thinking = textField(raw.thinking);
-  if (typeof raw.worker_duration_ms === 'number' && Number.isFinite(raw.worker_duration_ms)) obs.worker_duration_ms = Math.max(0, Math.trunc(raw.worker_duration_ms));
-  return obs;
-}
-
 export function defaultSshExec(bin: string, args: string[], opts: { stdinText?: string; timeoutMs?: number }): Promise<{ code: number | null; stdout: string; stderr: string; timedOut?: boolean; errCode?: string }> {
   return new Promise((resolve) => {
     let stdout = '', stderr = '', done = false;
@@ -147,7 +92,12 @@ function parseOut<T>(text: string): T | null {
   }
 }
 
-const sshArgsFor = (hostCfg: SshHostSpec, sshTarget: string): string[] => ['-o', 'BatchMode=yes', '-o', 'StrictHostKeyChecking=yes', '-o', 'ConnectTimeout=10', ...(hostCfg.ssh_args ?? []), '--', sshTarget, REMOTE_BOOT];
+function sshArgsFor(hostCfg: SshHostSpec, sshTarget: string): string[] {
+  const hostPath = hostCfg.env?.PATH;
+  const prefix = typeof hostPath === 'string' && hostPath && !/[\p{Cc}\u2028\u2029]/u.test(hostPath)
+    ? `PATH='${hostPath.replaceAll("'", "'\\''")}' ` : '';
+  return ['-o', 'BatchMode=yes', '-o', 'StrictHostKeyChecking=yes', '-o', 'ConnectTimeout=10', ...(hostCfg.ssh_args ?? []), '--', sshTarget, prefix + REMOTE_BOOT];
+}
 const deadObs = (dispatchId: string, errorCode: 'SPAWN_FAIL' | 'UNSUPPORTED', summary: string): DispatchObservation => ({ schema_version: 1, dispatch_id: dispatchId, remote: 'dead', kind: 'error', error_code: errorCode, summary });
 
 export async function runSshOp(op: string, req: Record<string, any>, runnerEnv: SshRunnerEnv = {}, execFn: SshExecFn = defaultSshExec): Promise<{ code: number; out: unknown }> {

@@ -7,10 +7,12 @@ import test, { type TestContext } from 'node:test';
 import { createAdapter } from '../src/adapter.ts';
 import { HufuEngine } from '../src/engine.ts';
 import { redactCommandArgv } from '../src/env.ts';
+import { isAlive } from '../src/remote-worker.ts';
 import { computeFolderMerkleSnapshot, computeGitSnapshot } from './snapshot-provider-fixture.ts';
 import { HufuStore } from '../src/store.ts';
+import { setTimeout as delay } from 'node:timers/promises';
 import type { HufuConfig, TicketRecord, WorkflowConfig } from '../src/types.ts';
-import { isTestCommand, parseTestAssertionInvariant, parseTestRunnerCounts, replayVerifyPatch, resolveVerifyBin, runVerifyCommand, verifyPatchBudgetMs, verifyPatchResponse, type VerifyBudget, type VerifyPatchCall, type VerifyPatchDetail, type VerifyGitPort } from '../src/verify-gate.ts';
+import { isTestCommand, parseTestAssertionInvariant, parseTestRunnerCounts, replayVerifyPatch, resolveVerifyBin, runVerifyCommand, verifyPatchBudgetMs, verifyPatchDiffArgs, verifyPatchResponse, type VerifyBudget, type VerifyPatchCall, type VerifyPatchDetail, type VerifyGitPort } from '../src/verify-gate.ts';
 
 const IDENT = { GIT_AUTHOR_NAME: 'Hufu Test', GIT_AUTHOR_EMAIL: 'hufu-test@example.com', GIT_COMMITTER_NAME: 'Hufu Test', GIT_COMMITTER_EMAIL: 'hufu-test@example.com' };
 const FAMILIES: Record<string, string> = { 'coder-a': 'minimax', codex: 'openai' };
@@ -219,7 +221,7 @@ test('resolveVerifyBin resolves Windows relative shims against the verify cwd', 
   fs.mkdirSync(path.dirname(entry), { recursive: true });
   fs.mkdirSync(path.dirname(shim), { recursive: true });
   fs.writeFileSync(entry, 'process.stdout.write(JSON.stringify(process.argv.slice(2)));');
-  fs.writeFileSync(shim, '@ECHO off\r\n"%~dp0\\..\\typescript\\lib\\tsc.js" %*\r\n');
+  fs.writeFileSync(shim, '@ECHO off\r\nSET "dp0=%~dp0"\r\nSET "ENTRY=%dp0%\\..\\typescript\\lib\\tsc.js"\r\n"%_prog%" "%ENTRY%" %*\r\n');
   for (const bin of ['./node_modules/.bin/tsc', 'node_modules/.bin/tsc']) {
     assert.deepEqual(resolveVerifyBin(bin, ['--noEmit'], dir), { bin: process.execPath, args: [entry, '--noEmit'] });
   }
@@ -239,6 +241,40 @@ test('runVerifyCommand disables inherited color overrides', async () => {
   } finally {
     for (const [key, value] of Object.entries(saved)) { if (value === undefined) delete process.env[key]; else process.env[key] = value; }
   }
+});
+
+test('runVerifyCommand reaps descendants on timeout and output overflow', async (t) => {
+  const dir = tmp(t);
+  const fixture = [
+    "const fs = require('node:fs'), { spawn } = require('node:child_process');",
+    "const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { shell: false, windowsHide: true, detached: process.platform === 'win32', stdio: 'inherit' });",
+    "fs.writeFileSync('child.pid', String(child.pid));",
+    "if (process.argv[1] === 'overflow') console.log('x'.repeat(1024 * 1024 + 1));",
+    "setInterval(() => {}, 1000);",
+  ].join('\n');
+  for (const mode of ['timeout', 'overflow']) {
+    const hit = await runVerifyCommand(dir, [process.execPath, '-e', fixture, mode], mode === 'timeout' ? 1500 : 10_000);
+    const pid = Number(fs.readFileSync(path.join(dir, 'child.pid'), 'utf8'));
+    try {
+      assert.equal(hit.ok, false);
+      assert.match(hit.output.slice(-200), mode === 'timeout' ? /verify command timed out/ : /maxBuffer exceeded/);
+      for (let i = 0; i < 10 && isAlive(pid); i++) await delay(50);
+      assert.equal(isAlive(pid), false, mode + ' left a verifier descendant running');
+    } finally {
+      if (isAlive(pid)) { try { process.kill(pid, 'SIGKILL'); } catch {} }
+    }
+  }
+});
+
+test('verifyPatch replays a literal bracketed path into the clean room', async (t) => {
+  const { repo, head: base } = makeRepo(t);
+  const rel = 'src/[id].ts';
+  fs.writeFileSync(path.join(repo, rel), 'literal patch\n');
+  const head = commitAll(repo, 'add literal path');
+  assert.deepEqual(verifyPatchDiffArgs(base, head, 'patch.diff', [rel], [rel]).slice(0, 2), ['--literal-pathspecs', 'diff']);
+  const adapter = createAdapter(cfg(), { repoDir: repo });
+  const detail = await adapter.verifyPatch!('local', repo, base, head, [rel], [guard([[read(rel) + ' === "literal patch\\n"', 'missing bracketed path']])]);
+  assert.equal(detail?.ok, true, JSON.stringify(detail));
 });
 
 test('verifyPatchResponse normalizes runner receipts and fails closed on transport errors', () => {
@@ -384,7 +420,7 @@ test('replayVerifyPatch stops at the engine budget, checks scope only when no co
   assert.equal(worktreeCount(repo), 1);
 
   // 预算内跑不完的命令：按预算耗尽收口（引擎截止时间，不归咎票据），后续命令不再执行，裁判工作树照常清理。
-  const cut = await verify([[process.execPath, '-e', 'setTimeout(() => {}, 30_000)'], [process.execPath, '-e', 'process.exit(0)']], { timeoutMs: 1500 });
+  const cut = await verify([[process.execPath, '-e', 'setTimeout(() => {}, 30_000)'], [process.execPath, '-e', 'process.exit(0)']], { timeoutMs: 6000 });
   assert.equal(cut?.ok, false);
   assert.equal(cut?.budget_exhausted, true, JSON.stringify(cut));
   assert.equal(cut?.verifier_cleaned, true, JSON.stringify(cut));
@@ -426,7 +462,13 @@ test('pre-review gate runs local verify commands through the clean room and reco
   const dir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'hufu-vg-')));
   const { repo, base, head } = buildRepo(dir);
   const store = new HufuStore(path.join(dir, 'hufu.sqlite'));
-  t.after(() => { store.db.close(); fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); });
+  const oldCapsules = process.env.HUFU_CAPSULES_DIR;
+  process.env.HUFU_CAPSULES_DIR = path.join(dir, 'capsules');
+  t.after(() => {
+    if (oldCapsules === undefined) delete process.env.HUFU_CAPSULES_DIR; else process.env.HUFU_CAPSULES_DIR = oldCapsules;
+    store.db.close();
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  });
   const adapter = createAdapter(cfg(), { repoDir: repo });
   adapter.start = async (req) => ({ schema_version: 1, dispatch_id: req.dispatch_id, remote: 'alive', kind: 'started' });
   const engine = new HufuEngine(store, adapter, { project: 'p', families: FAMILIES, workflow: SINGLE });
@@ -449,6 +491,46 @@ test('pre-review gate runs local verify commands through the clean room and reco
   assert.equal((await engine.beginReviews('pass')).ok, true);
   assert.equal(store.getTicket('pass')!.state, 'reviewing');
   assert.equal(worktreeCount(repo), 1);
+
+  for (const ok of [true, false]) {
+    const id = 'leftover-' + ok;
+    const worktree = path.join(dir, id);
+    git(repo, ['worktree', 'add', '--detach', worktree, head]);
+    adapter.verifyPatch = async () => ({ ok, exit_code: ok ? 0 : 1, summary: 'Error: ENOENT opening fixture', verifier_cleaned: false });
+    store.putTicket(ticket({ id, ...spec, worktree, verify_commands: [[process.execPath, '-e', 'process.exit(0)']] }));
+    assert.deepEqual(await engine.beginReviews(id), { ok: false, reason: 'verify_failed' });
+    assert.equal(store.getTicket(id)!.state, 'waiting_human');
+    assert.ok(store.why(id).some((event) => event.event_type === 'verify_infra'));
+  }
+});
+
+test('tracker GC requires matching merge evidence when the reviewed SHA was rewritten', async (t) => {
+  const { dir, repo, base, head } = makeRepo(t);
+  const wt = path.join(dir, 'ticket-wt'), branch = 'ticket/rebased';
+  git(repo, ['worktree', 'add', '-b', branch, wt, head]);
+  git(repo, ['reset', '--hard', base]);
+  fs.writeFileSync(path.join(repo, 'README.md'), 'changed upstream\n');
+  commitAll(repo, 'advance main');
+  git(repo, ['cherry-pick', head]);
+  const tip = git(repo, ['rev-parse', 'HEAD']);
+  assert.notEqual(tip, head);
+  const store = new HufuStore(':memory:');
+  t.after(() => store.db.close());
+  const adapter = createAdapter(cfg(), { repoDir: repo });
+  adapter.probeTracker = async () => ({
+    schema_version: 1, project: 'p', iid: 1, url: '', state: 'merged', source_sha: tip, result_sha: tip, target_tip: tip,
+    source_branch: branch, target_branch: 'main', ci_state: 'unknown', ci_head_sha: null,
+  });
+  const engine = new HufuEngine(store, adapter, { project: 'p', trackerKind: 'github', families: FAMILIES, workflow: SINGLE });
+  const record = ticket({ worktree: wt, branch, state: 'merged', head_sha: head, reviewed_sha: head, base_sha: base, mr_iid: 1 });
+  store.putTicket(record);
+  assert.equal((await engine.gcWorktree(record.id)).reason, 'not_ancestor');
+  assert.equal(fs.existsSync(wt), true);
+  store.audit(record.id, 'reconcile_indirect_merge', 'MR !1 已在远端合入（rebase/squash）', null, { revision: record.revision, sha: tip, merged: true });
+  assert.equal((await engine.gcWorktree(record.id)).reason, 'not_ancestor');
+  store.audit(record.id, 'reconcile_indirect_merge', 'MR !1 已在远端合入（rebase/squash）', null, { revision: record.revision, sha: head, merged: true });
+  assert.equal((await engine.gcWorktree(record.id)).state, 'done');
+  assert.equal(fs.existsSync(wt), false);
 });
 
 test('dual snapshots are stable across recomputation and sensitive to real changes', (t) => {
