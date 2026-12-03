@@ -198,6 +198,16 @@ test('mcp drift: the repository itself is self-consistent at startup', () => {
   assert.equal(info.stale, false, '仓库内 package.json 与 plugin.json 版本必须一致');
 });
 
+test('mcp drift: panel shows the reload notice and workspace fallback preserves drift', () => {
+  const panelSrc = fs.readFileSync(path.join(repoRoot, 'src', 'ui', 'panel.ts'), 'utf8');
+  assert.match(panelSrc, /last\.mcp_drift\?\.stale/, '面板必须直接消费 mcp_drift.stale');
+  assert.match(panelSrc, /⚠️ MCP 版本漂移：插件磁盘已更新至/, '面板必须展示版本漂移原因');
+  assert.match(panelSrc, /请在 Customizations 中关闭并重新开启 hufu-agy 重载后再操作/, '面板必须展示重载指引');
+  assert.match(panelSrc, /connEl\.textContent = driftNotice/, '面板必须把漂移提示实际写入横幅');
+  const fallback = panelSrc.match(/accept\(matched \? snap : \{[^]*?\n\s*\}\);/)?.[0] ?? '';
+  assert.match(fallback, /mcp_drift: snap\.mcp_drift/, '工作区不匹配回退快照必须保留漂移字段');
+});
+
 test('mcp drift: unbound fallback snapshot and board summary still carry mcp_drift', async () => {
   // 进程 cwd 落在插件自身目录（有 plugin.json、无 .git）且未设 HUFU_CWD：走 isSelfPluginDir 回退分支。
   const { client } = await startResidentServer((dir) => writeManifest(dir, '9.9.10'));

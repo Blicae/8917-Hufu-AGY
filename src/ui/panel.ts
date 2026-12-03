@@ -17,6 +17,7 @@ const PANEL_VERSION = typeof __HUFU_VERSION__ === 'string' && __HUFU_VERSION__ ?
 type DetailDispatch = { role: string; executor: string; model_version?: string | null; thinking?: string | null; state: string; error_code?: string | null; created_at: string; finished_at?: string | null; duration_ms?: number | null; input_tokens?: number | null; output_tokens?: number | null; cache_read_tokens?: number | null; live_activity?: string | null };
 type DetailBody = { ticket?: Ticket; merge_gate?: MergeGateView | null; dispatches?: DetailDispatch[]; events?: Array<{ event_type: string; summary: string; created_at: string }>; mr_detail?: MrDetail | null };
 type ToolBody = { isError?: boolean; structuredContent?: unknown; content?: Array<{ type: string; text?: string }> };
+type PanelSnap = Snap & { mcp_drift?: { stale: boolean; running_version: string; disk_version: string | null; mtime_changed: boolean } };
 let lang: Lang = (() => {
   try { const saved = window.localStorage.getItem('hufu.lang'); if (saved === 'zh' || saved === 'en') return saved; } catch {}
   return (navigator.language || 'zh').toLowerCase().startsWith('zh') ? 'zh' : 'en';
@@ -32,16 +33,16 @@ function clockSec(ts?: string | null): string {
   return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}:${String(d.getSeconds()).padStart(2, '0')}`;
 }
 const isPlain = (x: unknown): boolean => Boolean(x && typeof x === 'object' && !Array.isArray(x));
-const asSnap = (v: unknown): Snap | null => {
+const asSnap = (v: unknown): PanelSnap | null => {
   if (!isPlain(v)) return null;
   const s = v as Record<string, unknown>;
   const arrOk = (k: string) => s[k] === undefined || (Array.isArray(s[k]) && (s[k] as unknown[]).every(isPlain));
   const objOk = (k: string) => s[k] === undefined || s[k] === null || isPlain(s[k]);
   if (!['streams', 'cards', 'ready', 'flying', 'gc_queue', 'done', 'bulletin', 'scorecard', 'capabilities', 'waves', 'tracks', 'workspaces'].every(arrOk)) return null;
   if (!['plan', 'autopilot', 'release', 'policy', 'workflow', 'config_meta', 'routing', 'executors', 'telemetry', 'guard', 'busy_executors', 'host_health'].every(objOk)) return null;
-  return s.unbound === true || Array.isArray(s.cards) || Array.isArray(s.flying) || Array.isArray(s.bulletin) || Array.isArray(s.scorecard) || Array.isArray(s.tracks) ? (s as Snap) : null;
+  return s.unbound === true || Array.isArray(s.cards) || Array.isArray(s.flying) || Array.isArray(s.bulletin) || Array.isArray(s.scorecard) || Array.isArray(s.tracks) ? (s as PanelSnap) : null;
 };
-function unpack(res: ToolBody): Snap | null {
+function unpack(res: ToolBody): PanelSnap | null {
   const direct = asSnap(res.structuredContent);
   if (direct) return direct;
   for (const b of res.content ?? []) {
@@ -63,7 +64,7 @@ let drawerOpen = true, surfacePreference: 'auto' | 'wide' | 'narrow' = 'auto';
 let wizard = createWizardState();
 const openTasks = new Set<string>(), openGates = new Set<string>(), openMrFiles = new Set<string>(), openMs = new Set<string>(), openStream = new Set<number>(), openDims = new Set<string>();
 const detailCache = new Map<string, { data?: DetailBody | null; loading?: boolean; err?: string }>();
-let seenSeq = 0, booted = false, lastViewHtml = '', lastCanvasHtml = '', lastWizardHtml = '', lastDocHtml = '', lastSyncIso = '', timer: ReturnType<typeof setTimeout> | undefined, last: Snap = {};
+let seenSeq = 0, booted = false, lastViewHtml = '', lastCanvasHtml = '', lastWizardHtml = '', lastDocHtml = '', lastSyncIso = '', timer: ReturnType<typeof setTimeout> | undefined, last: PanelSnap = {};
 let connState: 'ok' | 'lost' = 'ok', pollFails = 0;
 const app = new App({ name: 'Hufu', version: PANEL_VERSION }, {});
 type ThemePref = 'auto' | 'light' | 'dark';
@@ -208,6 +209,9 @@ function syncChrome(rows: Row[]): void {
   syncEl.classList.toggle('disconnected', connState !== 'ok');
   if (syncEl.textContent !== syncLabel) syncEl.textContent = syncLabel;
   const verMismatch = Boolean(last.server_version && last.server_version !== PANEL_VERSION);
+  const driftNotice = last.mcp_drift?.stale
+    ? `⚠️ MCP 版本漂移：插件磁盘已更新至 ${last.mcp_drift.disk_version ?? 'unknown'}，当前 MCP 进程仍为 ${last.mcp_drift.running_version}，请在 Customizations 中关闭并重新开启 hufu-agy 重载后再操作（只读看板可继续查看，写入已被拦截）`
+    : null;
   const verText = verMismatch ? `v${PANEL_VERSION} ≠ v${last.server_version}` : `v${PANEL_VERSION}`;
   if (verEl.textContent !== verText) verEl.textContent = verText;
   verEl.classList.toggle('warn', verMismatch);
@@ -227,6 +231,9 @@ function syncChrome(rows: Row[]): void {
   if (connState === 'lost') {
     connEl.className = 'conn-banner';
     connEl.innerHTML = '<span>MCP 重连中，正在无感自动恢复…</span><button type="button" class="conn-retry" data-act="reconnect">立即重试</button>';
+  } else if (driftNotice) {
+    connEl.className = 'conn-banner';
+    connEl.textContent = driftNotice;
   } else if (verMismatch) {
     connEl.className = 'conn-banner';
     connEl.textContent = '面板与 MCP 后端版本不一致，请重启 MCP 或重新打开虎符面板';
@@ -245,7 +252,7 @@ function syncChrome(rows: Row[]): void {
   const scStr = live && live.runs > 0 ? num(live.avg) : '';
   if (scEl.textContent !== scStr) scEl.textContent = scStr;
 }
-function accept(snap: Snap): void {
+function accept(snap: PanelSnap): void {
   if (!snap.unbound && snap.workspace_id) lastWorkspaceId = snap.workspace_id;
   const first = !booted;
   const prevWs = last.workspace_id;
@@ -467,7 +474,7 @@ async function poll(force = false): Promise<void> {
         const matched = !activeWs || snap.unbound || snap.workspace_id === activeWs;
         accept(matched ? snap : {
           unbound: true, repo: '未绑定工作区', synced_at: snap.synced_at, server_version: snap.server_version,
-          workspaces: snap.workspaces?.map((w) => ({ ...w, current: false })),
+          mcp_drift: snap.mcp_drift, workspaces: snap.workspaces?.map((w) => ({ ...w, current: false })),
         });
         pollFails = 0; connState = 'ok'; render();
       } else { pollFails += 1; if (pollFails >= 2) connState = 'lost'; }
