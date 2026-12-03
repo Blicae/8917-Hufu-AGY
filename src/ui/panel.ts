@@ -63,6 +63,9 @@ let docPreview: { title: string; text: string; err?: string } | null = null;
 let drawerOpen = true, surfacePreference: 'auto' | 'wide' | 'narrow' = 'auto';
 let wizard = createWizardState();
 const panCtrl = createPanorama();
+const expandedCards = new Set<string>();
+let flashTicketId: string | null = null;
+let flashTimer: ReturnType<typeof setTimeout> | undefined;
 const openTasks = new Set<string>(), openGates = new Set<string>(), openMrFiles = new Set<string>(), openMs = new Set<string>(), openStream = new Set<number>(), openDims = new Set<string>();
 const detailCache = new Map<string, { data?: DetailBody | null; loading?: boolean; err?: string }>();
 let seenSeq = 0, booted = false, lastViewHtml = '', lastCanvasHtml = '', lastWizardHtml = '', lastDocHtml = '', lastSyncIso = '', timer: ReturnType<typeof setTimeout> | undefined, last: PanelSnap = {};
@@ -293,10 +296,13 @@ function taskDetailHTML(r: Row): string {
     : '';
   return `<div class="task-detail"><div>${actionLine}${cache?.loading && !det ? '（拉取详情…）' : ''}</div>${diagHint}<div class="tech-line"><span>票号 <b>${esc(r.id)}</b></span><span>宿主机 <b>${esc(hostTxt(r.host))}</b></span><span>执行器 <b>${esc(execPill(r.executor, r.mv, r.th))}</b></span><span>耗时 <b>${elapsedHtml(r.elapsed, HOT.has(r.state))}</b></span>${ageTag && ageTag !== '—' ? `<span>更新 <b>${esc(ageTag)}</b></span>` : ''}${r.iid != null ? `<span>关联 <b>#${esc(r.iid)}</b></span>` : ''}</div>${dispNote ? `<div style="font-size:12px;color:var(--muted)">轮次账本：${esc(dispNote)}</div>` : ''}${det?.mr_detail ? mrPreviewHTML(r, det.mr_detail, openMrFiles.has(r.id)) : ''}${gate ? gateBannerHTML(r, gate, openGates.has(r.id), dotTone) : ''}<div class="detail-foot"><span style="font-size:11.5px;color:var(--subtle)">分支 ${esc(r.branch || '—')}</span><span style="display:inline-flex;gap:10px">${extBtn}<button type="button" class="text-link" data-act="jump-ticket" data-id="${esc(r.id)}">查看流水 ↗</button></span></div></div>`;
 }
+let docScale = 100;
+const closedPlanWaves = new Set<string>();
 function docPreviewHTML(): string {
   if (!docPreview) return '';
   const note = docPreview.err ? `<p class="doc-err">${esc(docPreview.err)}</p>` : '';
-  return `<div class="modal-veil doc-veil"><section class="doc-pop" role="dialog" aria-modal="true" aria-label="${esc(docPreview.title)}"><div class="doc-pop-hd"><b>${esc(docPreview.title)}</b><button type="button" data-act="doc-close">${esc(t('close'))}</button></div>${note}<pre class="doc-pre">${esc(docPreview.text)}</pre></section></div>`;
+  const px = (12 * docScale / 100).toFixed(1);
+  return `<div class="modal-veil doc-veil"><section class="doc-pop" role="dialog" aria-modal="true" aria-label="${esc(docPreview.title)}"><div class="doc-pop-hd"><b>${esc(docPreview.title)}</b><div class="doc-zoom"><button type="button" data-act="doc-zoom" data-id="-15" aria-label="缩小字号">A-</button><button type="button" data-act="doc-zoom" data-id="reset">${docScale}%</button><button type="button" data-act="doc-zoom" data-id="15" aria-label="放大字号">A+</button><button type="button" data-act="doc-close">${esc(t('close'))}</button></div></div>${note}<pre style="font-size:${px}px" class="doc-pre">${esc(docPreview.text)}</pre></section></div>`;
 }
 let selectedStream: string | null = null, panoramaTicket: string | null = null;
 let progressTicket: string | null = null;
@@ -320,7 +326,7 @@ function canvasHTML(s: Snap): string {
   if (!wideSurface() || s.unbound) return '';
   const scoped = canvasRows(s, showHistory);
   const streams = streamsOf(s, scoped), streamId = streams.some((stream) => stream.id === selectedStream) ? selectedStream : null;
-  return `${overviewControls(streams, streamId, lang, showHistory, historyTicketCount(s))}${panoramaHTML(s, scoped, streams, streamId, tab === 0 && drawerOpen ? panoramaTicket ?? undefined : undefined, lang, showHistory)}`;
+  return `${overviewControls(streams, streamId, lang, showHistory, historyTicketCount(s))}${panoramaHTML(s, scoped, streams, streamId, expandedCards, lang, showHistory, { expanded: expandedCards, flashId: flashTicketId, detailOf: (row) => taskDetailHTML(row) })}`;
 }
 function overview(s: Snap, rows: Row[]): string {
   if (s.unbound) {
@@ -331,14 +337,14 @@ function overview(s: Snap, rows: Row[]): string {
   const wide = wideSurface();
   const scoped = canvasRows(s, showHistory);
   const streams = streamsOf(s, scoped), streamId = streams.some((stream) => stream.id === selectedStream) ? selectedStream : null;
-  const active = scoped.find((r) => r.id === panoramaTicket && (streamId === null || r.streamId === streamId));
+  const active = !wide ? scoped.find((r) => r.id === panoramaTicket && (streamId === null || r.streamId === streamId)) : undefined;
   return overviewHTML(s, rows, {
     lang, t, showDone, guardPinned, debtOpen, briefOpen, showRel, openTasks, docButtons: stateDocButtons(s), streamId, taskDetailHTML,
     canLink, connLost: connState !== 'ok', todayLabel: lang === 'zh' ? '今日推进' : 'Moved today', workloadOpen, parkedOpen,
     controls: wide ? '' : overviewControls(streams, streamId, lang, showHistory, historyTicketCount(s)), panorama: null,
     selectedDetail: active ? panoramaDetailHTML(active) : '',
-    runtime: runtimeHTML(s, progressRows(s, showHistory), { lang, openTasks, taskDetailHTML, streamId, showHistory, progressTicket }),
-    routes: wide ? '' : routeStagesHTML(scoped, streamId),
+    runtime: runtimeHTML(s, progressRows(s, showHistory), { lang, openTasks, taskDetailHTML, streamId, showHistory, progressTicket, wide }),
+    routes: routeStagesHTML(scoped, streamId, s.plan?.streams),
   });
 }
 function viewHTML(rows: Row[]): string {
@@ -347,7 +353,7 @@ function viewHTML(rows: Row[]): string {
     const feed = visibleBulletinsOf(last, rows);
     const emptyDigestMsg = !showDone && feed.hiddenFeedCount > 0 ? `${esc(t('feedFold'))} ${feed.hiddenFeedCount} ${esc(t('feedFoldTail'))}` : esc(t('digestEmpty'));
     body = boardHTML(last, rows, { lang, t, showDone, boardView, boardFilter, boardTicket, boardLimit, openMs, openStream, feed, emptyDigestMsg });
-  } else if (tab === 1) body = planHTML(last, rowsOf(last, true));
+  } else if (tab === 1) body = planHTML(last, rowsOf(last, true), closedPlanWaves);
   else if (tab === 3) body = scoreHTML(last, rows, { lang, t, scoreMode, showLegacy, scoreKey, scoreHost, openDims });
   else if (tab === 4) body = policyHTML(last, rawCfgOpen, t, showDrafts);
   else body = overview(last, rows);
@@ -394,7 +400,7 @@ function render(): void {
   const nextCanvas = canvasHTML(last);
   if (nextCanvas !== lastCanvasHtml) { lastCanvasHtml = nextCanvas; replaceScrollContent(canvasEl, nextCanvas); }
   panCtrl.mount(wide && !last.unbound ? canvasEl.querySelector<HTMLElement>('.pan-viewport') : null);
-  panCtrl.highlightTicket(tab === 0 && drawerOpen ? panoramaTicket : null);
+  if (wide && !last.unbound) requestAnimationFrame(() => panCtrl.syncWires());
   const nextWizard = wizardHTML(last, wizard, rowsOf(last, true));
   if (nextWizard !== lastWizardHtml) { lastWizardHtml = nextWizard; wizardRootEl.innerHTML = nextWizard; }
   const nextDoc = docPreviewHTML();
@@ -533,10 +539,42 @@ function closeTopLayer(): boolean {
   if (wizard.planOpen) { wizard = reduceWizard(wizard, 'plan-close', '', last, rowsOf(last)); return true; }
   if (wizard.open) { wizard = reduceWizard(wizard, 'wizard-close', '', last, rowsOf(last)); return true; }
   if (docPreview) { docPreview = null; docSeq += 1; return true; }
+  if (expandedCards.size > 0) { expandedCards.clear(); panoramaTicket = null; setTimeout(() => panCtrl.syncWires(), 240); return true; }
   if (panoramaTicket) { panoramaTicket = null; return true; }
   if (hostPopOpen || wsPopOpen) { hostPopOpen = false; wsPopOpen = false; return true; }
   return false;
 }
+function jumpToCanvasTicket(id: string): void {
+  const inScope = canvasRows(last, showHistory).find((row) => row.id === id);
+  const target = inScope ?? rowsOf(last, true).find((row) => row.id === id);
+  if (!target) return;
+  if (!inScope) showHistory = true;
+  if (selectedStream !== null && target.streamId !== selectedStream) selectedStream = null;
+  expandedCards.add(id);
+  panoramaTicket = id;
+  flashTicketId = id;
+  if (flashTimer) clearTimeout(flashTimer);
+  flashTimer = setTimeout(() => { flashTicketId = null; }, 950);
+  if (!detailCache.get(id)?.data && !detailCache.get(id)?.loading) void loadDetail(id);
+  else render();
+  requestAnimationFrame(() => { panCtrl.focusTicket(id); panCtrl.syncWires(); });
+  setTimeout(() => panCtrl.syncWires(), 240);
+}
+board.addEventListener('mouseover', (e: MouseEvent): void => {
+  if (!wideSurface()) return;
+  const el = e.target instanceof Element ? e.target.closest<HTMLElement>('.war-tile[data-card-id], [data-hover-ticket], [data-hover-stream]') : null;
+  if (!el) return;
+  const tid = el.dataset.cardId || el.dataset.hoverTicket;
+  if (tid) { panCtrl.highlightDeps(tid); return; }
+  if (el.dataset.hoverStream) panCtrl.highlightStream(el.dataset.hoverStream);
+});
+board.addEventListener('mouseout', (e: MouseEvent): void => {
+  if (!wideSurface()) return;
+  const el = e.target instanceof Element ? e.target.closest<HTMLElement>('.war-tile[data-card-id], [data-hover-ticket], [data-hover-stream]') : null;
+  if (!el) return;
+  if (e.relatedTarget instanceof Node && el.contains(e.relatedTarget)) return;
+  panCtrl.highlightDeps(null);
+});
 window.addEventListener('keydown', (ev: KeyboardEvent): void => {
   if (ev.key !== 'Escape' || !closeTopLayer()) return;
   ev.preventDefault();
@@ -545,6 +583,7 @@ window.addEventListener('keydown', (ev: KeyboardEvent): void => {
 board.addEventListener('click', (ev: MouseEvent): void => {
   const t = ev.target;
   if (!(t instanceof Element)) return;
+  if (t.closest('.wt-detail') && !t.closest('button')) return;
   if (t.classList.contains('modal-veil')) {
     if (t.classList.contains('doc-veil')) { docPreview = null; docSeq += 1; }
     else if (t.classList.contains('wizard-veil')) wizard = reduceWizard(wizard, 'wizard-close', '', last, rowsOf(last));
@@ -579,8 +618,23 @@ board.addEventListener('click', (ev: MouseEvent): void => {
     void copyLaunchCommand(command).then((notice) => { wizard.notice = notice; render(); });
     return;
   }
-  if (act.startsWith('wizard-') || act === 'plan-preview' || act === 'plan-close') {
+  if (act.startsWith('wizard-') || act === 'plan-preview' || act === 'plan-close' || act === 'plan-zoom') {
     wizard = reduceWizard(wizard, act, btn.dataset.id ?? '', last, rowsOf(last)); render(); return;
+  }
+  if (act === 'plan-wave-toggle') {
+    const w = btn.dataset.wave ?? '';
+    if (w) { if (closedPlanWaves.has(w)) closedPlanWaves.delete(w); else closedPlanWaves.add(w); render(); }
+    return;
+  }
+  if (act === 'plan-waves-all') {
+    closedPlanWaves.clear();
+    if (btn.dataset.id === 'collapse') for (const w of Object.keys(last.plan?.wave_slots ?? {})) closedPlanWaves.add(w);
+    render(); return;
+  }
+  if (act === 'doc-zoom') {
+    const d = Number(btn.dataset.id);
+    docScale = btn.dataset.id === 'reset' ? 100 : Math.max(75, Math.min(160, docScale + (Number.isFinite(d) ? d : 0)));
+    render(); return;
   }
   if (act === 'theme') {
     themePref = themePref === 'auto' ? 'light' : themePref === 'light' ? 'dark' : 'auto';
@@ -621,6 +675,7 @@ board.addEventListener('click', (ev: MouseEvent): void => {
   }
   if (act === 'pan-history') { showHistory = !showHistory; if (!showHistory) progressTicket = null; panCtrl.reset(); render(); return; }
   if (act === 'pan-fit') { panCtrl.fit(true); return; }
+  if (act === 'pan-focus-active') { panCtrl.focusActiveWave(); return; }
   if (act === 'pan-zoom-in') { panCtrl.zoom(1.18); return; }
   if (act === 'pan-zoom-out') { panCtrl.zoom(1 / 1.18); return; }
   if (act === 'pan-zoom-100') { panCtrl.reset100(); return; }
@@ -632,6 +687,18 @@ board.addEventListener('click', (ev: MouseEvent): void => {
   }
   if (act === 'pan-ticket') {
     const id = btn.dataset.id ?? '';
+    if (wideSurface() && btn.closest('.panorama')) {
+      if (expandedCards.has(id)) { expandedCards.delete(id); render(); }
+      else {
+        expandedCards.add(id);
+        panoramaTicket = id;
+        if (!detailCache.get(id)?.data && !detailCache.get(id)?.loading) void loadDetail(id);
+        else render();
+      }
+      setTimeout(() => panCtrl.syncWires(), 240);
+      return;
+    }
+    if (wideSurface()) { jumpToCanvasTicket(id); return; }
     const r = canvasRows(last, showHistory).find((row) => row.id === id);
     if (!r) return;
     if (selectedStream !== null && r.streamId !== selectedStream) selectedStream = r.streamId;
@@ -668,6 +735,7 @@ board.addEventListener('click', (ev: MouseEvent): void => {
   if (act === 'progress-ticket') {
     const id = btn.dataset.id;
     if (!id) return;
+    if (wideSurface()) { jumpToCanvasTicket(id); return; }
     progressTicket = progressTicket === id ? null : id;
     if (progressTicket && !detailCache.get(id)?.data && !detailCache.get(id)?.loading) void loadDetail(id);
     else render();

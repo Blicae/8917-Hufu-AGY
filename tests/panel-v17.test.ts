@@ -73,9 +73,9 @@ test('panorama and route chips default to the active plan and can reveal older t
   assert.deepEqual(canvasRows(snap, true).map((row) => row.id), ['T-A', 'T-OLD', 'T-HIST']);
   const hidden = panoramaHTML(snap, all, streamsOf(snap, all), null, undefined, 'zh');
   assert.match(hidden, /data-id="T-A"/);
-  assert.match(hidden, /class="pan-col-tag">W2</);
-  assert.match(hidden, /<svg class="pan-wires"/);
-  assert.doesNotMatch(hidden, /T-OLD|T-HIST|>W1</);
+  assert.match(hidden, /data-wave-key="W2"[\s\S]*第二波/);
+  assert.match(hidden, /<svg class="conduit-svg pan-wires"/);
+  assert.doesNotMatch(hidden, /T-OLD|T-HIST|data-wave-key="W1"/);
   const shown = panoramaHTML(snap, all, streamsOf(snap, all), null, undefined, 'zh', true);
   assert.match(shown, /T-OLD/);
   assert.match(shown, /T-HIST/);
@@ -86,8 +86,9 @@ test('panorama and route chips default to the active plan and can reveal older t
   snap.plan_scope = { scoped: true, member_ids: ['T-A'], history: { done_total: 242, done_outside: 240, live_outside: 3 } };
   assert.equal(historyTicketCount(snap), 243);
   const src = ui('panel.ts');
-  assert.match(src, /act === 'pan-ticket'[^]*?canvasRows\(last, showHistory\)\.find/);
-  assert.doesNotMatch(src, /pan-focus-active|camera\.|pointerover/);
+  assert.match(src, /act === 'pan-ticket'/);
+  assert.match(src, /act === 'pan-focus-active'/);
+  assert.doesNotMatch(src, /pointerover/);
 });
 
 test('crystal cells drop the merged glyph and fold finished history', () => {
@@ -128,10 +129,11 @@ test('crystal cells keep current merges and older unfinished tickets visible, an
   assert.match(html, /data-id="T-CURRENT"[^>]*><span class="dc-core core-merged"><\/span>/);
   assert.doesNotMatch(html, /data-id="T-OLD-DONE"/);
   const historical = progressRows(snap, true);
-  assert.match(runtimeHTML(snap, historical, { ...runtimeOpts, showHistory: true }), /data-act="progress-ticket" data-id="T-OLD-DONE" aria-expanded="false"/);
+  assert.match(runtimeHTML(snap, historical, { ...runtimeOpts, showHistory: true }), /data-act="progress-ticket" data-id="T-OLD-DONE" data-hover-ticket="T-OLD-DONE" aria-expanded="false"/);
   const requests: string[] = [];
   const state = {
     hostPopOpen: false, wsPopOpen: false, showHistory: true, progressTicket: null, detailCache: new Map(),
+    wideSurface: () => false,
     loadDetail: (id: string) => requests.push(id), render() {},
   };
   const click = delegatedClick(state);
@@ -144,8 +146,9 @@ test('crystal cells keep current merges and older unfinished tickets visible, an
   };
   const expanded = runtimeHTML(snap, historical, selected);
   const matrix = expanded.match(/<section class="matrix-panel">[^]*?<\/section>/)?.[0] ?? '';
-  assert.match(matrix, /data-id="T-OLD-DONE" aria-expanded="true"/);
+  assert.match(matrix, /data-id="T-OLD-DONE" data-hover-ticket="T-OLD-DONE" aria-expanded="true"/);
   assert.match(matrix, /<p>详情 · T-OLD-DONE<\/p>/);
+  assert.doesNotMatch(runtimeHTML(snap, historical, { ...selected, wide: true }), /详情 · T-OLD-DONE/);
   assert.doesNotMatch(runtimeHTML(snap, rows, { ...selected, showHistory: false }), /详情 · T-OLD-DONE/);
   click(cell);
   assert.equal(state.progressTicket, null);
@@ -177,45 +180,32 @@ test('overview leads with the campaign goal and folds workload plus parked ticke
   assert.doesNotMatch(html, /T-PARK/);
 });
 
-test('compute cluster shows live hosts and keeps golden templates out of the runtime', () => {
+test('runtime omits unstable host concurrency and external quota scraping while keeping local/remote crystal halos', () => {
   const snap = {
-    flying: [{ id: 'T-RUN', title: '在飞', state: 'running', host: 'lab' }],
+    flying: [
+      { id: 'T-LOC', title: '本机编码', state: 'running', host: 'local' },
+      { id: 'T-REM', title: '远端在飞', state: 'running', host: 'lab' },
+    ],
     host_health: {
       host: 'lab', sampled_at: '2026-12-03T00:00:00Z', mem_total_gib: 32, mem_avail_gib: 20, mem_used_pct: 37, cpu_cores: 8,
       load1: 1.5, load_ratio: 0.2, disk_avail_gib: 100, disk_used_pct: 40, in_flight: 1, recent_429_count_60s: 0, zone: 'green',
     },
+    telemetry: {
+      source: 'builtin-orca', stale: false, checked_at: '2026-12-03T00:00:00Z',
+      pools: { local: { pool: 'local', decision: 'ok', used_pct: 10, cap_pct: 80, hours_to_reset: 1 } },
+    },
     slots: [
       { id: 'a', label: '三路竞速分诊', summary: '', review_mode: 'dual', max_parallel: 3 },
-      { id: 'b', label: '并行补测', summary: '', review_mode: 'dual', max_parallel: 2 },
-      { id: 'c', label: '安全重构守卫', summary: '', review_mode: 'single', max_parallel: 1 },
       { id: 'd', label: '标准特性双审', summary: '', review_mode: 'dual', max_parallel: 4 },
     ],
   } as Snap;
   const html = runtimeHTML(snap, rowsOf(snap), runtimeOpts);
-  assert.match(html, /执行主机与并发/);
-  assert.match(html, /负载 1.5/);
-  assert.match(html, /并发槽 1/);
-  assert.equal((html.match(/class="capacity-slot/g) ?? []).length, 1);
-  assert.doesNotMatch(html, /三路竞速分诊|并行补测|安全重构守卫|标准特性双审|GOLDEN_SLOTS/);
-});
-
-test('compute capacity keeps remote load from outside the selected plan', () => {
-  const snap = {
-    plan: { goal: '新计划', ticket_ids: ['T-NEW'] },
-    flying: [
-      { id: 'T-NEW', title: '新计划排队', state: 'queued', host: 'local' },
-      { id: 'T-OLD-RUN', title: '旧计划远端在飞', state: 'running', host: 'lab' },
-    ],
-    host_health: {
-      host: 'lab', sampled_at: '2026-12-03T00:00:00Z', mem_total_gib: 32, mem_avail_gib: 20, mem_used_pct: 37, cpu_cores: 8,
-      load1: 2.5, load_ratio: 0.3, disk_avail_gib: 100, disk_used_pct: 40, in_flight: 1, recent_429_count_60s: 0, zone: 'green',
-    },
-  } as Snap;
-  const html = runtimeHTML(snap, progressRows(snap, false), runtimeOpts);
-  const lab = html.match(/<article class="capacity-slot host-slot"><div><b>lab<\/b>[^]*?<\/article>/)?.[0] ?? '';
-  assert.match(lab, /负载 2.5/);
-  assert.match(lab, /在飞 1/);
-  assert.match(lab, /title="T-OLD-RUN"/);
+  assert.match(html, /class="dual-cell host-local"/);
+  assert.match(html, /class="dual-cell host-remote"/);
+  assert.match(html, /本机 1/);
+  assert.match(html, /远端 1/);
+  assert.doesNotMatch(html, /执行主机与并发|capacity-slot|外部额度池|Orca|三路竞速分诊|标准特性双审|GOLDEN_SLOTS/);
+  assert.doesNotMatch(ui('views-tabs.ts'), /['"`]Orca['"`]/);
 });
 
 test('critical context is not reported as calm and auto-opens the session guard', () => {
@@ -226,30 +216,22 @@ test('critical context is not reported as calm and auto-opens the session guard'
   assert.match(ui('panel.ts'), /guardPinned \?\? \(num0\(guard\.prior_debt\) > 0 \|\| band\.level === 'critical'\)/);
 });
 
-test('quota title reads the telemetry label and stays neutral when it is missing', () => {
-  const pools = { local: { pool: 'local', decision: 'ok', used_pct: 10, cap_pct: 80, hours_to_reset: 1 } };
-  const base = { source: 'builtin-orca', stale: false, checked_at: '2026-12-03T00:00:00Z', pools };
-  assert.match(runtimeHTML({ telemetry: base } as Snap, [], runtimeOpts), /外部额度池/);
-  assert.doesNotMatch(runtimeHTML({ telemetry: base } as Snap, [], runtimeOpts), /Orca/);
-  assert.match(runtimeHTML({ telemetry: { ...base, pools: {}, source_label: '' } } as Snap, [], runtimeOpts), /未接入额度计量/);
-  assert.match(runtimeHTML({ telemetry: { ...base, source_label: 'Custom' } } as Snap, [], runtimeOpts), /Custom/);
-  assert.match(runtimeHTML({ telemetry: { ...base, source_label: 'Orca' } } as Snap, [], runtimeOpts), /Orca/);
-  assert.doesNotMatch(ui('views-tabs.ts'), /['"`]Orca['"`]/);
-});
-
-test('active tasks sit above route progress and the merged seal stays off the timestamp', () => {
+test('V16 overview puts crystal matrix and live monitor above STAGE HUD without redundant full task dump', () => {
   const snap = {
     plan: { goal: '收复测试目标', ticket_ids: ['T-A'], streams: [{ id: 'alpha', label: '甲线' }] },
     flying: [{ id: 'T-A', title: '当前票', state: 'running', stream_id: 'alpha' }],
   } as Snap;
   const html = overview(snap);
-  const tasks = html.indexOf('活跃与今日任务');
+  const goal = html.indexOf('当前战役目标');
+  const matrix = html.indexOf('任务进度');
+  const live = html.indexOf('运行中任务');
   const routes = html.indexOf('路线推进');
-  assert.ok(tasks > html.indexOf('当前战役目标') && tasks < routes);
+  assert.ok(goal >= 0 && goal < matrix && matrix < live && live < routes);
+  assert.doesNotMatch(html, /活跃与今日任务/);
   const css = ui('panel.css');
-  assert.match(css, /\.seal-he, \.stage-mini-seal \{[^}]*left:\s*8px/);
+  assert.match(css, /\.task-row \.seal-he, \.fly-item \.seal-he \{[^}]*left:\s*8px/);
   assert.match(css, /\.task-main, \.fly-top \{[^}]*padding-left:\s*34px/);
-  assert.doesNotMatch(css, /\.seal-he, \.stage-mini-seal \{[^}]*right:\s*8px/);
+  assert.match(css, /\.war-tile\.anim-merged \.wt-r2 \{[^}]*padding-right:\s*30px/);
 });
 
 test('overlays close from the backdrop and from Escape', () => {
@@ -329,21 +311,26 @@ test('rules and templates use separate words, with drafts folded', () => {
   assert.doesNotMatch(plan, /先划分写集|CAP-KEEP/);
 });
 
-test('each plan stream has a progress bar and the feed opens on a timeline', () => {
-  const plan = planHTML({
-    plan: { goal: '目标', streams: [{ id: 'alpha', label: '甲线' }] },
+test('each plan stream has a progress bar, plan waves collapse, and the feed opens on a dated timeline', () => {
+  const planSnap = {
+    plan: { goal: '目标', streams: [{ id: 'alpha', label: '甲线' }], wave_slots: { '1': { label: '首波' } } },
     streams: [{ id: 'alpha', label: '甲线', merged: 1, total: 4 }],
-  } as Snap);
+  } as Snap;
+  const plan = planHTML(planSnap);
   assert.match(plan, /路线进度/);
   assert.match(plan, /class="stage-energy-bar stream-bar"/);
   assert.match(plan, /width:25%/);
-  const snap = { bulletin: [{ seq: 1, ts: new Date().toISOString(), ticket_id: 'T-1', host: 'local', executor: 'codex', level: 'info', text: '推进了一步', role: 'impl' }] } as Snap;
+  assert.match(plan, /data-act="plan-wave-toggle" data-wave="1" aria-expanded="true"/);
+  assert.match(planHTML(planSnap, [], new Set(['1'])), /data-act="plan-wave-toggle" data-wave="1" aria-expanded="false"/);
+  const snap = { bulletin: [{ seq: 1, ts: new Date().toISOString(), ticket_id: 'T-1', host: 'local', executor: 'codex', level: 'info', text: '推进了一步', role: 'impl', duration_ms: 90_000 }] } as Snap;
   const rows = rowsOf(snap);
   const feed = boardHTML(snap, rows, {
     lang: 'zh', t, boardTicket: null, boardView: 'stream', boardFilter: 'all', boardLimit: 40, showDone: true,
     openMs: new Set(), openStream: new Set(), feed: visibleBulletinsOf(snap, rows, true), emptyDigestMsg: '',
   });
   assert.match(feed, /class="diary-list timeline"/);
+  assert.match(feed, /class="tl-day-sep"><span>今天/);
+  assert.match(feed, /class="tl-rail-time"><b>\d{2}:\d{2}<\/b><small>/);
   assert.match(feed, /时间轴/);
   assert.match(ui('panel.ts'), /let boardView: 'stream' \| 'digest' = 'stream'/);
   assert.match(ui('panel.css'), /\.diary-list\.timeline \{[^}]*border-left:/);
@@ -362,20 +349,27 @@ test('a zero-sample host does not fall back to the whole-repo scorecard', () => 
   assert.doesNotMatch(html, /UNIQUE-ALL/);
 });
 
-test('policy order, drift banner, and the autopilot term follow the snapshot', () => {
-  const html = policyHTML({
+test('policy order, Orca-free routing hint, drift banner, and the autopilot term follow the snapshot', () => {
+  const baseSnap = {
     executors: {
       coding: ['writer'], review: ['reader'],
       coding_tiers: { tier1: ['writer'], tier2: ['standby'], escalation: ['last'] },
       review_tiers: { tier1: ['reader'] },
     },
     routing: { strategy: 'static', soft_cap_pct: 70, urgent_weight_exp: 1.4, on_all_capped: 'freeze', stale_policy: 'ignore' },
-  } as Snap, false, t);
-  const codes = html.indexOf('谁来写代码');
-  const reviews = html.indexOf('谁来独立把关');
-  assert.ok(codes >= 0 && codes < html.indexOf('梯队一') && html.indexOf('梯队一') < reviews);
-  assert.ok(reviews < html.indexOf('把关一'));
-  assert.match(html, /紧急指数 1.4 · 软顶 70%/);
+  } as Snap;
+  const noTel = policyHTML(baseSnap, false, t);
+  const codes = noTel.indexOf('谁来写代码');
+  const reviews = noTel.indexOf('谁来独立把关');
+  assert.ok(codes >= 0 && codes < noTel.indexOf('梯队一') && noTel.indexOf('梯队一') < reviews);
+  assert.ok(reviews < noTel.indexOf('把关一'));
+  assert.match(noTel, /无需外部额度/);
+  assert.doesNotMatch(noTel, /紧急指数|软顶/);
+  const withTel = policyHTML({
+    ...baseSnap,
+    telemetry: { source: 'builtin', stale: false, checked_at: '2026-12-04T00:00:00Z', pools: { writer: { pool: 'writer', decision: 'ok', used_pct: 20, cap_pct: 70, hours_to_reset: 2 } } },
+  }, false, t);
+  assert.match(withTel, /紧急指数 1.4 · 软顶 70%/);
   const src = ui('panel.ts');
   assert.match(src, /connEl\.className = 'conn-banner drift-banner'/);
   assert.match(src, /mcp_drift\?\.stale/);

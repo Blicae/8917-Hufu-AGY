@@ -137,7 +137,7 @@ test('wide panorama and 428px sidebar share five read-only tabs and a surface sw
   for (const label of ['总览', '计划书', '战报', '评分', '策略']) assert.match(src, new RegExp(label));
 });
 
-test('runtime overview uses real ticket cells, live hosts and a separate route stage', () => {
+test('runtime overview uses V16 crystal cells, omits unstable host/quota cards, and renders STAGE HUD routes', () => {
   const snap: Snap = {
     flying: [{ id: 'T-RUN', title: '本机编码', state: 'running', host: 'local' }, { id: 'T-REV', title: '远端审校', state: 'reviewing', host: 'builder' }],
     done: [{ id: 'T-OK', title: '已合任务', state: 'merged', host: 'local' }],
@@ -147,18 +147,20 @@ test('runtime overview uses real ticket cells, live hosts and a separate route s
   const rows = rowsOf(snap);
   const html = runtimeHTML(snap, rows, { lang: 'zh', openTasks: new Set(), taskDetailHTML: () => '', streamId: null });
   const routes = routeStagesHTML(rows, null);
-  for (const label of ['任务进度', '运行中任务', '执行主机与并发', '外部额度池']) assert.match(html, new RegExp(label));
-  assert.doesNotMatch(html, /战果消除|COMBO|实时在飞监视器|算力集群|>Orca</);
-  assert.match(html, /class="dual-grid host-local"/);
-  assert.match(html, /class="dual-grid host-remote"/);
-  assert.match(html, /data-act="progress-ticket" data-id="T-RUN"/);
+  for (const label of ['任务进度', '运行中任务', '本机 2', '远端 1']) assert.match(html, new RegExp(label));
+  assert.doesNotMatch(html, /战果消除|COMBO|实时在飞监视器|算力集群|执行主机与并发|外部额度池|>Orca</);
+  assert.match(html, /class="dual-cell host-local"/);
+  assert.match(html, /class="dual-cell host-remote"/);
+  assert.match(html, /data-act="progress-ticket" data-id="T-RUN" data-hover-ticket="T-RUN"/);
   assert.match(html, /data-act="detail" data-id="T-RUN"/);
   assert.doesNotMatch(html, /data-act="ov-stream"/);
   assert.match(routes, /路线推进/);
+  assert.match(routes, /camp-stage-card/);
+  assert.match(routes, /stage-wave-nodes/);
   assert.match(routes, /data-act="ov-stream"/);
 });
 
-test('free-drag sandbox renders sorted wave headers, stream lanes, readable cards and DAG wires', () => {
+test('V16 free-drag sandbox renders wave chassis, borderless war-tiles, inline expansion and DAG wires', () => {
   const snap: Snap = { flying: [
     { id: 'T-2', title: '对照<&', stream_id: 'alpha', state: 'running', wave: 4, executor: 'codex', depends_on: ['T-1'] },
     { id: 'T-3', stream_id: 'alpha', state: 'reviewing', wave: 4 },
@@ -166,31 +168,35 @@ test('free-drag sandbox renders sorted wave headers, stream lanes, readable card
   ] };
   const streams = [{ id: 'alpha', label: '甲线', merged: 1, total: 3 }, { id: 'beta', label: '乙线', merged: 0, total: 1 }];
   const html = panoramaHTML(snap, rowsOf(snap), streams, null, 'T-2', 'zh');
-  assert.match(html, /class="pan-col-tag">W2<.*class="pan-col-tag">W4</s);
-  assert.match(html, /甲线.*1\/3/s);
-  assert.match(html, /data-id="T-2"[^>]*aria-expanded="true"/);
-  assert.match(html, /<code class="tk-id">T-2<\/code>.*codex.*对照&lt;&amp;/s);
-  assert.match(html, /<svg class="pan-wires"/);
+  assert.match(html, /data-wave-key="W2"[\s\S]*第二波[\s\S]*data-wave-key="W4"[\s\S]*第四波/);
+  assert.match(html, /甲线/);
+  assert.match(html, /class="war-tile [^"]*is-open" data-card-id="T-2"[^>]*aria-expanded="true"/);
+  assert.match(html, /class="acc open"[\s\S]*class="wt-detail"/);
+  assert.match(html, /class="wt-id">T-2<\/span>.*codex.*对照&lt;&amp;/s);
+  assert.match(html, /<svg class="conduit-svg pan-wires"/);
   assert.match(html, /class="pan-wire dep [^"]*wire-hi" data-from="T-1" data-to="T-2"/);
-  assert.match(html, /class="pan-hud"[^>]*>.*data-act="pan-fit".*data-act="pan-zoom-in"/s);
+  assert.match(html, /class="cam-ctrl pan-hud"[^>]*>.*data-act="pan-fit".*data-act="pan-focus-active".*data-act="pan-zoom-in"/s);
   assert.match(html, /Plan → Stream → Wave → Ticket/);
   assert.doesNotMatch(html, /<input\b|<select\b|<textarea\b|<form\b/);
-  assert.doesNotMatch(panoramaHTML(snap, rowsOf(snap), streams, 'beta', undefined, 'zh'), />W4<|T-2|甲线/);
+  assert.doesNotMatch(panoramaHTML(snap, rowsOf(snap), streams, 'beta', undefined, 'zh'), /data-wave-key="W4"|T-2|甲线/);
 });
 
-test('428px layout removes the canvas and drawer toggle while wide ticket details open in the sidebar', () => {
+test('428px layout hides canvas while wide mode expands V16 war-tiles in place with lineage highlight', () => {
   const css = readFileSync(new URL('../src/ui/panel.css', import.meta.url), 'utf8');
   const src = readFileSync(new URL('../src/ui/panel.ts', import.meta.url), 'utf8');
   assert.match(css, /\.surface-narrow \.canvas-pane, \.surface-narrow \.drawer-ear \{[^}]*display: none !important;[^}]*width: 0;/);
   assert.match(css, /\.side-drawer \{[^}]*width: 100%;[^}]*max-width: 100%;/);
   assert.match(css, /\.pan-viewport \{[^}]*cursor: grab;/);
   assert.match(css, /\.pan-wires \{[^}]*pointer-events: none;/);
+  assert.match(css, /\.war-tile \{[^}]*border:\s*1px solid var\(--border\);/);
+  assert.match(css, /body\.hovering-deps \.war-tile:not\(\.dep-related\) \{[^}]*opacity:\s*\.34/);
   assert.doesNotMatch(css, /\.pan-toolbar/);
   const canvas = src.match(/function canvasHTML\([^]*?\n\}/)?.[0] ?? '';
   assert.doesNotMatch(canvas, /panoramaDetailHTML/);
-  assert.match(src, /selectedDetail: active \? panoramaDetailHTML\(active\)/);
-  assert.match(src, /routes: wide \? '' : routeStagesHTML/);
-  assert.match(src, /panoramaTicket = id; drawerOpen = true; tab = 0;/);
+  assert.match(canvas, /expanded:\s*expandedCards/);
+  assert.match(src, /routes:\s*routeStagesHTML\(scoped, streamId, s\.plan\?\.streams\)/);
+  assert.match(src, /function jumpToCanvasTicket/);
+  assert.match(src, /panCtrl\.highlightDeps/);
   assert.match(src, /id="doc-root"/);
   assert.match(src, /docRootEl\.innerHTML = nextDoc/);
   assert.doesNotMatch(src.match(/function viewHTML\([^]*?\n\}/)?.[0] ?? '', /body \+ docPreviewHTML/);
@@ -206,7 +212,7 @@ test('unchanged document previews survive polling renders without DOM replacemen
   assert.match(render, /if \(nextCanvas !== lastCanvasHtml\)/);
 });
 
-test('slot cards show configured capacity without copying one busy ticket into every slot', () => {
+test('runtime overview keeps golden templates and unstable host capacity panels out of overview', () => {
   const snap: Snap = {
     flying: [{ id: 'T-ONE', title: '唯一在飞任务', state: 'running', host: 'local' }],
     slots: [
@@ -215,11 +221,10 @@ test('slot cards show configured capacity without copying one busy ticket into e
     ],
   };
   const html = runtimeHTML(snap, rowsOf(snap), { lang: 'zh', openTasks: new Set(), taskDetailHTML: () => '', streamId: null });
-  assert.equal((html.match(/class="capacity-slot/g) ?? []).length, 1);
-  assert.equal((html.match(/busy-loc/g) ?? []).length, 1);
-  assert.doesNotMatch(html, /1\/4 槽|1\/2 槽|插槽甲|插槽乙|并行上限 4|容量 4 槽/);
-  assert.match(html, /执行主机与并发/);
-  assert.match(html, /在飞 1/);
+  assert.doesNotMatch(html, /capacity-slot|执行主机与并发|外部额度池|插槽甲|插槽乙/);
+  assert.match(html, /class="dual-cell host-local"/);
+  assert.match(html, /本机 1/);
+  assert.match(html, /1 执行中/);
 });
 
 test('route policy never infers rescue tiers from list position or a session pin', () => {

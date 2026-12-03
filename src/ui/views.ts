@@ -631,8 +631,7 @@ export function overviewHTML(s: Snap, rows: Row[], opts: OverviewOptions): strin
   const workloadOpen = opts.workloadOpen === true;
   const head = `${opts.selectedDetail ?? ''}<header class="campaign-goal"><small>当前战役目标</small><h2>${goalText}</h2>${trackerBindingHTML(s, lang, opts.canLink)}</header>
 <div class="workload-fold"><button type="button" class="workload-sum" data-act="workload" aria-expanded="${workloadOpen ? 'true' : 'false'}">今日工作量摘要 ${workloadOpen ? '▴' : '▾'}</button><div class="acc ${workloadOpen ? 'open' : ''}"><div class="acc-in">${todayWorkloadHTML(s, rows, lang)}</div></div></div>${apBar}${note ? `<p class="editorial-lead">${note}</p>` : ''}`;
-  const taskThenRoutes = `<section class="waves-sec">${opts.controls}${bodyWaves}</section>${opts.routes ?? ''}`;
-  if (opts.runtime) return `${head}${opts.runtime}${decisionCard}${releaseHTML(s.release, showRel)}${taskThenRoutes}`;
+  if (opts.runtime) return `${head}${opts.runtime}${decisionCard}${releaseHTML(s.release, showRel)}${opts.controls ? `<section class="waves-sec">${opts.controls}</section>` : ''}${opts.routes ?? ''}`;
   return `${head}<div class="nums-row"><div class="num-item"><span class="num-val accent">${activeTracks}</span><span class="num-lbl">${esc(t('parallel'))}</span></div><div class="num-item"><span class="num-val">${readyTracks}</span><span class="num-lbl">${esc(t('readyMerge'))}</span></div><div class="num-item" title="${esc(`${t('cum')} ${totalN}`)}"><span class="num-val">${todayN}</span><span class="num-lbl">${esc(opts.todayLabel)}</span></div><div class="num-item"><span class="num-val ${band.level === 'critical' ? 'err' : band.level === 'warn' ? 'warn' : ''}">${comp} ${esc(t('times'))}</span><span class="num-lbl">${esc(t('compacts'))}</span></div></div>
 ${guardShell}${decisionCard}${releaseHTML(s.release, showRel)}
 <section class="waves-sec">${opts.controls}${bodyWaves}</section>`;
@@ -677,10 +676,15 @@ type BoardOptions = {
   openMs: ReadonlySet<string>; openStream: ReadonlySet<number>;
   emptyDigestMsg: string; feed: ReturnType<typeof visibleBulletinsOf>;
 };
+function actorCls(name: string, host?: string | null): string {
+  if (/主会话|工作流/.test(name)) return 'ac-host';
+  if (/虎符/.test(name)) return 'ac-hufu';
+  return host && host !== 'local' ? 'ac-remote' : 'ac-local';
+}
 function flowHTML(b: Bulletin): string {
   const from = b.actor_from || (b.role === 'impl' || b.role === 'review' ? b.executor || hostTxt(b.host) : '虎符引擎');
   const to = b.actor_to || (b.role === 'impl' || b.role === 'review' ? '主会话' : hostTxt(b.host));
-  return `<span class="flow-pill">[${esc(from)} ──▶ ${esc(to)}]</span>`;
+  return `<span class="route-chain"><span class="actor-chip ${actorCls(from, b.host)}">${esc(from)}</span><span class="route-arr">──▶</span><span class="actor-chip ${actorCls(to, b.host)}">${esc(to)}</span></span>`;
 }
 export function boardHTML(s: Snap, rows: Row[], opts: BoardOptions): string {
   const { lang, t, boardTicket, boardView, boardFilter, boardLimit, showDone, openMs, openStream, emptyDigestMsg } = opts;
@@ -736,6 +740,17 @@ export function boardHTML(s: Snap, rows: Row[], opts: BoardOptions): string {
 
   const filtered = visibleB.filter((b) => matchFilter(b, rowById.get(b.ticket_id)));
   const shownStream = filtered.slice(0, boardLimit);
+  const nowDay = new Date();
+  const yestDay = new Date(nowDay.getFullYear(), nowDay.getMonth(), nowDay.getDate() - 1);
+  const dayKeyOf = (iso: string): string => {
+    const d = new Date(iso);
+    if (Number.isNaN(d.getTime())) return '未知日期';
+    const md = `${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+    if (d.getFullYear() === nowDay.getFullYear() && d.getMonth() === nowDay.getMonth() && d.getDate() === nowDay.getDate()) return `今天 · ${md}`;
+    if (d.getFullYear() === yestDay.getFullYear() && d.getMonth() === yestDay.getMonth() && d.getDate() === yestDay.getDate()) return `昨天 · ${md}`;
+    return `${d.getFullYear()}-${md}`;
+  };
+  let lastDay = '';
   const listHtml = shownStream.map((b) => {
     const seq = num0(b.seq), open = openStream.has(seq), isModel = b.role === 'impl' || b.role === 'review';
     const r = rowById.get(b.ticket_id);
@@ -743,7 +758,11 @@ export function boardHTML(s: Snap, rows: Row[], opts: BoardOptions): string {
     const tok = tokenPair(b.input_tokens, b.output_tokens);
     const brief = [b.duration_ms != null ? `耗时 ${durMs(b.duration_ms)}` : '', tok || (b.label || '引擎动作')].filter(Boolean).join(' · ');
     const ledger = ledgerBoxHTML({ role: b.role, isEngine: !isModel, actionType: b.label, durMs: b.duration_ms, inT: b.input_tokens, outT: b.output_tokens, cacheT: b.cache_read_tokens, trace: `${b.ticket_id} · ${execPill(b.executor, b.model_version, b.thinking)}`, receipt: b.detail || b.text });
-    return `<article class="diary-item" data-tone="${sp.cls}"><div class="diary-eyebrow"><span class="st-pill ${sp.cls}">${esc(b.label || sp.text)}</span><span>#${seq} · ${esc(clock(b.ts))} · <code class="tk-id">${esc(b.ticket_id)}</code> · ${esc(hostTxt(b.host))}</span>${flowHTML(b)}</div><div class="diary-headline">${clean(rawTitle(b.title || b.ticket_id))}</div><div class="diary-summary">${clean(b.text)}</div><div class="diary-foot"><button type="button" data-act="tl" data-seq="${seq}">${open ? '收起完整回执' : `${esc(brief)} · 展开完整回执`}</button><button type="button" data-act="ftk" data-id="${esc(b.ticket_id)}">${boardTicket === b.ticket_id ? '显示全部' : `仅看 ${esc(b.ticket_id)}`}</button></div><div class="acc ${open ? 'open' : ''}"><div class="acc-in">${open ? ledger : ''}</div></div></article>`;
+    const day = dayKeyOf(b.ts);
+    const sep = day !== lastDay ? `<div class="tl-day-sep"><span>${esc(day)}</span></div>` : '';
+    lastDay = day;
+    const railTime = `<div class="tl-rail-time"><b>${esc(clock(b.ts))}</b>${b.duration_ms != null ? `<small>${esc(durMs(b.duration_ms))}</small>` : ''}</div>`;
+    return `${sep}<article class="diary-item bulletin-card${open ? ' is-open' : ''}" data-tone="${sp.cls}">${railTime}<div class="diary-eyebrow">${flowHTML(b)}<span class="bc-meta">#${seq}</span></div><div class="diary-headline"><span class="st-pill ${sp.cls}">${esc(b.label || sp.text)}</span> ${clean(rawTitle(b.title || b.ticket_id))}</div><div class="diary-summary">${clean(b.text)}</div><div class="diary-foot"><button type="button" data-act="tl" data-seq="${seq}">${open ? '收起完整回执 ▴' : `${esc(brief)} · 展开完整回执 ▾`}</button><span class="bc-foot-acts">${r ? `<button type="button" class="plan-md-chip" data-act="pan-ticket" data-id="${esc(b.ticket_id)}" data-hover-ticket="${esc(b.ticket_id)}">⌖ 定位卡片</button>` : ''}<button type="button" data-act="ftk" data-id="${esc(b.ticket_id)}">${boardTicket === b.ticket_id ? '显示全部' : `仅看 ${esc(b.ticket_id)}`}</button></span></div><div class="acc ${open ? 'open' : ''}"><div class="acc-in">${open ? ledger : ''}</div></div></article>`;
   }).join('');
   const moreHtml = filtered.length > boardLimit ? `<button type="button" class="more-btn" data-act="bmore">加载更多 (${filtered.length - boardLimit})</button>` : '';
   return `<div><h2 class="sec-title">${esc(t('waterfall'))} · ${visibleB.length}</h2><div class="board-sub" style="margin-top:4px">${esc(subParts || '暂无流水')}</div></div>${switchBar}${stateFilterBar}<div class="diary-list timeline">${listHtml || `<p class="empty">${!showDone && hiddenFeedCount > 0 ? `${esc(t('feedFold'))} ${hiddenFeedCount} ${esc(t('feedFoldTail'))}` : esc(t('feedEmpty'))}</p>`}</div>${moreHtml}`;

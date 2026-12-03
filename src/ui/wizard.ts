@@ -3,10 +3,11 @@ import { clean, esc, hostTxt, num0, type Row, type Snap } from './views.ts';
 export type WizardState = {
   open: boolean; planOpen: boolean; step: 1 | 2 | 3;
   slotId: string; capsuleIds: string[]; pool: string; notice: string;
+  planScale?: number;
 };
 
 export function createWizardState(): WizardState {
-  return { open: false, planOpen: false, step: 1, slotId: '', capsuleIds: [], pool: '', notice: '' };
+  return { open: false, planOpen: false, step: 1, slotId: '', capsuleIds: [], pool: '', notice: '', planScale: 100 };
 }
 
 export function poolOptions(s: Snap, rows: Row[]): Array<{ id: string; label: string; detail: string }> {
@@ -75,6 +76,12 @@ export function reduceWizard(state: WizardState, act: string, value: string, s: 
   if (act === 'wizard-close') return { ...next, open: false, planOpen: false };
   if (act === 'plan-preview') return { ...next, planOpen: !state.planOpen };
   if (act === 'plan-close') return { ...next, planOpen: false };
+  if (act === 'plan-zoom') {
+    const cur = state.planScale ?? 100;
+    const delta = Number(value);
+    const planScale = value === 'reset' ? 100 : Math.max(75, Math.min(160, cur + (Number.isFinite(delta) ? delta : 0)));
+    return { ...next, planScale };
+  }
   if (act === 'wizard-slot') return { ...next, slotId: value, step: 2 };
   if (act === 'wizard-capsule') {
     next.capsuleIds = next.capsuleIds.includes(value) ? next.capsuleIds.filter((id) => id !== value) : [...next.capsuleIds, value];
@@ -90,12 +97,13 @@ export function reduceWizard(state: WizardState, act: string, value: string, s: 
   return next;
 }
 
-function previewHTML(s: Snap, rows: Row[] = []): string {
-  return `<div class="modal-veil"><section class="plan-modal" role="dialog" aria-modal="true" aria-label="计划书只读预览"><header><div><small>计划书 · 只读预览</small><h2>${esc(s.plan?.goal || '计划书')}</h2></div><button type="button" data-act="plan-close">关闭</button></header><pre>${esc(planDocumentText(s, rows))}</pre><footer>仅展示快照中的计划资料，不写入仓库。</footer></section></div>`;
+function previewHTML(s: Snap, rows: Row[] = [], scale = 100): string {
+  const px = (12 * scale / 100).toFixed(1);
+  return `<div class="modal-veil"><section class="plan-modal" role="dialog" aria-modal="true" aria-label="计划书只读预览"><header><div><small>计划书 · 只读预览</small><h2>${esc(s.plan?.goal || '计划书')}</h2></div><div class="doc-zoom"><button type="button" data-act="plan-zoom" data-id="-15" aria-label="缩小字号">A-</button><button type="button" data-act="plan-zoom" data-id="reset" title="重置字号">${scale}%</button><button type="button" data-act="plan-zoom" data-id="15" aria-label="放大字号">A+</button><button type="button" data-act="plan-close">关闭</button></div></header><pre style="font-size:${px}px">${esc(planDocumentText(s, rows))}</pre><footer>仅展示快照中的计划资料，不写入仓库。</footer></section></div>`;
 }
 
 export function wizardHTML(s: Snap, state: WizardState, rows: Row[] = []): string {
-  if (state.planOpen) return previewHTML(s, rows);
+  if (state.planOpen) return previewHTML(s, rows, state.planScale ?? 100);
   if (!state.open) return '';
   const slots = s.slots ?? [], capsules = s.capsules ?? [], pools = poolOptions(s, rows);
   const steps = ['① 选编排模板', '② 经验规则摘要', '③ 选本机或远端算力池'];
