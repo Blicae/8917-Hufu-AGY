@@ -4,10 +4,10 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
-import { applySlot, saveSlotPort } from './slots.ts';
+import { allowedPatternsOverlap, applySlot, saveSlotPort } from './slots.ts';
 import type { HufuStore } from './store.ts';
 import { isTrackerBinding, syncBoundTrackerIssuesBestEffort, syncPlanTracker } from './tracker-sync.ts';
-import { assertSha40, fileMatchesAllowed, isSha40, isStreamId, normalizeRepoPath, normalizeReviewGroup, normalizeTicketSpec, normalizeTimeoutSeconds, streamIdFromTags, type CampaignPlan, type SessionPolicy, type TicketRecord, type TicketSpec, type TrackerSnapshot } from './types.ts';
+import { assertSha40, fileMatchesAllowed, hasUnsupportedAllowedGlob, isSha40, isStreamId, normalizeRepoPath, normalizeReviewGroup, normalizeTicketSpec, normalizeTimeoutSeconds, streamIdFromTags, type CampaignPlan, type SessionPolicy, type TicketRecord, type TicketSpec, type TrackerSnapshot } from './types.ts';
 import { isInsideReal, isSelfPluginDir, normFsPath, readRecentWorkspaces, resolveWorkspace } from './workspace.ts';
 import { type Ctx, DONE, admissionCfgFor, admissionFor, asObj, clearKickPending, isAutoMergeActive, depsOf, ensureFreshHostHealth, errRes, getKickPending, isExternalAutopilotLive, maybeReloadConfig, okRes, presentTicket, redactWorkflowForView, setKickPending, setKickPendingDirect, strArr } from './mcp-snapshot.ts';
 
@@ -131,6 +131,7 @@ function explainAllowed(v: unknown): string | null {
   for (const item of v) {
     if (typeof item !== 'string' || !item.trim()) return 'invalid_allowed_files: expected repo-relative paths';
     if (!normalizeRepoPath(item)) return 'invalid_allowed_files: path must stay inside the repo';
+    if (hasUnsupportedAllowedGlob(item)) return 'invalid_allowed_files: 仅支持仓库相对路径、目录前缀与带固定前缀的 */**';
   }
   return null;
 }
@@ -166,7 +167,7 @@ function reachesDep(start: string, goal: string, graph: Map<string, string[]>): 
 function overlapLabels(a: string[], b: string[]): string[] {
   const out: string[] = [], seen = new Set<string>();
   for (const x of a) for (const y of b) {
-    if (!(fileMatchesAllowed(x, [y]) || fileMatchesAllowed(y, [x]))) continue;
+    if (!allowedPatternsOverlap(x, y)) continue;
     const nx = normalizeRepoPath(x) ?? x, ny = normalizeRepoPath(y) ?? y, label = nx === ny ? nx : `${nx} ~ ${ny}`;
     if (!seen.has(label)) { seen.add(label); out.push(label); }
   }
@@ -481,6 +482,10 @@ export async function runSubmitWave(c: Ctx, args: Record<string, any>, flag: { m
   const explicitWaveTarget = Boolean(args.target_branch);
   const waveTarget = args.target_branch ? String(args.target_branch) : c.targetBranch;
   if (c.cfg.runner.hosts?.length && !c.cfg.runner.hosts.includes(waveHost)) return errRes(`disallowed_host: ${waveHost} not in runner.hosts`);
+  for (const item of args.tickets) {
+    const err = explainAllowed(asObj(item).allowed_files);
+    if (err) return errRes(err);
+  }
   return await withSubmitLock(c, async (lockOwner, lockAtMs) => {
     const codingAllow = new Set([...c.cfg.runner.coding_executors, ...c.cfg.runner.review_executors]);
     const reviewAllow = new Set([...c.engine.reviewPool, ...c.cfg.runner.review_executors]);

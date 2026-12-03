@@ -184,11 +184,18 @@ async function runInvariantCommands(cwd: string, commands: readonly string[][], 
 type VerifyGitFn = VerifyGitPort['git'];
 const clipGit = (run: { stdout: string; stderr: string }) => (run.stderr || run.stdout).trim().slice(0, 300);
 
+/** Glob 由门禁解释；Git 只接收已通过范围校验的字面文件名。 */
+export function verifyPatchDiffArgs(base: string, head: string, patch: string, allowed: readonly string[], matchedFiles: readonly string[]): string[] {
+  const glob = allowed.some((p) => p.includes('*'));
+  return [...(glob ? ['--literal-pathspecs'] : []), 'diff', '--binary', '--no-renames', '--full-index', `--output=${patch}`, base, head, '--', ...(glob ? matchedFiles : allowed)];
+}
+
 /** 裁判主体：越界 → 建 detached 工作树 → 仅重放白名单补丁 → 执行校验命令；工作树建成时回调登记。 */
 async function judgeInCleanRoom(git: VerifyGitFn, port: VerifyGitPort, worktree: string, verifier: string, patch: string, baseSha: Sha40, headSha: Sha40, allowedFiles: readonly string[], commands: readonly string[][], deadline: number, onCreated: () => void): Promise<VerifyPatchDetail> {
   const names = await git(worktree, ['diff', '--no-renames', '--name-only', '-z', `${baseSha}..${headSha}`, '--']);
   if (names.code !== 0) return verifyPatchFail(`verify_patch: diff_read_failed: ${clipGit(names)}`);
-  const outside = allowedFiles.length ? names.stdout.split('\0').filter((f) => f && !fileMatchesAllowed(f, allowedFiles)).sort() : [];
+  const matchedFiles = names.stdout.split('\0').filter(Boolean);
+  const outside = allowedFiles.length ? matchedFiles.filter((f) => !fileMatchesAllowed(f, allowedFiles)).sort() : [];
   if (outside.length) return verifyPatchFail(`scope_violation: ${outside.slice(0, 20).join(', ')}`, { code: 'scope_violation', outside: outside.slice(0, 100), allowed_files: [...allowedFiles] });
   // 未配置校验命令 = 只判范围：不建裁判工作树，自然无残留。
   if (!commands.length) return { ok: true, exit_code: 0, summary: 'verify_patch: ok', verifier_cleaned: true };
@@ -198,7 +205,7 @@ async function judgeInCleanRoom(git: VerifyGitFn, port: VerifyGitPort, worktree:
   const add = await git(worktree, ['worktree', 'add', '--detach', verifier, baseSha]);
   if (add.code !== 0) return verifyPatchFail(`verify_patch: worktree_add_failed: ${clipGit(add)}`);
   onCreated();
-  const diff = await git(worktree, ['diff', '--binary', '--no-renames', '--full-index', `--output=${patch}`, baseSha, headSha, '--', ...allowedFiles]);
+  const diff = await git(worktree, verifyPatchDiffArgs(baseSha, headSha, patch, allowedFiles, matchedFiles));
   const apply = diff.code !== 0 ? null : fs.statSync(patch).size > 0 ? await git(verifier, ['apply', '--index', '--whitespace=nowarn', patch]) : { code: 0, stdout: '', stderr: '' };
   if (!apply || apply.code !== 0) return verifyPatchFail(`verify_patch: patch_replay_failed: ${clipGit(apply ?? diff)}`);
   await port.linkDeps(verifier);
