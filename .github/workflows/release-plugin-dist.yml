@@ -1,0 +1,110 @@
+name: Release plugin-dist
+
+on:
+  push:
+    tags:
+      - "v*"
+      - "0.*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: plugin-dist
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm run build
+      - run: npm test
+      - run: npm run loc
+      - name: Package whitelist, validate manifest, publish orphan plugin-dist
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          dest_ref="refs/heads/plugin-dist"
+          if [[ "$dest_ref" != "refs/heads/plugin-dist" ]]; then
+            echo "refusing to publish outside plugin-dist" >&2
+            exit 1
+          fi
+          stage="${RUNNER_TEMP}/plugin-dist-stage"
+          rm -rf "$stage"
+          node --input-type=module - "$stage" <<'NODE'
+          import crypto from 'node:crypto';
+          import fs from 'node:fs';
+          import path from 'node:path';
+          import { pathToFileURL } from 'node:url';
+          const stage = process.argv[2];
+          const mod = await import(pathToFileURL(path.join(process.cwd(), 'scripts/install-plugin.ts')).href);
+          const files = mod.PLUGIN_FILES;
+          if (!Array.isArray(files) || files.length === 0) throw new Error('PLUGIN_FILES is empty');
+          fs.mkdirSync(stage, { recursive: true });
+          for (const rel of files) {
+            const dest = path.join(stage, rel);
+            fs.mkdirSync(path.dirname(dest), { recursive: true });
+            fs.copyFileSync(rel, dest);
+          }
+          fs.copyFileSync('README.en.md', path.join(stage, 'README.md'));
+          fs.copyFileSync('LICENSE', path.join(stage, 'LICENSE'));
+          const walk = (dir) => {
+            const out = [];
+            for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
+              const abs = path.join(dir, ent.name);
+              if (ent.isDirectory()) out.push(...walk(abs));
+              else out.push(path.relative(stage, abs).replaceAll('\\', '/'));
+            }
+            return out;
+          };
+          const packed = walk(stage).filter((rel) => rel !== 'SHA256SUMS.txt').sort();
+          const forbidden = packed.filter((rel) => rel === 'package.json' || rel.startsWith('src/') || rel.startsWith('node_modules/') || rel.startsWith('.git/'));
+          if (forbidden.length) throw new Error('stage escaped the whitelist: ' + forbidden.join(', '));
+          const sums = packed.map((rel) => {
+            const hash = crypto.createHash('sha256').update(fs.readFileSync(path.join(stage, rel))).digest('hex');
+            return `${hash}  ${rel}`;
+          });
+          fs.writeFileSync(path.join(stage, 'SHA256SUMS.txt'), sums.join('\n') + '\n');
+          const manifests = ['.claude-plugin/plugin.json', 'plugin.json'].filter((rel) => fs.existsSync(path.join(stage, rel)));
+          if (!manifests.length) throw new Error('missing plugin.json manifest');
+          let version = '';
+          for (const rel of manifests) {
+            const doc = JSON.parse(fs.readFileSync(path.join(stage, rel), 'utf8'));
+            if (typeof doc.name !== 'string' || !doc.name) throw new Error(rel + ' missing name');
+            if (typeof doc.version !== 'string' || !/^\d+\.\d+\.\d+/.test(doc.version)) throw new Error(rel + ' missing version');
+            if (version && version !== doc.version) throw new Error('manifest versions differ');
+            version = doc.version;
+          }
+          for (const rel of ['dist/mcp-server.mjs', 'dist/hooks.mjs', 'dist/remote-worker.mjs', 'hooks.json', 'mcp_config.json']) {
+            if (!fs.existsSync(path.join(stage, rel))) throw new Error('missing entry ' + rel);
+          }
+          const hooks = fs.readFileSync(path.join(stage, 'hooks.json'), 'utf8');
+          const mcp = fs.readFileSync(path.join(stage, 'mcp_config.json'), 'utf8');
+          if (!hooks.includes('hooks.mjs') || !mcp.includes('mcp-server.mjs')) throw new Error('manifest entrypoints missing');
+          fs.writeFileSync(path.join(stage, '.hufu-plugin-version'), version + '\n');
+          console.log('staged', version, packed.length + 1, 'files');
+          NODE
+          version="$(tr -d '\n' < "$stage/.hufu-plugin-version")"
+          rm -f "$stage/.hufu-plugin-version"
+          if command -v agy >/dev/null 2>&1; then
+            (cd "$stage" && agy plugin validate --strict)
+          else
+            echo "agy CLI not installed; skipped agy plugin validate --strict"
+          fi
+          git -C "$stage" init -q -b plugin-dist
+          git -C "$stage" add -A
+          git -C "$stage" -c user.name="github-actions[bot]" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" commit -q -m "chore: publish plugin-dist ${version}"
+          git -C "$stage" push --force "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" "HEAD:${dest_ref}"
+          echo "published ${version} to ${dest_ref}; main was not updated"

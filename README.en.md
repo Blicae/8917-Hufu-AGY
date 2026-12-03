@@ -6,7 +6,7 @@
 
 ### You set direction and boundaries. Mechanisms guard parallel delivery.
 
-Protect human attention and flow: people own direction, boundaries, and decisions; parallel implementation, clean-room gates, cross-family blind review, and bounded night watch run on deterministic mechanisms and verifiable evidence.
+Protect human attention and flow: people own direction, boundaries, and decisions; parallel implementation, clean-room gates, cross-family blind review, and Autopilot run on deterministic mechanisms and verifiable evidence.
 
 <p>
   <a href="https://github.com/Blicae/hufu-AGY/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/Blicae/hufu-AGY/ci.yml?style=flat&colorA=1c1917&colorB=b83b2a&label=CI" alt="CI" /></a>
@@ -33,13 +33,13 @@ Protect human attention and flow: people own direction, boundaries, and decision
 
 ## Six Key Designs
 
-### 01 · Zero runtime dependencies, one native 14-file plugin
+### 01 · 100% TypeScript, one native 14-file plugin
 
-Hufu uses Node.js 24's built-in `node:sqlite` and has **zero third-party runtime dependencies**. It works through stdio MCP and three lifecycle hooks—no resident daemon, no listening port, no external database. Sources, local/SSH runners, the read-only panel, and three skills ship as **14 verifiable files**.
+The control plane and the workers are **100% TypeScript**, with **zero third-party runtime dependencies**. Local development, the panel, and `node:sqlite` need **Node.js >= 24**. A remote Linux host receives only the packed `dist/remote-worker.mjs`: **no Python and no npm install**, just **Node >= 20**. Hufu works through stdio MCP and three lifecycle hooks—no resident daemon, no listening port, no external database. Sources, local/SSH runners, the read-only panel, and three skills ship as **14 verifiable files**.
 
-### 02 · Four-level slots × V16 dual-view panorama, without chat noise
+### 02 · Four-level model × five read-only tabs, without chat noise
 
-**`State → Plan → Stream → Ticket`** persists goals, routes, and minimal units of work, with `Wave` scheduling dependencies and parallelism. The strictly read-only V16 panorama switches between a task list and an SVG ink-flow view across Overview, Feed, Scorecard, and Policy tabs. It exposes no mutating controls.
+**`State → Plan → Stream → Ticket`** persists goals, routes, and minimal units of work, with `Wave` scheduling dependencies and parallelism. The strictly read-only V16 board has five tabs: **Overview, Plan, Feed, Scores, and Policy**. Overview switches between a task list and an SVG ink-flow panorama. None of the tabs exposes a mutating control. Read the blocks as task progress, in flight, execution hosts and concurrency, session state, and paused for confirmation.
 
 `hooks.notify_mode: "milestone"` only surfaces milestones, breakers, and genuine decisions. Routine activity injects **zero bytes** into your main conversation.
 
@@ -61,15 +61,23 @@ Share reusable lessons without sharing private context.
 
 ### 05 · Explicit Hufu Counsel, compatible and unobtrusive
 
-`hufu-counsel` is enabled explicitly with `display.counsel_active` and layers onto other skills and personas. It expands options during discovery, leads with conclusions during execution, and uses a lightweight hook anchor after compaction or during long conversations to prevent mode fade.
+`hufu-counsel` is enabled explicitly with `display.counsel_active` and layers onto other skills and personas. Counsel moves through three states. The board never executes them:
+
+1. **Divergence** offers two or three concrete paths and the tradeoff.
+2. **Battle Map launch sandbox** is the read-only 30-second launch wizard and plan preview. It copies a launch prompt. It does not write the repo or merge.
+3. **Execution** leads with the conclusion and the next action. Process detail stays on the board.
+
+A lightweight hook anchor after compaction, or during a long conversation, prevents mode fade.
 
 Only genuine positive resonance or negative friction may append one private observation to `~/.hufu/counsel-prefs.jsonl`. The hook reads at most three recent valid observations within a 300-byte budget, but injects only a text-free signal that resonance or friction occurred; raw `scene` and `takeaway` text never enters the host model context. **No soliciting praise, no flattery, no self-credit.**
 
-Display names are yours to choose through `display.terms`: Night Watch (`夜巡`), Feed (`战报`), Experience Capsules (`兵书残页`), Spark Box (`灵感匣`), Hufu Counsel (`虎符参谋`), and Runbook (`值守手册`).
+Display names are yours to choose through `display.terms`. The shipped defaults are Autopilot (`自动推进`), Report (`战报`), Capsules (`兵书残页`), Sparks (`灵感匣`, the local idea pool), Counsel (`虎符参谋`), and Runbook (`值守手册`). The launch wizard calls an orchestration template a 锦囊. Override any key; for example set `capsules` to `经验规则` or `autopilot` to `无人值守`. The live Autopilot pill on the panel currently reads `无人值守`.
 
-### 06 · Night Watch, progressive Runbook, and a five-dimension ledger
+### 06 · Autopilot, progressive Runbook, and a five-dimension ledger
 
-- **Bounded Night Watch**: `hooks.mjs autopilot` advances an agreed Plan under a 30-second atomic PID lease, covering implementation, clean-room verification, serialized review, pre-authorized merges, conflict parking, and final verification. It is not a resident service.
+- **Autopilot**: `hooks.mjs autopilot` advances an agreed Plan under a 30-second atomic PID lease, covering implementation, clean-room verification, serialized review, pre-authorized merges, conflict parking, and final verification. It is not a resident service. The default display term is `自动推进`.
+- **Hot/cold ledger**: the current month is hot `ledger/YYYY-MM.jsonl`, closed months are cold `ledger/YYYY-MM.jsonl.gz`, and `ledger/rollup.json` is a rebuildable monthly rollup under `<git-common-dir>/hufu/ledger/`.
+- **Monorepo shared dependencies**: clean rooms and worktrees link ignored `node_modules` and `.venv` from the main checkout (a symlink, or a junction on Windows) and unlink them before removal so `git worktree remove` is not stuck on the link. `ENOENT` and timeouts are recorded as `verify_infra` orchestrator experience, not as model failures.
 - **Zero-form Runbook**: during a feed retrospective, a mature non-critical habit is added to `~/.hufu/runbook.json` only after your explicit approval.
 - **Outcome-based evidence**: `Pass@1`, `Pass^3`, Bayesian smoothing, DORA-style stage timing, rework, and final outcomes are recorded by model version and thinking effort. Infrastructure failures stay separate from model performance; scores feed deterministic three-tier routing.
 
@@ -79,7 +87,7 @@ Display names are yours to choose through `display.terms`: Night Watch (`夜巡`
 
 ## 3-Minute Install
 
-> Prerequisites: **Node.js >= 24.0.0** and at least two signed-in, cross-family CLIs with headless support, such as `claude` and `codex`.
+> The control plane needs **Node.js >= 24.0.0** and at least two signed-in, cross-family CLIs with headless support, such as `claude` and `codex`. A remote SSH host only needs **Node >= 20** to run `dist/remote-worker.mjs`. It does not need Python or this plugin.
 
 ### Option A: Install from source
 
@@ -138,7 +146,13 @@ restrict its write set to <files> and use <command> for verification.
    node <plugin_dir>/dist/hooks.mjs watch --cwd <repo>
    ```
 
-3. Observe through the read-only panel while the main chat receives only milestones and decision cards. With a fully agreed Plan and trusted pre-authorization, use `hooks.mjs autopilot` for bounded Night Watch instead.
+3. Observe through the read-only panel while the main chat receives only milestones and decision cards. `hooks.json` one-click init attaches `dist/hooks.mjs` on `SessionStart`. There is no resident installer:
+
+   ```bash
+   node <plugin_dir>/dist/hooks.mjs --event SessionStart
+   ```
+
+   With a fully agreed Plan and trusted pre-authorization, use `hooks.mjs autopilot` instead.
 4. Verify the real commit, clean-room checks, and cross-family review. After manual or integration-branch completion, reconcile with `hufu_reconcile` / `hufu_close_ticket`.
 
 ## Environment Self-Check
@@ -153,10 +167,10 @@ Doctor checks Node 24, `node:sqlite`, Git, four-layer configuration, local/SSH e
 
 ## Documentation & Security
 
-- [Architecture and Security Boundaries (0.2.14)](./docs/ARCHITECTURE.md): module map, 14-file inventory, four-layer configuration isolation, and worker trust boundaries
-- [Runner and Telemetry Protocol](./docs/RUNNER-PROTOCOL.md) · [0.2.15 Roadmap](./docs/ROADMAP.md)
+- [Architecture and Security Boundaries (0.2.14)](./docs/ARCHITECTURE.md): pure TypeScript module map, 14-file inventory, four-layer configuration isolation, and worker trust boundaries
+- [Guardrail Contract](./docs/GUARDRAIL-CONTRACT.md) · [Runner and Telemetry Protocol](./docs/RUNNER-PROTOCOL.md) · [0.2.15 Roadmap](./docs/ROADMAP.md)
 - [Hufu Counsel Skill](./skills/hufu-counsel/SKILL.md) · [Setup / Upgrade Skill](./skills/hufu-setup/SKILL.md) · [Advisor Rules](./rules/AGENTS.md)
-- [Changelog](./CHANGELOG.md) · [Contributing Guide](./CONTRIBUTING.md) · [Security Policy](./SECURITY.md) · [MIT License](./LICENSE)
+- [Changelog](./CHANGELOG.md) · [Contributing Guide](./CONTRIBUTING.en.md) · [贡献指南](./CONTRIBUTING.md) · [Security Policy](./SECURITY.md) · [MIT License](./LICENSE)
 
 ## Star History
 

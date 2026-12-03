@@ -24,6 +24,53 @@ jobs:
       - run: npm run typecheck
       - run: npm run build
       - run: npm test
+      - run: npm run loc
       - name: Verify zero runtime dependencies
+        shell: bash
         run: |
-          node -e "const pkg=JSON.parse(require('fs').readFileSync('package.json','utf8')); const deps=Object.keys(pkg.dependencies||{}); if(deps.length) throw new Error('Runtime dependencies forbidden: '+deps.join(','));"
+          node --input-type=module <<'NODE'
+          import fs from 'node:fs';
+          const pkg = JSON.parse(fs.readFileSync('package.json', 'utf8'));
+          const deps = pkg.dependencies;
+          if (deps != null && (typeof deps !== 'object' || Array.isArray(deps) || Object.keys(deps).length > 0)) {
+            throw new Error('Runtime dependencies must be absent or empty');
+          }
+          NODE
+      - name: Open-source hygiene scan
+        shell: bash
+        run: |
+          node --input-type=module <<'NODE'
+          import { execFileSync } from 'node:child_process';
+          import fs from 'node:fs';
+          const banned = ['quota_' + 'gate', 'pi-' + 'minimax', 'pi-' + 'glm', 'tenant_' + 'slots_full', 'codex-' + 'sol', 'grok-4' + '.7', 'DOCS-' + '663', 'grok-' + 'cli'];
+          const pem = new RegExp('-----BEGIN ([A-Z0-9 ]*' + 'PRIVATE KEY)-----');
+          const token = new RegExp('\\b(?:gh[pousr]_[A-Za-z0-9_]{16,}|github_pat_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16})\\b');
+          const dash = new RegExp('(?<![A-Za-z0-9_-])(?:glpat-[A-Za-z0-9\\-_]{16,}|gldt-[A-Za-z0-9\\-_]{16,}|glrt-[A-Za-z0-9\\-_]{16,}|sk-[A-Za-z0-9\\-_]{20,}|xox[baprs]-[A-Za-z0-9\\-]{16,}|AIza[0-9A-Za-z\\-_]{35})(?![A-Za-z0-9_-])');
+          const host = new RegExp('(?:^|[^A-Za-z0-9@.-])(?:[a-z0-9-]+\\.)+(?:internal|corp|intra|lan)(?![A-Za-z0-9-])', 'i');
+          const rfc1918 = new RegExp('\\b(?:10\\.\\d{1,3}\\.\\d{1,3}\\.\\d{1,3}|192\\.168\\.\\d{1,3}\\.\\d{1,3}|172\\.(?:1[6-9]|2\\d|3[01])\\.\\d{1,3}\\.\\d{1,3})\\b');
+          const home = new RegExp('(?:[A-Za-z]:\\\\Users\\\\[^\\\\\\s\'"]+|\\/Users\\/[^/\\s\'"]+|\\/home\\/[^/\\s\'"]+)');
+          const skip = new Set(['png', 'jpg', 'jpeg', 'gif', 'webp', 'ico', 'gz', 'zip', 'woff', 'woff2']);
+          const files = execFileSync('git', ['ls-files', '-z'], { encoding: 'buffer' }).toString('utf8').split('\0').filter(Boolean);
+          const hits = [];
+          const placeholderHome = (value) => value === '/home/user' || value.startsWith('/home/user/');
+          for (const file of files) {
+            const norm = file.replaceAll('\\', '/');
+            // tests/ keep redaction fixtures on purpose. src/, scripts/, docs, and workflows do not.
+            if (norm.startsWith('tests/')) continue;
+            const ext = norm.includes('.') ? norm.slice(norm.lastIndexOf('.') + 1).toLowerCase() : '';
+            if (skip.has(ext)) continue;
+            let text;
+            try { text = fs.readFileSync(file, 'utf8'); } catch { continue; }
+            if (text.includes('\0')) continue;
+            pem.lastIndex = 0; token.lastIndex = 0; dash.lastIndex = 0; host.lastIndex = 0; rfc1918.lastIndex = 0;
+            const found = pem.exec(text) || token.exec(text) || dash.exec(text) || host.exec(text) || rfc1918.exec(text);
+            if (found) { hits.push(`${norm}: pattern`); continue; }
+            const homes = text.match(new RegExp(home.source, 'g')) ?? [];
+            if (homes.some((value) => !placeholderHome(value))) { hits.push(`${norm}: home_path`); continue; }
+            if (banned.some((word) => text.includes(word))) hits.push(`${norm}: banned_term`);
+          }
+          if (hits.length) {
+            console.error(hits.join('\n'));
+            throw new Error(`open-source hygiene scan failed (${hits.length})`);
+          }
+          NODE
