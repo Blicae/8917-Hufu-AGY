@@ -238,7 +238,7 @@ test('bound Issue observations avoid repeated CLI calls for open and closed tick
   done();
 });
 
-test('ready tickets check immediately, auto-publish once per reviewed SHA and preserve manual fallback on authorization failure', async (t) => {
+test('ready tickets check immediately, claim successful publication and retry transient failures after authorization fallback', async (t) => {
   const { dir, git, write } = trackerRepo(t);
   git('remote', 'add', 'origin', 'https://github.com/example/Hufu.git');
   write('user.json', { workflow: { auto_publish_mr: true } });
@@ -274,9 +274,9 @@ test('ready tickets check immediately, auto-publish once per reviewed SHA and pr
     assert.equal(c.store.getTicket(denied.id)?.state, 'ready_to_merge');
     assert.equal(c.store.getTicket(denied.id)?.mr_iid, null);
     c.mrLookupAt?.clear();
-    assert.equal(await mrAutopublish.reconcileReadyTicketMrs(c, hooks), false);
-    assert.deepEqual(publishCalls, [good.branch, denied.branch]);
-    assert.deepEqual(events, ['auto_publish_skip/push_auth: git push, then hufu_bind_mr']);
+    assert.equal(await mrAutopublish.reconcileReadyTicketMrs(c, hooks), true);
+    assert.deepEqual(publishCalls, [good.branch, denied.branch, denied.branch]);
+    assert.deepEqual(events, ['auto_publish_skip/push_auth: git push, then hufu_bind_mr', 'auto_publish_skip/push_auth: git push, then hufu_bind_mr']);
   } finally { c.store.db.close(); }
 });
 
@@ -547,15 +547,15 @@ test('a transient catch-up failure releases its claim and the same reviewed SHA 
   });
 });
 
-test('a push that leaves the bound MR behind is never recorded as a catch-up and is retried', async (t) => {
+test('a push that leaves the bound MR behind is never recorded as a catch-up or a permanent skip', async (t) => {
   await catchUpFixture(t, { auto_publish_mr: true }, async ({ c, pushes, hooks, pushed }) => {
     c.store.putTicket(boundTicket('T-lag', 7));
     // git push 回执成功，但 tracker 侧 MR 源提交没有跟上。
     t.mock.method(c.adapter, 'probeTracker', async (_project: string, iid: number) => ({ schema_version: 1, project: github.project, kind: 'github', iid, url: `https://github.com/${github.project}/pull/${iid}`, forked: false, state: 'opened', source_sha: behindSha, result_sha: null, target_tip: null, ci_state: 'unknown', ci_head_sha: null, source_branch: 'hufu/T-lag', target_branch: 'main' }));
-    assert.equal(await mrAutopublish.reconcileReadyTicketMrs(c, hooks), true);
+    assert.equal(await mrAutopublish.reconcileReadyTicketMrs(c, hooks), false);
     assert.equal(pushes.length, 1);
     assert.equal(c.store.why('T-lag').some((e) => e.event_type === 'auto_publish_mr'), false);
-    assert.ok(c.store.why('T-lag').some((e) => e.event_type === 'auto_publish_skip' && e.summary === 'catchup_unconfirmed: #7 source cccccccc != reviewed'));
+    assert.equal(c.store.why('T-lag').some((e) => e.event_type === 'auto_publish_skip' && e.summary === 'catchup_unconfirmed: #7 source cccccccc != reviewed'), false);
     assert.equal(pushed.size, 1);
   });
 });

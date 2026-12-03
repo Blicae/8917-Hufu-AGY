@@ -37,10 +37,11 @@ test('buildWorkerEnv strips push credentials, keeps LLM tokens, and sets HUFU_WO
     GITHUB_TOKEN: 'gh', CI_JOB_TOKEN: 'ci', GIT_ASKPASS: 'ask', SSH_AUTH_SOCK: '/tmp/sock',
     GITLAB_PRIVATE_TOKEN: 'p', GL_TOKEN: 'glt', GITHUB_PAT: 'pat', GH_ENTERPRISE_TOKEN: 'ent',
     GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'http.extraHeader', GIT_CONFIG_VALUE_0: 'Authorization: Bearer sec',
+    GIT_HTTP_EXTRAHEADER: 'Authorization: Bearer sec',
     HUFU_RUNNER_EXECUTORS_JSON: '{}',
     ANTHROPIC_AUTH_TOKEN: 'ant-ok', CLAUDE_CODE_OAUTH_TOKEN: 'cl-ok', HF_TOKEN: 'hf-ok', KEEP_ME: 'ok',
   }, ['CUSTOM_PASS', 'GITLAB_TOKEN'], { CUSTOM_EXTRA: 'ext-ok', GH_TOKEN: 'blocked' });
-  for (const key of ['GITLAB_TOKEN', 'GLAB_TOKEN', 'GH_TOKEN', 'GITHUB_TOKEN', 'CI_JOB_TOKEN', 'GIT_ASKPASS', 'SSH_AUTH_SOCK', 'GITLAB_PRIVATE_TOKEN', 'GL_TOKEN', 'GITHUB_PAT', 'GH_ENTERPRISE_TOKEN', 'GIT_CONFIG_COUNT', 'GIT_CONFIG_KEY_0', 'GIT_CONFIG_VALUE_0', 'HUFU_RUNNER_EXECUTORS_JSON']) {
+  for (const key of ['GITLAB_TOKEN', 'GLAB_TOKEN', 'GH_TOKEN', 'GITHUB_TOKEN', 'CI_JOB_TOKEN', 'GIT_ASKPASS', 'SSH_AUTH_SOCK', 'GITLAB_PRIVATE_TOKEN', 'GL_TOKEN', 'GITHUB_PAT', 'GH_ENTERPRISE_TOKEN', 'GIT_CONFIG_COUNT', 'GIT_CONFIG_KEY_0', 'GIT_CONFIG_VALUE_0', 'GIT_HTTP_EXTRAHEADER', 'HUFU_RUNNER_EXECUTORS_JSON']) {
     assert.equal(env[key], undefined, key);
   }
   assert.equal(env.ANTHROPIC_AUTH_TOKEN, 'ant-ok');
@@ -53,7 +54,8 @@ test('buildWorkerEnv strips push credentials, keeps LLM tokens, and sets HUFU_WO
   assert.equal(env.GIT_TERMINAL_PROMPT, '0');
   assert.equal(env.GIT_SSH_COMMAND, 'false');
   assert.equal(env.ForwardAgent, 'no');
-  assert.equal(env.GIT_CONFIG_PARAMETERS, "'core.sshCommand=false' 'ssh.forwardAgent=false'");
+  assert.equal(env.GIT_CONFIG_PARAMETERS, "'core.sshCommand=false' 'ssh.forwardAgent=false' 'credential.helper=' 'credential.interactive=never'");
+  assert.equal(env.GCM_INTERACTIVE, 'never');
   assert.equal(env.PATH, 'C:\\Program Files\\Git\\cmd');
 });
 

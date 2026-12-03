@@ -286,7 +286,7 @@ test('same-wave overlap uses exact paths and returns unknown for a failed diff',
 const ok = (stdout = ''): RunResult => ({ code: 0, stdout, stderr: '' });
 const failed = (stderr: string): RunResult => ({ code: 1, stdout: '', stderr });
 
-test('self-hosted GitLab tracker commands use the origin host with its port and repository cwd', async (t) => {
+test('self-hosted GitLab tracker commands preserve web ports but never route APIs to SSH ports', async (t) => {
   const { dir, git } = repo(t), tip = 'd'.repeat(40);
   git('remote', 'add', 'origin', 'https://gitlab.example.com:12345/grp/proj.git');
   const calls: Array<{ args: string[]; cwd?: string }> = [];
@@ -299,6 +299,13 @@ test('self-hosted GitLab tracker commands use the origin host with its port and 
   assert.equal(snap.target_tip, tip);
   assert.deepEqual(calls[0], { args: ['mr', 'view', '4', '-R', 'gitlab.example.com:12345/grp/proj', '-F', 'json'], cwd: dir });
   assert.deepEqual(calls[1], { args: ['api', 'projects/grp%2Fproj/repository/branches/main', '--hostname', 'gitlab.example.com:12345'], cwd: dir });
+
+  git('remote', 'set-url', 'origin', 'ssh://git@gitlab.example.com:2222/grp/proj.git');
+  calls.length = 0;
+  const sshSnap = await makeAdapter(dir, exec).probeTracker('grp/proj', 4);
+  assert.equal(sshSnap.target_tip, tip);
+  assert.deepEqual(calls[0], { args: ['mr', 'view', '4', '-R', 'gitlab.example.com/grp/proj', '-F', 'json'], cwd: dir });
+  assert.deepEqual(calls[1], { args: ['api', 'projects/grp%2Fproj/repository/branches/main', '--hostname', 'gitlab.example.com'], cwd: dir });
 });
 
 test('controlled publish runs the actual pre-push hook, creates and then reuses a merge request', async (t) => {

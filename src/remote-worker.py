@@ -1536,7 +1536,9 @@ def _run_verify_commands(verifier: str, commands: list, deadline=None, host_cfg=
             reader.start()
         timed_out = False
         end_at = time.monotonic() + window
-        while proc.poll() is None and not overflow.is_set():
+        while (proc.poll() is None or any(reader.is_alive() for reader in readers)):
+            if overflow.is_set():
+                break
             left = end_at - time.monotonic()
             if left <= 0:
                 timed_out = True

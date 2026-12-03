@@ -90,7 +90,13 @@ export abstract class TrackerOps {
     try {
       const url = execFileSync('git', ['-C', cwd, 'remote', 'get-url', 'origin'], { encoding: 'utf8', shell: false, windowsHide: true, timeout: 4000, stdio: ['ignore', 'pipe', 'pipe'] });
       host = parseOriginTracker(url).host;
-      if (url.includes('://')) { try { host = new URL(url.trim()).host.toLowerCase() || host; } catch {} }
+      if (url.includes('://')) {
+        try {
+          const parsed = new URL(url.trim());
+          const web = parsed.protocol === 'http:' || parsed.protocol === 'https:';
+          host = (web ? parsed.host : parsed.hostname).toLowerCase() || host;
+        } catch {}
+      }
       host = host.replace(/^(?:www\.|ssh\.)(github\.com)$|^www\.(gitlab\.com)$/i, '$1$2');
     } catch { /* 无 origin 时保持 CLI 默认路由。 */ }
     this.originHosts.set(cwd, host);

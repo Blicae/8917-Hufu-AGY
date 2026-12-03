@@ -1011,6 +1011,50 @@ test('verify-patch op replays the allowed patch in a detached verifier worktree,
   }
 });
 
+test('remote verifier waits for inherited pipes and cleans up the process group before returning', () => {
+  const py = findPython();
+  const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'hufu-rw-pipes-')));
+  const pidFile = path.join(tmp, 'background.pid');
+  const child = [
+    'import subprocess, sys',
+    'from pathlib import Path',
+    `child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])`,
+    `Path(${JSON.stringify(pidFile)}).write_text(str(child.pid), encoding="utf-8")`,
+  ].join('\n');
+  const probe = `
+import json, os, signal, sys, time
+from pathlib import Path
+ns = {'__name__': 'rw_mod'}
+exec(Path(${JSON.stringify(srcPy)}).read_text(encoding='utf-8'), ns)
+ns['VERIFY_CMD_TIMEOUT_S'] = 0.4
+started = time.monotonic()
+result = ns['_run_verify_commands'](${JSON.stringify(tmp)}, [[sys.executable, '-c', ${JSON.stringify(child)}]], None, {})
+elapsed = time.monotonic() - started
+pid_file = Path(${JSON.stringify(pidFile)})
+pid = int(pid_file.read_text(encoding='utf-8')) if pid_file.is_file() else 0
+for _ in range(20):
+    if not ns['is_alive'](pid):
+        break
+    time.sleep(0.05)
+alive = ns['is_alive'](pid)
+if alive:
+    try:
+        os.kill(pid, signal.SIGTERM)
+    except OSError:
+        pass
+print(json.dumps({'result': result, 'elapsed': elapsed, 'orphan_alive': alive, 'posix': os.name == 'posix'}))
+`;
+  try {
+    const out = JSON.parse(execFileSync(py, ['-c', probe], { encoding: 'utf8', shell: false, windowsHide: true, timeout: 15_000, env: { ...process.env, PYTHONIOENCODING: 'utf-8' } })) as { result: { ok: boolean; summary: string }; elapsed: number; orphan_alive: boolean; posix: boolean };
+    assert.equal(out.result.ok, false, JSON.stringify(out.result));
+    assert.match(out.result.summary, /timed out/);
+    assert.ok(out.elapsed < 8, `verifier took ${out.elapsed}s to settle inherited pipes`);
+    if (out.posix) assert.equal(out.orphan_alive, false, 'background child must be reaped with its process group');
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  }
+});
+
 test('remote verifier cleanup does not report a clean room as cleaned while its worktree registration survives', () => {
   const py = findPython();
   const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'hufu-rw-drop-')));
