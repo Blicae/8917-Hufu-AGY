@@ -20,11 +20,16 @@ export type Snap = {
   plan?: (Plan & { streams?: Stream[]; tracker_binding?: { mode?: string; kind?: string; project?: string; milestone?: string; milestone_url?: string | null } | null }) | null;
   today_workload?: { merged_tickets?: number; dispatches?: number; input_tokens?: number; output_tokens?: number };
   detected_tracker?: { kind?: string; project?: string };
-  policy?: Policy | null; executors?: { coding?: string[]; review?: string[]; pools?: Record<string, string> }; busy_executors?: Record<string, BusyExec>; host_health?: HostHealthSnapshot | null; guard?: Guard | null; scorecard?: Day[]; telemetry?: Telemetry | null;
+  policy?: Policy | null; executors?: { coding?: string[]; review?: string[]; pools?: Record<string, string>; coding_tiers?: { tier1?: string[]; tier2?: string[]; escalation?: string[] } | null; review_tiers?: { tier1?: string[]; tier2?: string[] } | null }; busy_executors?: Record<string, BusyExec>; host_health?: HostHealthSnapshot | null; guard?: Guard | null; scorecard?: Day[]; telemetry?: Telemetry | null;
   auto_merge?: boolean; gc_auto_delete?: boolean;
-  bulletin_total?: number; bulletin_today?: number; scorecard_by_host?: Record<string, Day[]>;
+  bulletin_total?: number; bulletin_today?: number; today_events_count?: number; events_total?: number; scorecard_by_host?: Record<string, Day[]>;
+  telemetry_source_label?: string;
   slots?: Array<Pick<OrchestrationSlotSpec, 'id' | 'label' | 'summary' | 'review_mode' | 'max_parallel' | 'overflow_to_ssh'>>;
-  capsules?: Array<{ capsule_id: string; stack_bucket: string | null; summary: string; bytes: number; updated_at: string }>;
+  capsules?: Array<{ capsule_id: string; title?: string; stack_bucket: string | null; summary: string; bytes?: number; updated_at?: string; status?: 'active' | 'draft' | 'stale' | 'tripped'; mode?: 'advisory' | 'enforce'; verified_saves?: number }>;
+  history_done?: Ticket[];
+  plan_scope?: { scoped?: boolean; basis?: string; member_ids?: string[]; history?: { done_total?: number; done_outside?: number; live_outside?: number } } | null;
+  plan_progress?: { total?: number; merged?: number; pct?: number; by_stream?: Array<{ id: string; merged?: number; total?: number; pct?: number }> } | null;
+  terms?: Partial<{ autopilot: string; report: string; capsules: string; sparks: string; counsel: string; runbook: string }>;
   state_doc?: { text: string; lines: string[]; bytes: number; truncated: boolean; version: number | null } | null;
 };
 export type Row = {
@@ -53,7 +58,7 @@ const DICT: Record<Lang, Record<string, string>> = {
     parallel: '并行中', readyMerge: '待合入', compacts: '对话压缩', repoFallback: '当前仓库',
     emptyTickets: '当前尚无工单。', noActive: '当前无活跃或今日合入任务；已过本地自然日 0 点，已自动折叠', histTail: '项历史记录，勾选上方开关可查看。',
     feedFold: '已过本地自然日 0 点，已自动折叠', feedFoldTail: '条历史流水，勾选「显示历史」可查看。', feedEmpty: '暂无符合条件的流水记录。',
-    digestEmpty: '当前筛选下暂无交付纪要。', waterfall: '任务瀑布流', digest: '交付纪要', stream: '全量流水',
+    digestEmpty: '当前筛选下暂无交付纪要。', waterfall: '任务瀑布流', digest: '交付纪要', stream: '时间轴',
     showHist: '显示历史已合入 / 已取消', activeToday: '活跃与今日任务', allTasks: '全部任务（含历史）',
     scoreEmpty: '这一天还没有模型样本。', scoreLeadEmpty: '暂无最近 7 日模型实绩样本，派发任务完成后自动聚合成绩。',
     hostAll: '全部', hostLocal: '本机', byVersion: '按版本', byExec: '按执行器汇总', fromConfig: '来自配置默认',
@@ -82,6 +87,15 @@ const DICT: Record<Lang, Record<string, string>> = {
 
 export type Translate = (key: string) => string;
 export const translate = (lang: Lang, key: string): string => DICT[lang][key] ?? DICT.zh[key] ?? key;
+const TERM_FALLBACK = { autopilot: '无人值守', report: '战报', capsules: '经验规则', sparks: '灵感匣', counsel: '虎符参谋', runbook: '值守手册' };
+export function uiTerms(s: Snap): typeof TERM_FALLBACK {
+  const out = { ...TERM_FALLBACK };
+  for (const key of Object.keys(out) as Array<keyof typeof TERM_FALLBACK>) {
+    const value = s.terms?.[key];
+    if (typeof value === 'string' && value.trim()) out[key] = value.trim();
+  }
+  return out;
+}
 export const stLabel = (state: string | null | undefined, lang: Lang): string =>
   state ? ((lang === 'en' ? ST_EN[state] : ST[state]) ?? state) : '';
 export const TRACK: Record<TrackerKind, string> = { auto: '自动自适应', gitlab: 'GitLab (glab)', github: 'GitHub (gh)', local: '纯本地 Git' };
@@ -174,11 +188,34 @@ function rowOf(t: Ticket, fallbackTarget: string): Row | null {
     events: evsOf(t.events), updatedAt: t.updated_at ?? null, gate: t.merge_gate ?? null,
   };
 }
-export function rowsOf(s: Snap): Row[] {
+export function rowsOf(s: Snap, includeHistory = false): Row[] {
   const target = s.target_branch ?? '';
   const out: Row[] = [];
-  for (const t of [...(s.flying ?? []), ...(s.ready ?? []), ...(s.done ?? [])]) { const r = rowOf(t, target); if (r) out.push(r); }
+  const seen = new Set<string>();
+  for (const t of [...(s.flying ?? []), ...(s.ready ?? []), ...(s.done ?? []), ...(includeHistory ? (s.history_done ?? []) : [])]) {
+    const r = rowOf(t, target);
+    if (!r || seen.has(r.id)) continue;
+    seen.add(r.id);
+    out.push(r);
+  }
   return out;
+}
+export function planMemberIds(s: Snap): Set<string> | null {
+  const listed = (s.plan?.ticket_ids ?? []).map((id) => String(id).trim()).filter(Boolean);
+  if (listed.length) return new Set(listed);
+  if (s.plan_scope?.scoped && s.plan_scope.member_ids?.length) return new Set(s.plan_scope.member_ids);
+  return null;
+}
+export function scopeRows(s: Snap, showHistory: boolean): Row[] {
+  const rows = rowsOf(s, showHistory);
+  const ids = planMemberIds(s);
+  return !showHistory && ids ? rows.filter((row) => ids.has(row.id)) : rows;
+}
+export function historyTicketCount(s: Snap): number {
+  const ids = planMemberIds(s);
+  const all = rowsOf(s, true);
+  if (!ids) return (s.history_done ?? []).length;
+  return all.filter((row) => !ids.has(row.id)).length;
 }
 type TrackView = { rep: Row; attempts: number; history: Array<{ id: string; state: string; title: string }> };
 const rowKeyOf = (r: Row): string => r.iid != null ? `s:${r.streamId}:mr:${r.iid}` : (r.branch.trim() ? `s:${r.streamId}:h:${r.host || 'local'}:w${r.wave}:br:${r.branch.trim()}` : `id:${r.id}`);
@@ -232,6 +269,7 @@ function bulletinTotalOf(s: Snap): number {
   return typeof s.bulletin_total === 'number' && Number.isFinite(s.bulletin_total) ? Math.max(0, Math.floor(s.bulletin_total)) : (s.bulletin ?? []).length;
 }
 export function bulletinTodayOf(s: Snap): number {
+  if (typeof s.today_events_count === 'number' && Number.isFinite(s.today_events_count)) return Math.max(0, Math.floor(s.today_events_count));
   if (typeof s.bulletin_today === 'number' && Number.isFinite(s.bulletin_today)) return Math.max(0, Math.floor(s.bulletin_today));
   const start = localTodayStartMs();
   return (s.bulletin ?? []).filter((b) => { const ms = Date.parse(b.ts); return Number.isFinite(ms) && ms >= start; }).length;
@@ -246,8 +284,8 @@ export function todayWorkloadHTML(s: Snap, rows: Row[], lang: Lang): string {
   const dispatches = num0(workload?.dispatches, Math.max(num0(liveDay?.runs), knownDispatches));
   const inT = num0(workload?.input_tokens, usage.inT ?? 0), outT = num0(workload?.output_tokens, usage.outT ?? 0);
   const [title, mergedLabel, dispatchLabel, inLabel, outLabel] = lang === 'zh'
-    ? ['今日工作量', '已合', '外模派发', 'Token 入', '出']
-    : ['Today’s workload', 'Merged', 'Model dispatches', 'Tokens in', 'out'];
+    ? ['今日工作量', '已合', '模型调用', 'Token 入', '出']
+    : ['Today’s workload', 'Merged', 'Model calls', 'Tokens in', 'out'];
   return `<div class="workload"><strong>${esc(title)}</strong><span>${esc(`${mergedLabel} ${merged}`)}</span><span>${esc(`${dispatchLabel} ${dispatches}`)}</span><span>${esc(`${inLabel} ${inT.toLocaleString(lang)} / ${outLabel} ${outT.toLocaleString(lang)}`)}</span></div>`;
 }
 function trackerBindingHTML(s: Snap, lang: Lang, canLink?: boolean): string {
@@ -427,7 +465,8 @@ function matrixProgressHTML(scopeRows: Row[], label: string, archivedN: number, 
 type OverviewOptions = {
   lang: Lang; t: Translate; showDone: boolean; guardPinned: boolean | null; debtOpen: boolean;
   briefOpen: boolean; showRel: boolean; openTasks: ReadonlySet<string>; connLost?: boolean; canLink?: boolean;
-  docButtons: string; todayLabel: string; controls: string; panorama: string | null; runtime?: string;
+  docButtons: string; todayLabel: string; controls: string; panorama: string | null; runtime?: string; routes?: string;
+  workloadOpen?: boolean; parkedOpen?: boolean;
   streamId: string | null; taskDetailHTML: (r: Row) => string;
 };
 export function overviewHTML(s: Snap, rows: Row[], opts: OverviewOptions): string {
@@ -442,21 +481,18 @@ export function overviewHTML(s: Snap, rows: Row[], opts: OverviewOptions): strin
   const ctxTok = typeof guard.context_tokens === 'number' && guard.context_tokens > 0 ? guard.context_tokens : null;
   const band = contextBand(guard, comp, ctxTok);
   const highRisk = priorDebt > 0 || band.level === 'critical';
-  const guardOpen = guardPinned === null ? band.level === 'critical' : guardPinned;
+  const guardOpen = guardPinned === true;
 
   const activeTracks = tracks.filter((x) => ACTIVE.has(x.rep.state)).length;
   const readyTracks = tracks.filter((x) => x.rep.state === 'ready_to_merge').length;
   const mergedTracks = tracks.filter((x) => x.rep.state === 'merged').length;
   const cards = s.cards ?? [];
 
-  let lead = s.plan?.goal ? clean(s.plan.goal) : '当前尚无进行中的多路任务，提交工单即可自动调度并托管状态。';
-  if (highRisk) {
-    lead = `主会话已压缩 ${comp} 次${priorDebt ? `，且检测到前轮尚余 ${priorDebt} 项未收口欠账` : ''}，已自动重锚防偏移；建议适时新开窗口接棒。`;
-  } else if (cards.length > 0) {
-    lead = `共 ${tracks.length} 条推进线（进行 ${activeTracks} · 已合 ${mergedTracks}）；目前有 ${cards.length} 项需要你在主对话拍板，其余后台照常推进。`;
-  } else if (activeTracks > 0 || readyTracks > 0) {
-    lead = `后台正并行推进 ${activeTracks} 项、待合入 ${readyTracks} 项（累计已合 ${mergedTracks}/${tracks.length}），主会话可随时无缝换窗接棒。`;
-  }
+  const note = cards.length > 0
+    ? `共 ${tracks.length} 条推进线（进行 ${activeTracks} · 已合 ${mergedTracks}）；目前有 ${cards.length} 项需要你在主对话拍板，其余后台照常推进。`
+    : activeTracks > 0 || readyTracks > 0
+      ? `后台正并行推进 ${activeTracks} 项、待合入 ${readyTracks} 项（累计已合 ${mergedTracks}/${tracks.length}），主会话可随时无缝换窗接棒。`
+      : '';
 
   const debtDetailBody = debtItems.length
     ? debtItems.map((it) => `<button type="button" class="debt-item-btn" data-act="focus-task" data-id="${esc(it.id)}"><span>${esc(it.id)} · ${clean(rawTitle(it.title || it.id))}</span><span class="debt-st">${esc(it.substate || stLabel(it.state, lang))} ↗</span></button>`).join('')
@@ -556,7 +592,6 @@ export function overviewHTML(s: Snap, rows: Row[], opts: OverviewOptions): strin
   };
   const bodyWaves = opts.panorama ?? projectList();
   const todayN = bulletinTodayOf(s), totalN = bulletinTotalOf(s);
-  const convShort = guard.active_conv ? String(guard.active_conv).slice(0, 8) : '';
 
   const ap = s.autopilot;
   const apLive = Boolean(ap?.active) && !opts.connLost;
@@ -564,20 +599,30 @@ export function overviewHTML(s: Snap, rows: Row[], opts: OverviewOptions): strin
   const apBar = apFresh ? (() => {
     const total = Array.isArray(ap.ticket_ids) ? ap.ticket_ids.length : 0;
     const tone = apLive ? 'accent' : ap.active && opts.connLost ? 'warn' : ap.status === 'completed' ? 'ok' : ap.status === 'verify_failed' ? 'err' : 'warn';
-    const label = apLive ? (ap.status === 'verifying' ? '无人值守 · 全盘终验中' : '无人值守 · 护航推进中')
-      : ap.active && opts.connLost ? '无人值守 · 重连核验中'
-      : ap.status === 'completed' ? '无人值守 · 全绿通关'
-      : ap.status === 'partial_parked' ? '无人值守 · 部分泊车待裁'
-      : ap.status === 'verify_failed' ? '无人值守 · 终验未过'
-      : ap.status === 'stale' ? '无人值守 · 进程已失联' : `无人值守 · ${ap.status}`;
+    const term = uiTerms(s).autopilot;
+    const parked = Array.isArray(ap.parked_tickets) ? ap.parked_tickets : [];
+    const label = apLive ? (ap.status === 'verifying' ? `${term} · 全盘终验中` : `${term} · 推进中`)
+      : ap.active && opts.connLost ? `${term} · 重连核验中`
+      : ap.status === 'completed' ? `${term} · 全绿通关`
+      : ap.status === 'partial_parked' ? `${term} · 部分暂停待确认`
+      : ap.status === 'verify_failed' ? `${term} · 终验未过`
+      : ap.status === 'stale' ? `${term} · 进程已失联` : `${term} · ${ap.status}`;
     const hbSec = ap.heartbeat_at ? Math.max(0, Math.floor((Date.now() - Date.parse(ap.heartbeat_at)) / 1000)) : null;
-    const right = `已合 ${num0(ap.merged_count)}/${total}${ap.chain_waiting ? ` · 同域串审 ${num0(ap.chain_waiting)}` : ''}${ap.parked_count ? ` · 泊车 ${num0(ap.parked_count)}` : ''}${apLive && hbSec != null ? ` · 心跳 ${fmtAgo(hbSec)}` : ''}`;
-    return `<div class="ap-strip tone-${tone}"><span class="ap-l"><span class="dot ${tone}"></span><b>${esc(label)}</b></span><span class="ap-r">${esc(right)}</span></div>`;
+    const paused = num0(ap.parked_count) || parked.length;
+    const right = `已合 ${num0(ap.merged_count)}/${total}${ap.chain_waiting ? ` · 同域串审 ${num0(ap.chain_waiting)}` : ''}${paused ? ` · 已暂停 ${paused}` : ''}${apLive && hbSec != null ? ` · 心跳 ${fmtAgo(hbSec)}` : ''}`;
+    const parkedHtml = opts.parkedOpen ? `<ul class="parked-list">${parked.map((item) => `<li><code>${esc(item.id)}</code><span>${esc(item.reason || '待确认')}</span></li>`).join('') || '<li>暂无暂停明细</li>'}</ul>` : '';
+    const main = `<span class="ap-l"><span class="dot ${tone}"></span><b>${esc(label)}</b></span><span class="ap-r">${esc(right)}</span>`;
+    return parked.length || ap.status === 'partial_parked'
+      ? `<div class="ap-strip tone-${tone}"><button type="button" class="ap-toggle" data-act="parked" aria-expanded="${opts.parkedOpen ? 'true' : 'false'}">${main}<i>${opts.parkedOpen ? '收起' : '展开明细'}</i></button>${parkedHtml}</div>`
+      : `<div class="ap-strip tone-${tone}">${main}</div>`;
   })() : '';
 
-  const head = `<div class="ov-id"><b>${esc(s.repo || t('repoFallback'))}</b>${s.target_branch ? `<span class="ov-branch">${esc(s.target_branch)}</span>` : ''}${convShort ? `<span class="ov-branch" title="当前绑定的主会话短 ID">会话 ${esc(convShort)}</span>` : ''}${trackerBindingHTML(s, lang, opts.canLink)}</div>
-${todayWorkloadHTML(s, rows, lang)}${apBar}<p class="editorial-lead">${lead}</p>`;
-  if (opts.runtime) return `${head}${opts.runtime}${decisionCard}${releaseHTML(s.release, showRel)}<section class="waves-sec">${opts.controls}${bodyWaves}</section>`;
+  const goalText = s.plan?.goal ? clean(s.plan.goal) : '尚未登记当前战役目标';
+  const workloadOpen = opts.workloadOpen === true;
+  const head = `<header class="campaign-goal"><small>当前战役目标</small><h2>${goalText}</h2>${trackerBindingHTML(s, lang, opts.canLink)}</header>
+<div class="workload-fold"><button type="button" class="workload-sum" data-act="workload" aria-expanded="${workloadOpen ? 'true' : 'false'}">今日工作量摘要 ${workloadOpen ? '▴' : '▾'}</button><div class="acc ${workloadOpen ? 'open' : ''}"><div class="acc-in">${todayWorkloadHTML(s, rows, lang)}</div></div></div>${apBar}${note ? `<p class="editorial-lead">${note}</p>` : ''}`;
+  const taskThenRoutes = `<section class="waves-sec">${opts.controls}${bodyWaves}</section>${opts.routes ?? ''}`;
+  if (opts.runtime) return `${head}${opts.runtime}${decisionCard}${releaseHTML(s.release, showRel)}${taskThenRoutes}`;
   return `${head}<div class="nums-row"><div class="num-item"><span class="num-val accent">${activeTracks}</span><span class="num-lbl">${esc(t('parallel'))}</span></div><div class="num-item"><span class="num-val">${readyTracks}</span><span class="num-lbl">${esc(t('readyMerge'))}</span></div><div class="num-item" title="${esc(`${t('cum')} ${totalN}`)}"><span class="num-val">${todayN}</span><span class="num-lbl">${esc(opts.todayLabel)}</span></div><div class="num-item"><span class="num-val ${band.level === 'critical' ? 'err' : band.level === 'warn' ? 'warn' : ''}">${comp} ${esc(t('times'))}</span><span class="num-lbl">${esc(t('compacts'))}</span></div></div>
 ${guardShell}${decisionCard}${releaseHTML(s.release, showRel)}
 <section class="waves-sec">${opts.controls}${bodyWaves}</section>`;
@@ -691,7 +736,7 @@ export function boardHTML(s: Snap, rows: Row[], opts: BoardOptions): string {
     return `<article class="diary-item"><div class="diary-eyebrow"><span class="st-pill ${sp.cls}">${esc(b.label || sp.text)}</span><span>#${seq} · ${esc(clock(b.ts))} · <code class="tk-id">${esc(b.ticket_id)}</code> · ${esc(hostTxt(b.host))}</span>${flowHTML(b)}</div><div class="diary-headline">${clean(rawTitle(b.title || b.ticket_id))}</div><div class="diary-summary">${clean(b.text)}</div><div class="diary-foot"><button type="button" data-act="tl" data-seq="${seq}">${open ? '收起完整回执' : `${esc(brief)} · 展开完整回执`}</button><button type="button" data-act="ftk" data-id="${esc(b.ticket_id)}">${boardTicket === b.ticket_id ? '显示全部' : `仅看 ${esc(b.ticket_id)}`}</button></div><div class="acc ${open ? 'open' : ''}"><div class="acc-in">${open ? ledger : ''}</div></div></article>`;
   }).join('');
   const moreHtml = filtered.length > boardLimit ? `<button type="button" class="more-btn" data-act="bmore">加载更多 (${filtered.length - boardLimit})</button>` : '';
-  return `<div><h2 class="sec-title">${esc(t('waterfall'))} · ${visibleB.length}</h2><div class="board-sub" style="margin-top:4px">${esc(subParts || '暂无流水')}</div></div>${switchBar}${stateFilterBar}<div class="diary-list">${listHtml || `<p class="empty">${!showDone && hiddenFeedCount > 0 ? `${esc(t('feedFold'))} ${hiddenFeedCount} ${esc(t('feedFoldTail'))}` : esc(t('feedEmpty'))}</p>`}</div>${moreHtml}`;
+  return `<div><h2 class="sec-title">${esc(t('waterfall'))} · ${visibleB.length}</h2><div class="board-sub" style="margin-top:4px">${esc(subParts || '暂无流水')}</div></div>${switchBar}${stateFilterBar}<div class="diary-list timeline">${listHtml || `<p class="empty">${!showDone && hiddenFeedCount > 0 ? `${esc(t('feedFold'))} ${hiddenFeedCount} ${esc(t('feedFoldTail'))}` : esc(t('feedEmpty'))}</p>`}</div>${moreHtml}`;
 }
 
 

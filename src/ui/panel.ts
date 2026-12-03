@@ -2,13 +2,13 @@
 import { App, applyDocumentTheme, applyHostStyleVariables } from '@modelcontextprotocol/ext-apps';
 import type { MergeGateView, MrDetail } from '../types.ts';
 import {
-  ACTIVE, HOLD, HOT, boardHTML, bulletinTodayOf, clean, contextBand, dur, durMs, elapsedHtml, esc, execPill, fmtAgo, gateBannerHTML, hostTxt,
-  isArchivedRow, mrPreviewHTML, num, num0, overviewHTML, rowsOf,
-  safeHttpUrl, stLabel, tokenPair, translate, visibleBulletinsOf as filterBulletins,
+  ACTIVE, HOLD, HOT, boardHTML, bulletinTodayOf, clean, dur, durMs, elapsedHtml, esc, execPill, fmtAgo, gateBannerHTML, hostTxt,
+  historyTicketCount, isArchivedRow, mrPreviewHTML, num, num0, overviewHTML, rowsOf, scopeRows,
+  safeHttpUrl, stLabel, tokenPair, translate, uiTerms, visibleBulletinsOf as filterBulletins,
   type Lang, type Row, type Snap, type Ticket,
 } from './views.ts';
 import { createPanorama, overviewControls, panoramaHTML, streamsOf, routeTicket } from './panorama.ts';
-import { guardDockHTML, planHTML, policyHTML, runtimeHTML, scoreHTML } from './views-tabs.ts';
+import { guardDockHTML, planHTML, policyHTML, routeStagesHTML, runtimeHTML, scoreHTML } from './views-tabs.ts';
 import { copyLaunchCommand, createWizardState, launchCommand, reduceWizard, wizardHTML } from './wizard.ts';
 
 declare const __HUFU_LOGO_URI__: string | undefined;
@@ -55,7 +55,7 @@ let canLink = false, connected = false, pending = false, again = false, refreshi
 let debtOpen = false, briefOpen = false, showRel = false, showDone = false, hostPopOpen = false, wsPopOpen = false;
 let isGlobalSurface = false, selectedWorkspace: string | null = null;
 let lastWorkspaceId: string | null = null;
-let boardView: 'stream' | 'digest' = 'digest', boardFilter: 'all' | 'active' | 'warn' | 'done' = 'all', boardTicket: string | null = null, boardLimit = 40;
+let boardView: 'stream' | 'digest' = 'stream', boardFilter: 'all' | 'active' | 'warn' | 'done' = 'all', boardTicket: string | null = null, boardLimit = 40;
 let scoreMode: 'version' | 'executor' = 'version', showLegacy = false, scoreKey: string | null = null, scoreHost = 'all', rawCfgOpen = false;
 let guardPinned: boolean | null = null;
 let docSeq = 0;
@@ -219,7 +219,8 @@ function syncChrome(rows: Row[]): void {
   if (ap?.active && connState === 'ok') {
     apEl.hidden = false;
     apEl.title = `PID ${ap.pid} · 已合 ${ap.merged_count}/${(ap.ticket_ids ?? []).length}${ap.chain_waiting ? ` · 串审排队 ${ap.chain_waiting}` : ''}`;
-    apEl.innerHTML = `<span class="dot accent"></span><span>${ap.status === 'verifying' ? '无人值守终验' : '无人值守中'}</span>`;
+    const term = uiTerms(last).autopilot;
+    apEl.innerHTML = `<span class="dot accent"></span><span>${ap.status === 'verifying' ? `${esc(term)}终验` : `${esc(term)}中`}</span>`;
   } else {
     apEl.hidden = true;
     apEl.textContent = '';
@@ -232,7 +233,7 @@ function syncChrome(rows: Row[]): void {
     connEl.className = 'conn-banner';
     connEl.innerHTML = '<span>MCP 重连中，正在无感自动恢复…</span><button type="button" class="conn-retry" data-act="reconnect">立即重试</button>';
   } else if (driftNotice) {
-    connEl.className = 'conn-banner';
+    connEl.className = 'conn-banner drift-banner';
     connEl.textContent = driftNotice;
   } else if (verMismatch) {
     connEl.className = 'conn-banner';
@@ -294,30 +295,31 @@ function taskDetailHTML(r: Row): string {
 function docPreviewHTML(): string {
   if (!docPreview) return '';
   const note = docPreview.err ? `<p class="doc-err">${esc(docPreview.err)}</p>` : '';
-  return `<div class="doc-pop" role="dialog" aria-label="${esc(docPreview.title)}"><div class="doc-pop-hd"><b>${esc(docPreview.title)}</b><button type="button" data-act="doc-close">${esc(t('close'))}</button></div>${note}<pre class="doc-pre">${esc(docPreview.text)}</pre></div>`;
+  return `<div class="modal-veil doc-veil"><section class="doc-pop" role="dialog" aria-modal="true" aria-label="${esc(docPreview.title)}"><div class="doc-pop-hd"><b>${esc(docPreview.title)}</b><button type="button" data-act="doc-close">${esc(t('close'))}</button></div>${note}<pre class="doc-pre">${esc(docPreview.text)}</pre></section></div>`;
 }
 const camera = createPanorama();
 let overviewMode: 'list' | 'panorama' | null = null, selectedStream: string | null = null, panoramaTicket: string | null = null, panTall = false;
+let showHistory = false, workloadOpen = false, parkedOpen = false, showDrafts = false;
 const wideSurface = () => surfacePreference === 'wide' || (surfacePreference === 'auto' && (isGlobalSurface || window.innerWidth > 900));
 const currentMode = () => overviewMode ?? (wideSurface() ? 'panorama' : 'list');
 function stateDocButtons(s: Snap): string {
   const ho = s.guard?.handoff, file = String(ho?.file_path ?? '').replace(/\\/g, '/');
   const owner = ho?.owner && /^[0-9a-f]{6,24}$/i.test(ho.owner) && file.startsWith('.hufu/handoffs/') ? ho.owner.toLowerCase() : '';
-  return `<button type="button" class="doc-pill" data-act="doc" data-doc="state">STATE.md</button><button type="button" class="doc-pill" data-act="doc" data-doc="handoff"${owner ? ` data-owner="${esc(owner)}"` : ''}>HANDOFF.md</button>`;
+  return `<button type="button" class="doc-pill" data-act="doc" data-doc="state">STATE</button><button type="button" class="doc-pill" data-act="doc" data-doc="handoff"${owner ? ` data-owner="${esc(owner)}"` : ''}>交接</button>`;
 }
 function guardIsOpen(): boolean {
-  const guard = last.guard ?? {}, ctx = typeof guard.context_tokens === 'number' && guard.context_tokens > 0 ? guard.context_tokens : null;
-  return guardPinned === null ? contextBand(guard, num0(guard.compactions), ctx).level === 'critical' : guardPinned;
+  return guardPinned === true;
 }
 function panoramaDetailHTML(active: Row): string {
   return `<article class="grp-card pan-detail canvas-detail" data-task-id="${esc(active.id)}"><div class="grp-hd"><b><code class="tk-id">${esc(active.id)}</code> ${clean(active.title)}</b><button type="button" class="text-link" data-act="pan-close">${esc(t('close'))}</button></div>${taskDetailHTML(active)}</article>`;
 }
-function canvasHTML(s: Snap, rows: Row[]): string {
+function canvasHTML(s: Snap): string {
   if (!wideSurface() || s.unbound) return '';
-  const streams = streamsOf(s, rows), streamId = streams.some((stream) => stream.id === selectedStream) ? selectedStream : null;
-  const active = rows.find((row) => row.id === panoramaTicket && (streamId === null || row.streamId === streamId));
+  const scoped = showHistory ? rowsOf(s, true) : scopeRows(s, false);
+  const streams = streamsOf(s, scoped), streamId = streams.some((stream) => stream.id === selectedStream) ? selectedStream : null;
+  const active = scoped.find((row) => row.id === panoramaTicket && (streamId === null || row.streamId === streamId));
   const detail = active && openTasks.has(active.id) ? panoramaDetailHTML(active) : '';
-  return `${overviewControls('panorama', streams, streamId, lang, panTall)}${panoramaHTML(s, rows, streams, streamId, panoramaTicket ?? undefined, lang, panTall)}${detail}`;
+  return `${overviewControls('panorama', streams, streamId, lang, panTall, showHistory, historyTicketCount(s))}${panoramaHTML(s, scoped, streams, streamId, panoramaTicket ?? undefined, lang, panTall, showHistory)}${detail}`;
 }
 function overview(s: Snap, rows: Row[]): string {
   const mode = currentMode();
@@ -327,15 +329,17 @@ function overview(s: Snap, rows: Row[]): string {
     const empty = mode === 'panorama' && !wideSurface() ? panoramaHTML({}, [], [], null, undefined, lang, panTall) : '';
     return `<div class="ov-id"><b>未绑定项目工作区</b></div><p class="editorial-lead">${projects ? '请选择要观测的项目。' : '请在当前项目会话调用一次虎符工具以绑定工作区。'}</p>${projects}${wideSurface() ? '' : overviewControls(mode, [], null, lang, panTall)}${empty}`;
   }
-  const streams = streamsOf(s, rows), streamId = streams.some((stream) => stream.id === selectedStream) ? selectedStream : null;
-  const active = rows.find((r) => r.id === panoramaTicket && (streamId === null || r.streamId === streamId));
+  const scoped = showHistory ? rowsOf(s, true) : scopeRows(s, false);
+  const streams = streamsOf(s, scoped), streamId = streams.some((stream) => stream.id === selectedStream) ? selectedStream : null;
+  const active = scoped.find((r) => r.id === panoramaTicket && (streamId === null || r.streamId === streamId));
   const detail = active && openTasks.has(active.id) ? panoramaDetailHTML(active) : '';
-  const panorama = !wideSurface() && mode === 'panorama' ? panoramaHTML(s, rows, streams, streamId, active?.id, lang, panTall) + detail : null;
+  const panorama = !wideSurface() && mode === 'panorama' ? panoramaHTML(s, scoped, streams, streamId, active?.id, lang, panTall, showHistory) + detail : null;
   return overviewHTML(s, rows, {
     lang, t, showDone, guardPinned, debtOpen, briefOpen, showRel, openTasks, docButtons: stateDocButtons(s), streamId, taskDetailHTML,
-    canLink, connLost: connState !== 'ok', todayLabel: lang === 'zh' ? '今日推进' : 'Moved today',
-    controls: wideSurface() ? '' : overviewControls(mode, streams, streamId, lang, panTall), panorama,
-    runtime: runtimeHTML(s, rows, { lang, openTasks, taskDetailHTML, streamId }),
+    canLink, connLost: connState !== 'ok', todayLabel: lang === 'zh' ? '今日推进' : 'Moved today', workloadOpen, parkedOpen,
+    controls: wideSurface() ? '' : overviewControls(mode, streams, streamId, lang, panTall, showHistory, historyTicketCount(s)), panorama,
+    runtime: runtimeHTML(s, scoped, { lang, openTasks, taskDetailHTML, streamId, showHistory }),
+    routes: routeStagesHTML(scoped, streamId),
   });
 }
 function viewHTML(rows: Row[]): string {
@@ -346,7 +350,7 @@ function viewHTML(rows: Row[]): string {
     body = boardHTML(last, rows, { lang, t, showDone, boardView, boardFilter, boardTicket, boardLimit, openMs, openStream, feed, emptyDigestMsg });
   } else if (tab === 1) body = planHTML(last);
   else if (tab === 3) body = scoreHTML(last, rows, { lang, t, scoreMode, showLegacy, scoreKey, scoreHost, openDims });
-  else if (tab === 4) body = policyHTML(last, rawCfgOpen, t);
+  else if (tab === 4) body = policyHTML(last, rawCfgOpen, t, showDrafts);
   else body = overview(last, rows);
   return body;
 }
@@ -376,7 +380,7 @@ function render(): void {
   guardDockEl.innerHTML = guardDockHTML(last, stateDocButtons(last), guardIsOpen());
   const nextHtml = viewHTML(rows), restoreFocus = captureFocus();
   if (stripElapsed(nextHtml) !== stripElapsed(lastViewHtml)) { lastViewHtml = nextHtml; viewEl.innerHTML = nextHtml; }
-  const nextCanvas = canvasHTML(last, rows);
+  const nextCanvas = canvasHTML(last);
   if (stripElapsed(nextCanvas) !== stripElapsed(lastCanvasHtml)) { lastCanvasHtml = nextCanvas; canvasEl.innerHTML = nextCanvas; }
   camera.mount((wide ? canvasEl : viewEl).querySelector<HTMLElement>('.pan-viewport'));
   restoreFocus?.();
@@ -526,11 +530,36 @@ board.addEventListener('pointerout', (ev: MouseEvent): void => {
   const target = ev.target instanceof Element ? ev.target.closest<HTMLElement>('[data-pan-focus], .pan-node') : null;
   if (target && !(ev.relatedTarget instanceof Node && target.contains(ev.relatedTarget))) camera.spotlight(null);
 });
+function closeTopLayer(): boolean {
+  if (wizard.planOpen) { wizard = reduceWizard(wizard, 'plan-close', '', last, rowsOf(last)); return true; }
+  if (wizard.open) { wizard = reduceWizard(wizard, 'wizard-close', '', last, rowsOf(last)); return true; }
+  if (docPreview) { docPreview = null; docSeq += 1; return true; }
+  if (panoramaTicket) { openTasks.delete(panoramaTicket); panoramaTicket = null; return true; }
+  if (hostPopOpen || wsPopOpen) { hostPopOpen = false; wsPopOpen = false; return true; }
+  return false;
+}
+window.addEventListener('keydown', (ev: KeyboardEvent): void => {
+  if (ev.key !== 'Escape' || !closeTopLayer()) return;
+  ev.preventDefault();
+  render();
+});
 board.addEventListener('click', (ev: MouseEvent): void => {
   const t = ev.target;
   if (!(t instanceof Element)) return;
+  if (t.classList.contains('modal-veil')) {
+    if (t.classList.contains('doc-veil')) { docPreview = null; docSeq += 1; }
+    else if (t.classList.contains('wizard-veil')) wizard = reduceWizard(wizard, 'wizard-close', '', last, rowsOf(last));
+    else wizard = reduceWizard(wizard, 'plan-close', '', last, rowsOf(last));
+    render();
+    return;
+  }
   const btn = t.closest('[data-act], .tab');
-  if (!(btn instanceof HTMLElement) || !board.contains(btn)) return;
+  if (!(btn instanceof HTMLElement) || !board.contains(btn)) {
+    if (panoramaTicket && t.closest('#canvas-pane, .panorama') && !t.closest('.canvas-detail')) {
+      openTasks.delete(panoramaTicket); panoramaTicket = null; render();
+    }
+    return;
+  }
   if (btn.classList.contains('tab')) {
     const idx = Number(btn.dataset.tab);
     if (Number.isInteger(idx) && idx >= 0 && idx <= 4 && idx !== tab) { tab = idx; render(); }
@@ -541,7 +570,7 @@ board.addEventListener('click', (ev: MouseEvent): void => {
   if (act === 'drawer-toggle') { drawerOpen = !drawerOpen; render(); return; }
   if (act === 'wizard-copy') {
     const command = launchCommand(last, wizard);
-    if (!command) { wizard.notice = '请先选择当前快照中的黄金插槽'; render(); return; }
+    if (!command) { wizard.notice = '请先选择当前快照中的编排模板'; render(); return; }
     wizard.notice = '正在复制…'; render();
     void copyLaunchCommand(command).then((notice) => { wizard.notice = notice; render(); });
     return;
@@ -562,14 +591,7 @@ board.addEventListener('click', (ev: MouseEvent): void => {
     render();
     return;
   }
-  if (act === 'guard-toggle') {
-    const guard = last.guard ?? {};
-    const ctxTok = typeof guard.context_tokens === 'number' && guard.context_tokens > 0 ? guard.context_tokens : null;
-    const openNow = guardPinned === null ? contextBand(guard, num0(guard.compactions), ctxTok).level === 'critical' : guardPinned;
-    guardPinned = !openNow;
-    render();
-    return;
-  }
+  if (act === 'guard-toggle') { guardPinned = !guardIsOpen(); render(); return; }
   if (act === 'doc') { void openDoc(btn.dataset.doc ?? '', btn.dataset.owner); return; }
   if (act === 'doc-close') { docPreview = null; docSeq += 1; render(); return; }
   if (act === 'refresh' || act === 'reconnect') { void poll(true); return; }
@@ -609,6 +631,10 @@ board.addEventListener('click', (ev: MouseEvent): void => {
     return;
   }
   if (act === 'pan-tall') { panTall = !panTall; render(); return; }
+  if (act === 'pan-history') { showHistory = !showHistory; render(); return; }
+  if (act === 'workload') { workloadOpen = !workloadOpen; render(); return; }
+  if (act === 'parked') { parkedOpen = !parkedOpen; render(); return; }
+  if (act === 'draft-caps') { showDrafts = !showDrafts; render(); return; }
   if (act === 'pan-close' && panoramaTicket) {
     openTasks.delete(panoramaTicket); panoramaTicket = null; render(); return;
   }
