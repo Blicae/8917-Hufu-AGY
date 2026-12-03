@@ -49,15 +49,49 @@ function writeAtomic(file: string, data: Buffer | string): void {
   fs.renameSync(tmp, file);
 }
 
-/** 追加到事件月分片（fsync 后才算落盘）。跨月由 compactClosedMonths 收口为 gzip。 */
+function acquireLedgerLock(dbDir: string): { fd: number; file: string } {
+  fs.mkdirSync(ledgerDir(dbDir), { recursive: true });
+  const file = path.join(ledgerDir(dbDir), '.writer.lock'), deadline = Date.now() + 10_000;
+  for (;;) {
+    try {
+      const fd = fs.openSync(file, 'wx');
+      try { fs.writeFileSync(fd, String(process.pid)); } catch (writeErr) {
+        fs.closeSync(fd); fs.unlinkSync(file); throw writeErr;
+      }
+      return { fd, file };
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err;
+      const owner = Number(readText(file));
+      if (Number.isSafeInteger(owner) && owner > 0) {
+        try { process.kill(owner, 0); } catch (killErr) {
+          if ((killErr as NodeJS.ErrnoException).code === 'ESRCH') { fs.unlinkSync(file); continue; }
+        }
+      } else {
+        try { if (Date.now() - fs.statSync(file).mtimeMs > 60_000) { fs.unlinkSync(file); continue; } } catch (statErr) { if (isEnoent(statErr)) continue; throw statErr; }
+      }
+      if (Date.now() >= deadline) throw new Error('ledger writer lock timeout');
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10);
+    }
+  }
+}
+function withLedgerLock<T>(dbDir: string, fn: () => T): T {
+  const lock = acquireLedgerLock(dbDir);
+  try { return fn(); } finally {
+    fs.closeSync(lock.fd);
+    try { fs.unlinkSync(lock.file); } catch (err) { if (!isEnoent(err)) throw err; }
+  }
+}
+
+/** 追加与压缩共用跨进程互斥；fsync 和 rollup 落盘后才算完成。 */
 export function appendTieredLedgerEntry(dbDir: string, entry: LedgerEntry): void {
-  const file = shardPath(dbDir, ledgerMonth(entry.ts));
-  fs.mkdirSync(path.dirname(file), { recursive: true });
-  const prev = readText(file);
-  const fd = fs.openSync(file, 'a');
-  try { fs.writeSync(fd, `${prev && prev.length > 0 && !prev.endsWith('\n') ? '\n' : ''}${JSON.stringify(entry)}\n`); fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
-  const last = COMPACTED_AT.get(dbDir) ?? 0;
-  if (Date.now() - last >= 60_000) { COMPACTED_AT.set(dbDir, Date.now()); compactClosedMonths(dbDir); }
+  withLedgerLock(dbDir, () => {
+    const file = shardPath(dbDir, ledgerMonth(entry.ts)), prev = readText(file);
+    const fd = fs.openSync(file, 'a');
+    try { fs.writeSync(fd, `${prev && prev.length > 0 && !prev.endsWith('\n') ? '\n' : ''}${JSON.stringify(entry)}\n`); fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
+    const last = COMPACTED_AT.get(dbDir) ?? 0;
+    if (Date.now() - last >= 60_000) { COMPACTED_AT.set(dbDir, Date.now()); compactClosedMonthFiles(dbDir); }
+    writeRollup(dbDir, new Date());
+  });
 }
 
 /** 该条目所属月份的分片里是否已有同幂等键记录，用于“写账本”与“提交标记”之间中断后的补写核查。 */
@@ -129,8 +163,13 @@ export function readLedgerRollup(dbDir: string): LedgerRollup | null {
   } catch { return null; }
 }
 
-/** 跨月收口：已关闭月份的明文分片压成 .jsonl.gz（临时文件 → 校验解压行数一致 → rename → 删明文），再重建 rollup。 */
-export function compactClosedMonths(dbDir: string, now = new Date()): number {
+function writeRollup(dbDir: string, now: Date): void {
+  fs.mkdirSync(ledgerDir(dbDir), { recursive: true });
+  writeAtomic(rollupPath(dbDir), JSON.stringify(buildLedgerRollup(readAllLedgerEntries(dbDir), now.toISOString())));
+}
+
+/** 跨月收口：临时 gzip → 校验解压行数一致 → rename → 删明文。调用方必须持有写锁。 */
+function compactClosedMonthFiles(dbDir: string, now = new Date()): number {
   const current = ledgerMonth(now.toISOString());
   let names: string[];
   try { names = fs.readdirSync(ledgerDir(dbDir)); } catch (err) { if (isEnoent(err)) return 0; throw err; }
@@ -150,11 +189,15 @@ export function compactClosedMonths(dbDir: string, now = new Date()): number {
     fs.renameSync(tmp, gz);
     if (fs.existsSync(plain)) fs.unlinkSync(plain);
   }
-  if (compacted > 0 || readText(rollupPath(dbDir)) === null) {
-    fs.mkdirSync(ledgerDir(dbDir), { recursive: true });
-    writeAtomic(rollupPath(dbDir), JSON.stringify(buildLedgerRollup(readAllLedgerEntries(dbDir), now.toISOString())));
-  }
   return compacted;
+}
+
+export function compactClosedMonths(dbDir: string, now = new Date()): number {
+  return withLedgerLock(dbDir, () => {
+    const compacted = compactClosedMonthFiles(dbDir, now);
+    if (compacted > 0 || readText(rollupPath(dbDir)) === null) writeRollup(dbDir, now);
+    return compacted;
+  });
 }
 
 /** 派发终态账本行；调用方负责在 SQLite 事务之外调用。 */

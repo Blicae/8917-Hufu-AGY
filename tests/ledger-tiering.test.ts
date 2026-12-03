@@ -1,8 +1,10 @@
 import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test, { type TestContext } from 'node:test';
+import { pathToFileURL } from 'node:url';
 import {
   appendLedgerOnce, appendTieredLedgerEntry, buildLedgerRollup, compactClosedMonths, ledgerMetaKey, ledgerMonth,
   readAllLedgerEntries, readLedgerRollup,
@@ -77,6 +79,50 @@ test('a late entry for an already compacted month is merged, never dropped', (t)
   assert.deepEqual(readAllLedgerEntries(dir), [first, late]);
 });
 
+test('concurrent processes never lose late rows while compacting a closed month', async (t) => {
+  const dir = tmpDir(t), ledger = path.join(dir, 'ledger');
+  fs.mkdirSync(ledger, { recursive: true });
+  const rows = Array.from({ length: 8000 }, (_, i) => ({ ...inMonth(PREV, { dispatch_id: `bulk-${i}` }), future_payload: `${i}`.repeat(2048) }));
+  fs.writeFileSync(path.join(ledger, `${PREV}.jsonl`), `${rows.map((e) => JSON.stringify(e)).join('\n')}\n`);
+  const moduleUrl = pathToFileURL(path.resolve('src/ledger-tiering.ts')).href;
+  const ready = path.join(dir, 'ready'), go = path.join(dir, 'go'), late = inMonth(PREV, { dispatch_id: 'late-during-compaction' });
+  const launch = (source: string) => {
+    const child = spawn(process.execPath, ['--input-type=module', '--eval', source], { stdio: ['ignore', 'ignore', 'pipe'] });
+    let stderr = '';
+    child.stderr.setEncoding('utf8');
+    child.stderr.on('data', (chunk) => { stderr += chunk; });
+    return { child, stderr: () => stderr };
+  };
+  const writer = launch(`
+    import fs from 'node:fs';
+    import { appendTieredLedgerEntry } from ${JSON.stringify(moduleUrl)};
+    appendTieredLedgerEntry(${JSON.stringify(dir)}, ${JSON.stringify(entry({ dispatch_id: 'warm-up' }))});
+    fs.writeFileSync(${JSON.stringify(ready)}, '');
+    const timer = setInterval(() => {
+      if (!fs.existsSync(${JSON.stringify(go)})) return;
+      clearInterval(timer);
+      appendTieredLedgerEntry(${JSON.stringify(dir)}, ${JSON.stringify(late)});
+    }, 2);
+  `);
+  const exited = (child: ReturnType<typeof launch>) => new Promise<number | null>((resolve, reject) => {
+    child.child.on('error', reject);
+    child.child.on('close', resolve);
+  });
+  const writerExit = exited(writer);
+  const waitFor = async (found: () => boolean) => {
+    for (let i = 0; i < 2000 && !found(); i++) await new Promise((resolve) => setTimeout(resolve, 2));
+    assert.ok(found(), 'timed out waiting for child process coordination');
+  };
+  await waitFor(() => fs.existsSync(ready));
+  const compactor = launch(`import { compactClosedMonths } from ${JSON.stringify(moduleUrl)}; compactClosedMonths(${JSON.stringify(dir)}, new Date(${JSON.stringify(NOW.toISOString())}));`);
+  const compactorExit = exited(compactor);
+  await waitFor(() => fs.readdirSync(ledger).some((name) => name.startsWith(`${PREV}.jsonl.gz.tmp-`)));
+  fs.writeFileSync(go, '');
+  assert.equal(await writerExit, 0, writer.stderr());
+  assert.equal(await compactorExit, 0, compactor.stderr());
+  assert.equal(readAllLedgerEntries(dir).filter((e) => e.dispatch_id === 'late-during-compaction').length, 1);
+});
+
 test('legacy single file, plain shard and gzip shard merge with idempotent dedup', (t) => {
   const dir = tmpDir(t);
   const old = inMonth(EARLIER, { dispatch_id: 'old-1' }), stale = inMonth(EARLIER, { dispatch_id: 'd-1', state: 'stale-copy' });
@@ -126,6 +172,18 @@ test('monthly rollup aggregates month × repo × host × executor and separates 
   assert.deepEqual(disk, buildLedgerRollup(readAllLedgerEntries(dir), disk.generated_at));
   assert.deepEqual(ids(dir), rows.map((e) => e.dispatch_id));
   assert.equal(readLedgerRollup(tmpDir(t)), null);
+});
+
+test('rollup stays current when all appends belong to the open month', (t) => {
+  const dir = tmpDir(t);
+  appendTieredLedgerEntry(dir, entry({ dispatch_id: 'current-1' }));
+  const first = readLedgerRollup(dir);
+  assert.equal(first?.months[CURRENT]?.['acme/widgets']?.['build-a']?.claude?.dispatch.runs, 1);
+  appendTieredLedgerEntry(dir, entry({ dispatch_id: 'current-2', input_tokens: 20 }));
+  const second = readLedgerRollup(dir);
+  assert.deepEqual(second, buildLedgerRollup(readAllLedgerEntries(dir), second!.generated_at));
+  assert.equal(second?.months[CURRENT]?.['acme/widgets']?.['build-a']?.claude?.dispatch.runs, 2);
+  assert.equal(second?.months[CURRENT]?.['acme/widgets']?.['build-a']?.claude?.dispatch.input_tokens, 30);
 });
 
 test('unknown and reserved fields survive the jsonl → gzip round trip', (t) => {
@@ -214,6 +272,14 @@ test('restart backfills a terminal dispatch whose ledger write was lost, and hea
   await syncInflight(c);
   assert.deepEqual(ids(dir).sort(), healthy, 'lost row is backfilled exactly once');
   assert.ok(c.store.db.prepare('SELECT 1 FROM meta WHERE key=?').get(marker), 'marker committed after the row is on disk');
+
+  const markedLine = fs.readFileSync(shard, 'utf8').split('\n').find((line) => line.includes('"dispatch_id":"D-LOST"'));
+  assert.ok(markedLine);
+  fs.writeFileSync(shard, fs.readFileSync(shard, 'utf8').replace(`${markedLine}\n`, ''));
+  assert.ok(c.store.db.prepare('SELECT 1 FROM meta WHERE key=?').get(marker));
+  assert.deepEqual(ids(dir), ['D-TORN']);
+  await syncInflight(c);
+  assert.deepEqual(ids(dir).sort(), healthy, 'a legacy marker without its ledger row is repaired');
 
   // 窗口 B：标记丢失且账本末行被截断成残行（写到一半崩溃）。
   c.store.db.prepare('DELETE FROM meta WHERE key=?').run(marker);

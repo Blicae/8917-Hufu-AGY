@@ -359,9 +359,8 @@ function receiptExtras(row: DispatchRecord, obs?: DispatchObservation): { reason
   };
 }
 
-/** 幂等落账：标记缺失才构造条目；先写账本文件再提交标记，两步间崩溃后重启会核查分片并补写，不丢行。 */
+/** 以实际账本行为准补写旧版空标记；先落文件再提交标记。 */
 function ledgerOnce(c: Ctx, key: string, build: () => LedgerEntry): void {
-  if (c.store.db.prepare('SELECT 1 FROM meta WHERE key=?').get(key)) return;
   const entry = build();
   appendLedgerOnce(c.store.dbDir, entry, () => { c.store.db.prepare('INSERT OR IGNORE INTO meta(key,value) VALUES (?,?)').run(key, JSON.stringify(entry.ts)); });
 }
@@ -371,10 +370,10 @@ function recordDispatchLedger(c: Ctx, row: DispatchRecord, obs?: DispatchObserva
     classifyFailureKind(c.store.why(row.ticket_id), row.state, row.error_code), c.project || path.basename(c.cwd),
   ));
 }
-/** 补写扫描：SQLite 已终态但账本标记缺失的派发（终态入库后、写账本前崩溃）在重启后补齐。 */
+/** 补写扫描：以分片实行为准修复终态入库前后的账本中断，包括旧版只有标记的空账。 */
 function backfillLedgerEntries(c: Ctx): void {
   try {
-    const rows = c.store.db.prepare(`SELECT dispatch_id FROM dispatches WHERE finished_at IS NOT NULL AND NOT EXISTS (SELECT 1 FROM meta WHERE key='usage_ledger:'||dispatch_id) ORDER BY rowid DESC LIMIT 200`).all() as Array<{ dispatch_id: string }>;
+    const rows = c.store.db.prepare(`SELECT dispatch_id FROM dispatches WHERE finished_at IS NOT NULL ORDER BY rowid DESC LIMIT 200`).all() as Array<{ dispatch_id: string }>;
     for (const { dispatch_id } of rows) {
       const row = c.store.dispatch(dispatch_id);
       if (row?.finished_at) recordDispatchLedger(c, row);
@@ -773,7 +772,7 @@ export async function runGcPrune(c: Ctx, args: Record<string, any>, flag: { muta
     } catch { restoreLock(); skipped.push({ id: g.ticket_id, reason: 'gc_prune_error' }); }
   }
   // 终态 runs 日志收缩与 TTL 清理：干跑只统计可回收字节，确认实跑时安全执行。
-  const runsGc = pruneTerminalRuns(c.store, { dryRun: dryRun || !confirmed, ticketDirOf: (id) => path.dirname(c.engine.ticketPromptPath(id)) });
+  const runsGc = pruneTerminalRuns(c.store, { dryRun: dryRun || !confirmed, ticketIds: wantIds ?? undefined, ticketDirOf: (id) => path.dirname(c.engine.ticketPromptPath(id)) });
   if (!runsGc.dry_run && (runsGc.shrunk.length || runsGc.deleted.length)) flag.mutated = true;
   return okRes({ dry_run: dryRun, confirmed, force_dirty: forceDirty, preview, pruned, healed, skipped, runs_gc: runsGc });
 }
