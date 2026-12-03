@@ -22,24 +22,18 @@ const VALID_OPS = new Set(['start', 'status', 'cancel', 'inspect', 'merge-base',
 const INLINE_DIFF_SSH_TIMEOUT_MS = 26_000;
 // 净室校验：8 条命令 × 120s 加 git 准备/清理余量；须小于 adapter 侧的 op 上限，让远端先收敛。
 const VERIFY_PATCH_SSH_TIMEOUT_MS = 1_080_000;
-const REMOTE_BOOT = `python3 -u -c "import json,sys;getattr(sys.stdout,'reconfigure',lambda **k:None)(encoding='utf-8');p=json.loads(sys.stdin.buffer.read().decode('utf-8'));exec(p['script'],{'__name__':'__main__','_P':p})"`;
-let workerSource: string | undefined, finalizeSource: string | undefined;
+// 引导器本身不进业务：worker 脚本文本随 payload 从 stdin 推送（压缩包远超 Windows 8,191 字节命令行上限，内联还要过远端 shell 转义），
+// 再以 data: URL 当作 ESM 模块执行；远端只需 Node >= 20，不需要任何运行时依赖。
+export const REMOTE_BOOT = `node --input-type=module -e "let s='';process.stdin.setEncoding('utf8').on('data',c=>s+=c).on('end',()=>{const p=JSON.parse(s);globalThis.__HUFU_PAYLOAD__=p;import('data:text/javascript;base64,'+Buffer.from(p.script||'','utf8').toString('base64')).catch(e=>{process.stdout.write(JSON.stringify({error:String((e&&e.message)||e).slice(0,300)}));process.exitCode=1})})"`;
+let workerSource: string | undefined;
 const readFirst = (paths: string[]): string | undefined => { for (const f of paths) if (fs.existsSync(f)) return fs.readFileSync(f, 'utf8'); return undefined; };
 
 export function loadRemoteWorkerSource(): string {
   if (workerSource !== undefined) return workerSource;
   const here = path.dirname(fileURLToPath(import.meta.url));
-  const text = readFirst([path.join(here, 'remote-worker.py'), path.join(here, '..', 'dist', 'remote-worker.py'), path.join(here, '..', 'src', 'remote-worker.py')]);
-  if (text === undefined) throw new Error('missing remote-worker.py');
+  const text = readFirst([path.join(here, 'remote-worker.mjs'), path.join(here, '..', 'dist', 'remote-worker.mjs')]);
+  if (text === undefined) throw new Error('missing remote-worker.mjs (run npm run build)');
   return (workerSource = text);
-}
-
-function loadFinalizeJs(): string {
-  if (finalizeSource !== undefined) return finalizeSource;
-  const here = path.dirname(fileURLToPath(import.meta.url));
-  const text = readFirst([path.join(here, 'ssh-runner.mjs'), path.join(here, '..', 'dist', 'ssh-runner.mjs')]);
-  if (text === undefined) throw new Error('missing dist/ssh-runner.mjs (run npm run build)');
-  return (finalizeSource = text);
 }
 
 const resolveSpec = (executor: string, hostCfg: SshHostSpec, runnerEnv: SshRunnerEnv): ExecutorSpec | null =>
@@ -206,11 +200,9 @@ export async function runSshOp(op: string, req: Record<string, any>, runnerEnv: 
     }
     if (spec) launch = buildLaunch(req, spec, textField(hostCfg.thinking), family);
   }
-  let finalizeJs = '';
-  if (op === 'start') { try { finalizeJs = loadFinalizeJs(); } catch (e) { return failBeforeStart((e as Error).message); } }
   const payload = {
     script, op, req, host_cfg: minHostCfg,
-    ...(op === 'start' ? { executors: startExecutors ?? {}, families: startFamilies ?? {}, prompt_text: promptText, finalize_js: finalizeJs, ...(launch ? { launch } : {}), ...(inlineReady ? { inline_ready: true } : {}), ...(String(req.context_path ?? '') ? { context_text: contextText } : {}) } : {}),
+    ...(op === 'start' ? { executors: startExecutors ?? {}, families: startFamilies ?? {}, prompt_text: promptText, ...(launch ? { launch } : {}), ...(inlineReady ? { inline_ready: true } : {}), ...(String(req.context_path ?? '') ? { context_text: contextText } : {}) } : {}),
   };
   // verify-patch 的 ssh 时限同样受引擎剩余预算（req.timeout_ms，随 payload 一并送到远端）收紧，只收紧不放宽；远端在预算尾部前自行收敛并清理。
   const reqBudgetMs = typeof req.timeout_ms === 'number' && req.timeout_ms > 0 ? req.timeout_ms : Infinity;
@@ -251,15 +243,6 @@ export async function runSshOp(op: string, req: Record<string, any>, runnerEnv: 
   }
   return { code: 0, out };
 }
-
-function runFinalizeCli(): boolean {
-  const idx = process.argv.indexOf('--finalize-raw');
-  if (idx < 0) return false;
-  const resultPath = process.argv[idx + 1] ?? '';
-  try { writeJsonAtomic(path.join(path.dirname(resultPath), 'receipt.json'), finalizeRawResult(JSON.parse(fs.readFileSync(resultPath, 'utf8')) as RemoteRawResult)); process.exit(0); }
-  catch (err) { process.stderr.write((err as Error).message || 'finalize failed'); process.exit(1); }
-}
-if (runFinalizeCli()) { /* exit */ }
 
 const isMain = Boolean(process.argv[1] && path.resolve(process.argv[1]).toLowerCase() === path.resolve(fileURLToPath(import.meta.url)).toLowerCase());
 if (isMain || process.argv[1]?.endsWith('ssh-runner.mjs') || process.argv[1]?.endsWith('ssh-runner.ts')) {

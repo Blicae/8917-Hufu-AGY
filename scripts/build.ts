@@ -92,6 +92,17 @@ await buildNodeEntry('src/mcp-server.ts', 'dist/mcp-server.mjs');
 await buildNodeEntry('src/hooks.ts', 'dist/hooks.mjs');
 await buildNodeEntry('src/local-runner.ts', 'dist/local-runner.mjs');
 await buildNodeEntry('src/ssh-runner.ts', 'dist/ssh-runner.mjs');
-fs.copyFileSync(path.join(root, 'src', 'remote-worker.py'), path.join(distDir, 'remote-worker.py'));
-console.log('[build] copied dist/remote-worker.py');
+// 远端执行机只保证 Node >= 20：压成单文件 ESM，脚本文本随 ssh payload 推送后在远端以 data: URL 模块执行，故不挂 shebang。
+await esbuild.build({
+  entryPoints: [path.join(root, 'src/remote-worker.ts')],
+  outfile: path.join(distDir, 'remote-worker.mjs'),
+  bundle: true,
+  platform: 'node',
+  target: 'node20',
+  format: 'esm',
+  minify: true,
+  external: ['node:*'],
+  logLevel: 'silent',
+});
+console.log('[build] built dist/remote-worker.mjs');
 await buildPanelHtml();
