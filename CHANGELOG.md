@@ -2,6 +2,40 @@
 
 本文件按 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.0.0/) 与三段式语义版本（`X.Y.Z`）记录 `hufu-AGY` 的发布变更。
 
+## [0.2.15] - 2026-12-04
+
+### 新增
+
+- **全仓 100% 纯 TypeScript 去 Python（[remote-worker.ts](./src/remote-worker.ts)、[ssh-runner.ts](./src/ssh-runner.ts)、[win-shim.ts](./src/win-shim.ts)）**：
+  - 移除远端 `remote-worker.py`，改为 esbuild 打包的单文件 ESM `dist/remote-worker.mjs`（远端 Linux 仅需 Node >= 20、零 Python、零 npm 依赖），安装器同步清理历史遗留的 `dist/remote-worker.py`；
+  - 补齐 SSH 非登录 Shell `PATH` 自检与 Windows `.cmd`/`.ps1` npm 垫片解析，保持全仓子进程 `shell: false` 与 `windowsHide: true`。
+- **Monorepo 共享依赖软链、`verify_infra` 归因与原生 Glob 写集（[shared-deps.ts](./src/shared-deps.ts)、[verify-gate.ts](./src/verify-gate.ts)、[slots.ts](./src/slots.ts)）**：
+  - 工作树与净室裁判树自动探测并挂载主仓已被忽略的子目录 `node_modules` / `.venv`（POSIX 软链 / Windows junction），`git worktree remove` 前自动摘链并修复失踪工作树谱系核验与依赖空壳安全自愈；
+  - 校验命令 `ENOENT` / 超时归类为 `verify_infra` 编排层经验并首击停牌止损，不扣模型分；`allowed_files` 支持原生单级 / 递归 Glob 匹配并与同波写集碰撞检查共享同一语义。
+- **零 Shell 声明式护栏契约与真归因闭环（[guardrails.ts](./src/guardrails.ts)、[capsules.ts](./src/capsules.ts)、[engine.ts](./src/engine.ts)）**：
+  - 落地声明式 `guardrails` 契约，支持 `pre_review` 与 `post_outcome` 结局回写、同错指纹升级及 `HUFU_SLOT_PORT` 错峰端口全链路透传；零样本草稿强制保持 `advisory`，经验证并绑定内容 digest 后方允许晋升 `enforce`。
+- **冷热三层存储、安全 `stop-all` 与 MCP 三方漂移刹车（[ledger-tiering.ts](./src/ledger-tiering.ts)、[runs-gc.ts](./src/runs-gc.ts)、[mcp-drift.ts](./src/mcp-drift.ts)、[hooks.ts](./src/hooks.ts)）**：
+  - 账本落地当月热 `.jsonl`、跨月 `node:zlib` 压缩 `.jsonl.gz` 与可重建月度 `rollup.json`，叠加 `runs/` TTL 清理控制过程体积；
+  - 新增安全仓库级 `hooks.mjs stop-all`（沿既定取消协议逐票收口，不暴力删锁）、`hooks.mjs init` 引导脚手架，以及运行中进程 / 磁盘构建 / 已装插件三方版本漂移告警横幅。
+- **MR 自动发布 / 调度排空 / 值守手册闭环（[mr-autopublish.ts](./src/mr-autopublish.ts)、[sync-dispatch.ts](./src/sync-dispatch.ts)、[runbook.ts](./src/runbook.ts)）**：
+  - 补齐 `auto_publish_mr` 吞错修复、远端 `merge-base` 预 fetch、大 Diff 审校路由防爆仓与跨主机并发槽隔离；
+  - 根治远端假心跳超时逃逸与多进程抢锁，打通 Runbook 候选采集、自动免打断计数与策略页成长轨迹（红线永留人工）。
+- **V16 纯只读游戏化五页签看板（[panorama.ts](./src/ui/panorama.ts)、[views-tabs.ts](./src/ui/views-tabs.ts)、[views.ts](./src/ui/views.ts)、[panel.ts](./src/ui/panel.ts)、[wizard.ts](./src/ui/wizard.ts)）**：
+  - 宽屏左侧重铸 V16 自由拖拽/滚轮缩放波次沙盘：`PLAN` 大框 + 波次机箱 + 无左彩条光晕卡片 + 分色 `Stream` 徽标 + 卡片原地展开与 SVG 贝塞尔金线实时重锚 + 悬停完整上下游依赖链高亮与无关节点压暗；
+  - 右侧总览精简为 4 KPI → 双层晶格任务进度矩阵（本机蓝框 / 远端橙框，悬停连线、点击直跳展开左画板卡片）→ 运行中任务 → STAGE HUD 路线推进，移除不稳定的外部额度与主机并发面板；
+  - 计划书支持按波次折叠/展开与只读原文 `A-/100%/A+` 字号缩放；战报升级为按日期分段 + 左轴时间刻度与耗时的纵向时间轴；评分直出 4 项国际指标与默认展开四维构成条；策略页在未接入外部额度时自动隐藏冗余权重并明示原生 CLI 直驱（无需 Orca）。
+- **国际开源文档与 `plugin-dist` 自动发布流水线（[README.en.md](./README.en.md)、[release-plugin-dist.yml](./.github/workflows/release-plugin-dist.yml)）**：
+  - 补齐英文核心文档、贡献指南与带全仓开源卫生门禁的 `plugin-dist` 孤儿分支自动打包流水线。
+
+### 修复（含发版前 4 批红队专项加固 R1–R4）
+
+- **并发、租约与状态机加固**：修复 `autopilot` 心跳抗 `SQLITE_BUSY` 抖动、MCP `await` 跨边界重检外部租约、`review_stuck` 带追加输入卡死、`expand_test_scope` 严格禁入生产路径与回滚保护，以及 `auto_publish_skip` 版本域自愈。
+- **GC、远端执行与安全边界加固**：修复撤权后工作树安全泊车、`missing_worktree` 从主仓/远端 `repo_dir` 核验祖先关系、自动 `gcWorktree` 豁免外部 runner 与 `runner.hosts`、Windows `codex` 审校参数适配及全仓 `shell: false` + `windowsHide: true` 递归卫生校验。
+
+### 验证
+
+- `npm run loc`（全仓 55 个 `src/**/*.ts` 严格 `<= 800` 行，合计 `19,677` 行，零 Python 源码、`dependencies: {}`）、`npm run typecheck`（`0` 错误）、`npm run build`、全量 `npm test`（`746/746` 用例通过，0 失败 0 跳过）、151 个追踪文件开源卫生扫描（`0` 命中）、`node dist/hooks.mjs doctor --cwd . --offline --json`（`ok: true`）与实时 Chromium 宽窄屏双主题视觉核验全部通过。
+
 ## [0.2.14] - 2026-12-03
 
 ### 新增

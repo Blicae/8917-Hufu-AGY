@@ -39,7 +39,10 @@ The control plane and the workers are **100% TypeScript**, with **zero third-par
 
 ### 02 · Four-level model × five read-only tabs, without chat noise
 
-**`State → Plan → Stream → Ticket`** persists goals, routes, and minimal units of work, with `Wave` scheduling dependencies and parallelism. The strictly read-only V16 board has five tabs: **Overview, Plan, Feed, Scores, and Policy**. Overview switches between a task list and an SVG ink-flow panorama. None of the tabs exposes a mutating control. Read the blocks as task progress, in flight, execution hosts and concurrency, session state, and paused for confirmation.
+**`State → Plan → Stream → Ticket`** persists goals, routes, and minimal units of work, with `Wave` scheduling dependencies and parallelism. The strictly read-only V16 gamified board has five tabs: **Overview, Plan, Feed, Scores, and Policy**:
+
+- **Overview & V16 Free-Drag Sandbox**: pan and scroll-zoom freely across wave chassis with `Fit` / `Active Wave`, explicit `PLAN` zone framing, color-coded `Stream` pills, in-place card expansion with live-anchored SVG Bezier wires, and hover-triggered full transitive dependency highlighting that dims unrelated nodes. The side rail keeps focus crisp with the **Crystal Progress Matrix** (sky-blue local border / warm-amber remote border; click any cell to focus and expand its card), **In-Flight Monitor**, and **STAGE HUD** stream progress banners.
+- **Plan / Feed / Scores / Policy**: collapsible wave blocks with `A-/100%/A+` zoomable plan preview; dated vertical timeline feed with left-rail timestamps, actor route chips, and card jump; scorecards with `Pass@1`, `Pass^3`, net interception, cost, and default-open 4-dimension bars; and native CLI tiered routing policy (**works 100% standalone without Orca**), Runbook growth stats, experience guardrails, and orchestration templates. None of the tabs exposes a mutating control.
 
 `hooks.notify_mode: "milestone"` only surfaces milestones, breakers, and genuine decisions. Routine activity injects **zero bytes** into your main conversation.
 
@@ -71,15 +74,15 @@ A lightweight hook anchor after compaction, or during a long conversation, preve
 
 Only genuine positive resonance or negative friction may append one private observation to `~/.hufu/counsel-prefs.jsonl`. The hook reads at most three recent valid observations within a 300-byte budget, but injects only a text-free signal that resonance or friction occurred; raw `scene` and `takeaway` text never enters the host model context. **No soliciting praise, no flattery, no self-credit.**
 
-Display names are yours to choose through `display.terms`. The shipped defaults are Autopilot (`自动推进`), Report (`战报`), Capsules (`兵书残页`), Sparks (`灵感匣`, the local idea pool), Counsel (`虎符参谋`), and Runbook (`值守手册`). The launch wizard calls an orchestration template a 锦囊. Override any key; for example set `capsules` to `经验规则` or `autopilot` to `无人值守`. The live Autopilot pill on the panel currently reads `无人值守`.
+Display names are yours to choose through `display.terms`. The shipped defaults are Autopilot (`自动推进`), Report (`战报`), Capsules (`兵书残页`), Sparks (`灵感匣`, the local idea pool), Counsel (`虎符参谋`), and Runbook (`值守手册`), with built-in orchestration presets labeled `编排模板` (Orchestration Templates). Override any key in `display.terms` and both the control plane and dashboard stay in sync.
 
-### 06 · Autopilot, progressive Runbook, and a five-dimension ledger
+### 06 · Autopilot, declarative guardrails, and hot/cold storage
 
-- **Autopilot**: `hooks.mjs autopilot` advances an agreed Plan under a 30-second atomic PID lease, covering implementation, clean-room verification, serialized review, pre-authorized merges, conflict parking, and final verification. It is not a resident service. The default display term is `自动推进`.
-- **Hot/cold ledger**: the current month is hot `ledger/YYYY-MM.jsonl`, closed months are cold `ledger/YYYY-MM.jsonl.gz`, and `ledger/rollup.json` is a rebuildable monthly rollup under `<git-common-dir>/hufu/ledger/`.
-- **Monorepo shared dependencies**: clean rooms and worktrees link ignored `node_modules` and `.venv` from the main checkout (a symlink, or a junction on Windows) and unlink them before removal so `git worktree remove` is not stuck on the link. `ENOENT` and timeouts are recorded as `verify_infra` orchestrator experience, not as model failures.
-- **Zero-form Runbook**: during a feed retrospective, a mature non-critical habit is added to `~/.hufu/runbook.json` only after your explicit approval.
-- **Outcome-based evidence**: `Pass@1`, `Pass^3`, Bayesian smoothing, DORA-style stage timing, rework, and final outcomes are recorded by model version and thinking effort. Infrastructure failures stay separate from model performance; scores feed deterministic three-tier routing.
+- **Autopilot**: `hooks.mjs autopilot` advances an agreed Plan under a 30-second atomic PID lease, covering implementation, clean-room verification, `review_group` serialized review, pre-authorized merges, conflict parking, and final verification. It is not a resident service.
+- **Zero-shell declarative guardrails & native globs**: `allowed_files` supports native single-level and recursive globs with same-wave write-set collision checks; experience rules start as zero-sample `advisory` and may promote to digest-bound `enforce` only after verified outcome evidence.
+- **Hot/cold storage & safe operations**: current-month hot `ledger/YYYY-MM.jsonl`, closed-month gzipped `ledger/YYYY-MM.jsonl.gz`, rebuildable monthly `ledger/rollup.json`, and `runs/` TTL cleanup bound disk growth; paired with safe repo-scoped `stop-all` and MCP version-drift warnings.
+- **Monorepo shared dependencies & self-healing GC**: clean rooms and worktrees link ignored `node_modules` and `.venv` from the main checkout (symlinks on POSIX, junctions on Windows) and unlink them safely before `git worktree remove`. `ENOENT` and timeouts record as `verify_infra` orchestrator experience rather than penalizing models.
+- **Zero-form Runbook & standalone tiered routing**: mature low-risk habits are added to `~/.hufu/runbook.json` only after explicit approval. Outcome-based `Pass@1`, `Pass^3`, Bayesian smoothing, and four-dimension scores drive deterministic native CLI tiered routing—external quota telemetry is strictly optional, so Hufu runs at full capability without Orca.
 
 `host_probe` and Paced Burst pace dispatch across local and remote Linux SSH runners. Worker credentials are stripped before launch, every subprocess uses `shell: false`, and merge/worktree cleanup decisions pass hard safety gates rather than prompt-only promises.
 
@@ -122,11 +125,11 @@ Presets for `claude`, `codex`, `gemini`, and `grok` usually eliminate custom `ex
 
 ## Lossless Upgrades
 
-For **0.2.11–0.2.13 → 0.2.14**:
+For **0.2.11–0.2.14 → 0.2.15**:
 
-1. Record a baseline with `node <plugin_dir>/dist/hooks.mjs doctor --cwd <repo> --json`, then follow `hufu-setup` to sync all 14 files.
+1. Record a baseline with `node <plugin_dir>/dist/hooks.mjs doctor --cwd <repo> --json`, then follow `hufu-setup` or run `npm run install:plugin` to sync all 14 files (the installer automatically removes the retired `dist/remote-worker.py`).
 2. Keep `<git-common-dir>/hufu/`; SQLite `schema_version=5` migrates automatically. **Do not delete the database.**
-3. Replace legacy external quota scripts with `telemetry.command: "builtin"`, move retired wrappers back to native CLIs, and audit every existing `review_args` entry for privileged options.
+3. External quota telemetry is strictly optional (native CLI tiered routing works without Orca). If you previously ran legacy quota scripts, switch to `telemetry.command: "builtin"`, move retired wrappers back to native CLIs, and audit every existing `review_args` entry for privileged options.
 4. **Restart the MCP Server**: disable and re-enable `hufu-agy` under Antigravity `Customizations → Installed`, reopen the Hufu panel, and reload the window. Do not judge the upgrade through an old process.
 5. Recheck with `doctor --offline --json` and confirm plans, tickets, scores, and feed history remain intact.
 
@@ -163,8 +166,8 @@ Doctor checks Node 24, `node:sqlite`, Git, four-layer configuration, local/SSH e
 
 ## Documentation & Security
 
-- [Architecture and Security Boundaries (0.2.14)](./docs/ARCHITECTURE.md): pure TypeScript module map, 14-file inventory, four-layer configuration isolation, and worker trust boundaries
-- [Guardrail Contract](./docs/GUARDRAIL-CONTRACT.md) · [Runner and Telemetry Protocol](./docs/RUNNER-PROTOCOL.md) · [0.2.15 Roadmap](./docs/ROADMAP.md)
+- [Architecture and Security Boundaries (0.2.15)](./docs/ARCHITECTURE.md): pure TypeScript module map, 14-file inventory, four-layer configuration isolation, and worker trust boundaries
+- [Guardrail Contract](./docs/GUARDRAIL-CONTRACT.md) · [Runner and Telemetry Protocol](./docs/RUNNER-PROTOCOL.md) · [0.2.16 Roadmap](./docs/ROADMAP.md)
 - [Hufu Counsel Skill](./skills/hufu-counsel/SKILL.md) · [Setup / Upgrade Skill](./skills/hufu-setup/SKILL.md) · [Advisor Rules](./rules/AGENTS.md)
 - [Changelog](./CHANGELOG.md) · [Contributing Guide](./CONTRIBUTING.en.md) · [贡献指南](./CONTRIBUTING.md) · [Security Policy](./SECURITY.md) · [MIT License](./LICENSE)
 

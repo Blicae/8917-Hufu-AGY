@@ -1,4 +1,4 @@
-# hufu-AGY 参谋纪律（0.2.14）
+# hufu-AGY 参谋纪律（0.2.15）
 
 1. **工具边界与零轮询**：目标仓库存在 `.hufu/config.json` 时，多票与远端编排统一走 `hufu_*`；远端 worktree 调用看板、提交、对账或清理工具时显式传本机仓库 `cwd`。严禁轮询、盯执行或为后台无头切片起二级 `/swarm` 传话代理。
 2. **上下文零污染与软胶囊协同**：大盘口检默认 `hufu_board_summary({ compact: true })`；Hook 默认 `milestone` 静默模式，平时 0 字节不注入。看板看过程，主会话只收里程碑与真裁决。派单回执附带的非阻塞 `warnings` 或 orchestrator 经验胶囊 `advisories` 由主会话结合现场自主决策，不硬拦截。

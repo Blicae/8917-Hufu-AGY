@@ -1,4 +1,4 @@
-# 虎符架构（0.2.14）
+# 虎符架构（0.2.15）
 
 本文件描述当前代码的控制面、执行面、持久化与纯函数算法边界。架构是 **100% 纯 TypeScript**：控制面由 Node.js 24 直接执行，运行时 `dependencies` 为 0；远端只跑打包后的 `dist/remote-worker.mjs`（Node >= 20，零 Python、零运行时依赖）。不启动独立 Daemon，不监听常驻端口。
 
@@ -48,12 +48,12 @@ flowchart LR
 - `mcp-submit.ts`：单票、整波 DAG、四层计划路线、黄金插槽与补充输入；
 - `mcp-cards.ts`：真问询、复核封顶、冲突与清理异常裁决；
 - `mcp-reconcile.ts`：在途推进、合入、核销、清理与自动发布；
-- `mcp-snapshot.ts` / `mcp-bulletin.ts`：紧凑看板快照、里程碑、评分与脱敏汇总；
-- `workspace.ts` / `tracker-sync.ts`：多工作区隔离、Origin 识别与可选远端绑定。
+- `mcp-snapshot.ts` / `snapshot-views.ts` / `mcp-bulletin.ts`：紧凑看板快照、运行态投影、里程碑、评分与脱敏汇总；
+- `mcp-drift.ts` / `workspace.ts` / `tracker-sync.ts` / `mr-autopublish.ts`：三方版本漂移检测、多工作区隔离、Origin 识别与可选远端绑定 / 自动发布。
 
-`loadConfigWithSig()` 分层加载配置，`configSignature()` 变化时热更新。票据生命周期由 `engine.ts` 管理，越界、净室校验、合入与清理由 `verify-gate.ts` 等模块执行硬门禁。
+`loadConfigWithSig()` 分层加载配置，`configSignature()` 变化时热更新。票据生命周期由 `engine.ts` / `engine-merge.ts` / `sync-dispatch.ts` 管理，越界、净室校验、零 Shell 声明式护栏、合入与清理由 `verify-gate.ts`、`guardrails.ts`、`shared-deps.ts`、`runs-gc.ts` 等模块执行硬门禁。
 
-面板资源为 `ui://hufu/panel`，由 `src/ui/panel.ts`、`views.ts`、`views-tabs.ts`、`panorama.ts` 与 `wizard.ts` 打成单文件 `dist/app.html`。V16 纯只读看板有五个页签：总览、计划书、战报、评分、策略。总览可在任务列表与 SVG 水墨合流全景之间切换。只读区块按任务进度、执行中、执行主机与并发、会话状态、暂停待确认理解，没有提交、合入或删除按钮。面板仅调用 `hufu_ui_poll`、`hufu_ui_ticket_detail`、`hufu_ui_doc_preview`。
+面板资源为 `ui://hufu/panel`，由 `src/ui/panel.ts`、`views.ts`、`views-tabs.ts`、`panorama.ts` 与 `wizard.ts` 打成单文件 `dist/app.html`。V16 纯只读游戏化看板有五个页签：**总览、计划书、战报、评分、策略**。宽屏左侧为自由拖拽/缩放的波次沙盘（`PLAN` 外框 + 波次机箱 + 卡片原地展开与完整依赖链金线高亮），右侧收敛任务进度双层晶格矩阵（本机蓝框 / 远端橙框，点击直跳定位左画板卡片）、运行中任务、STAGE HUD 路线推进、可折叠与可缩放计划书、日期分组左轴时间刻度战报、默认展开四维评分卡及无 Orca 强绑定的原生 CLI 策略页；没有提交、合入或删除按钮，仅调用 `hufu_ui_poll`、`hufu_ui_ticket_detail`、`hufu_ui_doc_preview`。
 
 参谋三态都停在只读面：**发散**给出路径；**Battle Map 发车沙盘**是 30 秒发车向导与计划书预览，只复制立项口令；**执行**先给结论。向导不写仓库。
 
@@ -90,7 +90,7 @@ Monorepo 与净室会自动探测主仓里已被 Git 忽略的共享依赖目录
 | **P-01** | `verify-gate.ts` | 测试断言计数不变量；按不同失败 hop 判定两轮返修后的泊车熔断 |
 | **P-02** | `scorecard.ts`、`route-rank.ts` | 两次观测先验的贝叶斯平滑、Pass³、相对先验乘子与 `epsilon=0` 确定性排序 |
 | **P-03** | `capsules.ts`、`capsules-crypto.ts` | Ed25519 DSSE 签名 / 验签 / 篡改拒绝、跨纪元分数重算、Top 3 与 600 UTF-8 字节匹配预算、180 天 Stale 归档 |
-| **P-04** | `slots.ts`、`snapshot-provider.ts` | 同波写集不相交、依赖分层与错峰端口；目录内容 Merkle 确定性指纹 |
+| **P-04** | `slots.ts`、`guardrails.ts`（及算法夹具 `tests/snapshot-provider-fixture.ts`） | 同波原生 Glob 写集不相交、依赖分层与错峰端口；零 Shell 护栏与目录内容 Merkle 确定性指纹 |
 
 ### 评分与路由
 
@@ -113,7 +113,7 @@ Monorepo 与净室会自动探测主仓里已被 Git 忽略的共享依赖目录
 | 波次 DAG | `depends_on` | 成环即 `dep_cycle`；同波写集重叠即拒绝 |
 | 错峰端口 | `slot_port:<ticket_id>` | `port_base + index * port_stride`；未知模板 `unknown_slot` |
 
-黄区 / 红区可按模板建议 SSH 溢出。`snapshot-provider.ts` 对 Git 工作区计算 HEAD 树与脏文件内容指纹，对非 Git 目录计算按规范路径排序的内容 Merkle 根。
+黄区 / 红区可按模板建议 SSH 溢出。算法核验夹具 `tests/snapshot-provider-fixture.ts` 对 Git 工作区与非 Git 目录提供按规范路径排序的内容 Merkle 根对比基线。
 
 ### 冷热三层账本
 

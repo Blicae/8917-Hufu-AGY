@@ -39,7 +39,10 @@
 
 ### 02 · 四层模型 × 五行只读页签，过程不吵你
 
-**`State → Plan → Stream → Ticket`** 持久化目标、路线与最小工单，横向用 `Wave` 组织依赖和并行。V16 纯只读看板有五个页签：**总览、计划书、战报、评分、策略**。总览可在任务列表与 SVG 水墨合流全景之间切换。五个页签只看事实，不提供写按钮。只读区块按中性含义阅读：任务进度、执行中、执行主机与并发、会话状态、暂停待确认。
+**`State → Plan → Stream → Ticket`** 持久化目标、路线与最小工单，横向用 `Wave` 组织依赖和并行。V16 纯只读游戏化看板有五个页签：**总览、计划书、战报、评分、策略**：
+
+- **总览与 V16 自由波次沙盘**：支持自由拖拽平移、滚轮缩放、`全览适应` / `聚焦活跃波`、`PLAN` 外框与分色 `Stream` 徽标、卡片原地展开并实时重锚 SVG 贝塞尔连线、悬停高亮完整上下游依赖链并压暗无关节点；右侧以**任务进度双层晶格矩阵**（本机蓝框 / 远端橙框，点击直跳定位左画板卡片）、**运行中任务**与 **STAGE HUD 路线推进**收敛全局态势。
+- **计划书 / 战报 / 评分 / 策略**：计划书支持各波次折叠与原文 `A-/100%/A+` 缩放；战报默认按日期分段 + 左侧时间刻度轴展示 `[发送方 ──▶ 接收方]` 链路与回执；评分直出首过率 / `Pass^3` / 净拦截 / 单票均耗及默认展开四维构成条；策略页展示原生 CLI 梯队路由（**不依赖 Orca 也可 100% 独立运行**）、值守手册成长轨迹、经验护栏与编排模板。五个页签纯只读，无写按钮。
 
 `hooks.notify_mode: "milestone"` 默认只推送里程碑、失败熔断与待拍板裁决；日常过程保持 **0 字节注入**，主会话不必沦为第二个终端。
 
@@ -71,15 +74,15 @@
 
 真实协作出现正向共振或负向摩擦时，才静默追加一条本机观察到 `~/.hufu/counsel-prefs.jsonl`。Hook 只读最近 3 条有效观察（300 字节预算），仅注入是否出现共振 / 摩擦的非原文提示；`scene` 与 `takeaway` 原文不进入宿主模型上下文。**不索要点赞、不讨好、不自揽功劳。**
 
-词表也可换成你的习惯。代码默认是 `autopilot=自动推进`、`report=战报`、`capsules=兵书残页`、`sparks=灵感匣`（待办池）、`counsel=虎符参谋`、`runbook=值守手册`。编排模板在发车向导里称作锦囊。`display.terms` 可整键覆盖，例如把胶囊改成「经验规则」、把自动推进改成「无人值守」。面板上正在运行的自动推进状态条目前写的是「无人值守」。
+词表也可换成你的习惯。代码默认是 `autopilot=自动推进`、`report=战报`、`capsules=兵书残页`、`sparks=灵感匣`（待办池）、`counsel=虎符参谋`、`runbook=值守手册`，编排预设统一称为「编排模板」。`display.terms` 支持整键覆盖（例如把胶囊改成「经验规则」），全链路与看板自动同步。
 
-### 06 · 自动推进、值守手册与 5 维评测，形成长期闭环
+### 06 · 自动推进、声明式护栏与冷热存储，形成长期闭环
 
-- **自动推进 / Autopilot**：`hooks.mjs autopilot` 以 30 秒原子 PID 租约单活推进已定案 Plan，串联编码、净室校验、串审、预授权合入、冲突泊车与终验；它不是常驻服务。默认显示词是「自动推进」。
-- **冷热三层账本**：当月热文件 `ledger/YYYY-MM.jsonl`、跨月冷文件 `ledger/YYYY-MM.jsonl.gz`、可重建的月度 `ledger/rollup.json`，放在 `<git-common-dir>/hufu/ledger/`。
-- **Monorepo 共享依赖**：净室与工作树自动把主仓已被忽略的 `node_modules` 与 `.venv` 接成软链（Windows 为 junction），移除前先摘链，避免 `git worktree remove` 被链接绊住。`ENOENT` 与超时记为 `verify_infra` 编排经验，不记成模型失败。
-- **零填表值守手册**：战报复盘时，只有你明确点头，成熟且非高危的习惯才增量写入 `~/.hufu/runbook.json`。
-- **结果导向账本**：按模型版本与思考档位记录 `Pass@1`、`Pass^3`、贝叶斯平滑、DORA 阶段拆时、返工和结果结算；基建故障与模型表现分开归因，评分再进入确定性三梯队列路由。
+- **自动推进 / Autopilot**：`hooks.mjs autopilot` 以 30 秒原子 PID 租约单活推进已定案 Plan，串联编码、净室校验、同 `review_group` 串审、预授权合入、冲突泊车与终验；它不是常驻服务。默认显示词是「自动推进」。
+- **零 Shell 声明式护栏与原生 Glob**：`allowed_files` 支持原生单级 / 递归 Glob 与写集碰撞检测；经验规则遵循零样本仅观察（`advisory`）、经真实结局回放验证后才允许绑定内容摘要升格 `enforce`，拒绝凭空硬拦。
+- **冷热三层存储与安全运维**：当月热文件 `ledger/YYYY-MM.jsonl`、跨月冷文件 `ledger/YYYY-MM.jsonl.gz`、可重建月度 `ledger/rollup.json` 与 `runs/` TTL 清理协同防膨胀；提供安全仓库级 `stop-all` 与 MCP 三方版本漂移提醒。
+- **Monorepo 共享依赖与 GC 自愈**：净室与工作树自动把主仓已忽略的 `node_modules` 与 `.venv` 接成软链（Windows 为 junction），移除前先摘链；`ENOENT` 与超时记为 `verify_infra` 编排经验，不扣模型分。
+- **零填表值守手册与无 Orca 直驱评分路由**：战报复盘时仅在用户明确点头后沉淀成熟低风险习惯到 `~/.hufu/runbook.json`；按模型版本与思考档位记录 `Pass@1`、`Pass^3`、贝叶斯平滑与四维拆解，直接驱动原生 CLI 三梯队路由（外部额度遥测完全可选，未装 Orca 照样全功能运行）。
 
 此外，`host_probe` + Paced Burst 控制派发节奏，本机与远端 Linux SSH 共用控制面；Worker 启动前剥离推送凭据，所有子进程使用 `shell: false`。合入与 Worktree 清理各自经过硬门禁，不靠一句提示词保证安全。
 
@@ -122,11 +125,11 @@ git pull && npm ci && npm run install:plugin
 
 ## 老版本平滑升级
 
-适用于 **0.2.11–0.2.13 → 0.2.14**：
+适用于 **0.2.11–0.2.14 → 0.2.15**：
 
-1. 先运行 `node <plugin_dir>/dist/hooks.mjs doctor --cwd <repo> --json` 留基线，再按 `hufu-setup` 更新 14 个交付文件。
+1. 先运行 `node <plugin_dir>/dist/hooks.mjs doctor --cwd <repo> --json` 留基线，再按 `hufu-setup` 或 `npm run install:plugin` 更新 14 个交付文件（安装器会自动清理退役的 `dist/remote-worker.py`）。
 2. 保留 `<git-common-dir>/hufu/`；SQLite `schema_version=5` 自动无损迁移，**不要删库**。
-3. 将旧外部额度脚本切到 `telemetry.command: "builtin"`，把退役包装器迁回原生 CLI，并逐个清理存量 `review_args` 中的高权限参数。
+3. 外部额度遥测完全可选（不装 Orca 照样按原生 CLI 梯队与评分直驱）；若曾使用旧额度脚本可迁至 `telemetry.command: "builtin"`，并清理存量 `review_args` 中的高权限参数。
 4. **重启 MCP Server**：在 Antigravity `Customizations → Installed` 中关闭再开启 `hufu-agy`，重开 Hufu 面板并重载窗口；不要沿用旧进程判断新版能力。
 5. 用 `doctor --offline --json` 复检，确认计划、票据、评分与历史战报仍在。
 
@@ -163,8 +166,8 @@ Doctor 检查 Node 24、`node:sqlite`、Git、四层配置、本机 / SSH 执行
 
 ## 文档与安全
 
-- [架构说明与安全边界（0.2.14）](./docs/ARCHITECTURE.md)：纯 TypeScript 模块地图、14 文件清单、四层配置隔离与 Worker 零信任边界
-- [声明式护栏契约](./docs/GUARDRAIL-CONTRACT.md) · [Runner 与额度遥测接入协议](./docs/RUNNER-PROTOCOL.md) · [0.2.15 路线锚点](./docs/ROADMAP.md)
+- [架构说明与安全边界（0.2.15）](./docs/ARCHITECTURE.md)：纯 TypeScript 模块地图、14 文件清单、四层配置隔离与 Worker 零信任边界
+- [声明式护栏契约](./docs/GUARDRAIL-CONTRACT.md) · [Runner 与额度遥测接入协议](./docs/RUNNER-PROTOCOL.md) · [0.2.16 路线锚点](./docs/ROADMAP.md)
 - [虎符参谋 Skill](./skills/hufu-counsel/SKILL.md) · [初始化 / 升级 Skill](./skills/hufu-setup/SKILL.md) · [协作规则](./rules/AGENTS.md)
 - [变更日志](./CHANGELOG.md) · [贡献指南](./CONTRIBUTING.md) · [English contributing guide](./CONTRIBUTING.en.md) · [安全政策](./SECURITY.md) · [MIT License](./LICENSE)
 
