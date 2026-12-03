@@ -35,6 +35,13 @@ export function ensureCapsuleKeyPair(root = capsulesRoot()): CapsuleKeyPair {
   fs.writeFileSync(file, JSON.stringify(pair, null, 2) + '\n', { mode: 0o600 });
   return pair;
 }
+/** 只读既有公钥；验签路径绝不会因公钥缺失而生成新密钥。 */
+export function readCapsulePublicKey(root = capsulesRoot()): string | null {
+  try {
+    const saved = JSON.parse(fs.readFileSync(path.join(root, 'attestation-key.json'), 'utf8')) as Partial<CapsuleKeyPair>;
+    return typeof saved.public_key === 'string' && saved.public_key ? saved.public_key : null;
+  } catch { return null; }
+}
 export const capsuleKeyId = (publicKeyPem: string): string => crypto.createHash('sha256').update(publicKeyPem).digest('hex').slice(0, 16);
 
 /** 极简 DSSE 签名信封：先做 PAE 再以 Ed25519 对 PAE 签名，payload 为 base64(JSON)。 */
@@ -61,9 +68,12 @@ export function recomputeEpochScore(raw: RawCounters): ScoreSnapshot {
   const score = Math.round(((saves - alarms) / (saves + alarms + 2)) * 1000) / 1000;
   return { formula_epoch: CAPSULE_FORMULA_EPOCH, score, saves, false_alarms: alarms, injections };
 }
-/** 封签绑定的残页内容指纹：只覆盖可迁移正文（`scope` / `stack_bucket` / `match` / `patch`），不含会演进的 `fitness`、`status` 与信封自身。 */
-export const capsuleContentDigest = (capsule: { scope?: unknown; stack_bucket?: unknown; match?: unknown; patch?: unknown }): string =>
-  crypto.createHash('sha256').update(JSON.stringify([capsule.scope, capsule.stack_bucket, capsule.match, capsule.patch])).digest('hex');
+/** 封签绑定的残页内容指纹：仅在有护栏时追加 `guardrail`，无护栏的旧摘要逐字节兼容。 */
+export const capsuleContentDigest = (capsule: { scope?: unknown; stack_bucket?: unknown; match?: unknown; patch?: unknown; guardrail?: unknown }): string => {
+  const content = [capsule.scope, capsule.stack_bucket, capsule.match, capsule.patch];
+  if (capsule.guardrail !== undefined) content.push(capsule.guardrail);
+  return crypto.createHash('sha256').update(JSON.stringify(content)).digest('hex');
+};
 /** 信封必须与当前残页逐项对应：`capsule_id` 与 `content_sha256` 任一不符即视为「签的不是这一页」。 */
 export function attestationMatches(env: DsseEnvelope, publicKeyPem: string, capsule: { capsule_id: string } & Parameters<typeof capsuleContentDigest>[0]): { ok: true; payload: Record<string, unknown> } | { ok: false; reason: string } {
   const verified = verifyCapsulePayload(env, publicKeyPem);
@@ -72,9 +82,10 @@ export function attestationMatches(env: DsseEnvelope, publicKeyPem: string, caps
   return capsule_id === capsule.capsule_id && content_sha256 === capsuleContentDigest(capsule) ? verified : { ok: false, reason: 'content_mismatch' };
 }
 
-/** 封签一份战功快照：冻结 `evaluated_at`、`score_snapshot` 与 `raw_counters` 原始底账并绑定 `capsule_id` 与内容指纹，返回可直接嵌入残页的 DSSE 信封。 */
-export function attestCapsuleFitness(capsule: { capsule_id: string; scope?: unknown; stack_bucket?: unknown; match?: unknown; patch?: unknown }, raw: RawCounters, privateKeyPem: string, evaluatedAt = new Date()): DsseEnvelope {
-  return signCapsulePayload({ capsule_id: capsule.capsule_id, content_sha256: capsuleContentDigest(capsule), evaluated_at: evaluatedAt.toISOString(), score_snapshot: recomputeEpochScore(raw), raw_counters: { ...raw } }, privateKeyPem, capsuleKeyId(crypto.createPublicKey(privateKeyPem).export({ type: 'spki', format: 'pem' }).toString()));
+export type AttestationSubjectKind = 'capsule' | 'executor_rollup';
+/** 封签一份战功快照：冻结原始底账并绑定内容与主体类型；旧调用默认仍为 `capsule`。 */
+export function attestCapsuleFitness(capsule: { capsule_id: string } & Parameters<typeof capsuleContentDigest>[0], raw: RawCounters, privateKeyPem: string, evaluatedAt = new Date(), subject_kind: AttestationSubjectKind = 'capsule'): DsseEnvelope {
+  return signCapsulePayload({ capsule_id: capsule.capsule_id, content_sha256: capsuleContentDigest(capsule), subject_kind, evaluated_at: evaluatedAt.toISOString(), score_snapshot: recomputeEpochScore(raw), raw_counters: { ...raw } }, privateKeyPem, capsuleKeyId(crypto.createPublicKey(privateKeyPem).export({ type: 'spki', format: 'pem' }).toString()));
 }
 
 const REDACTIONS: Array<[string, RegExp, string]> = [

@@ -1,0 +1,99 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://hufu-agy.example/schemas/capsule.schema.json",
+  "title": "Hufu experience capsule",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["capsule_id", "schema_version", "scope", "stack_bucket", "status", "match", "patch", "fitness", "provenance_chain"],
+  "properties": {
+    "capsule_id": { "type": "string", "minLength": 1 },
+    "schema_version": { "const": 1 },
+    "scope": { "enum": ["worker", "orchestrator"] },
+    "stack_bucket": { "type": "string" },
+    "status": { "enum": ["active", "draft"] },
+    "title": {
+      "type": "string",
+      "description": "人类可读短标题；缺省时由 stack_bucket 与 coder_hint 首句派生。"
+    },
+    "guardrail": { "$ref": "guardrail.schema.json" },
+    "match": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["engines", "platforms", "file_globs", "error_regex", "excludes"],
+      "properties": {
+        "engines": { "$ref": "#/$defs/stringArray" },
+        "platforms": { "$ref": "#/$defs/stringArray" },
+        "file_globs": { "$ref": "#/$defs/stringArray" },
+        "error_regex": { "type": "string" },
+        "excludes": { "$ref": "#/$defs/stringArray" }
+      }
+    },
+    "patch": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["coder_hint", "reviewer_rule", "verify_guard_regex"],
+      "properties": {
+        "coder_hint": { "type": "string" },
+        "reviewer_rule": { "type": "string" },
+        "verify_guard_regex": { "type": "string" }
+      }
+    },
+    "fitness": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["confidence", "verified_saves", "false_alarms", "last_verified_at", "dep_major"],
+      "properties": {
+        "confidence": { "type": "number", "minimum": 0, "maximum": 1 },
+        "verified_saves": { "type": "integer", "minimum": 0 },
+        "false_alarms": { "type": "integer", "minimum": 0 },
+        "last_verified_at": { "type": "string" },
+        "dep_major": { "type": ["string", "null"] },
+        "local_saves": { "type": "integer", "minimum": 0 },
+        "local_alarms": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "provenance_chain": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["ticket_id", "revision", "trigger", "at"],
+        "properties": {
+          "ticket_id": { "type": "string" },
+          "revision": { "type": "integer", "minimum": 1 },
+          "trigger": { "type": "string" },
+          "at": { "type": "string" }
+        }
+      }
+    },
+    "attestation": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["payloadType", "payload", "signatures"],
+      "properties": {
+        "payloadType": { "type": "string" },
+        "payload": { "type": "string", "contentEncoding": "base64" },
+        "signatures": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["keyid", "sig"],
+            "properties": {
+              "keyid": { "type": "string" },
+              "sig": { "type": "string", "contentEncoding": "base64" }
+            }
+          }
+        }
+      }
+    }
+  },
+  "$defs": {
+    "stringArray": {
+      "type": "array",
+      "items": { "type": "string" },
+      "uniqueItems": true
+    }
+  }
+}

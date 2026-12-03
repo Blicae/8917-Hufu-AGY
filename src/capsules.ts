@@ -1,7 +1,8 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { attestCapsuleFitness, attestationMatches, capsulesRoot, ensureCapsuleKeyPair, recomputeEpochScore, redactText, scanAndRedactCapsule, type DsseEnvelope } from './capsules-crypto.ts';
+import { attestCapsuleFitness, attestationMatches, capsulesRoot, ensureCapsuleKeyPair, readCapsulePublicKey, recomputeEpochScore, redactText, scanAndRedactCapsule, type DsseEnvelope } from './capsules-crypto.ts';
+import type { GuardrailRule } from './guardrails.ts';
 
 /** 兵书残页：跨项目沉淀的「失败 → 修复」经验页。派单前纯代码确定性匹配注入，未命中零 Token 负担。 */
 export type CapsuleScope = 'worker' | 'orchestrator';
@@ -10,6 +11,7 @@ export interface CapsulePatch { coder_hint: string; reviewer_rule: string; verif
 export interface CapsuleFitness { confidence: number; verified_saves: number; false_alarms: number; last_verified_at: string; dep_major: string | null; local_saves?: number; local_alarms?: number }
 export interface Capsule {
   capsule_id: string; schema_version: 1; scope: CapsuleScope; stack_bucket: string; status: 'active' | 'draft';
+  title?: string; guardrail?: GuardrailRule;
   match: CapsuleMatch; patch: CapsulePatch; fitness: CapsuleFitness;
   provenance_chain: Array<{ ticket_id: string; revision: number; trigger: string; at: string }>;
   attestation?: DsseEnvelope;
@@ -21,6 +23,11 @@ export const capsuleDraftsDir = (root = capsulesRoot()): string => path.join(roo
 const DRAFTS_DIR = 'drafts', ARCHIVE_DIR = 'archive';
 const clip = (s: string | undefined, n: number): string => [...(s ?? '').replace(/\s+/g, ' ').trim()].slice(0, n).join('');
 const escapeRe = (s: string): string => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+export const capsuleTitle = (c: Pick<Capsule, 'stack_bucket' | 'patch'>): string => {
+  const hint = c.patch.coder_hint.trim();
+  const sentence = hint.match(/^.*?[。！？.!?]/u)?.[0] ?? hint.split(/\r?\n/, 1)[0] ?? '';
+  return clip(`${c.stack_bucket}: ${sentence}`, 80);
+};
 
 const globRe = (glob: string): RegExp => new RegExp(`${escapeRe(glob).replace(/\\\*\\\*\//g, "(?:.*/)?").replace(/\\\*\\\*/g, ".*").replace(/\\\*/g, "[^/]*")}$`);
 const globHit = (globs: readonly string[], files: readonly string[]): boolean => globs.some((g) => files.some((f) => {
@@ -58,7 +65,8 @@ const asCapsule = (v: unknown): Capsule | null => {
     && !!m && strList(m.engines) && strList(m.platforms) && strList(m.file_globs) && strList(m.excludes) && typeof m.error_regex === 'string'
     && !!p && typeof p.coder_hint === 'string' && typeof p.reviewer_rule === 'string' && typeof p.verify_guard_regex === 'string'
     && !!f && typeof f.confidence === 'number' && Number.isFinite(f.confidence) && Number.isFinite(f.verified_saves) && Number.isFinite(f.false_alarms) && typeof f.last_verified_at === 'string'
-    && Array.isArray(c.provenance_chain) ? c as Capsule : null;
+    && (c.title === undefined || typeof c.title === 'string') && (c.guardrail === undefined || (!!c.guardrail && typeof c.guardrail === 'object'))
+    && Array.isArray(c.provenance_chain) ? { ...c, title: c.title || capsuleTitle(c as Capsule) } as Capsule : null;
 };
 export function readCapsule(file: string): Capsule | null { return asCapsule(readJson(file)); }
 
@@ -72,8 +80,8 @@ export function detectDepMajor(worktree: string): string | null {
   } catch { return null; }
 }
 
-/** 派单前确定性极速匹配：仅纯代码（无 LLM、无网络），活跃库优先、草稿箱补位（同 id 以活跃库为准），过滤 Stale / 熔断 / 任一排除项后按命中分排序取 Top 1~3，合并正文严格 ≤ 600 UTF-8 字节；未命中返回空串。单页异常只跳过该页。 */
-export function matchCapsules(q: CapsuleQuery): string {
+/** 派单前确定性极速匹配：返回实际装填进 Markdown 的残页，供提示注入与结局归因共用同一份清单。 */
+export function selectCapsules(q: CapsuleQuery): { capsules: Capsule[]; markdown: string } {
   const dir = q.dir ?? q.root ?? capsuleLibraryDir(), text = q.text ?? '', scope = q.scope ?? 'worker';
   const keyRoot = q.root ?? (q.dir ? null : capsulesRoot());
   const scored: Array<{ c: Capsule; score: number; rank: number }> = [];
@@ -87,8 +95,8 @@ export function matchCapsules(q: CapsuleQuery): string {
         if (isCapsuleStale(c, q.now, q.dep_major) || evaluateCapsuleAffinity(c).tripped || c.match.excludes.map(safeRegex).some((re) => re?.test(text))) continue;
         if (c.attestation) {
           if (!keyRoot) continue;
-          key ??= ensureCapsuleKeyPair(keyRoot).public_key;
-          if (!attestationMatches(c.attestation, key, c).ok) continue;
+          key ??= readCapsulePublicKey(keyRoot);
+          if (!key || !attestationMatches(c.attestation, key, c).ok) continue;
         }
         seen.add(c.capsule_id);
         const err = safeRegex(c.match.error_regex);
@@ -103,24 +111,30 @@ export function matchCapsules(q: CapsuleQuery): string {
     }
   }
   scored.sort((a, b) => b.score - a.score || a.rank - b.rank || a.c.capsule_id.localeCompare(b.c.capsule_id));
-  return renderCapsules(scored.slice(0, MAX_CAPSULES).map((x) => x.c));
+  return fitCapsules(scored.slice(0, MAX_CAPSULES).map((x) => x.c));
 }
+/** 保留旧字符串签名；调用方无需迁移即可继续只取注入正文。 */
+export const matchCapsules = (q: CapsuleQuery): string => selectCapsules(q).markdown;
 
 /** 按字节硬截断且不切碎多字节字符：截点落在续字节上时回退到该字符起点。 */
 const clipBytes = (s: string, max: number): string => { const b = Buffer.from(s, 'utf8'); if (b.length <= max) return s; let end = max; while (end > 0 && (b[end]! & 0xc0) === 0x80) end--; return b.subarray(0, end).toString('utf8'); };
-/** 合并正文按残页边界装填，放不下的整页丢弃，保证总字节 ≤ 预算。 */
-export function renderCapsules(list: readonly Capsule[], budget = CAPSULE_BUDGET_BYTES): string {
+/** 合并正文按残页边界装填；返回值只含真正进入正文的残页，避免未注入内容被记成已使用。 */
+const fitCapsules = (list: readonly Capsule[], budget = CAPSULE_BUDGET_BYTES): { capsules: Capsule[]; markdown: string } => {
   const head = '## 兵书残页（历史同类失败经验，仅供参考）';
-  const lines: string[] = [head];
+  const lines: string[] = [head], capsules: Capsule[] = [];
   let used = Buffer.byteLength(head, 'utf8');
   for (const c of list) {
-    const item = [`- ${c.capsule_id}${c.status === 'draft' ? ' [draft]' : ''} [conf ${c.fitness.confidence}]`, c.patch.coder_hint && `  编码: ${clip(c.patch.coder_hint, 160)}`, c.patch.reviewer_rule && `  审查: ${clip(c.patch.reviewer_rule, 120)}`, c.patch.verify_guard_regex && `  守卫: ${clip(c.patch.verify_guard_regex, 80)}`].filter(Boolean).join('\n');
+    const item = [`- ${c.capsule_id}${c.status === 'draft' ? ' [draft]' : ''} [conf ${c.fitness.confidence}] ${c.title ?? capsuleTitle(c)}`, c.patch.coder_hint && `  编码: ${clip(c.patch.coder_hint, 160)}`, c.patch.reviewer_rule && `  审查: ${clip(c.patch.reviewer_rule, 120)}`, c.patch.verify_guard_regex && `  守卫: ${clip(c.patch.verify_guard_regex, 80)}`].filter(Boolean).join('\n');
     const need = Buffer.byteLength(item, 'utf8') + 1;
-    if (used + need > budget) { if (lines.length === 1) lines.push(clipBytes(item, Math.max(0, budget - used - 2))); break; }
-    lines.push(item); used += need;
+    if (used + need > budget) {
+      if (lines.length === 1) { lines.push(clipBytes(item, Math.max(0, budget - used - 2))); capsules.push(c); }
+      break;
+    }
+    lines.push(item); capsules.push(c); used += need;
   }
-  return lines.length === 1 ? '' : lines.join('\n') + '\n';
-}
+  return { capsules, markdown: lines.length === 1 ? '' : lines.join('\n') + '\n' };
+};
+export const renderCapsules = (list: readonly Capsule[], budget = CAPSULE_BUDGET_BYTES): string => fitCapsules(list, budget).markdown;
 
 export interface DistillInput {
   ticket_id: string; revision: number; trigger: 'fix_pass' | 'gate_cap' | 'verify_infra';
