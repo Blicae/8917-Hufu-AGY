@@ -1,21 +1,24 @@
 import type { ModelScoreDay as Day, ModelScoreItem as Model } from '../types.ts';
 import {
   ACTIVE, HOLD, HOT, MODE, TRACK, bulletinTodayOf, clamp, clean, contextBand, dur, elapsedHtml, esc, execPill,
-  hostTxt, mark, num, num0, poolFor, rawTitle, resetTxt, stLabel, taskEffectsHTML, taskVisualClass, todayWorkloadHTML,
+  hostTxt, mark, num, num0, planMemberIds, poolFor, rawTitle, resetTxt, stLabel, taskEffectsHTML, taskVisualClass, todayWorkloadHTML,
   type Lang, type Row, type Snap, type Stream, type Translate,
 } from './views.ts';
 
-export type RuntimeOptions = { lang: Lang; openTasks: ReadonlySet<string>; taskDetailHTML: (row: Row) => string; streamId: string | null; showHistory?: boolean };
+export type RuntimeOptions = { lang: Lang; openTasks: ReadonlySet<string>; taskDetailHTML: (row: Row) => string; streamId: string | null; showHistory?: boolean; progressTicket?: string | null };
 const sectionHead = (kicker: string, title: string, aside = '') => `<div class="rt-box-hd"><span>${kicker ? `<small>${esc(kicker)}</small>` : ''}<b>${esc(title)}</b></span>${aside}</div>`;
 const coreState = (state: string) => state === 'merged' ? 'core-merged' : state === 'reviewing' ? 'core-reviewing' : HOT.has(state) ? 'core-running' : state === 'failed' ? 'core-err' : 'core-queued';
 const unfinished = (row: Row) => row.state !== 'merged' && row.state !== 'stopped';
 
-function eliminationHTML(rows: Row[], lang: Lang, showHistory: boolean): string {
+function eliminationHTML(s: Snap, rows: Row[], { lang, showHistory, progressTicket, taskDetailHTML }: RuntimeOptions): string {
   const merged = rows.filter((row) => row.state === 'merged').length;
-  const shown = showHistory ? rows : rows.filter(unfinished);
-  const lane = (host: 'local' | 'remote', list: Row[]) => `<div class="elimination-lane"><span>${host === 'local' ? '本机' : '远端'}</span><div class="dual-grid host-${host}">${list.map((row) => `<button type="button" class="dual-cell host-${host} ${taskVisualClass(row)}" data-act="detail" data-id="${esc(row.id)}" title="${esc(`${row.id} · ${rawTitle(row.title)} · ${stLabel(row.state, lang)}`)}"><span class="dc-core ${coreState(row.state)}"></span></button>`).join('') || '<i class="slot-empty">待命</i>'}</div></div>`;
+  const members = planMemberIds(s);
+  const shown = showHistory ? rows : rows.filter((row) => members?.has(row.id) || unfinished(row));
+  const selected = shown.find((row) => row.id === progressTicket);
+  const detail = selected ? `<div><b>${clean(rawTitle(selected.title))}</b>${taskDetailHTML(selected)}</div>` : '';
+  const lane = (host: 'local' | 'remote', list: Row[]) => `<div class="elimination-lane"><span>${host === 'local' ? '本机' : '远端'}</span><div class="dual-grid host-${host}">${list.map((row) => `<button type="button" class="dual-cell host-${host} ${taskVisualClass(row)}" data-act="progress-ticket" data-id="${esc(row.id)}" aria-expanded="${row === selected}" title="${esc(`${row.id} · ${rawTitle(row.title)} · ${stLabel(row.state, lang)}`)}"><span class="dc-core ${coreState(row.state)}"></span></button>`).join('') || '<i class="slot-empty">待命</i>'}</div></div>`;
   const toggle = `<button type="button" class="text-link" data-act="pan-history" aria-pressed="${showHistory ? 'true' : 'false'}">${showHistory ? '收起历史' : `展开全部历史 (已合 ${merged} / 共 ${rows.length})`}</button>`;
-  return `<section class="matrix-panel">${sectionHead('', '任务进度', toggle)}<div class="elim-progress"><span style="width:${rows.length ? Math.round(merged * 100 / rows.length) : 0}%"></span></div>${lane('local', shown.filter((row) => row.host === 'local'))}${lane('remote', shown.filter((row) => row.host !== 'local'))}<div class="mp-legend"><span>已合 ${merged} / 共 ${rows.length}</span><span>${esc(lang === 'zh' ? '颜色表示状态，已合格不再写字' : 'Color marks state')}</span></div></section>`;
+  return `<section class="matrix-panel">${sectionHead('', '任务进度', toggle)}<div class="elim-progress"><span style="width:${rows.length ? Math.round(merged * 100 / rows.length) : 0}%"></span></div>${lane('local', shown.filter((row) => row.host === 'local'))}${lane('remote', shown.filter((row) => row.host !== 'local'))}<div class="mp-legend"><span>已合 ${merged} / 共 ${rows.length}</span><span>${esc(lang === 'zh' ? '颜色表示状态，已合格不再写字' : 'Color marks state')}</span></div>${detail}</section>`;
 }
 
 function liveMonitorHTML(opts: RuntimeOptions, rows: Row[]): string {
@@ -81,7 +84,7 @@ export function runtimeHTML(s: Snap, rows: Row[], opts: RuntimeOptions): string 
   const active = rows.filter((row) => ACTIVE.has(row.state)).length, ready = rows.filter((row) => row.state === 'ready_to_merge').length;
   const merged = rows.filter((row) => row.state === 'merged').length, today = bulletinTodayOf(s);
   const total = typeof s.events_total === 'number' ? s.events_total : (s.bulletin_total ?? (s.bulletin ?? []).length);
-  return `<div class="rt-kpi-grid"><div class="rt-kpi"><b>${active}</b><span>执行中</span></div><div class="rt-kpi"><b>${ready}</b><span>待合入</span></div><div class="rt-kpi"><b>${merged}</b><span>已合入</span></div><div class="rt-kpi" title="累计 ${num0(total)} 条"><b>${today}</b><span>今日战报</span></div></div>${eliminationHTML(rows, opts.lang, opts.showHistory === true)}${liveMonitorHTML(opts, rows)}${capacityHTML(s, rows)}`;
+  return `<div class="rt-kpi-grid"><div class="rt-kpi"><b>${active}</b><span>执行中</span></div><div class="rt-kpi"><b>${ready}</b><span>待合入</span></div><div class="rt-kpi"><b>${merged}</b><span>已合入</span></div><div class="rt-kpi" title="累计 ${num0(total)} 条"><b>${today}</b><span>今日战报</span></div></div>${eliminationHTML(s, rows, opts)}${liveMonitorHTML(opts, rows)}${capacityHTML(s, rows)}`;
 }
 
 export function guardDockHTML(s: Snap, docButtons: string, open: boolean): string {

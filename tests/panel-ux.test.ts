@@ -153,6 +153,7 @@ test('runtime overview uses real ticket cells, live hosts and a separate route s
   assert.doesNotMatch(html, /战果消除|COMBO|实时在飞监视器|算力集群|>Orca</);
   assert.match(html, /class="dual-grid host-local"/);
   assert.match(html, /class="dual-grid host-remote"/);
+  assert.match(html, /data-act="progress-ticket" data-id="T-RUN"/);
   assert.match(html, /data-act="detail" data-id="T-RUN"/);
   assert.doesNotMatch(html, /data-act="ov-stream"/);
   assert.match(routes, /路线推进/);

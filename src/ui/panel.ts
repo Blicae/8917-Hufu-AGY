@@ -266,7 +266,7 @@ function accept(snap: PanelSnap): void {
     boardTicket = null; scoreKey = null; hostPopOpen = false; seenSeq = bulletinMax(snap);
     docPreview = null;
     wizard = createWizardState();
-    selectedStream = panoramaTicket = null; camera.reset();
+    selectedStream = panoramaTicket = progressTicket = null; camera.reset();
     docSeq += 1;
   }
   if (first && !isPartial) { seenSeq = bulletinMax(snap); booted = true; }
@@ -299,6 +299,7 @@ function docPreviewHTML(): string {
 }
 const camera = createPanorama();
 let overviewMode: 'list' | 'panorama' | null = null, selectedStream: string | null = null, panoramaTicket: string | null = null, panTall = false;
+let progressTicket: string | null = null;
 let showHistory = false, workloadOpen = false, parkedOpen = false, showDrafts = false;
 const wideSurface = () => surfacePreference === 'wide' || (surfacePreference === 'auto' && (isGlobalSurface || window.innerWidth > 900));
 const currentMode = () => overviewMode ?? (wideSurface() ? 'panorama' : 'list');
@@ -341,7 +342,7 @@ function overview(s: Snap, rows: Row[]): string {
     lang, t, showDone, guardPinned, debtOpen, briefOpen, showRel, openTasks, docButtons: stateDocButtons(s), streamId, taskDetailHTML,
     canLink, connLost: connState !== 'ok', todayLabel: lang === 'zh' ? '今日推进' : 'Moved today', workloadOpen, parkedOpen,
     controls: wideSurface() ? '' : overviewControls(mode, streams, streamId, lang, panTall, showHistory, historyTicketCount(s)), panorama,
-    runtime: runtimeHTML(s, progressRows(s, showHistory), { lang, openTasks, taskDetailHTML, streamId, showHistory }),
+    runtime: runtimeHTML(s, progressRows(s, showHistory), { lang, openTasks, taskDetailHTML, streamId, showHistory, progressTicket }),
     routes: routeStagesHTML(scoped, streamId),
   });
 }
@@ -556,8 +557,11 @@ board.addEventListener('click', (ev: MouseEvent): void => {
     render();
     return;
   }
-  if (hostPopOpen && !t.closest('#host-pop, [data-act="host-health"]')) { hostPopOpen = false; syncChrome(rowsOf(last)); }
-  if (wsPopOpen && !t.closest('#ws-pop, [data-act="ws-toggle"]')) { wsPopOpen = false; syncChrome(rowsOf(last)); }
+  // Each header toggle closes the other popover before rebuilding the clicked controls.
+  if (!t.closest('[data-act="host-health"], [data-act="ws-toggle"]')) {
+    if (hostPopOpen && !t.closest('#host-pop, [data-act="host-health"]')) { hostPopOpen = false; syncChrome(rowsOf(last)); }
+    if (wsPopOpen && !t.closest('#ws-pop, [data-act="ws-toggle"]')) { wsPopOpen = false; syncChrome(rowsOf(last)); }
+  }
   const btn = t.closest('[data-act], .tab');
   if (!(btn instanceof HTMLElement) || !board.contains(btn)) {
     if (panoramaTicket && t.closest('#canvas-pane, .panorama') && !t.closest('.canvas-detail')) {
@@ -637,7 +641,7 @@ board.addEventListener('click', (ev: MouseEvent): void => {
     return;
   }
   if (act === 'pan-tall') { panTall = !panTall; render(); return; }
-  if (act === 'pan-history') { showHistory = !showHistory; render(); return; }
+  if (act === 'pan-history') { showHistory = !showHistory; if (!showHistory) progressTicket = null; render(); return; }
   if (act === 'workload') { workloadOpen = !workloadOpen; render(); return; }
   if (act === 'parked') { parkedOpen = !parkedOpen; render(); return; }
   if (act === 'draft-caps') { showDrafts = !showDrafts; render(); return; }
@@ -679,6 +683,14 @@ board.addEventListener('click', (ev: MouseEvent): void => {
     if (target instanceof HTMLElement) target.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
     return;
   }
+  if (act === 'progress-ticket') {
+    const id = btn.dataset.id;
+    if (!id) return;
+    progressTicket = progressTicket === id ? null : id;
+    if (progressTicket && !detailCache.get(id)?.data && !detailCache.get(id)?.loading) void loadDetail(id);
+    else render();
+    return;
+  }
   if (act === 'detail') {
     const id = btn.dataset.id ?? '';
     if (!id) return;
@@ -689,7 +701,7 @@ board.addEventListener('click', (ev: MouseEvent): void => {
   if (act === 'jump-feed') { tab = 2; boardView = 'stream'; boardFilter = 'all'; boardTicket = null; boardLimit = 40; render(); return; }
   if (act === 'jump-ticket') {
     const id = btn.dataset.id ?? '';
-    const targetRow = id ? rowsOf(last).find((r) => r.id === id) : undefined;
+    const targetRow = id ? rowsOf(last, true).find((r) => r.id === id) : undefined;
     if (targetRow && isArchivedRow(targetRow)) showDone = true;
     tab = 2; boardView = 'stream'; boardFilter = 'all'; boardTicket = id || null; boardLimit = 40;
     if (id) openMs.add(id);

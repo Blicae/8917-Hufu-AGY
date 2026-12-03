@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
+import { stripTypeScriptTypes } from 'node:module';
 import { test } from 'node:test';
+import { runInNewContext } from 'node:vm';
 import { overviewControls, panoramaHTML, streamsOf } from '../src/ui/panorama.ts';
 import {
   boardHTML, bulletinTodayOf, canvasRows, historyTicketCount, overviewHTML, progressRows, rowsOf, scopeRows, translate, uiTerms, visibleBulletinsOf, type Snap,
@@ -10,6 +12,40 @@ import { guardDockHTML, planHTML, policyHTML, routeStagesHTML, runtimeHTML, scor
 const t = (key: string) => translate('zh', key);
 const runtimeOpts = { lang: 'zh' as const, openTasks: new Set<string>(), taskDetailHTML: () => '', streamId: null };
 const ui = (name: string) => readFileSync(new URL(`../src/ui/${name}`, import.meta.url), 'utf8');
+class ClickTarget {
+  readonly classList = { contains: () => false };
+  attached = true;
+  readonly dataset: { act?: string; id?: string };
+  parent?: ClickTarget;
+
+  constructor(dataset: ClickTarget['dataset'] = {}, parent?: ClickTarget) {
+    this.dataset = dataset;
+    this.parent = parent;
+  }
+
+  closest(selector: string): ClickTarget | null {
+    const act = this.dataset.act;
+    if (act && (selector.includes('[data-act]') || selector.includes(`[data-act="${act}"]`))) return this;
+    return this.parent?.closest(selector) ?? null;
+  }
+}
+
+function delegatedClick(state: Record<string, unknown>): (target: ClickTarget) => void {
+  const registration = ui('panel.ts').match(/^board\.addEventListener\('click', [\s\S]*?^\}\);/m)?.[0];
+  assert.ok(registration);
+  let handler: ((ev: { target: ClickTarget }) => void) | undefined;
+  Object.assign(state, {
+    Element: ClickTarget, HTMLElement: ClickTarget, rowsOf, last: {},
+    board: {
+      addEventListener: (_event: string, listener: typeof handler) => { handler = listener; },
+      contains: (target: ClickTarget) => target.attached,
+    },
+  });
+  runInNewContext(stripTypeScriptTypes(registration), state);
+  const click = handler;
+  assert.ok(click);
+  return (target) => click({ target });
+}
 const overview = (snap: Snap, extra: Record<string, unknown> = {}) => {
   const rows = rowsOf(snap);
   const scoped = scopeRows(snap, false);
@@ -72,7 +108,7 @@ test('crystal cells drop the merged glyph and fold finished history', () => {
   assert.doesNotMatch(folded, /COMBO|战果消除/);
 });
 
-test('crystal cells keep unfinished and ready tickets from older plans visible', () => {
+test('crystal cells keep current merges and older unfinished tickets visible, and open historical details', () => {
   const snap = {
     plan: { goal: '新计划', ticket_ids: ['T-CURRENT'] },
     done: [{ id: 'T-CURRENT', title: '本计划已合', state: 'merged', host: 'local' }],
@@ -87,8 +123,30 @@ test('crystal cells keep unfinished and ready tickets from older plans visible',
   const html = runtimeHTML(snap, rows, runtimeOpts);
   assert.match(html, /data-id="T-OLD-RUN"/);
   assert.match(html, /data-id="T-OLD-READY"/);
-  assert.doesNotMatch(html, /data-id="T-CURRENT"|data-id="T-OLD-DONE"/);
-  assert.match(runtimeHTML(snap, progressRows(snap, true), { ...runtimeOpts, showHistory: true }), /data-id="T-OLD-DONE"/);
+  assert.match(html, /data-id="T-CURRENT"[^>]*><span class="dc-core core-merged"><\/span>/);
+  assert.doesNotMatch(html, /data-id="T-OLD-DONE"/);
+  const historical = progressRows(snap, true);
+  assert.match(runtimeHTML(snap, historical, { ...runtimeOpts, showHistory: true }), /data-act="progress-ticket" data-id="T-OLD-DONE" aria-expanded="false"/);
+  const requests: string[] = [];
+  const state = {
+    hostPopOpen: false, wsPopOpen: false, showHistory: true, progressTicket: null, detailCache: new Map(),
+    loadDetail: (id: string) => requests.push(id), render() {},
+  };
+  const click = delegatedClick(state);
+  const cell = new ClickTarget({ act: 'progress-ticket', id: 'T-OLD-DONE' });
+  click(new ClickTarget({}, cell));
+  assert.deepEqual(requests, ['T-OLD-DONE']);
+  const selected = {
+    ...runtimeOpts, showHistory: true, progressTicket: state.progressTicket,
+    taskDetailHTML: (row: (typeof historical)[number]) => `<p>详情 · ${row.id}</p>`,
+  };
+  const expanded = runtimeHTML(snap, historical, selected);
+  const matrix = expanded.match(/<section class="matrix-panel">[^]*?<\/section>/)?.[0] ?? '';
+  assert.match(matrix, /data-id="T-OLD-DONE" aria-expanded="true"/);
+  assert.match(matrix, /<p>详情 · T-OLD-DONE<\/p>/);
+  assert.doesNotMatch(runtimeHTML(snap, rows, { ...selected, showHistory: false }), /详情 · T-OLD-DONE/);
+  click(cell);
+  assert.equal(state.progressTicket, null);
 });
 
 test('overview leads with the campaign goal and folds workload plus parked tickets', () => {
@@ -204,6 +262,34 @@ test('overlays close from the backdrop and from Escape', () => {
   assert.match(src, /wsPopOpen && !t\.closest\('#ws-pop, \[data-act="ws-toggle"\]'\)/);
   assert.match(ui('wizard.ts'), /modal-veil wizard-veil/);
   assert.match(ui('wizard.ts'), /class="modal-veil"/);
+});
+
+test('the host details and workspace menu switch with one click in both directions', () => {
+  const host = new ClickTarget({ act: 'host-health' });
+  let hostChild = new ClickTarget({}, host);
+  let workspace = new ClickTarget({ act: 'ws-toggle' });
+  const state = {
+    hostPopOpen: true, wsPopOpen: false, panoramaTicket: null,
+    syncChrome() {
+      // Rebuilding the header replaces the workspace button and the host button's children.
+      hostChild.parent = undefined;
+      workspace.attached = false;
+      hostChild = new ClickTarget({}, host);
+      workspace = new ClickTarget({ act: 'ws-toggle' });
+    },
+  };
+  const click = delegatedClick(state);
+  click(workspace);
+  assert.equal(state.hostPopOpen, false);
+  assert.equal(state.wsPopOpen, true);
+  click(hostChild);
+  assert.equal(state.hostPopOpen, true);
+  assert.equal(state.wsPopOpen, false);
+  click(host);
+  assert.equal(state.hostPopOpen, false);
+  click(workspace);
+  click(new ClickTarget());
+  assert.equal(state.wsPopOpen, false);
 });
 
 test('rules and templates use separate words, with drafts folded', () => {
