@@ -146,10 +146,10 @@ export function guidance(host: PromptHost, t: TicketRecord, role: 'impl' | 'revi
   const extra = (host.workflow.extra_instructions ?? []).map((s) => s.trim()).filter(Boolean);
   const blocks: string[] = [];
   if (enabled.length || ticketSkills.length || tips || extra.length) {
-    const lines = ['## 按需技能与锦囊', '- 技能只作显式判断与按需参考，不要对每张小票机械跑完整冗长仪式。', '- 按实际改动复杂度决定是否启用 TDD 或最小改动原则。'];
+    const lines = ['## 按需技能与经验胶囊（兵书残页）', '- 技能只作显式判断与按需参考，不要对每张小票机械跑完整冗长仪式。', '- 按实际改动复杂度决定是否启用 TDD 或最小改动原则。'];
     if (enabled.length) lines.push(`- 工作流已启用（按需查阅）：${enabled.join(', ')}`);
     if (ticketSkills.length) lines.push(`- 本票技能：${ticketSkills.join(', ')}`);
-    if (tips) lines.push(`- 本票锦囊：${tips}`);
+    if (tips) lines.push(`- 本票经验胶囊：${tips}`);
     for (const item of extra) lines.push(`- 额外指示：${item}`);
     blocks.push(lines.join('\n'));
   }

@@ -6,13 +6,18 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { PLUGIN_FILES } from './install-plugin.ts';
+import { explicitPath, isUncPath, NODE_SCRIPT, parseConfigObject, resolveLocalLaunch, userConfigPath } from '../src/init-scaffold.ts';
+import { detectMcpDrift, mcpDriftReloadText } from '../src/mcp-drift.ts';
+import { remoteQuotaSnapshotProbes } from '../src/orca-telemetry.ts';
 import { effectiveExecutors, loadConfigWithSig, normalizeFamilyName, type ExecutorSpec, type HufuConfig, type SshHostSpec } from '../src/types.ts';
 import { parseOriginTracker, resolveWorkspace } from '../src/workspace.ts';
+
+export { resolveLocalLaunch };
 
 export type DoctorStatus = 'ok' | 'warn' | 'fail';
 
 export interface DoctorCheck {
-  id: 'node' | 'git' | 'config' | 'executors' | 'ssh' | 'telemetry' | 'tracker_auth' | 'review_args' | 'migration' | 'plugin';
+  id: 'node' | 'git' | 'config' | 'executors' | 'ssh' | 'telemetry' | 'tracker_auth' | 'review_args' | 'migration' | 'plugin' | 'mcp_drift';
   status: DoctorStatus;
   summary: string;
   detail?: string;
@@ -54,12 +59,14 @@ export interface DoctorArgs {
   json: boolean;
   cwd: string;
   offline: boolean;
+  mcpStateFile?: string;
 }
 
 export interface DoctorOptions {
   cwd: string;
   offline?: boolean;
   pluginDir?: string;
+  mcpStateFile?: string;
   exec?: DoctorExec;
   /** Keys applied only for this call. `undefined` removes the variable. */
   env?: Record<string, string | undefined>;
@@ -165,6 +172,7 @@ export function parseDoctorArgs(argv: readonly string[], baseCwd = process.cwd()
   let json = false;
   let offline = false;
   let cwd = baseCwd;
+  let mcpStateFile: string | undefined;
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
     if (!arg) continue;
@@ -189,9 +197,13 @@ export function parseDoctorArgs(argv: readonly string[], baseCwd = process.cwd()
       cwd = value;
       continue;
     }
-    throw new Error(`Unknown argument: ${arg}\nUsage: node scripts/doctor.ts [--json] [--cwd <path>] [--offline]`);
+    if (arg === '--mcp-state' && argv[i + 1] && !argv[i + 1]!.startsWith('--')) {
+      mcpStateFile = path.resolve(argv[++i]!);
+      continue;
+    }
+    throw new Error(`Unknown argument: ${arg}\nUsage: node scripts/doctor.ts [--json] [--cwd <path>] [--offline] [--mcp-state <json>]`);
   }
-  return { json, offline, cwd: path.resolve(cwd) };
+  return { json, offline, cwd: path.resolve(cwd), ...(mcpStateFile ? { mcpStateFile } : {}) };
 }
 
 function nodeCheck(): DoctorCheck {
@@ -226,17 +238,7 @@ function gitCheck(exec: DoctorExec): DoctorCheck {
   return { id: 'git', status: 'ok', summary: line || 'git is available' };
 }
 
-function configCheck(cwd: string): DoctorCheck {
-  if (!fs.existsSync(cwd)) {
-    return { id: 'config', status: 'fail', summary: `cwd does not exist: ${cwd}` };
-  }
-  let loaded: ReturnType<typeof loadConfigWithSig>;
-  try {
-    loaded = loadConfigWithSig(cwd);
-  } catch (err) {
-    return { id: 'config', status: 'fail', summary: `config load failed: ${oneLine((err as Error).message)}` };
-  }
-  const cfg = loaded.cfg;
+function configCheck(cwd: string, cfg: HufuConfig): DoctorCheck {
   const meta = cfg.config_meta;
   const sources = meta?.sources ?? [];
   const warnings = (meta?.warnings ?? []).map(redactConfigWarning);
@@ -257,10 +259,6 @@ function configCheck(cwd: string): DoctorCheck {
 
 export function pathLookupCommand(platform: string = process.platform): string {
   return platform === 'win32' ? 'where.exe' : 'which';
-}
-
-function explicitPath(command: string): boolean {
-  return path.isAbsolute(command) || command.includes('/') || command.includes('\\');
 }
 
 export function commandForExecutor(name: string, executors?: Record<string, ExecutorSpec>, sshHosts?: Record<string, SshHostSpec>, host?: string): string {
@@ -302,162 +300,12 @@ interface ProbeHit {
   note: string;
 }
 
-export interface LocalLaunch {
-  spawnable: boolean;
-  einval: boolean;
-  note: string;
-}
-
-const NODE_SCRIPT = /\.(?:mjs|cjs|js)$/i;
-const WIN_EXE = /\.(?:exe|com)$/i;
-const WIN_BATCH = /\.(?:cmd|bat)$/i;
-const SHIM_DP0 = /"%dp0%\\([^"\r\n]+\.(?:cjs|mjs|js))"/i;
-const SHIM_TILDE = /"%~dp0([^"\r\n]+\.(?:cjs|mjs|js))"/i;
-
-function isUncPath(file: string): boolean {
-  return /^(?:\\\\|\/\/)/.test(file);
-}
-
-function isFile(file: string): boolean {
-  if (!file || isUncPath(file)) return false;
-  try { return fs.statSync(file).isFile(); } catch { return false; }
-}
-
-/** npm `.cmd` shim entry, matching `local-runner` `resolveBin`. */
-function unwrapNpmShim(cmdFile: string): string | null {
-  try {
-    const text = fs.readFileSync(cmdFile, 'utf8');
-    const match = text.match(SHIM_DP0) ?? text.match(SHIM_TILDE);
-    const rel = match?.[1];
-    if (!rel) return null;
-    const entry = path.resolve(path.dirname(cmdFile), rel.replace(/\\/g, path.sep));
-    return isFile(entry) ? entry : null;
-  } catch {
-    return null;
-  }
-}
-
-function launchOk(note: string): LocalLaunch {
-  return { spawnable: true, einval: false, note };
-}
-
-function launchMissing(note: string): LocalLaunch {
-  return { spawnable: false, einval: false, note };
-}
-
-function launchEinval(cmdFile: string): LocalLaunch {
-  return { spawnable: false, einval: true, note: `not spawnable with shell:false (EINVAL): ${cmdFile}` };
-}
-
-function shimOrEinval(cmdFile: string): LocalLaunch {
-  const entry = unwrapNpmShim(cmdFile);
-  if (!entry) return launchEinval(cmdFile);
-  return launchOk(`${process.execPath} ${entry}`);
-}
-
-/**
- * Mirror `local-runner` `resolveBin`.
- * On Windows a plain `.cmd`/`.bat` is not spawnable: `shell: false` returns EINVAL.
- * An npm shim is spawnable only when it unwraps to an existing `.js`/`.mjs`/`.cjs` entry.
- * `.exe` anywhere on PATH wins over a `.cmd` in an earlier directory.
- */
-export function resolveLocalLaunch(command: string, platform: string, pathEnv = process.env.PATH, homeDir = os.homedir()): LocalLaunch {
-  if (NODE_SCRIPT.test(command)) {
-    return isFile(command) ? launchOk(`${process.execPath} ${command}`) : launchMissing(`explicit path missing: ${command}`);
-  }
-  if (platform !== 'win32') {
-    if (explicitPath(command)) {
-      return isFile(command) ? launchOk(command) : launchMissing(`explicit path missing: ${command}`);
-    }
-    return launchMissing(`${command} not on PATH`);
-  }
-  const dirs = (pathEnv ?? '').split(path.delimiter).filter(Boolean);
-  if (WIN_EXE.test(command)) {
-    if (explicitPath(command)) {
-      return isFile(command) ? launchOk(command) : launchMissing(`explicit path missing: ${command}`);
-    }
-    const hit = dirs.map((dir) => path.join(dir, command)).find((file) => isFile(file));
-    return hit ? launchOk(hit) : launchMissing(`${command} not on PATH`);
-  }
-  if (path.isAbsolute(command)) {
-    if (isFile(command) && !WIN_BATCH.test(command)) return launchOk(command);
-  } else if (!explicitPath(command)) {
-    for (const dir of dirs) {
-      const exe = path.join(dir, `${command}.exe`);
-      if (isFile(exe)) return launchOk(exe);
-    }
-    if (command.toLowerCase() === 'claude') {
-      const localExe = path.join(homeDir, '.local', 'bin', 'claude.exe');
-      if (isFile(localExe)) return launchOk(localExe);
-    }
-  }
-  const cmdFile = path.isAbsolute(command)
-    ? (WIN_BATCH.test(command) && isFile(command) ? command : '')
-    : (!explicitPath(command)
-      ? dirs.flatMap((dir) => [path.join(dir, `${command}.cmd`), path.join(dir, `${command}.bat`)]).find((file) => isFile(file)) ?? ''
-      : '');
-  if (cmdFile) return shimOrEinval(cmdFile);
-  // resolveBin unwraps only an absolute batch file, or `<name>.cmd` for a bare name.
-  // A command that already ends in `.cmd`/`.bat` is spawned as that file and returns EINVAL.
-  if (WIN_BATCH.test(command) && !path.isAbsolute(command)) {
-    if (explicitPath(command)) {
-      return isFile(command) ? launchEinval(command) : launchMissing(`explicit path missing: ${command}`);
-    }
-    const hit = dirs.map((dir) => path.join(dir, command)).find((file) => isFile(file));
-    if (hit) return launchEinval(hit);
-    if (isFile(command)) return launchEinval(command);
-    return launchMissing(`${command} not on PATH`);
-  }
-  if (explicitPath(command)) {
-    return isFile(command) ? launchOk(command) : launchMissing(`explicit path missing: ${command}`);
-  }
-  return launchMissing(`${command} not on PATH`);
-}
-
-function resolveExternalRunnerLaunch(command: string, platform: string, pathEnv = process.env.PATH): LocalLaunch {
-  if (platform !== 'win32') {
-    if (explicitPath(command)) {
-      return isFile(command) ? launchOk(command) : launchMissing(`explicit path missing: ${command}`);
-    }
-    return launchMissing(`${command} not on PATH`);
-  }
-  const dirs = (pathEnv ?? '').split(path.delimiter).filter(Boolean);
-  if (NODE_SCRIPT.test(command)) {
-    const label = explicitPath(command) && !isFile(command) ? `explicit path missing: ${command}` : '';
-    return label ? launchMissing(label) : { spawnable: false, einval: true, note: `external runner script not directly spawnable with shell:false (EFTYPE): ${command}` };
-  }
-  if (WIN_BATCH.test(command)) {
-    if (explicitPath(command)) return isFile(command) ? launchEinval(command) : launchMissing(`explicit path missing: ${command}`);
-    const hit = dirs.map((dir) => path.join(dir, command)).find((file) => isFile(file));
-    return hit ? launchEinval(hit) : launchMissing(`${command} not on PATH`);
-  }
-  if (WIN_EXE.test(command)) {
-    if (explicitPath(command)) return isFile(command) ? launchOk(command) : launchMissing(`explicit path missing: ${command}`);
-    const hit = dirs.map((dir) => path.join(dir, command)).find((file) => isFile(file));
-    return hit ? launchOk(hit) : launchMissing(`${command} not on PATH`);
-  }
-  if (explicitPath(command)) {
-    return isFile(command) ? launchOk(command) : launchMissing(`explicit path missing: ${command}`);
-  }
-  for (const dir of dirs) {
-    for (const ext of ['.exe', '.com']) {
-      const exe = path.join(dir, `${command}${ext}`);
-      if (isFile(exe)) return launchOk(exe);
-    }
-  }
-  const batchHit = dirs.flatMap((dir) => [path.join(dir, `${command}.cmd`), path.join(dir, `${command}.bat`)]).find((file) => isFile(file));
-  if (batchHit) return launchEinval(batchHit);
-  return launchMissing(`${command} not on PATH`);
-}
-
 function probeCommand(name: string, command: string, exec: DoctorExec, platform: string, homeDir: string, externalRunner = false): ProbeHit {
   if (!command || command.startsWith('-') || /[\u0000-\u001F\u007F]/.test(command) || isUncPath(command)) {
     return { name, command, found: false, unsafe: true, einval: false, note: isUncPath(command) ? 'unsafe UNC path' : 'unsafe command token' };
   }
   if (platform === 'win32' || explicitPath(command) || NODE_SCRIPT.test(command)) {
-    const launch = externalRunner
-      ? resolveExternalRunnerLaunch(command, platform, process.env.PATH)
-      : resolveLocalLaunch(command, platform, process.env.PATH, homeDir);
+    const launch = resolveLocalLaunch(command, platform, process.env.PATH, homeDir, externalRunner);
     return { name, command, found: launch.spawnable, unsafe: false, einval: launch.einval, note: launch.note };
   }
   const lookup = pathLookupCommand(platform);
@@ -547,9 +395,18 @@ function sshHostLines(alias: string, spec: SshHostSpec): { status: DoctorStatus;
 
 const SSH_PROBE_OPTS = ['-o', 'BatchMode=yes', '-o', 'StrictHostKeyChecking=yes', '-o', 'ConnectTimeout=5'];
 
-/** Light live probe: one BatchMode round trip running `true`, with the option discipline of ssh-runner. */
-export function sshProbeArgs(spec: SshHostSpec, target: string): string[] {
-  return [...SSH_PROBE_OPTS, ...(spec.ssh_args ?? []), '--', target, 'true'];
+/** One read-only round trip; the quota probe tests permissions without reading the snapshot. */
+export function sshProbeArgs(spec: SshHostSpec, target: string, snapshot?: string): string[] {
+  const probe = [
+    'printf "node=%s\\n" "$(node --version 2>/dev/null)"',
+    'printf "user=%s\\n" "$(id -un)"',
+    'loginctl show-user "$(id -u)" --property=Linger 2>/dev/null || true',
+  ];
+  if (snapshot) {
+    const quoted = `'${snapshot.replaceAll("'", "'\"'\"'")}'`;
+    probe.push(`if [ -f ${quoted} ] && [ -r ${quoted} ]; then echo quota=readable; else echo quota=unreadable; fi`);
+  }
+  return [...SSH_PROBE_OPTS, ...(spec.ssh_args ?? []), '--', target, probe.join('; ')];
 }
 
 /** Syntax and required fields always; online, each sound host additionally gets one live probe. */
@@ -562,14 +419,21 @@ function sshCheck(cfg: HufuConfig, exec: DoctorExec, offline: boolean): DoctorCh
     lines.push({ status: 'warn', line: `target_host ${oneLine(host)} is not a configured ssh host` });
   }
   const targets = new Map<string, string>();
-  const probes = new Map<string, { alias: string; spec: SshHostSpec }>();
+  const probes = new Map<string, { alias: string; target: string; spec: SshHostSpec; snapshot?: string }>();
+  const snapshots = new Map(remoteQuotaSnapshotProbes(cfg).map(({ host, args }) => [host, args.at(-1)?.slice('cat -- '.length)]));
   for (const alias of aliases) {
     const spec = hosts[alias] ?? {};
     const target = spec.ssh_host?.trim() || alias, repoDir = spec.repo_dir?.trim();
-    const probeable = repoDir ? inspectSshTarget(target).ok && inspectRepoDir(repoDir).ok : false;
+    const syntax = sshHostLines(alias, spec);
+    const probeable = syntax.every((hit) => hit.status === 'ok');
+    const snapshot = snapshots.get(alias);
     // Online, a sound host reports its live result instead of the syntax placeholder.
-    lines.push(...sshHostLines(alias, spec).filter((line) => offline || !probeable || !line.line.endsWith('target syntax ok')));
-    if (probeable && !probes.has(target)) probes.set(target, { alias, spec });
+    if (offline || !probeable) lines.push(...syntax);
+    if (spec.quota_snapshot_path && !snapshot) lines.push({ status: 'warn', line: `${alias}: quota_snapshot_path must be an absolute Linux path using letters, digits, ".", "_", "-", and "/", with no ".."` });
+    if (probeable) {
+      const key = JSON.stringify([target, spec.ssh_args ?? [], snapshot]);
+      if (!probes.has(key)) probes.set(key, { alias, target, spec, snapshot });
+    }
     if (repoDir && inspectSshTarget(target).ok && inspectRepoDir(repoDir).ok) {
       const key = JSON.stringify([target, repoDir.replace(/\/+$/, '')]);
       const first = targets.get(key);
@@ -578,11 +442,23 @@ function sshCheck(cfg: HufuConfig, exec: DoctorExec, offline: boolean): DoctorCh
     }
   }
   if (!offline) {
-    for (const [target, { alias, spec }] of probes) {
-      const res = exec('ssh', sshProbeArgs(spec, target));
-      lines.push(res.ok
-        ? { status: 'ok', line: `${alias}: reachable` }
-        : { status: 'warn', line: `${alias}: ssh probe failed (${oneLine(res.stderr || res.stdout) || 'ssh client unavailable'})` });
+    for (const { alias, target, spec, snapshot } of probes.values()) {
+      const res = exec('ssh', sshProbeArgs(spec, target, snapshot));
+      if (!res.ok) {
+        lines.push({ status: 'warn', line: `${alias}: ssh probe failed (${oneLine(res.stderr || res.stdout) || 'ssh client unavailable'})` });
+        continue;
+      }
+      const fields = res.stdout.split(/\r?\n/);
+      const node = fields.find((line) => /^node=v\d+\.\d+\.\d+$/.test(line))?.slice(5);
+      lines.push(node && Number(node.slice(1).split('.')[0]) >= 20
+        ? { status: 'ok', line: `${alias}: reachable, Node ${node}` }
+        : { status: 'fail', line: `${alias}: Node ${node ?? 'unavailable'}; install Node >= 20 on the SSH host and expose it on the non-login PATH` });
+      const user = fields.find((line) => /^user=[a-z_][a-z0-9_.-]*\$?$/i.test(line))?.slice(5) ?? '<user>';
+      if (fields.includes('Linger=no')) lines.push({ status: 'warn', line: `${alias}: Linger=no; on the SSH host run sudo loginctl enable-linger ${user}` });
+      if (snapshot && fields.includes('quota=unreadable')) lines.push({
+        status: 'warn',
+        line: `${alias}: quota_snapshot_path is missing or unreadable (EACCES). Check the file, then have its owner grant a dedicated group read access (chgrp <quota-group> <snapshot>, chmod 0640 <snapshot>), add ${user} to that group, and allow directory traversal for the group only where needed.`,
+      });
     }
   }
   if (!lines.length) {
@@ -597,10 +473,19 @@ function sshCheck(cfg: HufuConfig, exec: DoctorExec, offline: boolean): DoctorCh
   return { id: 'ssh', status, summary, detail: lines.map((line) => line.line).join('\n') };
 }
 
-function telemetryCheck(cfg: HufuConfig): DoctorCheck {
+function telemetryCheck(cfg: HufuConfig): DoctorCheck | null {
+  const hasTopLevel = (() => {
+    try { return Object.hasOwn(parseConfigObject(fs.readFileSync(userConfigPath(), 'utf8')), 'telemetry'); }
+    catch { return false; }
+  })();
+  const setup = !hasTopLevel || !cfg.telemetry
+    ? 'Set top-level telemetry to {"command":"builtin"} in the user config (~/.hufu/config.json or HUFU_USER_CONFIG), or preview with hooks.mjs init.'
+    : '';
+  if (cfg.telemetry?.mode === 'off' && !setup) return null;
   const names = [...new Set([...cfg.runner.coding_executors, ...engineReviewPool(cfg)])];
   const execs = effectiveExecutors(cfg.runner.executors, cfg.runner.ssh_hosts, cfg.runner.target_host);
-  const missing = names.filter((name) => !execs[name]?.telemetry_pool);
+  const missing = cfg.telemetry && cfg.telemetry.mode !== 'off' ? names.filter((name) => !execs[name]?.telemetry_pool) : [];
+  if (setup) return { id: 'telemetry', status: 'warn', summary: 'top-level telemetry missing or incomplete', detail: [setup, missing.length ? `Configure executors[name].telemetry_pool for ${missing.join(', ')}.` : ''].filter(Boolean).join('\n') };
   if (missing.length) return { id: 'telemetry', status: 'warn', summary: 'active executors missing telemetry_pool', detail: `Configure executors[name].telemetry_pool for ${missing.join(', ')}.` };
   const mapped = names.map((name) => `${name}=${execs[name]?.telemetry_pool ?? ''}`).filter((item) => !item.endsWith('=')).join(', ');
   return { id: 'telemetry', status: 'ok', summary: 'active executors have telemetry pools', ...(mapped ? { detail: mapped } : {}) };
@@ -749,6 +634,33 @@ function defaultPluginDir(env: NodeJS.ProcessEnv, override?: string): string {
   return path.join(os.homedir(), '.gemini', 'config', 'plugins', 'hufu-agy');
 }
 
+function mcpDriftCheck(dir: string, stateFile?: string): DoctorCheck {
+  let running: string | undefined;
+  let mtimeChanged = false;
+  if (stateFile) {
+    try {
+      const evidence = parseConfigObject(fs.readFileSync(stateFile, 'utf8'));
+      if (typeof evidence.running_version !== 'string' || !/^\d+\.\d+\.\d+$/.test(evidence.running_version)
+        || typeof evidence.mtime_changed !== 'boolean') throw new Error();
+      running = evidence.running_version;
+      mtimeChanged = evidence.mtime_changed;
+    } catch {
+      return { id: 'mcp_drift', status: 'warn', summary: 'invalid MCP state evidence', detail: 'Save only the fresh hufu_board_summary structuredContent.mcp_drift object as JSON and pass --mcp-state <file>.' };
+    }
+  }
+  const info = detectMcpDrift({
+    manifest_path: path.join(dir, 'plugin.json'),
+    baseline_mtime_ms: null,
+    running_version: running,
+  });
+  if (running && (info.stale || mtimeChanged)) {
+    return { id: 'mcp_drift', status: 'warn', summary: 'MCP disk/memory drift detected', detail: mcpDriftReloadText(info) };
+  }
+  if (running && info.disk_version) return { id: 'mcp_drift', status: 'ok', summary: `MCP state matches installed manifest (${running})` };
+  const detail = 'Call hufu_board_summary and pass its fresh structuredContent.mcp_drift object via --mcp-state <file>.';
+  return { id: 'mcp_drift', status: 'warn', summary: info.stale ? 'installed manifest differs from the doctor build; live MCP state unverified' : 'live MCP disk/memory match unverified', detail };
+}
+
 function applyEnv(env: Record<string, string | undefined> | undefined): Map<string, string | undefined> | null {
   if (!env) return null;
   const prev = new Map<string, string | undefined>();
@@ -797,7 +709,7 @@ export function runDoctor(opts: DoctorOptions, platform = process.platform): Doc
     } else {
       try {
         cfg = loadConfigWithSig(cwd).cfg;
-        checks.push(configCheck(cwd));
+        checks.push(configCheck(cwd, cfg));
       } catch (err) {
         checks.push({ id: 'config', status: 'fail', summary: `config load failed: ${oneLine((err as Error).message)}` });
       }
@@ -812,16 +724,15 @@ export function runDoctor(opts: DoctorOptions, platform = process.platform): Doc
       const loaded = cfg;
       add('executors', () => executorCheck(loaded, exec, platform, homeDir));
       add('ssh', () => sshCheck(loaded, exec, opts.offline === true));
-      add('telemetry', () => (loaded.telemetry && loaded.telemetry.mode !== 'off' ? telemetryCheck(loaded) : null));
+      add('telemetry', () => telemetryCheck(loaded));
       add('review_args', () => reviewArgsCheck(loaded, platform));
       add('migration', () => migrationCheck(loaded));
       add('tracker_auth', () => trackerAuthCheck(loaded, cwd, exec, opts.offline === true));
     }
-    const pluginDir = defaultPluginDir(process.env, opts.pluginDir);
-    add('plugin', () => {
-      const installed = installedPluginRoot();
-      return installed ? checkInstalledPlugin(installed) : checkPluginParity(repoRoot(), pluginDir);
-    });
+    const installed = installedPluginRoot();
+    const pluginDir = installed ?? defaultPluginDir(process.env, opts.pluginDir);
+    add('plugin', () => installed ? checkInstalledPlugin(pluginDir) : checkPluginParity(repoRoot(), pluginDir));
+    add('mcp_drift', () => mcpDriftCheck(pluginDir, opts.mcpStateFile));
     return {
       ok: checks.every((check) => check.status !== 'fail'),
       cwd,
@@ -864,7 +775,7 @@ export function runDoctorCli(argv: readonly string[] = process.argv.slice(2), lo
     err((error as Error).message);
     return 2;
   }
-  const report = runDoctor({ cwd: args.cwd, offline: args.offline });
+  const report = runDoctor(args);
   log(args.json ? JSON.stringify(report, null, 2) : formatDoctorReport(report));
   return report.ok ? 0 : 1;
 }

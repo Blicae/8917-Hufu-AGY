@@ -2,7 +2,7 @@ import crypto from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
-import type { Sha40, SnapshotDigest } from './types.ts';
+import type { Sha40, SnapshotDigest } from '../src/types.ts';
 
 // 双快照纯函数底座（专利 P-04）：Git 工作区取「提交 + 工作树状态与脏文件内容」指纹；非 Git 目录取内容 Merkle 指纹。不强改引擎脱离 Git。
 const sha256 = (data: string | Buffer): string => crypto.createHash('sha256').update(data).digest('hex');

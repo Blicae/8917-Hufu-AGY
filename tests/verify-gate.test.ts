@@ -7,7 +7,7 @@ import test, { type TestContext } from 'node:test';
 import { createAdapter } from '../src/adapter.ts';
 import { HufuEngine } from '../src/engine.ts';
 import { redactCommandArgv } from '../src/env.ts';
-import { computeFolderMerkleSnapshot, computeGitSnapshot } from '../src/snapshot-provider.ts';
+import { computeFolderMerkleSnapshot, computeGitSnapshot } from './snapshot-provider-fixture.ts';
 import { HufuStore } from '../src/store.ts';
 import type { HufuConfig, TicketRecord, WorkflowConfig } from '../src/types.ts';
 import { isTestCommand, parseTestAssertionInvariant, parseTestRunnerCounts, replayVerifyPatch, resolveVerifyBin, runVerifyCommand, verifyPatchBudgetMs, verifyPatchResponse, type VerifyBudget, type VerifyPatchCall, type VerifyPatchDetail, type VerifyGitPort } from '../src/verify-gate.ts';

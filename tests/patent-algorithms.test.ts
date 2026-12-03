@@ -8,7 +8,7 @@ import { archiveStaleCapsules, matchCapsules, type Capsule } from '../src/capsul
 import { generateCapsuleKeyPair, recomputeEpochScore, signCapsulePayload, verifyCapsulePayload } from '../src/capsules-crypto.ts';
 import { applyBayesianFactor, rankCandidates } from '../src/route-rank.ts';
 import { computeBayesianScore, computePassK3 } from '../src/scorecard.ts';
-import { computeFolderMerkleSnapshot } from '../src/snapshot-provider.ts';
+import { computeFolderMerkleSnapshot } from './snapshot-provider-fixture.ts';
 import { compileSlotWave } from '../src/slots.ts';
 import { DEF_ROUTING } from '../src/routing.ts';
 import type { TicketRecord } from '../src/types.ts';
