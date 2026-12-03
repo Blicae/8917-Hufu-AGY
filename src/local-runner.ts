@@ -116,7 +116,8 @@ const isGarbageLine = (line: string, prevWasBase64 = false): boolean => {
   const s = line.trim();
   return !s || (!/\s/.test(s) && s.length >= 180) || isBase64Chunk(s) || (prevWasBase64 && isBase64Tail(s)) || /[A-Za-z0-9+/]{100,}={0,2}/.test(s);
 };
-const redactLiveLine = (text: string): string => redactInlineDiff(redactSecrets(text).text).replace(/\s+/g, ' ').trim();
+const redactLive = (text: string): string => redactInlineDiff(redactSecrets(redactCommandText(text)).text);
+const redactLiveLine = (text: string): string => redactLive(text).replace(/\s+/g, ' ').trim();
 
 const record = (value: unknown): Record<string, unknown> | undefined =>
   value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : undefined;
@@ -164,10 +165,9 @@ function liveStep(line: string, prior: readonly string[], prevWasBase64 = false)
   if (raw.startsWith('{') && raw.endsWith('}')) return { step: jsonLiveStep(raw).slice(0, STEP_MAX), keep: '', base64: false };
   if (raw.startsWith('[') && raw.endsWith(']')) return { step: '', keep: '', base64: false };
   if (isGarbageLine(raw, prevWasBase64)) return { step: '', keep: '', base64: isBase64Chunk(raw) || (prevWasBase64 && isBase64Tail(raw)) };
-  const redactedLines = redactInlineDiff(redactSecrets([...prior, physical].slice(-LIVE_CONTEXT_LINES).join('\n')).text).split(/\r?\n/).map((s) => s.replace(/\s+/g, ' ').trim()).filter(Boolean);
-  let last = redactedLines.at(-1) ?? '';
+  const redactedLines = redactLive([...prior, physical].slice(-LIVE_CONTEXT_LINES).join('\n')).split(/\r?\n/).map((s) => s.replace(/\s+/g, ' ').trim()).filter(Boolean);
+  const last = redactedLines.at(-1) ?? '';
   if (!last) return { step: '', keep: physical, base64: false };
-  last = redactLiveLine(last) || last;
   if (isGarbageLine(last, prevWasBase64)) return { step: '', keep: physical, base64: false };
   const prev = prior.at(-1) ?? '';
   if ((DANGLING_KV_RE.test(prev) || DANGLING_BEARER_RE.test(prev)) && !/\s/.test(raw) && raw.length >= 8 && (last.includes(raw) || raw === last)) return { step: '', keep: physical, base64: false };

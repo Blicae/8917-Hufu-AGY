@@ -146,9 +146,11 @@ export function isVerifyInfraFailure(output: string, exitCode?: number | null): 
   const text = output ?? '';
   if (USER_CODE_RE.test(text)) return false;
   if (/(?:^|\n)exit(?:\s+code)?\s+127\b/.test(text)) return true;
-  const spawnMiss = /\bENOENT\b/.test(text) || /Failed to spawn:/.test(text) || /command not found/i.test(text) || /is not recognized as an internal or external command/i.test(text);
-  const shellMiss = /Command\s+['"`]?[^\n]+?['"`]?\s+not found/.test(text) || /(?:^|[\s'"`])[\w.+/-]+:\s+not found\b/i.test(text);
+  const spawnMiss = /\bspawn\b[^\n]*\bENOENT\b/i.test(text) || (exitCode == null && /\bENOENT\b/.test(text))
+    || /Failed to spawn:|command not found|is not recognized as an internal or external command/i.test(text);
+  const shellMiss = /(?:^|\n)[ \t]*Command[ \t]+['"`]?[^\n]+?['"`]?[ \t]+not found\b/i.test(text)
+    || /(?:^|\n)[ \t]*(?:(?:\/[\w./-]+)?(?:ba|da|z|a|k)?sh:[ \t]*(?:\d+:[ \t]*)?|(?!(?:\d+|user|\w*Error):))[\w.+-]+:[ \t]+not found\b/i.test(text);
   const uvMiss = /No virtual environment found|Failed to inspect Python interpreter|Virtual environment\b[^\n]*does not exist|failed to download\b[^\n]*offline/i.test(text);
-  const verifyTimeout = /verify command timed out|verify_patch: verify budget exhausted/i.test(text);
-  return spawnMiss || shellMiss || uvMiss || verifyTimeout;
+  const verifyFailure = /verify command timed out|verify_patch: verify budget exhausted|verifier clean room was left behind/i.test(text);
+  return spawnMiss || shellMiss || uvMiss || verifyFailure;
 }

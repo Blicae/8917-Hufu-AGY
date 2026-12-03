@@ -12,6 +12,7 @@ import { normWtKey } from './workspace.ts';
 import { closeGcBlocked, isDecommissionedHost, mergeBaseBlocker, parseWtEntry, recordedMerge, trackerMergedTicket } from './adapter-tracker.ts';
 import { isVerifyInfraFailure, unlinkSharedDepPaths } from './shared-deps.ts';
 import { parseTestAssertionInvariant } from './verify-counts.ts';
+import { resolveWinShim } from './win-shim.ts';
 export { isTestCommand, parseTestAssertionInvariant, parseTestRunnerCounts } from './verify-counts.ts';
 
 export type EngineAudit = (ticketId: string, event: string, summary: string, dispatchId?: string | null, payload?: unknown) => void;
@@ -31,41 +32,41 @@ const verifyRunEnv = (): NodeJS.ProcessEnv => { const env = gitReadEnv(); delete
 export type VerifyResult = { ok: true; output: string } | { ok: false; argv: string[]; output: string; code: number | null; timedOut?: boolean };
 
 const SHIM_RE = /\.(?:cmd|bat)$/i;
-/** Windows 下 shell:false 无法执行 .cmd/.bat shim（如 `npm run loc` 报 spawn npm ENOENT）：解析 shim 内 `%~dp0` / `%dp0%` 指向的 .js/.cjs/.mjs 入口，
- * 改由 process.execPath 直接执行；.exe/.com 直连；全程 shell:false，严禁拉起 cmd.exe。纯函数，找不到入口时原样返回。 */
 export function resolveVerifyBin(bin: string, args: readonly string[], cwd = process.cwd()): { bin: string; args: string[] } {
   if (process.platform !== 'win32') return { bin, args: [...args] };
   const bases = path.isAbsolute(bin) ? [bin] : /[\\/]/.test(bin) ? [path.resolve(cwd, bin)] : (process.env.Path ?? process.env.PATH ?? '').split(path.delimiter).filter(Boolean).map((d) => path.join(d, bin));
   // 无扩展名时先试 PATHEXT（node 目录里混有给 Git Bash 用的同名脚本，裸文件排最后）。
   const file = bases.flatMap((b) => path.extname(b) ? [b] : [...(process.env.PATHEXT || '.COM;.EXE;.BAT;.CMD').split(';').filter(Boolean).map((x) => b + x), b]).find((c) => { try { return fs.statSync(c).isFile(); } catch { return false; } });
-  const passthrough = (b: string): { bin: string; args: string[] } => ({ bin: b, args: [...args] });
-  if (!file || !SHIM_RE.test(file)) return passthrough(file ?? bin);
-  // npm 11 / npx / 通用 shim：先收集 `SET "VAR=%~dp0\x.js"` 定义，再在带 `%*` 的调用行按出现顺序取第一个已定义入口；退回行内直接引用。
-  const shimDir = path.dirname(file), vars: Record<string, string> = {};
-  const resolveEntry = (rel: string): string => { const p = path.resolve(shimDir, rel); return fs.existsSync(p) ? p : ''; };
-  let entry = '';
-  for (const line of fs.readFileSync(file, 'latin1').split(/\r?\n/)) {
-    const def = /^[ \t]*@?SET "?(\w+)"?=%(?:~dp0|dp0%)[\\/]([^"%]+?\.[cm]?js)"?[ \t]*$/i.exec(line);
-    if (def) vars[def[1]!.toUpperCase()] = resolveEntry(def[2]!);
-    if (entry || !line.includes('%*')) continue;
-    entry = [...line.matchAll(/%(\w+)%/g)].map((m) => vars[m[1]!.toUpperCase()]).find(Boolean) ?? '';
-    entry ||= resolveEntry(/%(?:~dp0|dp0%)[\\/]([^"%]+?\.[cm]?js)["%]/i.exec(line)?.[1] ?? '');
-  }
-  return entry ? { bin: process.execPath, args: [entry, ...args] } : passthrough(file);
+  const shim = file && SHIM_RE.test(file) ? resolveWinShim(file, [...args]) : null;
+  return shim ?? { bin: file ?? bin, args: [...args] };
 }
 
 export async function runVerifyCommand(cwd: string, argv: string[], timeoutMs = 60_000): Promise<VerifyResult> {
   const bin = argv[0];
   if (!bin) return { ok: false, argv, output: 'empty argv', code: null };
   try {
+    const win = process.platform === 'win32';
     const target = resolveVerifyBin(bin, argv.slice(1), cwd);
     return await new Promise<VerifyResult>((resolve) => {
       const child = spawn(target.bin, target.args, {
-        cwd, shell: false, windowsHide: true, env: verifyRunEnv(), stdio: ['ignore', 'pipe', 'pipe'],
+        cwd, shell: false, windowsHide: true, detached: !win, env: verifyRunEnv(), stdio: ['ignore', 'pipe', 'pipe'],
       });
       const maxBuffer = 1024 * 1024;
       let failure = '', timedOut = false;
-      const kill = (reason: string): void => { if (failure) return; failure = reason; child.kill('SIGKILL'); child.stdout.destroy(); child.stderr.destroy(); };
+      const kill = (reason: string): void => {
+        if (failure) return;
+        failure = reason;
+        if (child.pid) {
+          if (win) {
+            const result = spawnSync('taskkill', ['/F', '/T', '/PID', String(child.pid)], { shell: false, windowsHide: true, stdio: 'ignore', timeout: 5000 });
+            if (result.status !== 0) child.kill('SIGKILL');
+          } else {
+            try { process.kill(-child.pid, 'SIGKILL'); } catch { child.kill('SIGKILL'); }
+          }
+        }
+        child.stdout.destroy();
+        child.stderr.destroy();
+      };
       const collect = (stream: typeof child.stdout, name: string) => {
         const chunks: Buffer[] = [];
         let size = 0;
@@ -187,7 +188,7 @@ const clipGit = (run: { stdout: string; stderr: string }) => (run.stderr || run.
 /** Glob 由门禁解释；Git 只接收已通过范围校验的字面文件名。 */
 export function verifyPatchDiffArgs(base: string, head: string, patch: string, allowed: readonly string[], matchedFiles: readonly string[]): string[] {
   const glob = allowed.some((p) => p.includes('*'));
-  return [...(glob ? ['--literal-pathspecs'] : []), 'diff', '--binary', '--no-renames', '--full-index', `--output=${patch}`, base, head, '--', ...(glob ? matchedFiles : allowed)];
+  return [...(allowed.length ? ['--literal-pathspecs'] : []), 'diff', '--binary', '--no-renames', '--full-index', `--output=${patch}`, base, head, '--', ...(glob ? matchedFiles : allowed)];
 }
 
 /** 裁判主体：越界 → 建 detached 工作树 → 仅重放白名单补丁 → 执行校验命令；工作树建成时回调登记。 */
@@ -426,7 +427,7 @@ export class EngineGates {
     const lock = this.store.getMetaJson<{ owner?: string }>(this.verifyLockKey(t.id));
     return lock?.owner === owner && inspected?.clean && inspected.head_sha === headSha && this.currentVerifyTicket(t, rev) ? null : 'stale_or_busy';
   }
-  /** 净室/远端补丁重放：越界走 scope_violation 返修，断言计数不变量、命令失败与清理残留走 verify_failed 并留下计数审计；预算耗尽按 stale_or_busy 收口。 */
+  /** 净室/远端补丁重放：范围越界或命令失败走返修，净室残留记为 verify_infra，预算耗尽按 stale_or_busy 收口。 */
   private async verifyPatchGate(t: TicketRecord, rev: number, headSha: string, owner: string, budget: number): Promise<'scope_violation' | 'scope_unread' | 'verify_failed' | 'stale_or_busy' | 'no_result' | null> {
     const live = this.claimVerifySlot(t, rev, owner);
     if (!live) return 'stale_or_busy';
@@ -443,15 +444,14 @@ export class EngineGates {
       this.noteScopeViolation(t.id, rev, { outside: detail.outside ?? [], allowed: detail.allowed_files ?? live.allowed_files ?? [], base: live.base_sha, head: headSha });
       return 'scope_violation';
     }
+    if (detail.budget_exhausted || (!detail.ok && this.engine.deadlineMs && Date.now() >= this.engine.deadlineMs)) return 'stale_or_busy';
+    // 清理残留归环境故障，即使命令本身也失败；旧失败回执可能没有清理字段。
+    if (detail.verifier_cleaned === false || (detail.ok && detail.verifier_cleaned !== true)) return this.noteVerifyFailed(t, rev, detail.command ?? commands[0] ?? [], 'verify_patch: verifier clean room was left behind') ? 'verify_failed' : 'stale_or_busy';
     if (!detail.ok) {
-      // 预算耗尽属引擎截止时间而非票据问题；只判范围却读不到 diff 等价于本地 scope_unread。两者都不归咎实现。
-      if (detail.budget_exhausted || (this.engine.deadlineMs && Date.now() >= this.engine.deadlineMs)) return 'stale_or_busy';
       if (!commands.length) { this.noteScopeUnread(t.id, rev, live.base_sha, headSha); return 'scope_unread'; }
       const trace = detail.assertions_run !== undefined || detail.assertions_skipped !== undefined ? { assertions_run: detail.assertions_run ?? null, assertions_skipped: detail.assertions_skipped ?? null } : {};
       return this.noteVerifyFailed(t, rev, detail.command ?? commands[0] ?? [], detail.summary, trace, detail.exit_code) ? 'verify_failed' : 'stale_or_busy';
     }
-    // 裁判工作树须目录与 Git 登记均已移除：清理失败阻断本次进审，避免残留净室污染后续校验与 GC。
-    if (detail.verifier_cleaned !== true) return this.noteVerifyFailed(t, rev, detail.command ?? commands[0] ?? [], 'verify_patch: verifier clean room was left behind') ? 'verify_failed' : 'stale_or_busy';
     return this.verifySettled(t, rev, headSha, owner);
   }
   /** 每条命令续约校验锁，停票看见校验锁时转入 cancel_uncertain。adapter 提供 verifyPatch 时走净室/远端重放；远端旧 stub 未提供时平滑退化。 */
@@ -630,10 +630,8 @@ export class EngineGates {
         if (local) {
           if (!this.adapter.isAncestor || !(await this.adapter.isAncestor(t.host, checkDir, t.reviewed_sha, t.target_branch))) return releaseLockPatch('blocked', 'not_ancestor');
         } else {
-          const tr = t.mr_iid == null ? null : await this.adapter.probeTracker(this.engine.project, t.mr_iid);
-          if (!tr || tr.state !== 'merged') return releaseLockPatch('blocked', 'mr_state');
-          const anc = tr.target_tip ? await this.adapter.checkMergeBase?.(t.host, checkDir, t.reviewed_sha, tr.target_tip, t.mr_iid ?? undefined, t.target_branch) : undefined;
-          if (!(tr.source_sha === t.reviewed_sha || anc?.mr_head_contains === true)) return releaseLockPatch('blocked', 'not_ancestor');
+          const reason = await this.trackerGcBlocker(t, checkDir, t.reviewed_sha);
+          if (reason) return releaseLockPatch('blocked', reason);
         }
         const g1 = guard ? guard() : true;
         if (g1 === false) return releaseLockPatch('deferred', 'auth_revoked');
@@ -765,16 +763,18 @@ export class EngineGates {
     else if (!isSha40(t.reviewed_sha) || !isSha40(insp.head_sha) || insp.head_sha !== t.reviewed_sha) reason = 'head';
     else if (local) {
       if (!this.adapter.isAncestor || !(await this.adapter.isAncestor(t.host, t.worktree, t.reviewed_sha, t.target_branch))) reason = 'not_ancestor';
-    } else {
-      const tr = t.mr_iid == null ? null : await this.adapter.probeTracker(this.engine.project, t.mr_iid);
-      const ancestry = insp.head_sha && tr?.target_tip ? await this.adapter.checkMergeBase?.(t.host, t.worktree, insp.head_sha, tr.target_tip, t.mr_iid ?? undefined, t.target_branch) : undefined;
-      if (!tr || tr.state !== 'merged') reason = 'mr_state';
-      else if (!(tr.source_sha === t.reviewed_sha || ancestry?.mr_head_contains === true)) reason = 'not_ancestor';
-    }
+    } else reason = await this.trackerGcBlocker(t, t.worktree, t.reviewed_sha);
     const g1 = !reason && guard ? guard() : true;
     if (!reason && g1 === false) reason = 'auth_revoked';
     const allow1 = Array.isArray(g1) ? g1 : allow0;
     if (!reason && Array.isArray(g1) && insp.extra_ignored.some((d) => !new Set(allow1).has(d))) reason = 'ignored';
     return { reason, allow1 };
+  }
+  private async trackerGcBlocker(t: TicketRecord, worktree: string, reviewed: Sha40): Promise<'mr_state' | 'not_ancestor' | null> {
+    const tr = t.mr_iid == null ? null : await this.adapter.probeTracker(this.engine.project, t.mr_iid);
+    if (!tr || tr.state !== 'merged') return 'mr_state';
+    if (tr.source_sha === reviewed || (trackerMergedTicket(tr, t) && recordedMerge(this.store, t))) return null;
+    const ancestry = tr.target_tip ? await this.adapter.checkMergeBase?.(t.host, worktree, reviewed, tr.target_tip, t.mr_iid ?? undefined, t.target_branch) : undefined;
+    return ancestry?.mr_head_contains === true ? null : 'not_ancestor';
   }
 }

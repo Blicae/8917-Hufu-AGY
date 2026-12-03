@@ -95,6 +95,12 @@ test('isVerifyInfraFailure matches a missing toolchain and ignores user-code err
   assert.equal(isVerifyInfraFailure('vitest: not found\n', 1), true);
   assert.equal(isVerifyInfraFailure('Failed to spawn: pytest\n', 1), true);
   assert.equal(isVerifyInfraFailure('spawn vitest ENOENT\n', 1), true);
+  assert.equal(isVerifyInfraFailure('/bin/dash: 1: vitest: not found\n', 1), true);
+  assert.equal(isVerifyInfraFailure('ENOENT: process could not be started\n', null), true);
+  assert.equal(isVerifyInfraFailure('Error: ENOENT: no such file or directory, open /tmp/x\n', 1), false);
+  assert.equal(isVerifyInfraFailure('expected 200, received 404: not found\n', 1), false);
+  assert.equal(isVerifyInfraFailure('Error: user: not found\n', 1), false);
+  assert.equal(isVerifyInfraFailure('user: not found\n', 1), false);
   assert.equal(isVerifyInfraFailure('sh: pytest: command not found\n', 1), true);
   assert.equal(isVerifyInfraFailure("Command 'vitest' not found\n", 1), true);
   assert.equal(isVerifyInfraFailure("'vitest' is not recognized as an internal or external command\n", 1), true);

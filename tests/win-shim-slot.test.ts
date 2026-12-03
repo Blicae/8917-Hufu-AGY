@@ -111,6 +111,40 @@ test('resolveWinShim replays the npm 11 SET "VAR=%dp0%\\..." shim and the legacy
   assert.deepEqual(resolveWinShim(variable, ['x']), { bin: process.execPath, args: [legacyEntry, 'x'] });
 });
 
+test('resolveWinShim keeps the official npm and npx fallback and executes native entries directly', (t) => {
+  const dir = tmp(t, 'hufu-official-shim-');
+  const entries = path.join(dir, 'node_modules', 'npm', 'bin');
+  const bin = '\\node_modules\\npm\\bin\\';
+  fs.mkdirSync(entries, { recursive: true });
+  for (const name of ['npm', 'npx']) {
+    const entry = path.join(entries, name + '-cli.js'), shim = path.join(dir, name + '.cmd');
+    fs.writeFileSync(entry, '');
+    fs.writeFileSync(shim, [
+      'SET "NODE_EXE=%~dp0\\node.exe"',
+      'SET "NPM_PREFIX_JS=%~dp0' + bin + 'npm-prefix.js"',
+      'SET "CLI_JS=%~dp0' + bin + name + '-cli.js"',
+      'FOR /F "delims=" %%F IN (\'CALL "%NODE_EXE%" "%NPM_PREFIX_JS%"\') DO (',
+      '  SET "PREFIX_CLI_JS=%%F' + bin + name + '-cli.js"',
+      ')',
+      'IF EXIST "%PREFIX_CLI_JS%" (',
+      '  SET "CLI_JS=%PREFIX_CLI_JS%"',
+      ')',
+      'SET "CLI_JS=%~dp0\\missing.js"',
+      '"%NODE_EXE%" "%CLI_JS%" %*',
+    ].join('\r\n'));
+    assert.deepEqual(resolveWinShim(shim, ['x']), { bin: process.execPath, args: [entry, 'x'] });
+  }
+  const shim = path.join(dir, 'native.cmd');
+  for (const name of ['helper.dll', 'helper.cmd', 'helper.bat']) fs.writeFileSync(path.join(dir, name), '');
+  fs.mkdirSync(path.join(dir, 'subdir.exe'));
+  for (const name of ['helper.EXE', 'helper.com']) {
+    const entry = path.join(dir, name);
+    fs.writeFileSync(entry, '');
+    fs.writeFileSync(shim, ['helper.dll', 'helper.cmd', 'helper.bat', 'subdir.exe', name].map((p) => '"%~dp0\\' + p + '" %*').join('\r\n'));
+    assert.deepEqual(resolveWinShim(shim, ['x']), { bin: entry, args: ['x'] });
+  }
+});
+
 test('resolveWinShim falls back to null when the shim has no resolvable script entry', (t) => {
   const dir = tmp(t, 'hufu-shim-bad-');
   // 入口文件不存在：不能把 %dp0% 原样交给 spawn。

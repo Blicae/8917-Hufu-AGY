@@ -11,7 +11,10 @@ import { buildWorkerEnv } from '../src/env.ts';
 import { executorPreset, isSubstantiveProgressLine } from '../src/runner-shared.ts';
 import { isVerifyInfraFailure } from '../src/shared-deps.ts';
 
-test('JSON text frames redact space-delimited CLI secrets in live activity', async () => {
+for (const [format, lines] of [
+  ['JSON text frames', ['{"type":"text","data":"npm test --token supersecretvalue --api-key xxx"}']],
+  ['plain text', ['curl --token supersecretvalue', 'git clone --password xxx']],
+] as const) test(format + ' redact space-delimited CLI secrets in live activity', async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'hufu-worker-isolation-'));
   const runner = fileURLToPath(new URL('../src/local-runner.ts', import.meta.url));
   const prompt = path.join(root, 'prompt.md'), receipt = path.join(root, 'receipt.json');
@@ -21,7 +24,7 @@ test('JSON text frames redact space-delimited CLI secrets in live activity', asy
   fs.writeFileSync(cli, `
 import fs from 'node:fs';
 fs.readFileSync(0);
-console.log('{"type":"text","data":"npm test --token supersecretvalue --api-key xxx"}');
+console.log(${JSON.stringify(lines.join('\n'))});
 const timer = setInterval(() => { if (fs.existsSync('stop')) clearInterval(timer); }, 50);
 setTimeout(() => process.exit(1), 10000).unref();
 `);
@@ -29,16 +32,16 @@ setTimeout(() => process.exit(1), 10000).unref();
   const req = { dispatch_id: 'json-text', receipt_path: receipt, prompt_path: prompt, worktree: root, host: 'local', executor: 'fixture', role: 'impl' };
   fs.writeFileSync(request, JSON.stringify(req));
   fs.writeFileSync(state, JSON.stringify({ req, started_at: new Date().toISOString(), spec: { command: process.execPath, args: [cli] } }));
-  const worker = spawn(process.execPath, [runner, 'worker', '--state', state], { windowsHide: true, stdio: 'ignore' });
+  const worker = spawn(process.execPath, [runner, 'worker', '--state', state], { shell: false, windowsHide: true, stdio: 'ignore' });
   const closed = once(worker, 'close');
   try {
     for (let i = 0; i < 100 && !fs.existsSync(livePath) && worker.exitCode === null; i++) await delay(50);
     const live = fs.readFileSync(livePath, 'utf8');
-    const status = execFileSync(process.execPath, [runner, 'status', '--request', request], { encoding: 'utf8', windowsHide: true });
-    const expected = 'npm test --token [REDACTED_SECRET] --api-key [REDACTED_SECRET]';
+    const status = execFileSync(process.execPath, [runner, 'status', '--request', request], { encoding: 'utf8', shell: false, windowsHide: true });
+    const expected = format === 'plain text' ? ['curl --token [REDACTED_SECRET]', 'git clone --password [REDACTED_SECRET]'] : ['npm test --token [REDACTED_SECRET] --api-key [REDACTED_SECRET]'];
     assert.doesNotMatch(live + status, /supersecretvalue|\bxxx\b/);
-    assert.deepEqual(JSON.parse(live).recent_steps, [expected]);
-    assert.equal(JSON.parse(status).activity, expected);
+    assert.deepEqual(JSON.parse(live).recent_steps, expected);
+    assert.equal(JSON.parse(status).activity, expected.at(-1));
   } finally {
     fs.writeFileSync(stop, '');
     await closed;
