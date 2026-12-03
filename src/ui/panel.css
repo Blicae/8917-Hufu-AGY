@@ -639,7 +639,7 @@ html[data-theme="dark"] .panorama { --pan-ink: #806B5B; --pan-paper: #26221E; --
 .hdr-right { width: auto; }
 @media (max-width: 520px) {
   .hdr { padding-inline: 8px; }
-  .launch-btn, .surface-btn, .lang-btn, .sync-clock-bar, .hdr-meta { display: none; }
+  .hdr .launch-btn, .surface-btn, .lang-btn, .sync-clock-bar, .hdr-meta { display: none; }
   .wizard-card-grid, .pool-grid { grid-template-columns: 1fr; }
   .wizard-steps { gap: 3px; padding-inline: 7px; }
   .wizard-step { padding-inline: 3px; font-size: 9px; }

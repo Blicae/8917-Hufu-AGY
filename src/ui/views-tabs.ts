@@ -1,6 +1,6 @@
 import type { ModelScoreDay as Day, ModelScoreItem as Model } from '../types.ts';
 import {
-  ACTIVE, HOLD, HOT, MODE, TRACK, bulletinTodayOf, clamp, clean, dur, elapsedHtml, esc, execPill,
+  ACTIVE, HOLD, HOT, MODE, TRACK, bulletinTodayOf, clamp, clean, contextBand, dur, elapsedHtml, esc, execPill,
   hostTxt, mark, num, num0, poolFor, rawTitle, resetTxt, stLabel, taskEffectsHTML, taskVisualClass, todayWorkloadHTML,
   type Lang, type Row, type Snap, type Stream, type Translate,
 } from './views.ts';
@@ -13,7 +13,7 @@ const unfinished = (row: Row) => row.state !== 'merged' && row.state !== 'stoppe
 function eliminationHTML(rows: Row[], lang: Lang, showHistory: boolean): string {
   const merged = rows.filter((row) => row.state === 'merged').length;
   const shown = showHistory ? rows : rows.filter(unfinished);
-  const lane = (host: 'local' | 'remote', list: Row[]) => `<div class="elimination-lane"><span>${host === 'local' ? '本机' : '远端'}</span><div class="dual-grid host-${host}">${list.map((row) => `<button type="button" class="dual-cell host-${host} ${taskVisualClass(row)}" data-act="focus-task" data-id="${esc(row.id)}" title="${esc(`${row.id} · ${rawTitle(row.title)} · ${stLabel(row.state, lang)}`)}"><span class="dc-core ${coreState(row.state)}"></span></button>`).join('') || '<i class="slot-empty">待命</i>'}</div></div>`;
+  const lane = (host: 'local' | 'remote', list: Row[]) => `<div class="elimination-lane"><span>${host === 'local' ? '本机' : '远端'}</span><div class="dual-grid host-${host}">${list.map((row) => `<button type="button" class="dual-cell host-${host} ${taskVisualClass(row)}" data-act="detail" data-id="${esc(row.id)}" title="${esc(`${row.id} · ${rawTitle(row.title)} · ${stLabel(row.state, lang)}`)}"><span class="dc-core ${coreState(row.state)}"></span></button>`).join('') || '<i class="slot-empty">待命</i>'}</div></div>`;
   const toggle = `<button type="button" class="text-link" data-act="pan-history" aria-pressed="${showHistory ? 'true' : 'false'}">${showHistory ? '收起历史' : `展开全部历史 (已合 ${merged} / 共 ${rows.length})`}</button>`;
   return `<section class="matrix-panel">${sectionHead('', '任务进度', toggle)}<div class="elim-progress"><span style="width:${rows.length ? Math.round(merged * 100 / rows.length) : 0}%"></span></div>${lane('local', shown.filter((row) => row.host === 'local'))}${lane('remote', shown.filter((row) => row.host !== 'local'))}<div class="mp-legend"><span>已合 ${merged} / 共 ${rows.length}</span><span>${esc(lang === 'zh' ? '颜色表示状态，已合格不再写字' : 'Color marks state')}</span></div></section>`;
 }
@@ -86,8 +86,10 @@ export function runtimeHTML(s: Snap, rows: Row[], opts: RuntimeOptions): string 
 
 export function guardDockHTML(s: Snap, docButtons: string, open: boolean): string {
   const guard = s.guard ?? {}, reanchors = num0(guard.reanchors), debt = num0(guard.prior_debt);
+  const ctxTok = typeof guard.context_tokens === 'number' && guard.context_tokens > 0 ? guard.context_tokens : null;
+  const band = contextBand(guard, num0(guard.compactions), ctxTok);
   const state = s.state_doc?.lines?.slice(0, 10).join('\n') || '展开后可只读查看会话状态。';
-  const status = debt > 0 ? '待收口' : '平稳';
+  const status = debt > 0 ? '待收口' : band.level === 'critical' ? '临界' : band.level === 'warn' ? '注意' : '平稳';
   return `<section class="guard-anchor-box guard-slim ${open ? 'open' : ''}"><div class="guard-slim-row"><button type="button" class="guard-anchor-head" data-act="guard-toggle" aria-expanded="${open}"><span class="green-dot"></span><span><small>会话状态</small><b>${status} · 重锚 ${reanchors} · 待收口 ${debt}</b></span><i>${open ? '▴' : '▾'}</i></button><span class="guard-doc-actions">${docButtons}</span></div>${open ? `<div class="acc open"><div class="acc-in"><div class="guard-drawer-wrap"><pre class="state-doc-glance">${esc(state)}</pre></div></div></div>` : ''}</section>`;
 }
 
@@ -154,18 +156,19 @@ function routePolicyHTML(s: Snap, list: string[], pin: string | null | undefined
   }).join('') || '<p class="empty">尚未配置执行器。</p>';
 }
 const tierLine = (label: string, ids?: string[]) => `<div class="spec-row"><span class="spec-k">${label}</span><span class="spec-v">${ids?.length ? ids.map(esc).join('、') : '未配置'}</span></div>`;
-const ruleStatus = (capsule: NonNullable<Snap['capsules']>[number]) => capsule.status === 'tripped' ? '已拦截' : capsule.mode === 'enforce' ? '已生效' : '观察中';
-const ruleMode = (capsule: NonNullable<Snap['capsules']>[number]) => capsule.status === 'tripped' ? 'tripped' : capsule.mode === 'enforce' ? 'enforce' : 'advisory';
+const ruleStatus = (capsule: NonNullable<Snap['capsules']>[number]) => capsule.status === 'tripped' ? '已拦截' : capsule.status === 'stale' ? '已过期' : capsule.mode === 'enforce' ? '已生效' : '观察中';
+const ruleMode = (capsule: NonNullable<Snap['capsules']>[number]) => capsule.status === 'tripped' ? 'tripped' : capsule.status === 'stale' ? 'stale' : capsule.mode === 'enforce' ? 'enforce' : 'advisory';
+const ruleModeLabel = (capsule: NonNullable<Snap['capsules']>[number]) => capsule.status === 'tripped' ? 'tripped' : capsule.mode === 'enforce' ? 'enforce' : 'advisory';
 export function policyHTML(s: Snap, rawCfgOpen: boolean, t: Translate, showDrafts = false): string {
   const capPct = num0(s.routing?.soft_cap_pct, 80), coding = s.executors?.coding ?? [], review = s.executors?.review ?? [];
   const weight = typeof s.routing?.urgent_weight_exp === 'number' ? s.routing.urgent_weight_exp : 1;
   const codingTiers = `<div class="spec-list">${tierLine('梯队一', s.executors?.coding_tiers?.tier1)}${tierLine('梯队二', s.executors?.coding_tiers?.tier2)}${tierLine('压轴', s.executors?.coding_tiers?.escalation)}<div class="spec-row"><span class="spec-k">权重</span><span class="spec-v">紧急指数 ${esc(String(weight))} · 软顶 ${capPct}%</span></div></div>`;
   const reviewTiers = `<div class="spec-list">${tierLine('把关一', s.executors?.review_tiers?.tier1)}${tierLine('把关二', s.executors?.review_tiers?.tier2)}</div>`;
-  const slots = (s.slots ?? []).map((slot) => `<span class="ov-chip" title="编排模板">锦囊 · ${esc(slot.label)} · ${num0(slot.max_parallel, 1)} 并行</span>`).join('');
+  const slots = (s.slots ?? []).map((slot) => `<span class="ov-chip" title="编排模板">编排模板 · ${esc(slot.label)} · ${num0(slot.max_parallel, 1)} 并行</span>`).join('');
   const capsules = s.capsules ?? [];
   const draft = (capsule: (typeof capsules)[number]) => capsule.status === 'draft' && num0(capsule.verified_saves) === 0;
   const visible = capsules.filter((capsule) => showDrafts || !draft(capsule));
   const hidden = capsules.filter(draft).length;
-  const rules = visible.map((capsule) => `<article class="capsule-card" data-mode="${ruleMode(capsule)}"><b>${esc(capsule.title || capsule.summary || capsule.capsule_id)}</b><p>${esc(ruleStatus(capsule))} · ${ruleMode(capsule)}</p></article>`).join('');
+  const rules = visible.map((capsule) => `<article class="capsule-card" data-mode="${ruleMode(capsule)}"><b>${esc(capsule.title || capsule.summary || capsule.capsule_id)}</b><p>${esc(ruleStatus(capsule))} · ${ruleModeLabel(capsule)}</p></article>`).join('');
   return `<article class="paper-card"><div class="pol-hd"><h3>${esc(t('whoCodes'))}</h3></div>${codingTiers}<div class="route-list">${routePolicyHTML(s, coding, s.policy?.coding_pin, s.busy_executors, s.telemetry, capPct)}</div></article><article class="paper-card"><div class="pol-hd"><h3>${esc(t('whoReviews'))}</h3><span class="pol-hint">严禁同族自审</span></div>${reviewTiers}<div class="route-list">${routePolicyHTML(s, review, s.policy?.review_pin, s.busy_executors, s.telemetry, capPct)}</div></article><section class="rt-box">${sectionHead('', '经验规则与护栏')}<div class="capsule-list">${rules || '<p class="empty">暂无经验规则</p>'}</div>${hidden ? `<button type="button" class="text-link" data-act="draft-caps">${showDrafts ? '折叠零样本草稿' : `展开零样本草稿 (${hidden})`}</button>` : ''}</section><article class="paper-card"><div class="pol-hd"><h3>${esc(t('policyTitle'))}</h3></div><div class="spec-list"><div class="spec-row"><span class="spec-k">代码仓</span><span class="spec-v">${esc(TRACK[s.tracker_kind ?? 'auto'])}</span></div><div class="spec-row"><span class="spec-k">复核策略</span><span class="spec-v">${esc(MODE[s.workflow?.review_mode ?? 'single'])}</span></div><div class="spec-row"><span class="spec-k">自动合入</span><span class="spec-v">${s.auto_merge ? '全绿自动合入' : '等待人工确认'}</span></div><div class="spec-row"><span class="spec-k">自动清理</span><span class="spec-v">${s.gc_auto_delete ? '安全回收工作树' : '手动确认清理'}</span></div></div><button type="button" class="dim-toggle" data-act="rawcfg">${rawCfgOpen ? '收起原始配置 ▴' : '查看原始配置 ▸'}</button><div class="acc ${rawCfgOpen ? 'open' : ''}"><div class="acc-in"><pre class="raw-cfg">${esc(JSON.stringify({ workflow: s.workflow, routing: s.routing, policy: s.policy }, null, 2))}</pre></div></div></article><section class="rt-box">${sectionHead('', '编排模板')}<div class="ov-routes">${slots || '暂无编排模板'}</div></section>`;
 }

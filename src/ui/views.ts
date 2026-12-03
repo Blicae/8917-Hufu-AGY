@@ -87,7 +87,7 @@ const DICT: Record<Lang, Record<string, string>> = {
 
 export type Translate = (key: string) => string;
 export const translate = (lang: Lang, key: string): string => DICT[lang][key] ?? DICT.zh[key] ?? key;
-const TERM_FALLBACK = { autopilot: '无人值守', report: '战报', capsules: '经验规则', sparks: '灵感匣', counsel: '虎符参谋', runbook: '值守手册' };
+const TERM_FALLBACK = { autopilot: '自动推进', report: '战报', capsules: '经验规则', sparks: '灵感匣', counsel: '虎符参谋', runbook: '值守手册' };
 export function uiTerms(s: Snap): typeof TERM_FALLBACK {
   const out = { ...TERM_FALLBACK };
   for (const key of Object.keys(out) as Array<keyof typeof TERM_FALLBACK>) {
@@ -211,7 +211,17 @@ export function scopeRows(s: Snap, showHistory: boolean): Row[] {
   const ids = planMemberIds(s);
   return !showHistory && ids ? rows.filter((row) => ids.has(row.id)) : rows;
 }
+export function canvasRows(s: Snap, showHistory: boolean): Row[] {
+  return scopeRows(s, showHistory);
+}
+export function progressRows(s: Snap, showHistory: boolean): Row[] {
+  const rows = rowsOf(s, showHistory), ids = planMemberIds(s);
+  if (showHistory || !ids) return rows;
+  return rows.filter((row) => ids.has(row.id) || (row.state !== 'merged' && row.state !== 'stopped'));
+}
 export function historyTicketCount(s: Snap): number {
+  const reported = s.plan_scope?.history;
+  if (s.plan_scope?.scoped && reported) return num0(reported.done_outside) + num0(reported.live_outside);
   const ids = planMemberIds(s);
   const all = rowsOf(s, true);
   if (!ids) return (s.history_done ?? []).length;
@@ -481,7 +491,7 @@ export function overviewHTML(s: Snap, rows: Row[], opts: OverviewOptions): strin
   const ctxTok = typeof guard.context_tokens === 'number' && guard.context_tokens > 0 ? guard.context_tokens : null;
   const band = contextBand(guard, comp, ctxTok);
   const highRisk = priorDebt > 0 || band.level === 'critical';
-  const guardOpen = guardPinned === true;
+  const guardOpen = guardPinned ?? highRisk;
 
   const activeTracks = tracks.filter((x) => ACTIVE.has(x.rep.state)).length;
   const readyTracks = tracks.filter((x) => x.rep.state === 'ready_to_merge').length;

@@ -2,8 +2,8 @@
 import { App, applyDocumentTheme, applyHostStyleVariables } from '@modelcontextprotocol/ext-apps';
 import type { MergeGateView, MrDetail } from '../types.ts';
 import {
-  ACTIVE, HOLD, HOT, boardHTML, bulletinTodayOf, clean, dur, durMs, elapsedHtml, esc, execPill, fmtAgo, gateBannerHTML, hostTxt,
-  historyTicketCount, isArchivedRow, mrPreviewHTML, num, num0, overviewHTML, rowsOf, scopeRows,
+  ACTIVE, HOLD, HOT, boardHTML, bulletinTodayOf, canvasRows, clean, contextBand, dur, durMs, elapsedHtml, esc, execPill, fmtAgo, gateBannerHTML, hostTxt,
+  historyTicketCount, isArchivedRow, mrPreviewHTML, num, num0, overviewHTML, progressRows, rowsOf, scopeRows,
   safeHttpUrl, stLabel, tokenPair, translate, uiTerms, visibleBulletinsOf as filterBulletins,
   type Lang, type Row, type Snap, type Ticket,
 } from './views.ts';
@@ -308,14 +308,17 @@ function stateDocButtons(s: Snap): string {
   return `<button type="button" class="doc-pill" data-act="doc" data-doc="state">STATE</button><button type="button" class="doc-pill" data-act="doc" data-doc="handoff"${owner ? ` data-owner="${esc(owner)}"` : ''}>交接</button>`;
 }
 function guardIsOpen(): boolean {
-  return guardPinned === true;
+  const guard = last.guard ?? {};
+  const ctxTok = typeof guard.context_tokens === 'number' && guard.context_tokens > 0 ? guard.context_tokens : null;
+  const band = contextBand(guard, num0(guard.compactions), ctxTok);
+  return guardPinned ?? (num0(guard.prior_debt) > 0 || band.level === 'critical');
 }
 function panoramaDetailHTML(active: Row): string {
   return `<article class="grp-card pan-detail canvas-detail" data-task-id="${esc(active.id)}"><div class="grp-hd"><b><code class="tk-id">${esc(active.id)}</code> ${clean(active.title)}</b><button type="button" class="text-link" data-act="pan-close">${esc(t('close'))}</button></div>${taskDetailHTML(active)}</article>`;
 }
 function canvasHTML(s: Snap): string {
   if (!wideSurface() || s.unbound) return '';
-  const scoped = showHistory ? rowsOf(s, true) : scopeRows(s, false);
+  const scoped = canvasRows(s, showHistory);
   const streams = streamsOf(s, scoped), streamId = streams.some((stream) => stream.id === selectedStream) ? selectedStream : null;
   const active = scoped.find((row) => row.id === panoramaTicket && (streamId === null || row.streamId === streamId));
   const detail = active && openTasks.has(active.id) ? panoramaDetailHTML(active) : '';
@@ -329,7 +332,7 @@ function overview(s: Snap, rows: Row[]): string {
     const empty = mode === 'panorama' && !wideSurface() ? panoramaHTML({}, [], [], null, undefined, lang, panTall) : '';
     return `<div class="ov-id"><b>未绑定项目工作区</b></div><p class="editorial-lead">${projects ? '请选择要观测的项目。' : '请在当前项目会话调用一次虎符工具以绑定工作区。'}</p>${projects}${wideSurface() ? '' : overviewControls(mode, [], null, lang, panTall)}${empty}`;
   }
-  const scoped = showHistory ? rowsOf(s, true) : scopeRows(s, false);
+  const scoped = canvasRows(s, showHistory);
   const streams = streamsOf(s, scoped), streamId = streams.some((stream) => stream.id === selectedStream) ? selectedStream : null;
   const active = scoped.find((r) => r.id === panoramaTicket && (streamId === null || r.streamId === streamId));
   const detail = active && openTasks.has(active.id) ? panoramaDetailHTML(active) : '';
@@ -338,7 +341,7 @@ function overview(s: Snap, rows: Row[]): string {
     lang, t, showDone, guardPinned, debtOpen, briefOpen, showRel, openTasks, docButtons: stateDocButtons(s), streamId, taskDetailHTML,
     canLink, connLost: connState !== 'ok', todayLabel: lang === 'zh' ? '今日推进' : 'Moved today', workloadOpen, parkedOpen,
     controls: wideSurface() ? '' : overviewControls(mode, streams, streamId, lang, panTall, showHistory, historyTicketCount(s)), panorama,
-    runtime: runtimeHTML(s, scoped, { lang, openTasks, taskDetailHTML, streamId, showHistory }),
+    runtime: runtimeHTML(s, progressRows(s, showHistory), { lang, openTasks, taskDetailHTML, streamId, showHistory }),
     routes: routeStagesHTML(scoped, streamId),
   });
 }
@@ -553,6 +556,8 @@ board.addEventListener('click', (ev: MouseEvent): void => {
     render();
     return;
   }
+  if (hostPopOpen && !t.closest('#host-pop, [data-act="host-health"]')) { hostPopOpen = false; syncChrome(rowsOf(last)); }
+  if (wsPopOpen && !t.closest('#ws-pop, [data-act="ws-toggle"]')) { wsPopOpen = false; syncChrome(rowsOf(last)); }
   const btn = t.closest('[data-act], .tab');
   if (!(btn instanceof HTMLElement) || !board.contains(btn)) {
     if (panoramaTicket && t.closest('#canvas-pane, .panorama') && !t.closest('.canvas-detail')) {
@@ -612,7 +617,7 @@ board.addEventListener('click', (ev: MouseEvent): void => {
   if (act === 'ov-stream') {
     selectedStream = btn.dataset.stream ?? null;
     if (currentMode() === 'panorama') {
-      const r = selectedStream === null ? undefined : routeTicket(rowsOf(last), selectedStream);
+      const r = selectedStream === null ? undefined : routeTicket(canvasRows(last, showHistory), selectedStream);
       panoramaTicket = r?.id ?? null;
       if (r) openTasks.add(r.id);
       if (r && !detailCache.get(r.id)?.data && !detailCache.get(r.id)?.loading) void loadDetail(r.id);
@@ -626,7 +631,8 @@ board.addEventListener('click', (ev: MouseEvent): void => {
   if (act === 'pan-zoom-in') { camera.zoom(1.18); return; }
   if (act === 'pan-zoom-out') { camera.zoom(1 / 1.18); return; }
   if (act === 'pan-focus-active') {
-    const row = rowsOf(last).find((item) => HOT.has(item.state)) ?? rowsOf(last)[0];
+    const visible = canvasRows(last, showHistory).filter((item) => selectedStream === null || item.streamId === selectedStream);
+    const row = visible.find((item) => HOT.has(item.state)) ?? visible[0];
     if (row) { panoramaTicket = row.id; camera.center(`[data-act="pan-ticket"][data-id="${CSS.escape(row.id)}"]`); }
     return;
   }
@@ -640,7 +646,7 @@ board.addEventListener('click', (ev: MouseEvent): void => {
   }
   if (act === 'pan-ticket' || (act === 'focus-task' && currentMode() === 'panorama')) {
     const id = btn.dataset.id ?? '';
-    const r = rowsOf(last).find((row) => row.id === id);
+    const r = canvasRows(last, showHistory).find((row) => row.id === id);
     if (!r) return;
     if (selectedStream !== null && r.streamId !== selectedStream) selectedStream = r.streamId;
     panoramaTicket = id; openTasks.add(id); tab = 0;

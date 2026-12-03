@@ -92,7 +92,7 @@ export function wizardHTML(s: Snap, state: WizardState, rows: Row[] = []): strin
   const stepper = steps.map((label, i) => `<button type="button" class="wizard-step ${state.step === i + 1 ? 'on' : ''}" data-act="wizard-step" data-id="${i + 1}" aria-pressed="${state.step === i + 1}">${label}</button>`).join('');
   let body = '';
   if (state.step === 1) {
-    body = `<div class="wizard-card-grid">${slots.map((slot) => `<button type="button" class="wizard-choice tally-card ${state.slotId === slot.id ? 'on' : ''}" data-act="wizard-slot" data-id="${esc(slot.id)}"><span class="choice-kicker" title="编排模板">锦囊 · ${esc(slot.review_mode || 'standard')}</span><strong>${esc(slot.label)}</strong><span>${clean(slot.summary)}</span><small>并行 ${num0(slot.max_parallel, 1)} · ${slot.overflow_to_ssh ? '可溢出 SSH' : '仅本机'}</small></button>`).join('') || '<p class="empty">当前快照尚无编排模板。</p>'}</div>`;
+    body = `<div class="wizard-card-grid">${slots.map((slot) => `<button type="button" class="wizard-choice tally-card ${state.slotId === slot.id ? 'on' : ''}" data-act="wizard-slot" data-id="${esc(slot.id)}"><span class="choice-kicker" title="编排模板">编排模板 · ${esc(slot.review_mode || 'standard')}</span><strong>${esc(slot.label)}</strong><span>${clean(slot.summary)}</span><small>并行 ${num0(slot.max_parallel, 1)} · ${slot.overflow_to_ssh ? '可溢出 SSH' : '仅本机'}</small></button>`).join('') || '<p class="empty">当前快照尚无编排模板。</p>'}</div>`;
   } else if (state.step === 2) {
     const active = capsules.filter((capsule) => capsule.status !== 'draft').length;
     body = `<p class="wizard-hint">经验规则只在策略页展开标题与状态。向导只给出计数，不会改写仓库策略。</p><p class="empty">经验规则 ${active || capsules.length} 条 · 草稿 ${(capsules.length - active) || 0} 条</p>`;
