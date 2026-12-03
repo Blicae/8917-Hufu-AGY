@@ -122,14 +122,14 @@ const record = (value: unknown): Record<string, unknown> | undefined =>
   value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : undefined;
 
 function jsonLiveText(value: unknown): string {
-  const text = stripVTControlCharacters(textField(value));
+  const text = redactCommandText(stripVTControlCharacters(textField(value)));
   return !isGarbageLine(text) && isSubstantiveProgressLine(text) ? redactLiveLine(text) : '';
 }
 
 function jsonLiveTool(frame: Record<string, unknown>): string {
   const input = record(frame.input) ?? record(frame.arguments) ?? record(frame.parameters);
   const rawCommand = frame.command ?? frame.cmd ?? input?.command ?? input?.cmd;
-  const command = typeof rawCommand === 'string' ? jsonLiveText(redactCommandText(rawCommand)) : '';
+  const command = typeof rawCommand === 'string' ? jsonLiveText(rawCommand) : '';
   if (command) return `[cmd] ${command}`;
   const name = jsonLiveText(frame.toolName ?? frame.tool_name ?? frame.name ?? frame.tool);
   const target = jsonLiveText(input?.file_path ?? input?.path ?? frame.file_path ?? frame.path);

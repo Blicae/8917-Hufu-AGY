@@ -149,6 +149,6 @@ export function isVerifyInfraFailure(output: string, exitCode?: number | null): 
   const spawnMiss = /\bENOENT\b/.test(text) || /Failed to spawn:/.test(text) || /command not found/i.test(text) || /is not recognized as an internal or external command/i.test(text);
   const shellMiss = /Command\s+['"`]?[^\n]+?['"`]?\s+not found/.test(text) || /(?:^|[\s'"`])[\w.+/-]+:\s+not found\b/i.test(text);
   const uvMiss = /No virtual environment found|Failed to inspect Python interpreter|Virtual environment\b[^\n]*does not exist|failed to download\b[^\n]*offline/i.test(text);
-  const verifyTimeout = /verify command timed out|verify_patch: verify budget exhausted|\bETIMEDOUT\b/i.test(text);
+  const verifyTimeout = /verify command timed out|verify_patch: verify budget exhausted/i.test(text);
   return spawnMiss || shellMiss || uvMiss || verifyTimeout;
 }

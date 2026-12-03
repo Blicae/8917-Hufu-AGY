@@ -1,7 +1,50 @@
 import assert from 'node:assert/strict';
+import { execFileSync, spawn } from 'node:child_process';
+import { once } from 'node:events';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import test from 'node:test';
+import { setTimeout as delay } from 'node:timers/promises';
+import { fileURLToPath } from 'node:url';
 import { buildWorkerEnv } from '../src/env.ts';
 import { executorPreset, isSubstantiveProgressLine } from '../src/runner-shared.ts';
+import { isVerifyInfraFailure } from '../src/shared-deps.ts';
+
+test('JSON text frames redact space-delimited CLI secrets in live activity', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'hufu-worker-isolation-'));
+  const runner = fileURLToPath(new URL('../src/local-runner.ts', import.meta.url));
+  const prompt = path.join(root, 'prompt.md'), receipt = path.join(root, 'receipt.json');
+  const state = path.join(root, 'state.json'), livePath = path.join(root, 'live.json');
+  const request = path.join(root, 'request.json'), stop = path.join(root, 'stop');
+  const cli = path.join(root, 'stream.mjs');
+  fs.writeFileSync(cli, `
+import fs from 'node:fs';
+fs.readFileSync(0);
+console.log('{"type":"text","data":"npm test --token supersecretvalue --api-key xxx"}');
+const timer = setInterval(() => { if (fs.existsSync('stop')) clearInterval(timer); }, 50);
+setTimeout(() => process.exit(1), 10000).unref();
+`);
+  fs.writeFileSync(prompt, 'run');
+  const req = { dispatch_id: 'json-text', receipt_path: receipt, prompt_path: prompt, worktree: root, host: 'local', executor: 'fixture', role: 'impl' };
+  fs.writeFileSync(request, JSON.stringify(req));
+  fs.writeFileSync(state, JSON.stringify({ req, started_at: new Date().toISOString(), spec: { command: process.execPath, args: [cli] } }));
+  const worker = spawn(process.execPath, [runner, 'worker', '--state', state], { windowsHide: true, stdio: 'ignore' });
+  const closed = once(worker, 'close');
+  try {
+    for (let i = 0; i < 100 && !fs.existsSync(livePath) && worker.exitCode === null; i++) await delay(50);
+    const live = fs.readFileSync(livePath, 'utf8');
+    const status = execFileSync(process.execPath, [runner, 'status', '--request', request], { encoding: 'utf8', windowsHide: true });
+    const expected = 'npm test --token [REDACTED_SECRET] --api-key [REDACTED_SECRET]';
+    assert.doesNotMatch(live + status, /supersecretvalue|\bxxx\b/);
+    assert.deepEqual(JSON.parse(live).recent_steps, [expected]);
+    assert.equal(JSON.parse(status).activity, expected);
+  } finally {
+    fs.writeFileSync(stop, '');
+    await closed;
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
 
 test('substantive progress distinguishes runner heartbeats from code and tool work', () => {
   for (const line of [
@@ -16,6 +59,12 @@ test('substantive progress distinguishes runner heartbeats from code and tool wo
     'export const ready = true;', 'ok 1 - accepts input', 'VERDICT: PASS',
     '{"type":"tool_call","toolName":"read_file"}', '{"type":"tool_result","content":"ok"}',
   ]) assert.equal(isSubstantiveProgressLine(line), true, line);
+});
+
+test('only verifier timeout markers classify a timeout as verify infrastructure failure', () => {
+  assert.equal(isVerifyInfraFailure('Error: connect ETIMEDOUT 127.0.0.1:443', 1), false);
+  assert.equal(isVerifyInfraFailure('verify command timed out', 1), true);
+  assert.equal(isVerifyInfraFailure('verify_patch: verify budget exhausted', 1), true);
 });
 
 test('worker env filters nested host context from inherited and explicit env while preserving model credentials', () => {

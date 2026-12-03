@@ -116,7 +116,6 @@ test('isVerifyInfraFailure identifies offline uv and verify timeouts without swa
     'error: Failed to download python; network access is disabled in offline mode',
     'verify_patch: verify command timed out after 120000ms',
     'verify_patch: verify budget exhausted',
-    'spawnSync node ETIMEDOUT',
   ];
   for (const message of messages) assert.equal(isVerifyInfraFailure(message, 1), true, message);
   for (const error of ['ModuleNotFoundError', 'ImportError', 'AssertionError', 'error TS2322']) {
