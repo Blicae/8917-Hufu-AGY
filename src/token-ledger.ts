@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { extractCliUsage as extractBaseUsage, type CliUsageFormat, type CliUsageHint, type CliTokenUsage as BaseCliTokenUsage } from './cli-usage.ts';
+import { readAllLedgerEntries } from './ledger-tiering.ts';
 import type { AuditRecord, DispatchRecord, TicketRecord } from './types.ts';
 export type { CliUsageFormat, CliUsageHint } from './cli-usage.ts';
 
@@ -231,6 +232,7 @@ export function parseLedgerLine(line: string): TokenLedgerEntry | null {
 }
 
 export function readLedgerEntries(filePath: string): TokenLedgerEntry[] {
+  if (path.basename(filePath) === 'usage-ledger.jsonl') return readAllLedgerEntries(path.dirname(filePath));
   let raw: string;
   try { raw = fs.readFileSync(filePath, 'utf8'); }
   catch (err) { if ((err as NodeJS.ErrnoException).code === 'ENOENT') return []; throw err; }

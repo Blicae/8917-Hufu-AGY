@@ -9,7 +9,7 @@ import { syncInflight } from '../src/mcp-reconcile.ts';
 import { boardSummary, openCtx, setCampaign, snapshot, unboundBoardSummary, unboundSnapshot } from '../src/mcp-snapshot.ts';
 import { runSubmitTicket, runSubmitWave } from '../src/mcp-submit.ts';
 import { HufuStore } from '../src/store.ts';
-import { readAllLedgerEntries } from '../src/ledger-tiering.ts';
+import { readLedgerEntries } from '../src/token-ledger.ts';
 import type { DispatchRecord, TicketRecord } from '../src/types.ts';
 
 const BASE = 'a'.repeat(40);
@@ -199,10 +199,10 @@ test('sync records persisted terminal usage once for disk receipts and adapter s
     if (id === 'disk') fs.writeFileSync(receipt_path, JSON.stringify(receipt(id)));
   }
   t.mock.method(c.adapter, 'status', async (id: string) => id === 'adapter' ? receipt(id) : { schema_version: 1, dispatch_id: id, remote: 'alive' });
-  assert.deepEqual(readAllLedgerEntries(dir), []);
+  assert.deepEqual(readLedgerEntries(ledger), []);
   await syncInflight(c);
   await syncInflight(c);
-  const entries = readAllLedgerEntries(dir).sort((a, b) => a.dispatch_id.localeCompare(b.dispatch_id));
+  const entries = readLedgerEntries(ledger).sort((a, b) => a.dispatch_id.localeCompare(b.dispatch_id));
   assert.deepEqual(entries.map((e) => e.dispatch_id), ['adapter', 'disk']);
   for (const entry of entries) {
     const row = c.store.dispatch(entry.dispatch_id)!;
@@ -244,7 +244,7 @@ test('two MCP processes consuming the same terminal receipt append one ledger en
   await syncInflight(c);
   assert.equal(childStatus, 0, childError);
   assert.equal(c.store.dispatch('D-1')?.state, 'ask');
-  assert.deepEqual(readAllLedgerEntries(dir).map((row) => row.dispatch_id), ['D-1']);
+  assert.deepEqual(readLedgerEntries(path.join(dir, 'usage-ledger.jsonl')).map((row) => row.dispatch_id), ['D-1']);
 });
 
 test('opening an older database normalizes existing stream tags without changing its schema version', (t) => {

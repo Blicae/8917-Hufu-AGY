@@ -87,7 +87,9 @@ test('legacy single file, plain shard and gzip shard merge with idempotent dedup
   compactClosedMonths(dir, NOW);
   appendTieredLedgerEntry(dir, inMonth(EARLIER, { dispatch_id: 'd-1', state: 'fresh' }));
   assert.equal(fs.existsSync(path.join(dir, 'ledger', `${PREV}.jsonl`)), false);
-  assert.deepEqual(readAllLedgerEntries(dir).map((e) => [e.dispatch_id, e.state]), [['old-1', 'done'], ['d-1', 'stale-copy'], ['g-1', 'done']]);
+  const expected = [['old-1', 'done'], ['d-1', 'stale-copy'], ['g-1', 'done']];
+  assert.deepEqual(readAllLedgerEntries(dir).map((e) => [e.dispatch_id, e.state]), expected);
+  assert.deepEqual(readLedgerEntries(path.join(dir, 'usage-ledger.jsonl')).map((e) => [e.dispatch_id, e.state]), expected, 'legacy readers also see tiered shards');
   assert.equal(readLedgerEntries(path.join(dir, 'ledger', `${PREV}.jsonl.gz`)).length, 0, 'gzip shards are not parseable as plain text');
 });
 
