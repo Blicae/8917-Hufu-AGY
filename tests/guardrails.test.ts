@@ -8,7 +8,7 @@ import { pathToFileURL } from 'node:url';
 import test from 'node:test';
 import { evaluateCapsuleAffinity, matchCapsules, readCapsule, saveCapsule, selectCapsules, type Capsule } from '../src/capsules.ts';
 import { attestCapsuleFitness, attestationMatches, capsuleContentDigest, generateCapsuleKeyPair, readCapsulePublicKey, verifyCapsulePayload } from '../src/capsules-crypto.ts';
-import { errorFingerprint, evaluateGuardrail, recordGuardrailOutcome, replayGuardrails, validateGuardrailRule, type GuardrailRule } from '../src/guardrails.ts';
+import { errorFingerprint, evaluateGuardrail, recordGuardrailOutcome, replayGuardrails, validateGuardrailRule, type GuardrailEvidenceRecord, type GuardrailOutcomeEvidence, type GuardrailReplayRecord, type GuardrailRule } from '../src/guardrails.ts';
 
 const NOW = new Date('2026-12-03T00:00:00.000Z');
 const tmp = (): string => fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'hufu-guardrails-')));
@@ -63,16 +63,23 @@ test('zero-sample, draft, tampered signatures and missing public keys never hard
 });
 
 test('unsafe regexes fail closed to advisory/unknown; valid rules scan only added or single lines', () => {
-  for (const regex of ['(a+)+$', '(?:ab*){2,4}', '(a|aa)+$', '(?:foo|foo)*', 'a*a*b', 'a?a?a?b', 'a'.repeat(161), '[unterminated']) {
+  for (const regex of ['(a+)+$', '(?:ab*){2,4}', '(a|aa)+$', '(?:foo|foo)*', 'a*a*b', 'a?a?a?b', 'a'.repeat(161), '[unterminated',
+    // 分隔符隔开的多段重叠重复、区间量词、反向引用与后顾：静态一律拒绝，运行时 fail closed。
+    '^[a-z]+_[a-z]+_$', '\\w+\\s*\\w+\\s*\\w+x', 'a{1,10}ca{1,10}c$', 'a{2,}', '(.*)\\1', '(?<=a)b', 'a*?*',
+  ]) {
     const rule = { ...forbid(), predicate: 'diff_regex_forbid' as const, regex };
     assert.notEqual(validateGuardrailRule(rule), null, regex);
     assert.equal(evaluateGuardrail(rule, { phase: 'pre_merge', diff: `+${'a'.repeat(30)}` }).action, 'unknown');
   }
   assert.equal(validateGuardrailRule(forbid()), null);
+  assert.equal(validateGuardrailRule({ ...forbid(), regex: 'dangerous_call\\(.*?\\)' }), null, 'single lazy unbounded quantifier is allowed');
   assert.equal(evaluateGuardrail(forbid('advisory'), { phase: 'pre_merge', diff: '-dangerous_call()\n+safe_call()' }).action, 'allow');
   assert.equal(evaluateGuardrail(forbid('advisory'), { phase: 'pre_merge', diff: '+++ b/dangerous_call()' }).action, 'allow');
   assert.equal(evaluateGuardrail(forbid('advisory'), { phase: 'pre_merge', diff: '+++dangerous_call()' }).action, 'advise');
-  assert.equal(evaluateGuardrail(forbid('advisory'), { phase: 'pre_merge', diff: `+${'a'.repeat(5000)}dangerous_call()` }).action, 'unknown');
+  // 超长行按重叠窗口续扫：第二个窗口里的明确命中不再被整条 `unknown` 吞掉。
+  assert.equal(evaluateGuardrail(forbid('advisory'), { phase: 'pre_merge', diff: `+${'a'.repeat(5000)}dangerous_call()` }).action, 'advise');
+  assert.equal(evaluateGuardrail(forbid('advisory'), { phase: 'pre_merge', diff: `+${'a'.repeat(5000)}` }).action, 'allow');
+  assert.equal(evaluateGuardrail({ ...forbid('advisory'), predicate: 'verify_output_regex_forbid' }, { phase: 'pre_merge', verify_output: `${'a'.repeat(9000)}\ndangerous_call()\n` }).action, 'advise');
   const output = { ...forbid('advisory'), predicate: 'verify_output_regex_forbid' as const };
   assert.equal(evaluateGuardrail(output, { phase: 'pre_merge', verify_output: 'ok\ndangerous_call()\n' }).action, 'advise');
 });
@@ -135,129 +142,202 @@ test('selectCapsules returns exactly the rendered attribution set and derives a 
   assert.equal(attestationMatches(env, key.public_key, original).ok, true);
 });
 
-test('outcome attribution is evidence-gated, idempotent and drops enforce to advisory below affinity floor', () => {
+
+test('added lines keep in-hunk content that renders as a file header and drop real headers', () => {
+  const diff = [
+    'diff --git a/src/plus.ts b/src/plus.ts', 'index 1111111..2222222 100644', '--- a/src/plus.ts', '+++ b/src/plus.ts',
+    '@@ -1,2 +1,3 @@', ' const a = 1;', '-const b = 2;', '+++ dangerous_call()', '+ safe_call()',
+    'diff --git a/src/next.ts b/src/next.ts', '--- /dev/null', '+++ b/src/next.ts', '@@ -0,0 +1,1 @@', '+ok()',
+    '',
+  ].join('\n');
+  assert.equal(evaluateGuardrail(forbid('advisory'), { phase: 'pre_merge', diff }).action, 'advise');
+  const headers = '--- a/dangerous_call()\n+++ b/dangerous_call()\n@@ -1 +1 @@\n-safe_call()\n+safe_call()\n';
+  assert.equal(evaluateGuardrail(forbid('advisory'), { phase: 'pre_merge', diff: headers }).action, 'allow');
+});
+
+const DECIDED = new Date('2026-12-02T10:00:00.000Z').toISOString();
+/** 模拟宿主审查/裁决台账的只读投影：证据必须与之逐字段一致才算已落定。 */
+const hostRecord = (input: object): GuardrailEvidenceRecord => {
+  const e = input as Record<string, unknown>;
+  return {
+    kind: e.kind as GuardrailEvidenceRecord['kind'], id: String(e.review_dispatch_id ?? e.decided_card_id),
+    ticket_id: e.ticket_id as string, revision: e.revision as number, head_sha: e.head_sha as string, decided_at: e.decided_at as string,
+    ...(e.kind === 'independent_review' ? { reviewer_family: e.reviewer_family as string, verdict: e.verdict as 'pass' | 'fail' } : { decision: 'approve' as const }),
+  };
+};
+const reviewEvidence = (base: { ticket_id: string; revision: number; head_sha: string }, extra: Record<string, unknown> = {}) => ({
+  kind: 'independent_review' as const, review_dispatch_id: 'dispatch-1', reviewer_family: 'beta', author_family: 'alpha', verdict: 'fail' as const,
+  decided_at: DECIDED, ticket_id: base.ticket_id, revision: base.revision, head_sha: base.head_sha, ...extra,
+});
+const overrideEvidence = (base: { ticket_id: string; revision: number; head_sha: string }, extra: Record<string, unknown> = {}) => ({
+  kind: 'approve_override' as const, decided_card_id: 'card-1', actor: 'owner', decision: 'approve' as const,
+  decided_at: DECIDED, ticket_id: base.ticket_id, revision: base.revision, head_sha: base.head_sha, ...extra,
+});
+
+test('outcome attribution accepts only settled evidence confirmed by the host record, is idempotent and drops enforce below affinity floor', () => {
   const root = tmp(), key = generateCapsuleKeyPair();
   const file = path.join(root, 'cap_guard.json');
   const original = signed(capsule(), key.private_key);
   fs.writeFileSync(file, JSON.stringify(original, null, 2));
   const base = { ticket_id: 'T1', revision: 2, head_sha: 'a'.repeat(40), capsule_digest: capsuleContentDigest(original), gate_id: forbid().gate_id };
-  const evidence = { kind: 'independent_review' as const, reviewer_family: 'beta', author_family: 'alpha', reference: 'review:T1:2', ticket_id: base.ticket_id, revision: base.revision, head_sha: base.head_sha };
-  const first = recordGuardrailOutcome(file, { ...base, result: 'verified_save', evidence }, { now: NOW });
+  const evidence = reviewEvidence(base);
+  const settled = { now: NOW, resolveEvidence: (e: GuardrailOutcomeEvidence) => hostRecord(e) };
+  const first = recordGuardrailOutcome(file, { ...base, result: 'verified_save', evidence }, settled);
   assert.equal(first.written, true);
   assert.equal(first.capsule.fitness.verified_saves, 4);
-  const second = recordGuardrailOutcome(file, { ...base, result: 'verified_save', evidence }, { now: NOW });
+  const second = recordGuardrailOutcome(file, { ...base, result: 'verified_save', evidence }, settled);
   assert.equal(second.written, false);
   assert.equal(second.duplicate, true);
   assert.equal(readCapsule(file)!.fitness.verified_saves, 4);
-  assert.throws(() => recordGuardrailOutcome(file, { ...base, ticket_id: 'T-merged', result: 'verified_save', evidence: { kind: 'merged' } } as never), /evidence/);
-  for (const mismatch of [{ ticket_id: 'T-other' }, { revision: 1 }, { head_sha: 'c'.repeat(40) }]) {
-    assert.throws(() => recordGuardrailOutcome(file, {
-      ...base, ticket_id: `T-mismatch-${Object.keys(mismatch)[0]}`, result: 'verified_save', evidence: { ...evidence, ...mismatch },
-    }), /evidence/);
+  assert.throws(() => recordGuardrailOutcome(file, { ...base, ticket_id: 'T-merged', result: 'verified_save', evidence: { kind: 'merged' } } as never, settled), /evidence/);
+  assert.equal(readCapsule(file)!.fitness.verified_saves, 4);
+
+  // 结构性缺陷：票号/revision/HEAD 与结局不同源、缺稳定 id、未落定（空或未来时间）、同族自审、无结论。
+  const structural = [
+    { ticket_id: 'T-other' }, { revision: 1 }, { head_sha: 'c'.repeat(40) }, { review_dispatch_id: '' }, { decided_at: '' },
+    { decided_at: '2027-01-01T00:00:00.000Z' }, { reviewer_family: 'alpha' }, { verdict: 'maybe' },
+  ];
+  for (const mismatch of structural) {
+    const e = reviewEvidence(base, mismatch);
+    assert.throws(() => recordGuardrailOutcome(file, { ...base, result: 'verified_save', evidence: e }, { ...settled, resolveEvidence: () => hostRecord(e) }), /evidence/, JSON.stringify(mismatch));
   }
+  // 证据自带全套落定字段，但宿主记录不同意：上一轮审查引用、尚未裁决的卡、查无此记录、结论不符。
+  const unconfirmed: Array<[GuardrailOutcomeEvidence, GuardrailEvidenceRecord | null]> = [
+    [reviewEvidence(base), hostRecord(reviewEvidence({ ...base, revision: 1 }))],
+    [{ ...reviewEvidence(base), review_dispatch_id: 'dispatch-0' }, hostRecord(reviewEvidence(base))],
+    [reviewEvidence(base), { ...hostRecord(reviewEvidence(base)), verdict: undefined }],
+    [reviewEvidence(base), { ...hostRecord(reviewEvidence(base)), decided_at: '2026-12-01T00:00:00.000Z' }],
+    [reviewEvidence(base), null],
+    [overrideEvidence(base), { ...hostRecord(overrideEvidence(base)), decision: undefined }],
+  ];
+  for (const [e, record] of unconfirmed) {
+    assert.throws(() => recordGuardrailOutcome(file, { ...base, result: 'verified_save', evidence: e }, { ...settled, resolveEvidence: () => record }), /evidence/);
+  }
+  assert.throws(() => recordGuardrailOutcome(file, { ...base, result: 'verified_save', evidence }, { now: NOW } as never), /evidence/);
+  assert.equal(readCapsule(file)!.fitness.verified_saves, 4);
 
   const weakRule = forbid(), weak = capsule(weakRule, { verified_saves: 1, false_alarms: 2 });
   assert.equal(evaluateCapsuleAffinity(weak).tripped, false);
   const weakSigned = signed(weak, key.private_key), weakFile = path.join(root, 'weak.json');
   fs.writeFileSync(weakFile, JSON.stringify(weakSigned));
-  const alarm = recordGuardrailOutcome(weakFile, {
-    ticket_id: 'T2', revision: 1, head_sha: 'b'.repeat(40), capsule_digest: capsuleContentDigest(weakSigned), gate_id: weakRule.gate_id,
-    result: 'false_alarm', evidence: { kind: 'approve_override', actor: 'owner', reference: 'card:T2', ticket_id: 'T2', revision: 1, head_sha: 'b'.repeat(40) },
-  }, { now: NOW });
+  const weakBase = { ticket_id: 'T2', revision: 1, head_sha: 'b'.repeat(40), capsule_digest: capsuleContentDigest(weakSigned), gate_id: weakRule.gate_id };
+  const alarm = recordGuardrailOutcome(weakFile, { ...weakBase, result: 'false_alarm', evidence: overrideEvidence(weakBase) }, settled);
   assert.equal(alarm.capsule.guardrail!.mode, 'advisory');
   assert.equal(evaluateCapsuleAffinity(alarm.capsule).tripped, true);
   assert.equal(alarm.capsule.attestation, undefined, 'mode change invalidates the old content seal');
-  assert.equal(recordGuardrailOutcome(weakFile, {
-    ticket_id: 'T2', revision: 1, head_sha: 'b'.repeat(40), capsule_digest: capsuleContentDigest(weakSigned), gate_id: weakRule.gate_id,
-    result: 'false_alarm', evidence: { kind: 'approve_override', actor: 'owner', reference: 'card:T2', ticket_id: 'T2', revision: 1, head_sha: 'b'.repeat(40) },
-  }, { now: NOW }).duplicate, true);
+  assert.equal(recordGuardrailOutcome(weakFile, { ...weakBase, result: 'false_alarm', evidence: overrideEvidence(weakBase) }, settled).duplicate, true);
 });
 
-test('offline replay counts TP/FP/FN/unknown per hundred tickets and applies the promotion threshold', () => {
+const replay = (rules: GuardrailRule[], rows: Array<Partial<GuardrailReplayRecord>>) => replayGuardrails(
+  rows.map(({ gate_id, ...r }) => ({ ticket_id: 'T', revision: 1, head_sha: 'a'.repeat(40), gate_id: gate_id ?? rules[0]!.gate_id, phase: rules[0]!.phase, actual: 'allow', ...r })), rules);
+
+test('offline replay counts TP/FP/FN/unknown per hundred tickets per rule and applies the promotion threshold', () => {
   const rule: GuardrailRule = { schema_version: 1, gate_id: 'gate:check', phase: 'pre_merge', mode: 'advisory', predicate: 'requires_check', file_globs: ['src/**'], check_id: 'tests' };
   const record = (ticket_id: string, actual: 'block' | 'allow' | 'unknown', passed: boolean) => ({
-    ticket_id, revision: 1, head_sha: 'a'.repeat(40), gate_id: rule.gate_id, phase: 'pre_merge' as const, actual,
-    files: ['src/a.ts'], checks: [{ check_id: 'tests', passed, trusted: true }],
+    ticket_id, actual, gate_id: rule.gate_id, phase: 'pre_merge' as const, files: ['src/a.ts'], checks: [{ check_id: 'tests', passed, trusted: true }],
   });
-  const replay = replayGuardrails([
+  const mixed = replay([rule], [
     record('TP', 'block', false), record('FP', 'allow', false), record('FN', 'block', true),
     record('UNKNOWN', 'unknown', false), record('TN', 'allow', true),
-  ], [rule]);
-  assert.deepEqual([replay.tp, replay.fp, replay.fn, replay.unknown], [1, 1, 1, 1]);
-  assert.deepEqual(replay.per_hundred, { tp: 20, fp: 20, fn: 20, unknown: 20 });
-  assert.deepEqual([replay.verified_saves, replay.false_alarms, replay.promotable], [1, 1, false]);
-  const promoted = replayGuardrails([
-    record('TP1', 'block', false), record('TP2', 'block', false), record('TP3', 'block', false), record('TN', 'allow', true),
-  ], [rule]);
-  assert.equal(promoted.affinity, 0.8);
+  ]);
+  assert.equal(mixed.tickets, 5);
+  const [s] = mixed.rules;
+  assert.deepEqual([s!.tp, s!.fp, s!.fn, s!.unknown], [1, 1, 1, 1]);
+  assert.deepEqual(s!.per_hundred, { tp: 20, fp: 20, fn: 20, unknown: 20 });
+  assert.deepEqual([s!.verified_saves, s!.false_alarms, s!.promotable, mixed.promotable], [1, 1, false, false]);
+  const promoted = replay([rule], [record('TP1', 'block', false), record('TP2', 'block', false), record('TP3', 'block', false), record('TN', 'allow', true)]);
+  assert.equal(promoted.rules[0]!.affinity, 0.8);
   assert.equal(promoted.promotable, true);
-  assert.deepEqual(promoted.per_hundred, { tp: 75, fp: 0, fn: 0, unknown: 0 });
+  assert.deepEqual(promoted.rules[0]!.per_hundred, { tp: 75, fp: 0, fn: 0, unknown: 0 });
 });
 
-test('offline replay binds outcomes to gate, phase, revision and HEAD instead of ticket-level blocks', () => {
+test('offline replay scores each rule over distinct tickets: revisions and sibling rules never accumulate toward promotion', () => {
   const rule: GuardrailRule = { schema_version: 1, gate_id: 'gate:target', phase: 'pre_merge', mode: 'advisory', predicate: 'diff_regex_forbid', regex: 'dangerous_call\\(' };
-  const row = (ticket_id: string, revision: number, head_sha: string, gate_id: string, actual: 'block' | 'allow') => ({
-    ticket_id, revision, head_sha, gate_id, phase: 'pre_merge' as const, actual, diff: '+dangerous_call()',
+  const hit = (ticket_id: string, extra: Partial<GuardrailReplayRecord> = {}): GuardrailReplayRecord => ({
+    ticket_id, revision: 1, head_sha: 'a'.repeat(40), gate_id: rule.gate_id, phase: 'pre_merge', actual: 'block', diff: '+dangerous_call()', ...extra,
   });
-  const otherGates = replayGuardrails([
-    row('T1', 1, 'a'.repeat(40), 'gate:other', 'block'),
-    row('T2', 1, 'b'.repeat(40), 'gate:other', 'block'),
-    row('T3', 1, 'c'.repeat(40), 'gate:other', 'block'),
-  ], [rule]);
-  assert.deepEqual([otherGates.tickets, otherGates.tp, otherGates.promotable], [0, 0, false]);
-  const revisions = replayGuardrails([
-    row('T1', 1, 'a'.repeat(40), rule.gate_id, 'block'),
-    row('T1', 2, 'd'.repeat(40), rule.gate_id, 'allow'),
-  ], [rule]);
-  assert.deepEqual([revisions.tickets, revisions.tp, revisions.fp, revisions.unknown], [2, 1, 1, 0]);
+  const otherGate = replay([rule], [hit('T1', { gate_id: 'gate:other' })]);
+  assert.deepEqual([otherGate.tickets, otherGate.rules[0]!.tp], [0, 0]);
+  // 同一张票三个 revision 各命中一次：只算一张票、一次挽救，不可晋升。
+  const revisions = replay([rule], [
+    hit('T1', { revision: 1, head_sha: 'a'.repeat(40) }), hit('T1', { revision: 2, head_sha: 'b'.repeat(40) }), hit('T1', { revision: 3, head_sha: 'c'.repeat(40) }),
+  ]);
+  assert.deepEqual([revisions.tickets, revisions.rules[0]!.tickets, revisions.rules[0]!.tp, revisions.rules[0]!.fp, revisions.rules[0]!.promotable], [1, 1, 1, 0, false]);
+  // 一票内任一 revision 命中且实际被拦记 TP；规则全程未命中但实际被拦记 FN。
+  const mixed = replay([rule], [hit('T1', { revision: 1, actual: 'allow' }), hit('T1', { revision: 2, diff: '+safe' })]);
+  assert.deepEqual([mixed.rules[0]!.tp, mixed.rules[0]!.fp, mixed.rules[0]!.fn], [1, 0, 0]);
+  assert.equal(replay([rule], [hit('T2', { diff: '+safe' })]).rules[0]!.fn, 1);
+  // 三条规则各在同一张票上命中一次：每条规则都只有一次挽救，全局不可晋升。
+  const rules = (['gate:a', 'gate:b', 'gate:c'] as const).map((gate_id) => ({ ...rule, gate_id }));
+  const siblings = replay(rules, [hit('T9', { gate_id: 'gate:a' }), hit('T9', { gate_id: 'gate:b' }), hit('T9', { gate_id: 'gate:c' })]);
+  assert.equal(siblings.tickets, 1);
+  assert.deepEqual(siblings.rules.map((s) => [s.gate_id, s.tickets, s.verified_saves, s.promotable]), [['gate:a', 1, 1, false], ['gate:b', 1, 1, false], ['gate:c', 1, 1, false]]);
+  assert.equal(siblings.promotable, false);
+  assert.deepEqual(replay(rules, []).rules.map((s) => s.tickets), [0, 0, 0]);
   const escalate: GuardrailRule = { schema_version: 1, gate_id: 'gate:escalate', phase: 'pre_dispatch', mode: 'advisory', predicate: 'same_error_fingerprint_escalate', threshold: 2 };
-  const escalation = replayGuardrails([{ ticket_id: 'T4', revision: 2, head_sha: 'e'.repeat(40), gate_id: escalate.gate_id, phase: 'pre_dispatch', actual: 'block', error_text: 'Error: same', error_history: [{ revision: 1, error_text: 'Error: same' }] }], [escalate]);
-  assert.deepEqual([escalation.tp, escalation.fn], [0, 1]);
+  const escalation = replay([escalate], [{ ticket_id: 'T4', revision: 2, head_sha: 'e'.repeat(40), gate_id: escalate.gate_id, phase: 'pre_dispatch', actual: 'block', error_text: 'Error: same', error_history: [{ revision: 1, error_text: 'Error: same' }] }]);
+  assert.deepEqual([escalation.rules[0]!.tp, escalation.rules[0]!.fn], [0, 1]);
 });
 
-test('outcome journal recovers a crash between capsule and ledger writes without double counting', (t) => {
+const crashSetup = (ticket_id: string) => {
   const root = tmp(), key = generateCapsuleKeyPair(), file = path.join(root, 'cap_guard.json'), original = signed(capsule(), key.private_key);
   fs.writeFileSync(file, JSON.stringify(original));
-  const outcome = {
-    ticket_id: 'T-crash', revision: 1, head_sha: 'a'.repeat(40), capsule_digest: capsuleContentDigest(original), gate_id: original.guardrail!.gate_id,
-    result: 'verified_save' as const,
-    evidence: { kind: 'independent_review' as const, reviewer_family: 'beta', author_family: 'alpha', reference: 'review-crash', ticket_id: 'T-crash', revision: 1, head_sha: 'a'.repeat(40) },
-  };
+  const base = { ticket_id, revision: 1, head_sha: crypto.createHash('sha256').update(ticket_id).digest('hex').slice(0, 40), capsule_digest: capsuleContentDigest(original), gate_id: original.guardrail!.gate_id };
+  return { root, file, base, outcome: { ...base, result: 'verified_save' as const, evidence: reviewEvidence(base) }, opts: { now: NOW, resolveEvidence: (e: GuardrailOutcomeEvidence) => hostRecord(e) } };
+};
+
+test('outcome journal recovers a crash between capsule and ledger writes without double counting', (t) => {
+  const { root, file, outcome, opts } = crashSetup('T-crash');
   const rename = fs.renameSync;
   let fail = true;
   const mocked = t.mock.method(fs, 'renameSync', ((from: fs.PathLike, to: fs.PathLike) => {
     if (fail && String(to) === file) { fail = false; throw new Error('injected capsule crash'); }
     rename(from, to);
   }) as typeof fs.renameSync);
-  assert.throws(() => recordGuardrailOutcome(file, outcome), /injected capsule crash/);
+  assert.throws(() => recordGuardrailOutcome(file, outcome, opts), /injected capsule crash/);
   mocked.mock.restore();
   assert.equal(readCapsule(file)!.fitness.verified_saves, 3);
-  const recovered = recordGuardrailOutcome(file, outcome);
+  const recovered = recordGuardrailOutcome(file, outcome, opts);
   assert.equal(recovered.duplicate, true);
   assert.equal(readCapsule(file)!.fitness.verified_saves, 4);
-  assert.equal(recordGuardrailOutcome(file, outcome).capsule.fitness.verified_saves, 4);
+  assert.equal(recordGuardrailOutcome(file, outcome, opts).capsule.fitness.verified_saves, 4);
   const ledger = JSON.parse(fs.readFileSync(path.join(root, 'guardrail-outcomes.json'), 'utf8')) as { entries: Array<{ applied: boolean }> };
   assert.deepEqual(ledger.entries.map((e) => e.applied), [true]);
 });
 
+test('a newer outcome for the same capsule converges the crashed pending entry first instead of stranding it', (t) => {
+  const a = crashSetup('T-A'), b = crashSetup('T-B');
+  const rename = fs.renameSync;
+  const mocked = t.mock.method(fs, 'renameSync', ((from: fs.PathLike, to: fs.PathLike) => {
+    if (String(to) === a.file) throw new Error('injected capsule crash');
+    rename(from, to);
+  }) as typeof fs.renameSync);
+  assert.throws(() => recordGuardrailOutcome(a.file, a.outcome, a.opts), /injected capsule crash/);
+  mocked.mock.restore();
+  // B 先到：先补写 A 的结局，再在其上累加 B，两笔都只计一次。
+  const delivered = recordGuardrailOutcome(a.file, b.outcome, b.opts);
+  assert.equal(delivered.written, true);
+  assert.equal(readCapsule(a.file)!.fitness.verified_saves, 5);
+  const redelivered = recordGuardrailOutcome(a.file, a.outcome, a.opts);
+  assert.equal(redelivered.duplicate, true);
+  assert.equal(readCapsule(a.file)!.fitness.verified_saves, 5);
+  const ledger = JSON.parse(fs.readFileSync(path.join(a.root, 'guardrail-outcomes.json'), 'utf8')) as { entries: Array<{ applied?: boolean; abandoned?: boolean }> };
+  assert.deepEqual(ledger.entries.map((e) => [e.applied, e.abandoned]), [[true, undefined], [true, undefined]]);
+});
+
 test('two processes delivering the same outcome serialize on the ledger lock', async (t) => {
-  const root = tmp(), key = generateCapsuleKeyPair(), file = path.join(root, 'cap_guard.json'), original = signed(capsule(), key.private_key);
-  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
-  fs.writeFileSync(file, JSON.stringify(original));
-  const outcome = {
-    ticket_id: 'T-concurrent', revision: 1, head_sha: 'b'.repeat(40), capsule_digest: capsuleContentDigest(original), gate_id: original.guardrail!.gate_id,
-    result: 'verified_save',
-    evidence: { kind: 'independent_review', reviewer_family: 'beta', author_family: 'alpha', reference: 'review-concurrent', ticket_id: 'T-concurrent', revision: 1, head_sha: 'b'.repeat(40) },
-  };
+  const { file, outcome, opts } = crashSetup('T-concurrent');
+  t.after(() => fs.rmSync(path.dirname(file), { recursive: true, force: true }));
   const moduleUrl = pathToFileURL(path.resolve('src/guardrails.ts')).href;
-  const source = `import { recordGuardrailOutcome } from ${JSON.stringify(moduleUrl)}; const [file, raw] = process.argv.slice(1); recordGuardrailOutcome(file, JSON.parse(raw));`;
+  const source = `import { recordGuardrailOutcome } from ${JSON.stringify(moduleUrl)}; const [file, raw, record] = process.argv.slice(1); recordGuardrailOutcome(file, JSON.parse(raw), { resolveEvidence: () => JSON.parse(record) });`;
+  const args = [file, JSON.stringify(outcome), JSON.stringify(hostRecord(outcome.evidence))];
   const deliver = (): Promise<void> => new Promise((resolve, reject) => {
-    const child = spawn(process.execPath, ['--input-type=module', '--eval', source, file, JSON.stringify(outcome)], { shell: false, stdio: ['ignore', 'ignore', 'pipe'] });
+    const child = spawn(process.execPath, ['--input-type=module', '--eval', source, ...args], { shell: false, stdio: ['ignore', 'ignore', 'pipe'] });
     let stderr = ''; child.stderr.on('data', (chunk) => { stderr += String(chunk); });
     child.once('error', reject); child.once('close', (code) => code === 0 ? resolve() : reject(new Error(stderr || `child exit ${code}`)));
   });
   await Promise.all([deliver(), deliver()]);
   assert.equal(readCapsule(file)!.fitness.verified_saves, 4);
-  const ledger = JSON.parse(fs.readFileSync(path.join(root, 'guardrail-outcomes.json'), 'utf8')) as { entries: unknown[] };
+  const ledger = JSON.parse(fs.readFileSync(path.join(path.dirname(file), 'guardrail-outcomes.json'), 'utf8')) as { entries: unknown[] };
   assert.equal(ledger.entries.length, 1);
 });

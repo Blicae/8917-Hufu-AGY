@@ -24,7 +24,7 @@
       "minLength": 1,
       "maxLength": 160,
       "pattern": "^[^\\r\\n]+$",
-      "description": "运行时另须通过嵌套量词静态检查；只逐行或逐新增 diff 行匹配。"
+      "description": "运行时另须通过静态 ReDoS 检查：拒绝嵌套量词、被量化的分组或分支、相邻重复原子、区间量词 {n,m}、反向引用、后顾，全模式至多 1 个无界量词与 4 个可选量词；只逐行或逐新增 diff 行匹配。"
     },
     "threshold": { "type": "integer", "minimum": 2 }
   },

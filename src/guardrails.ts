@@ -41,40 +41,61 @@ const exactKeys = (v: Record<string, unknown>, allowed: readonly string[]): bool
   const keys = Object.keys(v);
   return keys.every((k) => allowed.includes(k)) && allowed.every((k) => BASE_KEYS.includes(k) || k in v);
 };
-const quantifierAt = (s: string, at: number): number => {
-  if (s[at] === '*' || s[at] === '+' || s[at] === '?') return 1;
-  return /^\{\d+(?:,\d*)?\}/.exec(s.slice(at))?.[0].length ?? 0;
+interface Quantifier { length: number; kind: 'unbounded' | 'optional' | 'fixed' | 'ranged' }
+const quantifierAt = (s: string, at: number): Quantifier | null => {
+  const ch = s[at];
+  if (ch === '*' || ch === '+') return { length: 1, kind: 'unbounded' };
+  if (ch === '?') return { length: 1, kind: 'optional' };
+  const brace = /^\{\d+(,\d*)?\}/.exec(s.slice(at))?.[0];
+  return brace ? { length: brace.length, kind: brace.includes(',') ? 'ranged' : 'fixed' } : null;
 };
+const MAX_UNBOUNDED_QUANTIFIERS = 1, MAX_OPTIONAL_QUANTIFIERS = 4;
 
-/** 静态拒绝嵌套量词、重复分支与相邻重复原子；仅使用无多行、无全局状态的原生正则逐行匹配。 */
+/**
+ * 静态拒绝可致指数回溯的形态：嵌套量词、带量词或重复分支的分组再被量化、相邻重复原子、区间量词 `{n,m}`、反向引用、后顾，
+ * 以及全模式多于 1 个无界量词或多于 4 个可选量词（分段重叠重复段因此整体被拒）。
+ * 通过后仅用无多行、无全局状态的原生正则逐行匹配。
+ */
 export const safeGuardrailRegex = (pattern: string): RegExp | null => {
   if (!pattern || pattern.length > 160 || /[\r\n]/.test(pattern)) return null;
   const groups: Array<{ quantified: boolean; alternation: boolean }> = [];
-  let inClass = false;
+  let inClass = false, unbounded = 0, optional = 0, quantifierEnd = -1;
+  const apply = (q: Quantifier, at: number): boolean => {
+    if (at === quantifierEnd || q.kind === 'ranged') return false;
+    if (q.kind === 'unbounded' && ++unbounded > MAX_UNBOUNDED_QUANTIFIERS) return false;
+    if (q.kind === 'optional' && ++optional > MAX_OPTIONAL_QUANTIFIERS) return false;
+    quantifierEnd = at + q.length;
+    return true;
+  };
   for (let i = 0; i < pattern.length; i++) {
     const ch = pattern[i];
-    if (ch === '\\') { i++; continue; }
-    if (ch === '[' && !inClass) { inClass = true; continue; }
-    if (ch === ']' && inClass) { inClass = false; continue; }
-    if (inClass) continue;
-    if (ch === '(') { groups.push({ quantified: false, alternation: false }); continue; }
+    if (ch === '\\') { if (/[1-9]/.test(pattern[i + 1] ?? '')) return null; i++; quantifierEnd = -1; continue; }
+    if (inClass) { if (ch === ']') inClass = false; continue; }
+    if (ch === '[') { inClass = true; quantifierEnd = -1; continue; }
+    if (ch === '(') { if (/^\(\?<[=!]/.test(pattern.slice(i, i + 4))) return null; groups.push({ quantified: false, alternation: false }); quantifierEnd = -1; continue; }
     if (ch === '|' && groups.length) { groups[groups.length - 1]!.alternation = true; continue; }
     if (ch === ')') {
       const group = groups.pop();
       if (!group) return null;
-      const n = quantifierAt(pattern, i + 1);
-      if (n && (group.quantified || group.alternation)) return null;
-      if (n) i += n;
-      if (groups.length && (n || group.quantified || group.alternation)) {
-        groups[groups.length - 1]!.quantified ||= n > 0;
+      const q = quantifierAt(pattern, i + 1);
+      if (q && (group.quantified || group.alternation)) return null;
+      if (q && !apply(q, i + 1)) return null;
+      if (q) i += q.length;
+      if (groups.length && (q || group.quantified || group.alternation)) {
+        groups[groups.length - 1]!.quantified ||= !!q || group.quantified;
         groups[groups.length - 1]!.alternation ||= group.alternation;
       }
       continue;
     }
-    const n = quantifierAt(pattern, i);
-    if (n) { if (groups.length) groups[groups.length - 1]!.quantified = true; i += n - 1; }
+    const q = quantifierAt(pattern, i);
+    if (!q) { quantifierEnd = -1; continue; }
+    if (ch === '?' && (pattern[i - 1] === '*' || pattern[i - 1] === '+')) { quantifierEnd = i + 1; continue; }
+    if (!apply(q, i)) return null;
+    if (groups.length) groups[groups.length - 1]!.quantified = true;
+    i += q.length - 1;
   }
-  const q = String.raw`(?:[*+?]|\{\d+(?:,\d*)?\})`, atom = String.raw`(?:\\.|\[(?:\\.|[^\\]])*\]|[^\\])`;
+  if (inClass || groups.length) return null;
+  const q = String.raw`(?:[*+?]|\{\d+\})`, atom = String.raw`(?:\\.|\[(?:\\.|[^\\]])*\]|[^\\])`;
   if (new RegExp(`${q}${atom}${q}`).test(pattern)) return null;
   try { return new RegExp(pattern, 'i'); } catch { return null; }
 };
@@ -105,8 +126,22 @@ const globRe = (glob: string): RegExp => new RegExp(`^${escapeRe(glob).replace(/
 const globHit = (globs: readonly string[], files: readonly string[]): boolean => globs.some((g) => files.some((f) => {
   try { return globRe(g).test(f.replace(/\\/g, '/')); } catch { return false; }
 }));
-const MAX_REGEX_LINE = 4096;
-const addedLines = (diff: string): string[] => diff.split(/\r?\n/).filter((l) => l.startsWith('+') && l !== '+++' && !l.startsWith('+++ ')).map((l) => l.slice(1));
+/** 单次原生正则的输入上限：超长行按带重叠的定长窗口续扫，命中不会被超长行吞掉。 */
+const MAX_REGEX_LINE = 4096, REGEX_WINDOW_OVERLAP = 160;
+const lineHits = (re: RegExp, line: string): boolean => {
+  for (let at = 0; at < line.length; at += MAX_REGEX_LINE - REGEX_WINDOW_OVERLAP) if (re.test(line.slice(at, at + MAX_REGEX_LINE))) return true;
+  return false;
+};
+/** 只取新增行：`+++ ` 仅在 hunk 外（文件头）才丢弃，hunk 内以 `++ ` 开头的新增代码在 diff 中呈现为 `+++ `，必须保留。 */
+const addedLines = (diff: string): string[] => {
+  const out: string[] = [];
+  let inHunk = false;
+  for (const line of diff.split(/\r?\n/)) {
+    if (/^(?:diff |Index: |@@ )/.test(line)) inHunk = line.startsWith('@@ ');
+    if (line.startsWith('+') && (inHunk || !line.startsWith('+++ '))) out.push(line.slice(1));
+  }
+  return out;
+};
 
 function matched(rule: GuardrailRule, context: GuardrailContext): Pick<GuardrailDecision, 'action' | 'reason' | 'fingerprint' | 'exclude_family'> {
   if (rule.predicate === 'requires_check') {
@@ -119,8 +154,7 @@ function matched(rule: GuardrailRule, context: GuardrailContext): Pick<Guardrail
     const re = safeGuardrailRegex(rule.regex);
     if (!re) return { action: 'unknown', reason: 'unsafe_regex' };
     const source = rule.predicate === 'diff_regex_forbid' ? addedLines(context.diff ?? '') : (context.verify_output ?? '').split(/\r?\n/);
-    if (source.some((l) => l.length > MAX_REGEX_LINE)) return { action: 'unknown', reason: 'regex_line_too_long' };
-    const line = source.find((l) => re.test(l));
+    const line = source.find((l) => lineHits(re, l));
     return line === undefined ? { action: 'allow' } : { action: 'advise', reason: `forbidden_line:${line.slice(0, 160)}` };
   }
   if (rule.predicate !== 'same_error_fingerprint_escalate') return { action: 'unknown', reason: 'unknown_predicate' };
@@ -160,27 +194,42 @@ export function evaluateGuardrail(rule: GuardrailRule, context: GuardrailContext
   return { gate_id: rule.gate_id, mode: rule.mode, effective_mode, ...hit, action, ...(enforcement_reason ? { enforcement_reason } : {}) };
 }
 
-interface EvidenceIdentity { ticket_id: string; revision: number; head_sha: string; reference: string }
+/** 已落定证据：宿主审查派发或人工裁决卡的稳定 id、裁决结论与落定时间；票号、revision 与 HEAD 必须与结局同源。 */
+interface EvidenceIdentity { ticket_id: string; revision: number; head_sha: string; decided_at: string }
 export type GuardrailOutcomeEvidence = EvidenceIdentity & (
-  | { kind: 'independent_review'; reviewer_family: string; author_family: string }
-  | { kind: 'approve_override'; actor: string }
+  | { kind: 'independent_review'; review_dispatch_id: string; reviewer_family: string; author_family: string; verdict: 'pass' | 'fail' }
+  | { kind: 'approve_override'; decided_card_id: string; actor: string; decision: 'approve' }
 );
+/** 宿主记录的只读投影：`recordGuardrailOutcome` 以它核对证据确已落定且属于同一张票、同一 revision、同一 HEAD。 */
+export interface GuardrailEvidenceRecord {
+  kind: GuardrailOutcomeEvidence['kind']; id: string; ticket_id: string; revision: number; head_sha: string; decided_at: string;
+  reviewer_family?: string; verdict?: 'pass' | 'fail'; decision?: 'approve';
+}
 export interface GuardrailOutcome {
   ticket_id: string; revision: number; head_sha: string; capsule_digest: string; gate_id: string;
   result: 'verified_save' | 'false_alarm'; evidence: GuardrailOutcomeEvidence;
 }
 interface OutcomeLedgerEntry {
-  key: string; result: GuardrailOutcome['result']; evidence_kind: string; at: string;
-  applied?: boolean; before?: Capsule; after?: Capsule;
+  key: string; capsule_id: string; result: GuardrailOutcome['result']; evidence_kind: string; at: string;
+  applied?: boolean; abandoned?: boolean; before?: Capsule; after?: Capsule;
 }
 interface OutcomeLedger { schema_version: 1; entries: OutcomeLedgerEntry[] }
 const outcomeKey = (o: GuardrailOutcome): string => JSON.stringify([o.ticket_id, o.revision, o.head_sha, o.capsule_digest, o.gate_id]);
-const validEvidence = (e: GuardrailOutcomeEvidence, o: GuardrailOutcome): boolean => Boolean(
-  e && e.reference && e.ticket_id === o.ticket_id && e.revision === o.revision && e.head_sha === o.head_sha
-  && (e.kind === 'independent_review'
-    ? e.reviewer_family && e.author_family && e.reviewer_family !== e.author_family
-    : e.kind === 'approve_override' && e.actor),
-);
+const evidenceId = (e: GuardrailOutcomeEvidence): string => e.kind === 'independent_review' ? e.review_dispatch_id : e.decided_card_id;
+/** 结构校验：证据自带稳定 id、结论与不晚于当前时刻的落定时间，且票号、revision、HEAD 与结局同源，审查者异于作者。 */
+const settledEvidence = (e: GuardrailOutcomeEvidence, o: GuardrailOutcome, now: number): boolean => {
+  if (!e || e.ticket_id !== o.ticket_id || e.revision !== o.revision || e.head_sha !== o.head_sha) return false;
+  if (typeof e.decided_at !== 'string' || !Number.isFinite(Date.parse(e.decided_at)) || Date.parse(e.decided_at) > now) return false;
+  if (typeof evidenceId(e) !== 'string' || !evidenceId(e)) return false;
+  return e.kind === 'independent_review'
+    ? !!e.reviewer_family && !!e.author_family && e.reviewer_family !== e.author_family && (e.verdict === 'pass' || e.verdict === 'fail')
+    : e.kind === 'approve_override' && !!e.actor && e.decision === 'approve';
+};
+/** 落定核验：宿主记录必须与证据同一派发/裁决卡、同一票、同一 revision、同一 HEAD、同一落定时间与同一结论，缺任一即拒。 */
+const confirmedEvidence = (e: GuardrailOutcomeEvidence, record: GuardrailEvidenceRecord | null): boolean => !!record
+  && record.kind === e.kind && record.id === evidenceId(e) && record.ticket_id === e.ticket_id && record.revision === e.revision
+  && record.head_sha === e.head_sha && record.decided_at === e.decided_at
+  && (e.kind === 'independent_review' ? record.verdict === e.verdict && record.reviewer_family === e.reviewer_family : record.decision === 'approve');
 
 function writeJsonAtomic(file: string, value: unknown): void {
   fs.mkdirSync(path.dirname(file), { recursive: true });
@@ -216,28 +265,35 @@ function withOutcomeLock<T>(file: string, run: () => T): T {
 }
 
 /** 台账先登记待应用快照，再写胶囊并确认；进程崩溃后可恢复，并发与重投均不重复计数。 */
-export function recordGuardrailOutcome(capsuleFile: string, outcome: GuardrailOutcome, opts: { now?: Date } = {}): { written: boolean; duplicate: boolean; capsule: Capsule } {
-  if (!validEvidence(outcome.evidence, outcome)) throw new Error('guardrail outcome requires identity-bound independent review or human approve_override evidence');
+export function recordGuardrailOutcome(
+  capsuleFile: string, outcome: GuardrailOutcome,
+  opts: { now?: Date; resolveEvidence: (evidence: GuardrailOutcomeEvidence) => GuardrailEvidenceRecord | null },
+): { written: boolean; duplicate: boolean; capsule: Capsule } {
+  const now = (opts.now ?? new Date()).getTime();
+  if (!settledEvidence(outcome.evidence, outcome, now)) throw new Error('guardrail outcome requires settled identity-bound independent review or human approve_override evidence');
+  if (!opts.resolveEvidence || !confirmedEvidence(outcome.evidence, opts.resolveEvidence(outcome.evidence))) throw new Error('guardrail outcome evidence is not confirmed as decided by the host record');
   if (!Number.isInteger(outcome.revision) || outcome.revision < 1 || !/^[0-9a-f]{40}$/.test(outcome.head_sha)) throw new Error('invalid guardrail outcome identity');
   const dir = path.dirname(capsuleFile), ledgerFile = path.join(dir, 'guardrail-outcomes.json'), key = outcomeKey(outcome);
   return withOutcomeLock(path.join(dir, 'guardrail-outcomes.lock'), () => {
-    const ledger = readLedger(ledgerFile), existing = ledger.entries.find((e) => e.key === key);
-    const capsule = readCapsule(capsuleFile);
+    const ledger = readLedger(ledgerFile);
+    let capsule = readCapsule(capsuleFile);
     if (!capsule) throw new Error('guardrail capsule unavailable');
-    if (existing && existing.applied !== false) return { written: false, duplicate: true, capsule };
-    if (existing) {
-      if (!existing.before || !existing.after) throw new Error('invalid pending guardrail outcome');
-      const current = JSON.stringify(capsule);
-      if (current !== JSON.stringify(existing.after)) {
-        if (current !== JSON.stringify(existing.before)) throw new Error('guardrail outcome recovery conflict');
-        writeJsonAtomic(capsuleFile, existing.after);
-      }
-      existing.applied = true; writeJsonAtomic(ledgerFile, ledger);
-      return { written: false, duplicate: true, capsule: existing.after };
+    // 先收敛同一胶囊的全部待应用条目，再处理新结局：B 不会越过崩溃的 A 写入，A 重投时也不会卡在恢复冲突。
+    let recovered = false;
+    for (const pending of ledger.entries) {
+      if (pending.applied !== false || pending.capsule_id !== capsule.capsule_id || !pending.before || !pending.after) continue;
+      const state = JSON.stringify(capsule);
+      if (state === JSON.stringify(pending.before)) { writeJsonAtomic(capsuleFile, pending.after); capsule = pending.after; }
+      else if (state !== JSON.stringify(pending.after)) pending.abandoned = true;
+      pending.applied = true; recovered = true;
     }
+    if (recovered) writeJsonAtomic(ledgerFile, ledger);
+    const existing = ledger.entries.find((e) => e.key === key);
+    if (existing?.abandoned) throw new Error('guardrail outcome abandoned: capsule changed outside the outcome journal');
+    if (existing) return { written: false, duplicate: true, capsule };
     if (!capsule.guardrail || capsule.guardrail.gate_id !== outcome.gate_id || capsuleContentDigest(capsule) !== outcome.capsule_digest) throw new Error('guardrail outcome identity mismatch');
     const fitness = { ...capsule.fitness };
-    if (outcome.result === 'verified_save') { fitness.verified_saves += 1; fitness.last_verified_at = (opts.now ?? new Date()).toISOString(); }
+    if (outcome.result === 'verified_save') { fitness.verified_saves += 1; fitness.last_verified_at = new Date(now).toISOString(); }
     else fitness.false_alarms += 1;
     let next: Capsule = { ...capsule, fitness };
     const affinity = evaluateCapsuleAffinity(next);
@@ -248,7 +304,7 @@ export function recordGuardrailOutcome(capsuleFile: string, outcome: GuardrailOu
       delete next.attestation;
     }
     next = scanAndRedactCapsule(next).capsule;
-    const entry: OutcomeLedgerEntry = { key, result: outcome.result, evidence_kind: outcome.evidence.kind, at: (opts.now ?? new Date()).toISOString(), applied: false, before: capsule, after: next };
+    const entry: OutcomeLedgerEntry = { key, capsule_id: capsule.capsule_id, result: outcome.result, evidence_kind: outcome.evidence.kind, at: new Date(now).toISOString(), applied: false, before: capsule, after: next };
     ledger.entries.push(entry); writeJsonAtomic(ledgerFile, ledger);
     writeJsonAtomic(capsuleFile, next);
     entry.applied = true; writeJsonAtomic(ledgerFile, ledger);
@@ -259,39 +315,44 @@ export function recordGuardrailOutcome(capsuleFile: string, outcome: GuardrailOu
 export interface GuardrailReplayRecord extends GuardrailContext {
   ticket_id: string; revision: number; head_sha: string; gate_id: string; actual: 'block' | 'allow' | 'unknown';
 }
-export interface GuardrailReplayResult {
-  tickets: number; tp: number; fp: number; fn: number; unknown: number;
+export interface GuardrailReplayRuleStats {
+  gate_id: string; tickets: number; tp: number; fp: number; fn: number; unknown: number;
   per_hundred: { tp: number; fp: number; fn: number; unknown: number };
   verified_saves: number; false_alarms: number; affinity: number; promotable: boolean;
 }
+export interface GuardrailReplayResult { tickets: number; rules: GuardrailReplayRuleStats[]; promotable: boolean }
 
-/** 离线回放只调用同一组纯谓词，不读取实时授权，也不产生任何运行时副作用。 */
+/** 离线回放只调用同一组纯谓词，不读取实时授权，也不产生任何运行时副作用。
+ * 统计口径固定为「单条规则 × 去重 ticket_id」：同一票的多个 revision 与同一票命中多条规则都只算一张票，晋升门槛逐条规则判定。 */
 export function replayGuardrails(records: readonly GuardrailReplayRecord[], rules: readonly GuardrailRule[]): GuardrailReplayResult {
-  const groups = new Map<string, GuardrailReplayRecord[]>();
-  for (const r of records) {
-    if (!rules.some((rule) => rule.gate_id === r.gate_id && rule.phase === r.phase)) continue;
-    const key = JSON.stringify([r.ticket_id, r.revision, r.head_sha, r.gate_id, r.phase]);
-    groups.set(key, [...groups.get(key) ?? [], r]);
-  }
-  const counts = { tp: 0, fp: 0, fn: 0, unknown: 0 };
-  for (const rows of groups.values()) {
-    const first = rows[0]!;
-    const candidates = rules.filter((rule) => rule.gate_id === first.gate_id && rule.phase === first.phase);
-    const decisions = rows.flatMap((r) => candidates.map((rule) => evaluateGuardrail(rule, r)));
-    const actuals = new Set(rows.map((r) => r.actual));
-    const predicted = decisions.some((d) => d.action === 'advise' || d.action === 'block');
-    const unknown = candidates.length !== 1 || decisions.some((d) => d.action === 'unknown') || actuals.has('unknown') || actuals.size !== 1;
-    if (unknown) counts.unknown++;
-    else if (predicted && actuals.has('block')) counts.tp++;
-    else if (predicted && actuals.has('allow')) counts.fp++;
-    else if (!predicted && actuals.has('block')) counts.fn++;
-  }
-  const tickets = groups.size, per = (n: number): number => tickets ? n * 100 / tickets : 0;
-  const affinity = Math.round((counts.tp + 1) / (counts.tp + counts.fp + 2) * 1000) / 1000;
-  return {
-    tickets, ...counts,
-    per_hundred: { tp: per(counts.tp), fp: per(counts.fp), fn: per(counts.fn), unknown: per(counts.unknown) },
-    verified_saves: counts.tp, false_alarms: counts.fp, affinity,
-    promotable: counts.tp >= 3 && counts.fp === 0 && affinity >= 0.75,
-  };
+  const stats = rules.map((rule): GuardrailReplayRuleStats => {
+    const tickets = new Map<string, { predicted: boolean; blocked: boolean; unknown: boolean }>();
+    if (!validateGuardrailRule(rule)) {
+      for (const r of records) {
+        if (r.gate_id !== rule.gate_id || r.phase !== rule.phase) continue;
+        const decision = evaluateGuardrail(rule, r);
+        const t = tickets.get(r.ticket_id) ?? { predicted: false, blocked: false, unknown: false };
+        t.predicted ||= decision.action === 'advise' || decision.action === 'block';
+        t.blocked ||= r.actual === 'block';
+        t.unknown ||= decision.action === 'unknown' || r.actual === 'unknown';
+        tickets.set(r.ticket_id, t);
+      }
+    }
+    const counts = { tp: 0, fp: 0, fn: 0, unknown: 0 };
+    for (const t of tickets.values()) {
+      if (t.unknown) counts.unknown++;
+      else if (t.predicted && t.blocked) counts.tp++;
+      else if (t.predicted) counts.fp++;
+      else if (t.blocked) counts.fn++;
+    }
+    const size = tickets.size, per = (n: number): number => size ? n * 100 / size : 0;
+    const affinity = Math.round((counts.tp + 1) / (counts.tp + counts.fp + 2) * 1000) / 1000;
+    return {
+      gate_id: rule.gate_id, tickets: size, ...counts,
+      per_hundred: { tp: per(counts.tp), fp: per(counts.fp), fn: per(counts.fn), unknown: per(counts.unknown) },
+      verified_saves: counts.tp, false_alarms: counts.fp, affinity,
+      promotable: counts.tp >= 3 && counts.fp === 0 && affinity >= 0.75,
+    };
+  });
+  return { tickets: new Set(records.filter((r) => stats.some((s) => s.gate_id === r.gate_id)).map((r) => r.ticket_id)).size, rules: stats, promotable: stats.length > 0 && stats.every((s) => s.promotable) };
 }
