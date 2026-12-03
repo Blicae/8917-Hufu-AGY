@@ -148,6 +148,38 @@ test('path prefix, argv-only commands, and severity tags normalize without chang
   assert.deepEqual(extractReviewSeverity('[BLOCK] x\n[P0] y\nVERDICT: PASS'), { max_severity: 'P0', has_blocker: true });
 });
 
+test('review severity ignores negated blockers and the generated summary path', () => {
+  for (const summary of [
+    '未发现 P0/P1 阻塞项，仅有 [P2] 建议',
+    '未发现 [P0]/[P1] 阻塞',
+    '没有任何 [BLOCK] 级别问题',
+    'No P0/P1 blockers, only [P2]',
+    'No [P0]/[P1] blockers, only [P2]',
+    '[P2] nit（完整审查摘要：runs/T-P0-FIX-BLOCK-01/review.md）',
+  ]) assert.deepEqual(extractReviewSeverity(summary), { max_severity: summary.includes('[P2]') ? 'P2' : 'none', has_blocker: false }, summary);
+  for (const summary of ['[P0] regression', '[P1] regression', '[BLOCK] regression', '发现阻塞项', 'No blockers in tests. [P1] regression', 'No P0 blockers but [P1] still blocks', '未发现 [P0] 问题，但有 [P1] 阻塞']) {
+    assert.equal(extractReviewSeverity(summary).has_blocker, true, summary);
+  }
+});
+
+test('runner replacement preserves the repository freeze at the final start boundary', async (t) => {
+  const { dir, store, engine, ad } = boot(tmp());
+  t.after(() => close(store, dir));
+  const request = { schema_version: 1 as const, ticket_id: 't1', revision: 1, dispatch_id: 'd:freeze', executor: 'codex', role: 'impl' as const,
+    host: 'local', worktree: dir, branch: 'feat', prompt_path: path.join(dir, 'prompt.md'), receipt_path: path.join(dir, 'receipt.json') };
+  for (const phase of ['cancelling', 'settled']) {
+    store.setMetaJson('repo_dispatch_frozen', { phase });
+    const replacement = adapter(() => HEAD);
+    engine.adapter = replacement;
+    await assert.rejects(async () => engine.adapter.start(request), { message: 'repo_frozen' });
+    assert.equal(replacement.starts, 0);
+  }
+  store.db.prepare('DELETE FROM meta WHERE key=?').run('repo_dispatch_frozen');
+  engine.adapter = ad;
+  assert.equal((await engine.adapter.start(request)).remote, 'alive');
+  assert.equal(ad.starts, 1);
+});
+
 test('spec columns persist on old databases without bumping schema_version', () => {
   const dir = tmp();
   const dbPath = path.join(dir, 'hufu.sqlite');
@@ -575,6 +607,20 @@ test('review verdict keeps PASS|FAIL summary and records severity', async () => 
     assert.equal(store.getTicket('blk')!.review_fails, 1);
     assert.equal(store.getTicket('blk')!.state, 'queued');
   } finally { close(store, dir); }
+});
+
+test('an existing same_head card does not abort the waiting_human transition', async (t) => {
+  const { dir, store, engine } = boot(tmp());
+  t.after(() => close(store, dir));
+  store.putTicket(ticket());
+  assert.equal((await engine.beginReviews('t1')).ok, true);
+  assert.equal((await engine.submitReview('t1', 'codex', 'fail', HEAD, undefined, '[P1] regression\nVERDICT: FAIL')).ok, true);
+  assert.equal((await engine.beginReviews('t1')).reason, 'same_head_after_fail');
+  const queued = { ...store.getTicket('t1')!, state: 'queued' as const };
+  store.saveTicket(queued);
+  assert.equal((await engine.beginReviews('t1')).reason, 'same_head_after_fail');
+  assert.equal(store.getTicket('t1')!.state, 'waiting_human');
+  assert.equal(store.listOpenCards().filter((card) => card.id === 'card:t1:same_head:1').length, 1);
 });
 
 test('review_cap and review_stuck cards include head, branch, worktree, excerpt, and actions', async () => {

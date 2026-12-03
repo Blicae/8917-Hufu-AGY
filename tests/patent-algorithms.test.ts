@@ -11,10 +11,28 @@ import { computeBayesianScore, computePassK3 } from '../src/scorecard.ts';
 import { computeFolderMerkleSnapshot } from './snapshot-provider-fixture.ts';
 import { compileSlotWave } from '../src/slots.ts';
 import { DEF_ROUTING } from '../src/routing.ts';
+import { extractRunbookCandidates, parseRunbookRules, retainPendingRunbookCandidates } from '../src/runbook.ts';
 import type { TicketRecord } from '../src/types.ts';
 import { EngineGates, parseTestAssertionInvariant } from '../src/verify-gate.ts';
 
 const NOW = new Date('2026-12-02T00:00:00.000Z');
+
+test('runbook adoption and candidate retention share a 128-character safe ID limit', () => {
+  const id = `candidate:${'card.T:123-456_'.repeat(10)}`.slice(0, 128);
+  const valid = { id, trigger: 'verify_timeout', action: 'retry_impl', max_auto: 1 };
+  const rules = [valid, { ...valid, id: `${id}x`, trigger: 'review_error' }, { ...valid, id: 'other rule', trigger: 'scope_violation' }];
+  assert.deepEqual(parseRunbookRules({ rules }), [valid]);
+  assert.deepEqual(retainPendingRunbookCandidates(rules, [], []), [valid]);
+});
+
+test('gate-cap candidates use the current card trigger and still check historical redlines', () => {
+  const timeout = { event_type: 'decide_card', summary: 'retry_impl', payload_json: {
+    id: 'card:T-1:gate_cap:1', body: 'verification timed out', evidence_text: 'scope_violation: tests/unit.test.ts', paths: ['tests/unit.test.ts'],
+  } };
+  const candidates = extractRunbookCandidates([timeout]);
+  assert.deepEqual(candidates.map(({ trigger, action }) => [trigger, action]), [['verify_timeout', 'retry_impl']]);
+  assert.deepEqual(extractRunbookCandidates([{ ...timeout, payload_json: { ...timeout.payload_json, evidence_text: 'data loss' } }]), []);
+});
 
 function capsule(id: string, lastVerifiedAt = '2026-12-01T00:00:00.000Z'): Capsule {
   return {

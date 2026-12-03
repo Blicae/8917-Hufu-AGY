@@ -6,19 +6,20 @@ import path from 'node:path';
 import test, { type TestContext } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { extractReviewSeverity } from '../src/engine.ts';
-import { syncInflight } from '../src/mcp-reconcile.ts';
+import { decideCardAction } from '../src/mcp-cards.ts';
+import { implDispatchArmed, reviewTriggerReady, syncInflight } from '../src/mcp-reconcile.ts';
 import { openCtx, setKickPending } from '../src/mcp-snapshot.ts';
 import type { DispatchRequest, TicketRecord, WorkflowConfig } from '../src/types.ts';
 
 const base = 'a'.repeat(40), head = 'b'.repeat(40);
-function fixture(t: TestContext, workflow: Partial<WorkflowConfig> = {}, split = true) {
+function fixture(t: TestContext, workflow: Partial<WorkflowConfig> = {}, reviewSlots: number | null = 4) {
   const dir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'hufu-sched-')));
   execFileSync('git', ['init', '-q', dir], { shell: false, windowsHide: true });
   const userConfig = path.join(dir, 'config.json');
   fs.writeFileSync(userConfig, JSON.stringify({
     tracker: { kind: 'local' }, budgets: { max_review_fails: 1 },
     runner: {
-      admission: { enabled: false, burst_step: 4, max_concurrency: 11, ...(split ? { max_review_concurrency: 4 } : {}) },
+      admission: { enabled: false, burst_step: 4, max_concurrency: 11, ...(reviewSlots == null ? {} : { max_review_concurrency: reviewSlots }) },
       coding_executors: ['grok'], coding_tiers: { escalation: ['codex'] },
     },
     workflow: { review_mode: 'single', review_executors: ['claude'], ...workflow },
@@ -80,6 +81,10 @@ test('negated blockers do not shadow real blockers or structured severity tags',
     '[P0]', '[P1]', '[BLOCK]', '存在合并阻塞项', '合并阻塞', '阻断发布', '必须修',
     '未发现合并阻塞项，但存在阻断发布的问题', '未发现P0，但 P1 仍存在',
   ]) assert.equal(extractReviewSeverity(text).has_blocker, true, text);
+  for (const text of ['No P0/P1 blockers, only [P2]', 'No [P0]/[P1] blocking issues found, only [P2]']) {
+    assert.deepEqual(extractReviewSeverity(text), { has_blocker: false, max_severity: 'P2' }, text);
+  }
+  assert.deepEqual(extractReviewSeverity('No blockers [P1] auth bypass, only [P2]'), { has_blocker: true, max_severity: 'P1' });
 });
 
 test('two clean rooms advance independently while all 11 coding slots are occupied', async (t) => {
@@ -168,7 +173,7 @@ for (const mode of [undefined, 'context_only'] as const) {
 }
 
 test('the shared host cap remains in effect when no review cap is configured', async (t) => {
-  const { c, ready, running, starts } = fixture(t, {}, false);
+  const { c, ready, running, starts } = fixture(t, {}, null);
   for (let i = 0; i < 11; i++) running(`coding-${i}`);
   const waiting = ready('waiting');
   await syncInflight(c);
@@ -187,6 +192,83 @@ test('a split cap also allows the second reviewer to continue while all coding s
   assert.equal(starts.length, 2);
   assert.equal(starts[1]?.ticket_id, row.id);
   assert.notEqual(starts[1]?.executor, first.executor);
+});
+
+for (const kind of ['same_head', 'no_reviewer'] as const) {
+  test(`requeuing ${kind} permits a fresh card if the same condition recurs`, async (t) => {
+    const { c, ready } = fixture(t, { review_executors: kind === 'no_reviewer' ? ['grok'] : ['claude'] });
+    const row = ready(kind);
+    if (kind === 'same_head') {
+      c.store.audit(row.id, 'review_verdict', 'claude:fail', null, { head, summary: '[P1] 必须修断言' });
+    }
+    const reason = kind === 'same_head' ? 'same_head_after_fail' : 'self_review';
+    assert.equal((await c.engine.beginReviews(row.id)).reason, reason);
+    const first = c.store.listOpenCards().find((card) => card.ticket_id === row.id);
+    assert.equal(first?.id, `card:${row.id}:${kind}:1`);
+    assert.deepEqual(decideCardAction(c.store, first!.id, 'retry_impl'), { ok: true });
+    assert.equal(c.store.getTicket(row.id)?.state, 'queued');
+    assert.equal(c.store.getTicket(row.id)?.revision, 2);
+    assert.equal((await c.engine.beginReviews(row.id)).reason, reason);
+    assert.deepEqual(c.store.listOpenCards().map((card) => card.id), [`card:${row.id}:${kind}:2`]);
+  });
+}
+
+for (const mode of ['no input', 'advisor note', 'guardrail advice', 'append only', 'mixed input'] as const) {
+  const needsImpl = mode === 'append only' || mode === 'mixed input';
+  test(`retrying a stuck review with ${mode} dispatches ${needsImpl ? 'coding' : 'review'}`, async (t) => {
+    const { c, ready, starts } = fixture(t);
+    const row = ready('stuck');
+    const impl = c.engine.blank(row, 'impl', 'grok', 'grok');
+    c.store.insertDispatch(impl);
+    c.store.finishDispatch(impl.dispatch_id, 'done', null, 0, null);
+    assert.equal((await c.engine.beginReviews(row.id)).ok, true);
+    await c.engine.finishStuckReview(starts[0]!.dispatch_id, 'SPAWN_FAIL');
+    const card = c.store.listOpenCards().find((item) => item.id === `card:${row.id}:review_stuck:1`);
+    assert.ok(card);
+    const annotation = {
+      note: mode === 'no input' || mode === 'append only' ? undefined : '只看并发用例',
+      append_text: needsImpl ? '补并发用例' : undefined,
+    };
+    assert.deepEqual(decideCardAction(c.store, card.id, 'retry_review', 'advisor', 8, 2, undefined, annotation),
+      mode === 'no input' ? { ok: true } : { ok: true, annotated: true });
+    if (mode === 'guardrail advice') c.store.audit(row.id, 'guardrail_decision', 'fixture:advise', null, { phase: 'pre_review', revision: 2, head_sha: head, action: 'advise' });
+    const queued = c.store.getTicket(row.id)!;
+    assert.equal(reviewTriggerReady(c, queued), !needsImpl);
+    assert.equal(implDispatchArmed(c, queued), needsImpl);
+    starts.length = 0;
+    await syncInflight(c);
+    assert.deepEqual(starts.map(({ role, revision }) => ({ role, revision })), [{ role: needsImpl ? 'impl' : 'review', revision: 2 }]);
+    if (needsImpl) {
+      const context = JSON.parse(fs.readFileSync(starts[0]!.context_path!, 'utf8'));
+      assert.ok(context.pending_inputs.includes('补并发用例'));
+    }
+  });
+}
+
+test('a nonblocking pre-review decision cannot fall through to a pending coding kick', async (t) => {
+  const { c, ready, starts } = fixture(t);
+  const row = ready('advice', { revision: 2 });
+  c.store.audit(row.id, 'guardrail_decision', 'fixture:advise', null, { phase: 'pre_review', revision: 2, head_sha: head, action: 'advise' });
+  setKickPending(c, row.id, 'grok');
+  await syncInflight(c);
+  assert.deepEqual(starts, []);
+  assert.equal(c.store.getTicket(row.id)?.state, 'queued');
+});
+
+test('dual review waits for an active round but uses the last slot beside an uncertain cancellation', async (t) => {
+  const { c, ready, starts } = fixture(t, { review_mode: 'dual', review_executors: ['claude', 'codex'] }, 2);
+  const active = ready('active'), waiting = ready('waiting');
+  assert.equal((await c.engine.beginReviews(active.id, 1, 2)).ok, true);
+  const first = starts[0]!;
+  t.mock.method(c.adapter, 'status', async (dispatch_id: string) => ({ schema_version: 1, dispatch_id, remote: 'unknown' }));
+  await syncInflight(c);
+  assert.deepEqual(starts.map((r) => r.ticket_id), [active.id]);
+  c.engine.lockUncertainById(first.dispatch_id, null);
+  assert.equal(c.store.hostActiveCount('local', 'review'), 1);
+  await syncInflight(c);
+  assert.deepEqual(starts.map((r) => r.ticket_id), [active.id, waiting.id]);
+  assert.equal(c.store.getTicket(active.id)?.state, 'cancel_uncertain');
+  assert.equal(c.store.hostActiveCount('local', 'review'), 2);
 });
 
 for (const [reviewers, priorAuthor, rescue] of [

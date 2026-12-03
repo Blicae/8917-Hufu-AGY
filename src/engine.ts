@@ -33,19 +33,38 @@ const explicitReviewAsk = (summary?: string, summaryPath?: string | null): boole
   return false;
 };
 const SEV_RANK: Record<Exclude<ReviewSeverity, 'none'>, number> = { P0: 5, BLOCK: 4, P1: 3, P2: 2, SUGGEST: 1 };
+const blockerTag = String.raw`(?:\[(?:P[01]|BLOCK)\]|\b(?:P[01]|BLOCK)\b)`;
+const enBlocker = String.raw`(?:${blockerTag}|\b(?:blocking|blockers?|critical)\b)`;
+const enNegatedBlocker = new RegExp(
+  String.raw`\bno[ \t]+${enBlocker}(?:[ \t]*(?:/|\bor\b|\band\b)[ \t]*${enBlocker})*` +
+  String.raw`(?:[ \t]+(?:blocking[ \t]+)?(?:issues?|bugs?|defects?|findings?|items?|blockers?)\b)?(?:[ \t]+(?:found|detected|remaining)\b)?`, 'gi',
+);
+const zhNegatedBlocker = new RegExp(
+  String.raw`(?:未发现|未见|没有|不存在|不含|无|非|零)[ \t]*(?:(?:任何|明显|新)的?[ \t]*)?(?:合并[ \t]*)?` +
+  String.raw`(?:${blockerTag}(?:[ \t]*[/／、][ \t]*${blockerTag})*(?:[ \t]*(?:级别?)?[ \t]*(?:阻塞|阻断|问题|项)(?:问题|项)?)?|(?:阻塞|阻断)(?:问题|项)?)`, 'gi',
+);
 /** 从审查摘要提取最高严重级。[P0]/[P1]/[BLOCK] 算阻塞，[P2]/[SUGGEST] 只作建议。不改写 VERDICT。 */
 export function extractReviewSeverity(text: string | null | undefined): ReviewSeverityInfo {
+  const assertions = String(text ?? '')
+    .replace(/（完整审查摘要：[^\r\n]*）[ \t]*(?=\r?$)/gm, '')
+    .replace(zhNegatedBlocker, '')
+    .replace(enNegatedBlocker, '');
   const re = /\[(P0|P1|P2|BLOCK|SUGGEST)\]/gi;
   let max: ReviewSeverity = 'none', rank = 0, has_blocker = false;
-  for (const m of String(text ?? '').matchAll(re)) {
+  for (const m of assertions.matchAll(re)) {
     const tag = (m[1] ?? '').toUpperCase() as Exclude<ReviewSeverity, 'none'>;
     if (!(tag in SEV_RANK)) continue;
     if (tag === 'P0' || tag === 'P1' || tag === 'BLOCK') has_blocker = true;
     const r = SEV_RANK[tag];
     if (r > rank) { rank = r; max = tag; }
   }
-  const assertions = String(text ?? '').replace(/(?:未发现|未见|没有|不存在|不含|无|非|零)\s*(?:(?:任何|明显|新)的?\s*)?(?:合并\s*)?(?:阻塞|阻断|\b(?:P0|P1|BLOCK)\b(?:\s*[/／、]\s*\b(?:P0|P1|BLOCK)\b)*)/gi, '');
   return { max_severity: max, has_blocker: has_blocker || /\b(?:P0|P1|BLOCK)\b|阻断|阻塞|必须修/i.test(assertions) };
+}
+
+export const REPO_FREEZE_KEY = 'repo_dispatch_frozen';
+export function isDispatchFrozen(store: HufuStore): boolean {
+  const phase = store.getMetaJson<{ phase?: string }>(REPO_FREEZE_KEY)?.phase;
+  return phase === 'cancelling' || phase === 'settled';
 }
 
 const DUAL_WORKFLOW: WorkflowConfig = { review_mode: 'dual', review_executors: [], auto_detect_skills: false, enabled_skills: [], extra_instructions: [] };
@@ -69,10 +88,13 @@ export class HufuEngine {
   get adapter(): RunnerAdapter { return this.runnerAdapter; }
   set adapter(adapter: RunnerAdapter) {
     if (!this.portAdapters.has(adapter)) {
-      // 轻量桩可能没有 start；只在真实适配器上包装槽位端口，避免对 undefined 调用 bind。
+      // 最后一道派发守卫随适配器重载一起安装，覆盖准备过程中发生的全停。
       if (typeof adapter.start === 'function') {
         const start = adapter.start.bind(adapter);
-        adapter.start = (req) => start({ ...req, ...slotPortReq(this.store, req.ticket_id) });
+        adapter.start = async (req) => {
+          if (isDispatchFrozen(this.store)) throw new Error('repo_frozen');
+          return start({ ...req, ...slotPortReq(this.store, req.ticket_id) });
+        };
       }
       this.guardrails.wrapVerifyPatch(adapter, this.store);
       this.portAdapters.add(adapter);
@@ -174,6 +196,7 @@ export class HufuEngine {
   selectReviewers(author: string | ReadonlySet<string> | null | undefined, includeFrozen = false, host?: string, tags?: string[], ignoreTelemetry = false): string[] {
     return this.routes.selectReviewers(author, includeFrozen, host, tags, ignoreTelemetry);
   }
+  selectEscalationExpert(t: TicketRecord): string | undefined { return this.routes.selectEscalationExpert(t); }
   async beginReviews(id: string, maxParallel?: number, maxHostInFlight?: number | null, siblings?: readonly ReviewSiblingHint[]): Promise<{ ok: boolean; reason?: string; executors?: string[] }> {
     return this.routes.beginReviews(id, maxParallel, maxHostInFlight, siblings);
   }

@@ -28,6 +28,17 @@ function capsule(p: Partial<Capsule> = {}, fitness: Partial<Capsule['fitness']> 
   };
 }
 
+test('capsule file patterns match paths from the repository root', () => {
+  const root = tmp();
+  const match = { ...capsule().match, file_globs: ['src/**/*.ts'] };
+  saveCapsule(capsule({ capsule_id: 'cap_source', match }), root);
+  const query = { root, text: 'no matching error' };
+  assert.match(matchCapsules({ ...query, files: ['src\\lib\\a.ts'] }), /cap_source/);
+  assert.equal(matchCapsules({ ...query, files: ['nested/src/a.ts'] }), '');
+  saveCapsule(capsule({ capsule_id: 'cap_source', match: { ...match, file_globs: [`${'**/'.repeat(16)}x`] } }), root);
+  assert.equal(matchCapsules({ ...query, files: [`${'deep/'.repeat(24)}miss`] }), '');
+});
+
 test('capsules root is physically separated: env override wins, default lives under ~/.hufu/capsules', () => {
   assert.equal(capsulesRoot(), CAPS);
   const saved = process.env.HUFU_CAPSULES_DIR;

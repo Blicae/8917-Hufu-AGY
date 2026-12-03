@@ -3,7 +3,7 @@ import { execFileSync, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import test from 'node:test';
+import test, { type TestContext } from 'node:test';
 import { classifyPlanScope, renewAutopilotLeaseHeartbeat } from '../src/autopilot.ts';
 import { loadConfig } from '../src/config.ts';
 import { isExternalAutopilotLive, syncInflight } from '../src/mcp-reconcile.ts';
@@ -39,10 +39,12 @@ test('autopilot heartbeat tolerates transient SQLITE_BUSY and loses the lease on
   assert.equal(renewAutopilotLeaseHeartbeat(() => false, failures), false, 'ownership loss is immediately terminal');
 });
 
-test('auto_publish_skip is revision-scoped and successful publishing or source catch-up heals parking', (t) => {
+function publishFixture(t: TestContext, auto_publish_mr = false) {
   const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'hufu-ap-publish-')));
   const previousUser = process.env.HUFU_USER_CONFIG;
+  let c: ReturnType<typeof openCtx> | undefined;
   t.after(() => {
+    if (c) { c.stale = true; c.store.db.close(); }
     if (previousUser === undefined) delete process.env.HUFU_USER_CONFIG; else process.env.HUFU_USER_CONFIG = previousUser;
     fs.rmSync(root, { recursive: true, force: true });
   });
@@ -55,40 +57,62 @@ test('auto_publish_skip is revision-scoped and successful publishing or source c
   fs.writeFileSync(userConfig, JSON.stringify({
     schema_version: 1, trusted_workspaces: [root],
     tracker: { kind: 'github', project, target_branch: 'main' },
-    runner: { families: { reviewer: 'claude' } }, workflow: { review_mode: 'single', auto_merge: true },
+    runner: { families: { reviewer: 'claude' } }, workflow: { review_mode: 'single', auto_merge: true, auto_publish_mr },
   }));
   process.env.HUFU_USER_CONFIG = userConfig;
-  const c = openCtx(root, '');
-  try {
-    c.store.putTicket({
-      id: 'T-publish', title: 'publish', state: 'ready_to_merge', revision: 1, host: 'local', worktree: path.join(root, 'wt'),
-      branch: 'feat/publish', target_branch: 'main', base_sha: base, head_sha: head, reviewed_sha: head, author_family: 'openai',
-      mr_iid: 7, mr_url: url, start_fails: 0, review_fails: 0, hops: 1, pending_input_json: '[]', updated_at: c.store.now(),
-    });
-    c.store.insertDispatch({
-      dispatch_id: 'D-publish-review', ticket_id: 'T-publish', revision: 1, role: 'review', executor: 'reviewer', family: 'claude', host: 'local',
-      state: 'pass', remote_handle: 'round', exit_code: 0, error_code: null, retry_after_at: null,
-      receipt_path: path.join(root, '.git', 'review.json'), created_at: c.store.now(), finished_at: c.store.now(), head_sha: head,
-    });
-    c.store.audit('T-publish', 'review_bound', 'single', 'D-publish-review', {
-      head_sha: head, merge_base: base, target_branch: 'main', review_mode: 'single', executors: ['reviewer'], round_handle: 'round', tracker_kind: 'github', project,
-    });
-    c.store.audit('T-publish', 'bind_mr', '#7');
-    c.store.audit('T-publish', 'auto_publish_skip', 'older revision', null, { rev: 0 });
-    assert.equal(classifyPlanScope(c, ['T-publish']).dead.has('T-publish'), false);
-    c.store.audit('T-publish', 'auto_publish_skip', 'current failure', null, { revision: 1 });
-    assert.equal(classifyPlanScope(c, ['T-publish']).dead.get('T-publish'), 'current failure');
-    c.store.audit('T-publish', 'auto_publish_mr', '#7');
-    assert.equal(classifyPlanScope(c, ['T-publish']).dead.has('T-publish'), false);
-    c.store.audit('T-publish', 'auto_publish_skip', 'waiting for source update', null, { rev: 1 });
-    c.probeCache = new Map([[`${probeIdentityOf(c)}:7`, { at: Date.now(), snap: {
-      schema_version: 1, project, iid: 7, url, state: 'opened', source_sha: head,
-      result_sha: null, target_tip: base, target_branch: 'main', ci_state: 'success', ci_head_sha: head,
-    } }]]);
-    assert.equal(classifyPlanScope(c, ['T-publish']).dead.has('T-publish'), false, 'a live MR at reviewed_sha heals the skip');
-    c.store.audit('T-publish', 'auto_merge_skip', 'source_sha', null, { rev: 1 });
-    assert.equal(classifyPlanScope(c, ['T-publish']).dead.has('T-publish'), false, 'caught-up publishing also heals a stale merge gate skip');
-  } finally { c.stale = true; c.store.db.close(); }
+  c = openCtx(root, '');
+  c.store.putTicket({
+    id: 'T-publish', title: 'publish', state: 'ready_to_merge', revision: 1, host: 'local', worktree: path.join(root, 'wt'),
+    branch: 'feat/publish', target_branch: 'main', base_sha: base, head_sha: head, reviewed_sha: head, author_family: 'openai',
+    mr_iid: 7, mr_url: url, start_fails: 0, review_fails: 0, hops: 1, pending_input_json: '[]', updated_at: c.store.now(),
+  });
+  c.store.insertDispatch({
+    dispatch_id: 'D-publish-review', ticket_id: 'T-publish', revision: 1, role: 'review', executor: 'reviewer', family: 'claude', host: 'local',
+    state: 'pass', remote_handle: 'round', exit_code: 0, error_code: null, retry_after_at: null,
+    receipt_path: path.join(root, '.git', 'review.json'), created_at: c.store.now(), finished_at: c.store.now(), head_sha: head,
+  });
+  c.store.audit('T-publish', 'review_bound', 'single', 'D-publish-review', {
+    head_sha: head, merge_base: base, target_branch: 'main', review_mode: 'single', executors: ['reviewer'], round_handle: 'round', tracker_kind: 'github', project,
+  });
+  return { c, base, head, project, url };
+}
+
+test('auto_publish_skip is revision-scoped and successful publishing or source catch-up heals parking', (t) => {
+  const { c, base, head, project, url } = publishFixture(t);
+  c.store.audit('T-publish', 'bind_mr', '#7');
+  c.store.audit('T-publish', 'auto_publish_skip', 'older revision', null, { rev: 0 });
+  assert.equal(classifyPlanScope(c, ['T-publish']).dead.has('T-publish'), false);
+  c.store.audit('T-publish', 'auto_publish_skip', 'current failure', null, { revision: 1 });
+  assert.equal(classifyPlanScope(c, ['T-publish']).dead.get('T-publish'), 'current failure');
+  c.store.audit('T-publish', 'auto_publish_mr', '#7');
+  assert.equal(classifyPlanScope(c, ['T-publish']).dead.has('T-publish'), false);
+  c.store.audit('T-publish', 'auto_publish_skip', 'waiting for source update', null, { rev: 1 });
+  c.probeCache = new Map([[`${probeIdentityOf(c)}:7`, { at: Date.now(), snap: {
+    schema_version: 1, project, iid: 7, url, state: 'opened', source_sha: head,
+    result_sha: null, target_tip: base, target_branch: 'main', ci_state: 'success', ci_head_sha: head,
+  } }]]);
+  assert.equal(classifyPlanScope(c, ['T-publish']).dead.has('T-publish'), false, 'a live MR at reviewed_sha heals the skip');
+  c.store.audit('T-publish', 'auto_merge_skip', 'source_sha', null, { rev: 1 });
+  assert.equal(classifyPlanScope(c, ['T-publish']).dead.has('T-publish'), false, 'caught-up publishing also heals a stale merge gate skip');
+});
+
+test('a merge skipped before authorized MR publishing runs stays runnable', (t) => {
+  const { c } = publishFixture(t, true), id = 'T-publish';
+  c.store.saveTicket({ ...c.store.getTicket(id)!, mr_iid: null, mr_url: null });
+  c.store.audit(id, 'auto_merge_skip', 'not_ready', null, { rev: 1 });
+  assert.equal(classifyPlanScope(c, [id]).runnable, 1);
+  c.store.audit(id, 'auto_publish_skip', 'tracker_auth', null, { rev: 1, parked: true });
+  assert.equal(classifyPlanScope(c, [id]).dead.get(id), 'tracker_auth');
+});
+
+test('one transient merge skip remains one attempt across repeated classifications', (t) => {
+  const { c } = publishFixture(t), id = 'T-publish';
+  const opts = { mergeTries: new Map<string, number>() };
+  c.store.audit(id, 'auto_merge_skip', 'tracker timeout', null, { rev: 1 });
+  assert.equal(classifyPlanScope(c, [id], opts).runnable, 1);
+  assert.equal(classifyPlanScope(c, [id], opts).runnable, 1);
+  c.store.audit(id, 'auto_merge_skip', 'tracker timeout', null, { rev: 1 });
+  assert.equal(classifyPlanScope(c, [id], opts).dead.get(id), 'tracker timeout');
 });
 
 test('MCP reconciliation rechecks an external autopilot lease after every await boundary', async () => {
@@ -353,7 +377,7 @@ if (op === 'start') {
     delete env.HUFU_DB_PATH;
     const res = await runCli(path.join(process.cwd(), 'dist', 'hooks.mjs'), ['autopilot', '--cwd', repo, '--interval', '250', '--max-minutes', '2'], env);
     assert.equal(res.code, 0, `stdout=${res.stdout}\nstderr=${res.stderr}`);
-    assert.match(res.stdout, /【虎符 · 无人值守战报】COMPLETED · 已合 3\/3/);
+    assert.match(res.stdout, /【虎符 · 自动推进战报】COMPLETED · 已合 3\/3/);
     // Default notify_mode "milestone": one summary line plus one compact machine line (no parked map).
     const [summaryLine, payloadLine, ...extraLines] = res.stdout.trimEnd().split(/\r?\n/);
     assert.equal(extraLines.length, 0, `milestone prints exactly two lines:\n${res.stdout}`);
@@ -364,10 +388,10 @@ if (op === 'start') {
     assert.deepEqual(payload.runbook_candidates, []);
     assert.equal(payload.runbook_auto_hits, 0);
     assert.match(res.stderr, /\[hufu-autopilot\] merged=3\/3 active=0 ready=0 parked=0/);
-    assert.equal(payload.summary, summaryLine!.replace('【虎符 · 无人值守战报】', ''));
+    assert.equal(payload.summary, summaryLine!.replace('【虎符 · 自动推进战报】', ''));
     assert.equal(fs.existsSync(verifyMarker), true, 'trusted final_verify_commands must execute');
     const report = fs.readFileSync(path.join(repo, '.git', 'hufu', 'autopilot-report.md'), 'utf8');
-    assert.match(report, /^# 虎符无人值守战报 \(repo\)/);
+    assert.match(report, /^# 虎符自动推进战报 \(repo\)/);
     assert.doesNotMatch(report, /无人值守晨报/);
     assert.equal(git(repo, ['status', '--porcelain']), '', 'main worktree must remain clean after report');
     assert.equal(fs.existsSync(path.join(repo, 't-api-1.txt')), true);
@@ -435,7 +459,7 @@ if (op === 'start') {
     const res2 = await runCli(path.join(process.cwd(), 'dist', 'mcp-server.mjs'), ['autopilot', '--cwd', repo, '--tickets', 'T-CONF,T-DOWN,T-DRAFT', '--interval', '250', '--max-minutes', '1', '--notify-mode', 'verbose'], env);
     assert.equal(res2.code, 1, `stdout=${res2.stdout}\nstderr=${res2.stderr}`);
     assert.match(res2.stdout, /PARTIAL_PARKED/);
-    assert.match(res2.stdout, /【虎符 · 无人值守战报】/);
+    assert.match(res2.stdout, /【虎符 · 自动推进战报】/);
     const verbosePayload = JSON.parse(res2.stdout.trimEnd().split(/\r?\n/).at(-1)!) as { outcome: string; parked: Record<string, string> };
     assert.equal(verbosePayload.outcome, 'partial_parked');
     assert.ok(verbosePayload.parked['T-CONF'], 'verbose keeps the parked map in the machine line');

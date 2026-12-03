@@ -52,25 +52,43 @@ export function quotaFreezeUntilMs(c: Ctx, p: TicketRecord): number {
   }
   return max;
 }
-const rawLastEvent = (c: Ctx, id: string): string | null => (c.store.db.prepare(`SELECT event_type FROM audit_log WHERE ticket_id=? ORDER BY seq DESC LIMIT 1`).get(id) as { event_type: string } | undefined)?.event_type ?? null;
+function latestGuardrail(c: Ctx, id: string): Record<string, unknown> | null {
+  const raw = c.store.db.prepare(`SELECT event_type FROM audit_log WHERE ticket_id=? ORDER BY seq DESC LIMIT 1`).get(id) as { event_type: string } | undefined;
+  return raw?.event_type === 'guardrail_decision' ? c.store.lastPayload(id, 'guardrail_decision') : null;
+}
 function verifyInfraRetry(c: Ctx, id: string): boolean {
   const row = c.store.db.prepare(`SELECT event_type FROM audit_log WHERE ticket_id=? AND event_type IN ('retry_verify','retry_impl','append','retry_in_place','review_verdict','review_void','decide_card','impl_done','verify_infra','quota_freeze','start_fail','stop') AND (event_type!='decide_card' OR summary!='retry_verify') ORDER BY seq DESC LIMIT 1`).get(id) as { event_type: string } | undefined;
   return row?.event_type === 'retry_verify';
 }
+function stuckReviewRetry(c: Ctx, id: string, event: string | null, pending: string[]): boolean {
+  if (event !== 'decide_card' && event !== 'quota_freeze') return false;
+  if (pending.some((line) => !line.startsWith('advisor_note:'))) return false;
+  // 审查重试继续保护排队票，直到新的审前失败需要返修。
+  const last = c.store.db.prepare(`
+    SELECT event_type, summary FROM audit_log WHERE ticket_id=?
+      AND (event_type IN ('decide_card','clean_commit_nudge','verify_failed','scope_violation')
+        OR (event_type='gate_reject' AND summary LIKE 'guardrail:%'))
+    ORDER BY seq DESC LIMIT 1
+  `).get(id) as { event_type: string; summary: string } | undefined;
+  return last?.event_type === 'decide_card' && last.summary === 'retry_review'
+    && /^card:.+:review_stuck:\d+$/.test(String(c.store.lastPayload(id, 'decide_card')?.id ?? ''));
+}
 /** 与 syncInflight 的实现派发条件对齐：只把即将或正在编码的同组票当成阻塞。仅 upsert、未 kick 或已冻结的排队票不阻塞同组。`retry_verify` 直接重进审查，不当编码触发。 */
 export function implDispatchArmed(c: Ctx, p: TicketRecord): boolean {
   if (p.hops >= c.engine.maxHops || p.start_fails >= c.engine.maxStart) return false;
-  if (verifyInfraRetry(c, p.id) && pendingOf(p).length === 0) return false;
+  const pend = pendingOf(p);
+  if (verifyInfraRetry(c, p.id) && pend.length === 0) return false;
+  const ev = c.store.lastEvent(p.id);
+  if (stuckReviewRetry(c, p.id, ev, pend)) return false;
   // 观察模式的审前决策不是返修信号：审查槽位腾出后进审，不能因此再派一轮编码。
-  if (rawLastEvent(c, p.id) === 'guardrail_decision' && pendingOf(p).length === 0 && c.store.lastPayload(p.id, 'guardrail_decision')?.action !== 'block') return false;
+  const guardrail = latestGuardrail(c, p.id);
+  if (guardrail && guardrail.action !== 'block') return false;
   const kp = getKickPending(c, p.id);
   if (kp) {
     if (kp.executor) return !executorFreezeActive(c, kp.executor, p.host);
     if (c.engine.codingPool.length && c.engine.codingPool.every((ex) => executorFreezeActive(c, ex, p.host))) return false;
     return true;
   }
-  const pend = pendingOf(p);
-  const ev = c.store.lastEvent(p.id);
   if (ev === 'append' || ev === 'retry_in_place' || ev === 'review_verdict' || ev === 'review_void' || (ev === 'decide_card' && !verifyInfraRetry(c, p.id))) return true;
   if (ev === 'start_fail') return p.start_fails < c.engine.maxStart;
   if (ev === 'quota_freeze') {
@@ -88,19 +106,20 @@ export function implDispatchArmed(c: Ctx, p: TicketRecord): boolean {
 }
 export function reviewTriggerReady(c: Ctx, t: TicketRecord): boolean {
   const pend = pendingOf(t);
-  if (t.hops <= 0 || pend.length > 0) return false;
+  if (t.hops <= 0) return false;
+  const ev = c.store.lastEvent(t.id);
+  const stuckRetry = stuckReviewRetry(c, t.id, ev, pend);
+  if (pend.length > 0 && !stuckRetry) return false;
   // 同组等待等调度事件不覆盖尚未执行的重验意图。
-  const raw = rawLastEvent(c, t.id);
-  const ev = verifyInfraRetry(c, t.id) ? 'retry_verify' : raw === 'guardrail_decision' ? 'guardrail_decision' : c.store.lastEvent(t.id);
-  if (ev === 'retry_verify' && pend.length === 0) return true;
-  if (ev === 'guardrail_decision') {
-    const p = c.store.lastPayload(t.id, 'guardrail_decision');
+  if (pend.length === 0 && verifyInfraRetry(c, t.id)) return true;
+  const guardrail = latestGuardrail(c, t.id);
+  if (guardrail) {
+    if (guardrail.action === 'block' || guardrail.revision !== t.revision) return false;
     const open = c.store.db.prepare(`SELECT 1 AS x FROM cards WHERE ticket_id=? AND decision IS NULL LIMIT 1`).get(t.id);
-    const impl = c.store.db.prepare(`SELECT 1 AS x FROM dispatches WHERE ticket_id=? AND revision=? AND role='impl' AND state='done' LIMIT 1`).get(t.id, t.revision);
-    if (p && p.action !== 'block' && p.revision === t.revision && !open && impl) return true;
+    return !open && Boolean(c.store.db.prepare(`SELECT 1 FROM dispatches WHERE ticket_id=? AND revision<=? AND role='impl' AND state='done' LIMIT 1`).get(t.id, t.revision));
   }
   if (ev === 'impl_done') return true;
-  if (ev === 'decide_card' && /^card:.+:review_stuck:\d+$/.test(String(c.store.lastPayload(t.id, 'decide_card')?.id ?? ''))) return true;
+  if (ev === 'decide_card' && stuckRetry) return true;
   if (ev === 'quota_freeze') {
     const lastDisp = c.store.db.prepare(`SELECT role FROM dispatches WHERE ticket_id=? ORDER BY rowid DESC LIMIT 1`).get(t.id) as { role: string } | undefined;
     const qfRole = c.store.lastPayload(t.id, 'quota_freeze')?.role;
@@ -295,8 +314,15 @@ export async function dispatchReadyTickets(c: Ctx, expired: () => boolean, audit
       const left = hostBudgetLeft(t.host, 'review') - reservations.reduce((sum, [, job]) => sum + job.slots, 0);
       if (left <= 0) continue;
       const max = reviewMaxFor(t.host);
-      const inflight = c.store.hostActiveCount(t.host, 'review');
-      if (left < need && inflight > 0 && (max == null || max >= need)) continue;
+      if (left < need && (max == null || max >= need)) {
+        const activeReview = c.store.db.prepare(`
+          SELECT 1 FROM dispatches d JOIN tickets p ON p.id=d.ticket_id
+          WHERE d.host=? AND d.role='review' AND d.finished_at IS NULL
+            AND d.state IN ('launching','running','inflight') AND p.state!='cancel_uncertain'
+          LIMIT 1
+        `).get(t.host);
+        if (activeReview) continue;
+      }
       if (t.review_group && peerStillCoding(c, t, open)) {
         if (auditOnce(c, t.id, t.revision, 'review_group_wait', t.review_group)) changed = true;
         continue;
@@ -323,7 +349,10 @@ export async function dispatchReadyTickets(c: Ctx, expired: () => boolean, audit
     if (expired()) break;
     if (t.state !== 'queued' || attempted.has(t.id) || open.has(t.id) || c.engine.isStopIntentLive(t.id) ||
         c.store.worktreeBusy(t.worktree, t.host) || depBlocked(c, t) || reviewTriggerReady(c, t)) continue;
+    const guardrail = latestGuardrail(c, t.id);
+    if (guardrail && guardrail.action !== 'block') continue;
     const deps = depsOf(t), pend = pendingOf(t), ev = c.store.lastEvent(t.id), kp = getKickPending(c, t.id);
+    if (stuckReviewRetry(c, t.id, ev, pend)) continue;
     const lastDisp = c.store.db.prepare(`SELECT role FROM dispatches WHERE ticket_id=? ORDER BY rowid DESC LIMIT 1`).get(t.id) as { role: string } | undefined;
     const qfRole = ev === 'quota_freeze' ? c.store.lastPayload(t.id, 'quota_freeze')?.role : undefined;
     const isRevFreeze = ev === 'quota_freeze' && t.hops > 0 && pend.length === 0 && (qfRole === 'review' || (!qfRole && lastDisp?.role === 'review'));

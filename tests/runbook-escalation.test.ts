@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { HufuEngine } from '../src/engine.ts';
+import { HufuEngine, executorFreezeKey } from '../src/engine.ts';
 import { applyRunbookRules, classifyPlanScope } from '../src/autopilot.ts';
 import { loadConfig } from '../src/config.ts';
 import {
@@ -89,7 +89,7 @@ function escalationFixture(rounds: 0 | 1 | 2, priorEscalation = false, asyncArbi
 
 test('resolveDisplayTerms merges locale defaults and plain custom labels', () => {
   assert.deepEqual(resolveDisplayTerms(), {
-    autopilot: '无人值守', report: '战报', capsules: '经验规则', sparks: '灵感匣', counsel: '虎符参谋', runbook: '值守手册',
+    autopilot: '自动推进', report: '战报', capsules: '经验规则', sparks: '灵感匣', counsel: '虎符参谋', runbook: '值守手册',
   });
   assert.equal(resolveDisplayTerms({}, 'en').autopilot, 'Autopilot');
   assert.deepEqual(resolveDisplayTerms({ autopilot: '守夜人', report: '简报', unknown: 'ignored' } as never, 'zh'), {
@@ -563,16 +563,43 @@ test('an unavailable escalate rule does not block the next executable rule', asy
   } finally { store.db.close(); fs.rmSync(dir, { recursive: true, force: true }); }
 });
 
-test('escalation_rounds=0 forbids runbook escalate handoffs', async () => {
-  const { dir, store, engine, requests } = escalationFixture(0);
-  try {
-    await engine.submitReview('T-escalation', 'gemini', 'fail', HEAD, 'T-escalation-review', '[SUGGEST] 普通空值争议');
-    const t = store.getTicket('T-escalation')!;
-    const c = { store, engine, adapter: engine.adapter } as Ctx;
-    const changed = await applyRunbookRules(c, { byId: new Map([[t.id, t]]), dead: new Map([[t.id, 'waiting_human']]) }, [{ id: 'expert-handoff', trigger: 'review_cap_non_blocker', action: 'escalate', max_auto: 1 }]);
-    assert.equal(changed, false);
-    assert.equal(requests.length, 0);
-    assert.equal(store.getTicket(t.id)!.state, 'waiting_human');
-    assert.equal(store.why(t.id).some((e) => e.event_type === 'escalation_dispatch' || e.event_type === 'runbook_auto'), false);
-  } finally { store.db.close(); fs.rmSync(dir, { recursive: true, force: true }); }
+test('runbook escalation respects the configured rescue limit', async (t) => {
+  for (const priorEscalation of [false, true]) await t.test(priorEscalation ? 'one rescue was already used' : 'escalation_rounds=0', async () => {
+    const { dir, store, engine, requests } = escalationFixture(priorEscalation ? 1 : 0, priorEscalation);
+    try {
+      await engine.submitReview('T-escalation', 'gemini', 'fail', HEAD, 'T-escalation-review', '[SUGGEST] 普通空值争议');
+      const ticket = store.getTicket('T-escalation')!;
+      const c = { store, engine, adapter: engine.adapter } as Ctx;
+      const scope = { byId: new Map([[ticket.id, ticket]]), dead: new Map([[ticket.id, 'waiting_human']]) };
+      assert.equal(await applyRunbookRules(c, scope, [{ id: 'expert-handoff', trigger: 'review_cap_non_blocker', action: 'escalate', max_auto: 1 }]), false);
+      assert.equal(requests.length, 0);
+      assert.equal(store.getTicket(ticket.id)!.state, 'waiting_human');
+      const audit = store.why(ticket.id);
+      assert.equal(audit.filter((event) => event.event_type === 'escalation_dispatch').length, Number(priorEscalation));
+      assert.equal(audit.some((event) => event.event_type === 'runbook_auto'), false);
+    } finally { store.db.close(); fs.rmSync(dir, { recursive: true, force: true }); }
+  });
+});
+
+test('runbook escalation requires an eligible expert with independent review coverage', async (t) => {
+  const unavailable = [
+    { name: 'expert is frozen', block: (engine: HufuEngine) => engine.store.setMetaJson(executorFreezeKey('kimi-escalation', 'local'), { until: new Date(Date.now() + 60_000).toISOString() }) },
+    { name: 'expert leaves no independent reviewer', block: (engine: HufuEngine) => { engine.reviewPool = ['kimi-escalation']; } },
+  ];
+  for (const item of unavailable) await t.test(item.name, async () => {
+    const { dir, store, engine, requests } = escalationFixture(1);
+    try {
+      item.block(engine);
+      await engine.submitReview('T-escalation', 'gemini', 'fail', HEAD, 'T-escalation-review', '[SUGGEST] 普通空值争议');
+      const ticket = store.getTicket('T-escalation')!;
+      assert.equal(ticket.state, 'waiting_human');
+      const c = { store, engine, adapter: engine.adapter } as Ctx;
+      const scope = { byId: new Map([[ticket.id, ticket]]), dead: new Map([[ticket.id, 'waiting_human']]) };
+      const changed = await applyRunbookRules(c, scope, [{ id: 'expert-handoff', trigger: 'review_cap_non_blocker', action: 'escalate', max_auto: 1 }]);
+      assert.equal(changed, false);
+      assert.equal(requests.length, 0);
+      assert.equal(store.getTicket(ticket.id)!.state, 'waiting_human');
+      assert.equal(store.why(ticket.id).some((event) => event.event_type === 'escalation_dispatch' || event.event_type === 'runbook_auto'), false);
+    } finally { store.db.close(); fs.rmSync(dir, { recursive: true, force: true }); }
+  });
 });

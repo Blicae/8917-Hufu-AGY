@@ -4,7 +4,7 @@ import type { HufuEngine } from './engine.ts';
 import { buildReviewPrompt, guidance, lastFailedReview, skillList, takeoverCardBody as renderTakeoverCard, type PromptHost, type ReviewSiblingHint } from './review-prompt.ts';
 import { hasReviewFamilies, parseTicketThinkingTag, rankCandidates, type RankContext } from './route-rank.ts';
 import { SANDBOX_INIT, bayesHistory, scorecardHistory } from './scorecard.ts';
-import { effectiveExecutors, isSha40, normalizeFamilyName, resolveExecutorFamily, type DispatchRecord, type DispatchObservation, type RoutingConfig, type SessionPolicy, type Sha40, type TicketRecord } from './types.ts';
+import { effectiveExecutors, isSha40, normalizeFamilyName, resolveExecutorFamily, type CardRecord, type DispatchRecord, type DispatchObservation, type RoutingConfig, type SessionPolicy, type Sha40, type TicketRecord } from './types.ts';
 import { pendingLines, redactAuditText, type EngineAudit, type EngineGates } from './verify-gate.ts';
 import { startEscalationArbitration } from './runbook.ts';
 import { readReviewDiffBytes } from './adapter-tracker.ts';
@@ -195,7 +195,8 @@ export class EngineRouting {
         const curFam = this.normAuthorFam(t.author_family, t.host);
         boost = this.engine.codingPool.find((ex) => this.fam(ex, t.host) === curFam);
       }
-      const ranked = this.rankCandidates('impl', [...(pin ? [pin] : []), ...this.engine.codingPool], { host: t.host, tags, pin, boost }, t);
+      const pool = [...(pin ? [pin] : []), ...this.engine.codingPool];
+      const ranked = this.rankCandidates('impl', sameError ? pool.filter(this.reviewableImpl(t, sameError.exclude_family)) : pool, { host: t.host, tags, pin, boost }, t);
       chosen = ranked.ordered[0];
       if (!chosen && ranked.telCapped.length && this.engine.routing.on_all_capped === 'fallback_lowest') {
         chosen = [...ranked.telCapped].sort((a, b) => a.used - b.used)[0]!.ex;
@@ -316,32 +317,36 @@ export class EngineRouting {
   }
   takeoverCardBody(t: TicketRecord, lead: string, actions: string): string { return renderTakeoverCard(this.prompts, t, lead, actions); }
   reviewCapDiffStat(t: TicketRecord): string { return readReviewCapDiffStat(t, this.engine.workflow); }
-  private escalationExpert(t: TicketRecord, excludeFamily?: string): string | undefined {
-    const specs = effectiveExecutors(this.engine.executors, this.engine.sshHosts, t.host), author = excludeFamily ?? this.normAuthorFam(t.author_family, t.host);
+  private reviewableImpl(t: TicketRecord, priorFamily?: string, specs = effectiveExecutors(this.engine.executors, this.engine.sshHosts, t.host)): (ex: string) => boolean {
     const authors = this.implAuthorFamilies(t), family = (ex: string) => this.fam(ex, t.host);
-    if (author) authors.add(author);
+    if (priorFamily) authors.add(priorFamily);
     const mode = this.engine.workflow.review_mode, need = mode === 'dual' ? 2 : mode === 'none' ? 0 : 1;
+    return (ex) => {
+      const ef = family(ex);
+      return !!ef && hasReviewFamilies(this.engine.reviewPool, t.host, new Set([...authors, ef]), need, specs, this.engine.routing, family);
+    };
+  }
+  selectEscalationExpert(t: TicketRecord, excludeFamily = this.normAuthorFam(t.author_family, t.host)): string | undefined {
+    const specs = effectiveExecutors(this.engine.executors, this.engine.sshHosts, t.host), reviewable = this.reviewableImpl(t, excludeFamily, specs);
     const names = new Set<string>(this.engine.codingTiers?.escalation ?? []);
     for (const [name, spec] of Object.entries(specs)) if (spec.coding_tier === 'escalation') names.add(name);
-    const pool = [...names].filter((name) => {
-      const ef = family(name), roles = specs[name]?.roles;
-      if (roles && !roles.includes('impl')) return false;
-      return ef && ef !== author && hasReviewFamilies(this.engine.reviewPool, t.host, new Set([...authors, ef]), need, specs, this.engine.routing, family);
-    });
+    const pool = [...names].filter((ex) => (specs[ex]?.roles?.includes('impl') ?? true) && this.fam(ex, t.host) !== excludeFamily && reviewable(ex));
     return pool.length ? this.rankCandidates('impl', pool, { host: t.host, tags: this.ticketTags(t) }, t).ordered[0] : undefined;
   }
   /** 同错跳级换道：escalation 梯队优先，其次任一异族主力；无合格异族时返回 undefined，本次触发不消耗。 */
   private rescueExecutor(t: TicketRecord, excludeFamily: string, current?: string): string | undefined {
-    const expert = this.escalationExpert(t, excludeFamily);
+    const expert = this.selectEscalationExpert(t, excludeFamily);
     if (expert) return expert;
-    if (current && this.fam(current, t.host) !== excludeFamily) return current;
-    const pool = this.engine.codingPool.filter((ex) => this.fam(ex, t.host) && this.fam(ex, t.host) !== excludeFamily);
+    const reviewable = this.reviewableImpl(t, excludeFamily);
+    const canRescue = (ex: string) => this.fam(ex, t.host) !== excludeFamily && reviewable(ex);
+    if (current && canRescue(current)) return current;
+    const pool = this.engine.codingPool.filter(canRescue);
     return pool.length ? this.rankCandidates('impl', pool, { host: t.host, tags: this.ticketTags(t) }, t).ordered[0] : undefined;
   }
   reviewCap(t: TicketRecord, reviewer: string, diffStat: string): string | null {
     return runReviewCap({
       store: this.store, workflow: this.engine.workflow, maxReview: this.engine.maxReview, audit: this.audit,
-      fam: (ex, host) => this.fam(ex, host), escalationExpert: () => this.escalationExpert(t),
+      fam: (ex, host) => this.fam(ex, host), escalationExpert: () => this.selectEscalationExpert(t),
       fallbackReviewer: () => this.pickFallbackReviewExecutor(t, [reviewer]),
       takeoverCardBody: (lead, actions) => this.takeoverCardBody(t, lead, actions),
     }, t, reviewer, diffStat);
@@ -410,7 +415,7 @@ export class EngineRouting {
         if (!cur) return false;
         cur.state = 'waiting_human';
         this.store.saveTicket(cur);
-        this.store.putCard({
+        this.putCardOnce({
           id: `card:${id}:same_head:${rev}`,
           ticket_id: id,
           expected_revision: rev,
@@ -700,12 +705,16 @@ export class EngineRouting {
     await this.startReviewDispatches(plan.t.id, plan.t.revision, plan.t, [plan.nd], plan.round.reviewBase, plan.t.head_sha!, plan.round.mergeBase, { reviewRound: plan.round.reviewRound, isIncremental: plan.round.isIncremental, prevFail: plan.round.prevFail });
     return true;
   }
+  private putCardOnce(card: CardRecord): void {
+    // 调用方持有写事务，先查主键再插入可以保留已落盘的裁决。
+    if (!this.store.db.prepare('SELECT 1 FROM cards WHERE id=?').get(card.id)) this.store.putCard(card);
+  }
   private putNoReviewerCard(ticket: TicketRecord, continuing: boolean): void {
     const { id, revision } = ticket;
     const requirement = continuing ? '非作者且彼此异族的审查器' : '非作者家族审查器';
     ticket.state = 'waiting_human';
     this.store.saveTicket(ticket);
-    this.store.putCard({
+    this.putCardOnce({
       id: `card:${id}:no_reviewer:${revision}`, ticket_id: id, expected_revision: revision, kind: 'error',
       title: '无异族审查器', body: `审查模式 ${this.engine.workflow.review_mode} 缺少足够${requirement}。`,
       options_json: null, decision: null, decided_at: null,
@@ -751,7 +760,8 @@ export class EngineRouting {
           }
           let prompt_path = '';
           try {
-            const reviewDiffMode = effectiveExecutors(this.engine.executors, this.engine.sshHosts, t.host)[d.executor]?.review_diff_mode ?? 'worktree';
+            const spec = effectiveExecutors(this.engine.executors, this.engine.sshHosts, t.host)[d.executor] ?? executorPreset(d.executor);
+            const reviewDiffMode = spec?.review_diff_mode ?? 'worktree';
             prompt_path = writeRunFile(path.join(path.dirname(d.receipt_path), 'review-prompt.md'), buildReviewPrompt(this.prompts, t, d, base, implNote, reviewBase, headSha, mergeBase, { ...roundMeta, reviewDiffMode, downstreamTickets }));
           } catch (e) {
             await this.engine.ingest(this.spawnFailObs(d.dispatch_id, e));
