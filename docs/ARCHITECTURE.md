@@ -19,7 +19,7 @@ flowchart LR
   engine --> adapter[Runner Adapter]
   adapter --> local[local-runner.mjs]
   adapter --> ssh[ssh-runner.mjs]
-  ssh --> worker[remote-worker.py]
+  ssh --> worker[remote-worker.mjs]
   local --> ledger[Token Ledger]
   worker --> finalize[finalizeRawResult]
   mcp --> telemetry[Built-in Orca Telemetry]
@@ -73,7 +73,7 @@ flowchart LR
 
 ### 本机与 SSH Runner
 
-`runner.command: "builtin"` 且目标为 `local` 时，适配器执行 `dist/local-runner.mjs`；远端目标执行 `dist/ssh-runner.mjs`，再由无状态 `remote-worker.py` 采集 stdout、stderr、退出码、HEAD 与 Git 操作结果。子进程一律 `shell: false`、`windowsHide: true`，Windows npm 垫片解析为 `node <entry>`，不经过命令解释器。
+`runner.command: "builtin"` 且目标为 `local` 时，适配器执行 `dist/local-runner.mjs`；远端目标执行 `dist/ssh-runner.mjs`，再由无状态 `remote-worker.mjs`（纯 TS 单文件，Node >= 20，脚本经 stdin 推送后在远端以 `data:` URL 模块执行）采集 stdout、stderr、退出码、HEAD 与 Git 操作结果。子进程一律 `shell: false`、`windowsHide: true`，Windows npm 垫片解析为 `node <entry>`，不经过命令解释器。
 
 `finalizeRawResult()` 统一收口启动失败、取消、超时、429、审查 Verdict、实现 HEAD 与 Token 用量。共享远端环境只配置一次于 `runner.ssh_hosts.<host>.env`。内置预设与自定义原生 CLI 分开描述编码 `args` 和只读 `review_args`；Windows 与 POSIX 的 Codex 审查参数差异由 `runner-shared.ts` 明确定义。
 
@@ -154,7 +154,7 @@ dist/mcp-server.mjs
 dist/hooks.mjs
 dist/local-runner.mjs
 dist/ssh-runner.mjs
-dist/remote-worker.py
+dist/remote-worker.mjs
 dist/app.html
 ```
 

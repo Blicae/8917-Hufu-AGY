@@ -65,7 +65,7 @@ export function parseWtEntry(porcelain: string, target: string): { registered: b
   return { registered: false, isMain: false, branch: null };
 }
 /** 引擎自己落在仓库里的状态文件不算脏：STATE.md 旁的 signals.json 是同一写入方一并归档的看板事实。 */
-const HUFU_DIRTY_OK = /^\?\? \.hufu\/(?:(?:STATE|HANDOFF)\.md|signals\.json|handoffs\/[0-9a-f]{6,24}\.md|states\/[A-Za-z0-9._-]{1,48}\.md)$/;
+export const HUFU_DIRTY_OK = /^\?\? \.hufu\/(?:(?:STATE|HANDOFF)\.md|signals\.json|handoffs\/[0-9a-f]{6,24}\.md|states\/[A-Za-z0-9._-]{1,48}\.md)$/;
 /** 分支同步回执：`aligned` 远端已是 reviewed 提交（未推）、`fast_forward` 同源快进补推、`created` 远端分支新建。 */
 export type PushBranchResult = { ok: true; sync: 'aligned' | 'fast_forward' | 'created' } | { ok: false; code: string; error?: string; guidance?: string };
 const NON_FAST_FORWARD = /non-fast-forward|fetch first|stale info/i;

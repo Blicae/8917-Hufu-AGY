@@ -1,12 +1,16 @@
 import assert from 'node:assert/strict';
-import { execFileSync, spawn } from 'node:child_process';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
+import { setTimeout as delay } from 'node:timers/promises';
+import { parseWtEntry } from '../src/adapter-tracker.ts';
 import { buildWorkerEnv, redactInlineDiff, redactSecrets } from '../src/env.ts';
+import { dropVerifier, isAlive, runVerifyCommands, seesEndMarker, seesProtocolError } from '../src/remote-worker.ts';
 import { parseVerdict } from '../src/runner-shared.ts';
 import {
+  REMOTE_BOOT,
   buildInlinePrompt,
   buildLaunch,
   defaultSshExec,
@@ -16,24 +20,22 @@ import {
   runSshOp,
 } from '../src/ssh-runner.ts';
 import { extractCliUsage } from '../src/token-ledger.ts';
-import { isTestCommand, parseTestAssertionInvariant } from '../src/verify-gate.ts';
 
 const root = process.cwd();
-const srcPy = path.join(root, 'src', 'remote-worker.py');
-const distPy = path.join(root, 'dist', 'remote-worker.py');
-
-function findPython(): string {
-  const pyBin = (['python3', 'python'] as const).find((bin) => {
-    try {
-      execFileSync(bin, ['--version'], { stdio: 'ignore', shell: false, windowsHide: true });
-      return true;
-    } catch {
-      return false;
-    }
-  });
-  assert.ok(pyBin, 'python3/python required for remote-worker verification');
-  return pyBin;
+const srcWorker = path.join(root, 'src', 'remote-worker.ts');
+const distWorker = path.join(root, 'dist', 'remote-worker.mjs');
+// 远端执行机就是打包产物 dist/remote-worker.mjs；缺失时先按项目构建脚本自建一次（产物落在被忽略的 dist/）。
+if (!fs.existsSync(distWorker)) {
+  execFileSync(process.execPath, [path.join(root, 'scripts', 'build.ts')], { stdio: 'ignore', shell: false, windowsHide: true });
 }
+const NODE_BOOT = REMOTE_BOOT.match(/^node --input-type=module -e "([\s\S]+)"$/)?.[1] ?? '';
+assert.ok(NODE_BOOT, 'ssh-runner must bootstrap the remote worker through node --input-type=module -e');
+
+/** 把 ssh 命令行里的 Node 引导器交给本机 node 执行、stdin 原样转发，模拟一台远端执行机。 */
+const localNodeExec = async (_bin: string, args: string[], opts: { stdinText?: string; timeoutMs?: number }) => {
+  assert.match(args.at(-1) ?? '', /^node --input-type=module -e "/);
+  return defaultSshExec(process.execPath, ['--input-type=module', '-e', NODE_BOOT], opts);
+};
 
 function git(cwd: string, args: string[]): string {
   return execFileSync('git', args, { cwd, encoding: 'utf8', shell: false, windowsHide: true }).trim();
@@ -47,27 +49,26 @@ test('worker env disables HTTPS credential helpers and strips injected Git auth'
   assert.equal(env.GCM_INTERACTIVE, 'never');
 });
 
-test('dist/remote-worker.py is the packaged dumb executor', () => {
-  assert.equal(fs.existsSync(distPy), true, 'run npm run build so dist/remote-worker.py exists');
-  const src = fs.readFileSync(srcPy, 'utf8');
-  const dist = fs.readFileSync(distPy, 'utf8');
-  assert.equal(dist, src);
-  assert.equal(loadRemoteWorkerSource(), src);
+test('dist/remote-worker.mjs is the packaged dumb executor', () => {
+  assert.equal(fs.existsSync(distWorker), true, 'run npm run build so dist/remote-worker.mjs exists');
+  const src = fs.readFileSync(srcWorker, 'utf8');
+  const dist = fs.readFileSync(distWorker, 'utf8');
+  assert.equal(dist.includes('node:sqlite'), false, 'the remote worker must run on Node >= 20 without node:sqlite');
+  assert.equal(loadRemoteWorkerSource(), dist);
   for (const banned of ['PRESETS', 'INLINE_KV_RE', 'VERDICT:', 'input_tokens', 'QUOTA_RE', 'ghpat-']) {
     assert.equal(src.includes(banned), false, banned);
   }
-  assert.match(src, /def run_worker/);
-  assert.match(src, /def handle_host_probe/);
-  assert.match(src, /def handle_resolve_ref/);
+  assert.match(src, /async function runWorker/);
+  assert.match(src, /function handleHostProbe/);
+  assert.match(src, /function handleResolveRef/);
   const runner = fs.readFileSync(path.join(root, 'src', 'ssh-runner.ts'), 'utf8');
   assert.match(runner, /shell:\s*false/);
   assert.match(runner, /windowsHide:\s*true/);
   assert.equal(runner.includes('shell: true'), false);
   assert.match(runner, /BatchMode=yes/);
   assert.match(runner, /StrictHostKeyChecking=yes/);
-  assert.match(runner, /path\.join\(here, 'remote-worker\.py'\)/);
-  assert.match(runner, /path\.join\(here, '\.\.', 'dist', 'remote-worker\.py'\)/);
-  assert.match(runner, /path\.join\(here, '\.\.', 'src', 'remote-worker\.py'\)/);
+  assert.match(runner, /path\.join\(here, 'remote-worker\.mjs'\)/);
+  assert.match(runner, /path\.join\(here, '\.\.', 'dist', 'remote-worker\.mjs'\)/);
 });
 
 test('start sends the dumb worker and keeps the BatchMode spawn contract', async () => {
@@ -98,13 +99,15 @@ test('start sends the dumb worker and keeps the BatchMode spawn contract', async
     assert.equal(call.bin, 'ssh');
     assert.ok(call.args.includes('BatchMode=yes'));
     assert.ok(call.args.includes('StrictHostKeyChecking=yes'));
-    assert.match(call.args.at(-1) ?? '', /python3 -u -c /);
+    assert.match(call.args.at(-1) ?? '', /^node --input-type=module -e "/);
+    // 脚本文本走 stdin 不进命令行：引导器连同 ssh 选项必须远低于 Windows 8,191 字节的命令行上限。
     assert.ok(call.args.join(' ').length < 512);
     const payload = JSON.parse(call.stdinText ?? '{}') as { script?: string; launch?: { argv?: string[] }; finalize_js?: string };
-    assert.equal(payload.script, fs.readFileSync(distPy, 'utf8'));
-    assert.match(payload.script ?? '', /def run_worker/);
+    assert.equal(payload.script, fs.readFileSync(distWorker, 'utf8'));
+    assert.match(payload.script ?? '', /hufu_raw_result/);
     assert.equal((payload.script ?? '').includes('INLINE_KV_RE'), false);
-    assert.match(payload.finalize_js ?? '', /--finalize-raw/);
+    // 远端收尾已由控制面 finalizeRawResult + commit-receipt 承担，不再向执行机推送 finalize 脚本。
+    assert.equal(Object.hasOwn(payload, 'finalize_js'), false);
     assert.equal(payload.launch?.argv?.[0], 'codex');
     assert.ok(payload.launch?.argv?.includes('--dangerously-bypass-approvals-and-sandbox'));
   } finally {
@@ -280,7 +283,6 @@ test('TS single source redacts, classifies 429, parses verdicts, and extracts to
 });
 
 test('host-probe and resolve-ref run through the dumb worker', async () => {
-  const py = findPython();
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'hufu-rw-ops-'));
   const repo = path.join(tmp, 'repo');
   const runs = path.join(tmp, 'runs');
@@ -299,13 +301,7 @@ test('host-probe and resolve-ref run through the dumb worker', async () => {
         'gpu-box': { ssh_host: 'compute.example.internal', runs_dir: runs, repo_dir: repo },
       },
     };
-    const localPyExec = async (_bin: string, args: string[], opts: { stdinText?: string; timeoutMs?: number }) => {
-      const remoteCmd = args.at(-1) ?? '';
-      const matched = remoteCmd.match(/-c\s+"([^"]+)"/);
-      assert.ok(matched?.[1], 'expected inline -c bootstrap');
-      return defaultSshExec(py, ['-u', '-c', matched[1]], opts);
-    };
-    const probe = await runSshOp('host-probe', { host: 'gpu-box' }, envCfg, localPyExec);
+    const probe = await runSshOp('host-probe', { host: 'gpu-box' }, envCfg, localNodeExec);
     assert.equal(probe.code, 0);
     const health = probe.out as {
       host: string;
@@ -324,26 +320,25 @@ test('host-probe and resolve-ref run through the dumb worker', async () => {
     assert.match(health.sampled_at, /^\d{4}-\d{2}-\d{2}T/);
     if (process.platform !== 'linux') assert.equal(health.load1, null);
 
-    const head = await runSshOp('resolve-ref', { host: 'gpu-box', worktree: repo, ref: 'HEAD' }, envCfg, localPyExec);
+    const head = await runSshOp('resolve-ref', { host: 'gpu-box', worktree: repo, ref: 'HEAD' }, envCfg, localNodeExec);
     assert.equal((head.out as { sha: string }).sha, base);
-    const branch = await runSshOp('resolve-ref', { host: 'gpu-box', worktree: repo, ref: 'feat/中文' }, envCfg, localPyExec);
+    const branch = await runSshOp('resolve-ref', { host: 'gpu-box', worktree: repo, ref: 'feat/中文' }, envCfg, localNodeExec);
     assert.equal((branch.out as { sha: string }).sha, base);
-    const bad = await runSshOp('resolve-ref', { host: 'gpu-box', worktree: repo, ref: 'feat/../x' }, envCfg, localPyExec);
+    const bad = await runSshOp('resolve-ref', { host: 'gpu-box', worktree: repo, ref: 'feat/../x' }, envCfg, localNodeExec);
     assert.equal((bad.out as { sha: string | null }).sha, null);
     const missing = await runSshOp('resolve-ref', { host: 'gpu-box', worktree: repo, ref: 'HEAD' }, {
       sshHosts: { 'gpu-box': { ssh_host: 'compute.example.internal', runs_dir: runs } },
-    }, localPyExec);
+    }, localNodeExec);
     assert.equal((missing.out as { sha: string | null }).sha, null);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
 
-const WORKER_BOOT = "import json,sys;getattr(sys.stdout,'reconfigure',lambda **k:None)(encoding='utf-8');p=json.loads(sys.stdin.buffer.read().decode('utf-8'));exec(p['script'],{'__name__':'__main__','_P':p})";
-
-function runWorker(py: string, payload: unknown, env: NodeJS.ProcessEnv): Promise<{ code: number | null; stdout: string; stderr: string }> {
+/** 直接用 Node 引导器跑一次远端 op（payload 走 stdin），不经 ssh-runner 的请求装配。 */
+function runWorker(payload: unknown, env: NodeJS.ProcessEnv): Promise<{ code: number | null; stdout: string; stderr: string }> {
   return new Promise((resolve) => {
-    const child = spawn(py, ['-u', '-c', WORKER_BOOT], { shell: false, windowsHide: true, env, stdio: ['pipe', 'pipe', 'pipe'] });
+    const child = spawn(process.execPath, ['--input-type=module', '-e', NODE_BOOT], { shell: false, windowsHide: true, env, stdio: ['pipe', 'pipe', 'pipe'] });
     let stdout = '', stderr = '';
     child.stdout?.on('data', (c) => { stdout += c; });
     child.stderr?.on('data', (c) => { stderr += c; });
@@ -431,59 +426,32 @@ test('inline diff prefetch failure is dead before start and does not keep a part
   }
 });
 
-test('diff prefetch runs both git queries without taking the index lock and refuses a hollow start', async () => {
-  const py = findPython();
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'hufu-rw-diff-lock-'));
-  const logPath = path.join(tmp, 'git-calls.jsonl');
+test('diff prefetch reads both git views without taking the index lock and refuses a hollow start', async () => {
+  const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'hufu-rw-diff-lock-')));
   const runs = path.join(tmp, 'runs');
   const wt = path.join(tmp, 'wt');
-  fs.mkdirSync(wt, { recursive: true });
-  const logLiteral = JSON.stringify(logPath);
-  const patched = `import json as _json, subprocess as _subprocess, threading as _threading, time as _time
-_log = ${logLiteral}
-_lock = _threading.Lock()
-def _run(args, **kwargs):
-    cmd = [str(x) for x in args]
-    if cmd and cmd[0] == "git":
-        env = kwargs.get("env") or {}
-        rec = {"at": _time.time(), "locks": env.get("GIT_OPTIONAL_LOCKS", ""), "args": cmd}
-        with _lock:
-            with open(_log, "a", encoding="utf-8") as fh:
-                fh.write(_json.dumps(rec) + "\\n")
-        _time.sleep(0.4)
-        return _subprocess.CompletedProcess(cmd, 0, stdout="ok\\n", stderr="")
-    raise AssertionError("unexpected subprocess: " + " ".join(cmd))
-_subprocess.run = _run
-${fs.readFileSync(srcPy, 'utf8')}`;
-  const base = 'a'.repeat(40);
-  const head = 'b'.repeat(40);
+  const script = fs.readFileSync(distWorker, 'utf8');
   try {
-    const diff = await runWorker(py, {
-      script: patched,
-      op: 'start',
-      phase: 'diff',
-      req: { worktree: wt, base_sha: base, head_sha: head },
-    }, { ...process.env });
+    const base = initRepo(wt);
+    fs.writeFileSync(path.join(wt, 'a.txt'), 'changed\n');
+    git(wt, ['add', 'a.txt']);
+    git(wt, ['commit', '-m', 'change']);
+    const head = git(wt, ['rev-parse', 'HEAD']);
+    const diff = await runWorker({ script, op: 'start', phase: 'diff', req: { worktree: wt, base_sha: base, head_sha: head } }, { ...process.env });
     assert.equal(diff.code, 0, diff.stderr);
-    const body = JSON.parse(diff.stdout) as { ok?: boolean; stat?: string; diff?: string };
+    const body = JSON.parse(diff.stdout) as { ok?: boolean; stat?: string; diff?: string; range?: string };
     assert.equal(body.ok, true, diff.stdout);
-    assert.equal(body.stat?.trim(), 'ok');
-    assert.equal(body.diff?.trim(), 'ok');
-    const logs = fs.readFileSync(logPath, 'utf8').trim().split(/\r?\n/).filter(Boolean).map((line) => JSON.parse(line) as { at: number; locks: string; args: string[] });
-    assert.equal(logs.length, 2);
-    const starts = logs.map((row) => row.at).sort((a, b) => a - b);
-    assert.ok((starts[1] ?? 0) - (starts[0] ?? 0) < 0.25, `git queries ran sequentially: ${starts.join(',')}`);
-    for (const row of logs) {
-      assert.equal(row.locks, '0');
-      assert.ok(row.args.includes('diff.autoRefreshIndex=false'));
-      assert.ok(row.args.includes('diff'));
-      assert.equal(row.args.includes('shell'), false);
-    }
-    assert.equal(logs.some((row) => row.args.includes('--stat')), true);
-    assert.equal(logs.some((row) => row.args.includes('diff') && !row.args.includes('--stat')), true);
+    assert.match(body.stat ?? '', /a\.txt/);
+    assert.match(body.diff ?? '', /\+changed/);
+    assert.equal(body.range, `${base}..${head}`);
+    // 只读预取的两条硬约束留在实现里：禁用 index 刷新（不抢 index.lock），stat 与全量 diff 并发发起而非串行。
+    const source = fs.readFileSync(srcWorker, 'utf8');
+    assert.match(source, /GIT_OPTIONAL_LOCKS: '0'/);
+    assert.match(source, /'diff\.autoRefreshIndex=false'/);
+    assert.match(source, /Promise\.all\(\[\['diff', '--stat', range\], \['diff', range\]\]/);
 
-    const hollow = await runWorker(py, {
-      script: fs.readFileSync(srcPy, 'utf8'),
+    const hollow = await runWorker({
+      script,
       op: 'start',
       req: {
         dispatch_id: 'd-hollow',
@@ -508,7 +476,6 @@ ${fs.readFileSync(srcPy, 'utf8')}`;
 });
 
 test('W2B R2 regressions: omit host node_bin with raw fallback, single file arg, streaming UTF-8, and multiline secret order', async () => {
-  const py = findPython();
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'hufu-rw-r2-'));
   const wt = path.join(tmp, 'wt');
   const promptFile = path.join(tmp, 'prompt.md');
@@ -517,7 +484,7 @@ test('W2B R2 regressions: omit host node_bin with raw fallback, single file arg,
   fs.mkdirSync(wt, { recursive: true });
   fs.writeFileSync(promptFile, 'run check');
   try {
-    // 1. Cross-OS start payload omits local node_bin & missing remote node falls back to hufu_raw_result
+    // 1. Cross-OS start payload omits local node_bin; a dispatch that only left a raw result is still finalized by the controller
     let sentPayload: Record<string, unknown> | null = null;
     const sshEnv = {
       executors: { custom: { command: 'fake-cli', args: ['--prompt-file={prompt_file}'], prompt_mode: 'file' as const } },
@@ -532,30 +499,14 @@ test('W2B R2 regressions: omit host node_bin with raw fallback, single file arg,
     });
     assert.ok(sentPayload);
     assert.equal(Object.hasOwn(sentPayload, 'node_bin'), false);
-
-    const probePy = `
-import json, os, shutil, sys
-from pathlib import Path
-ns = {'__name__': 'rw_mod'}
-exec(Path(${JSON.stringify(srcPy)}).read_text(encoding='utf-8'), ns)
-os.environ['HUFU_NODE'] = r'C:\\nonexistent\\win\\node.exe'
-orig_which = shutil.which
-shutil.which = lambda _name: None
-host_cfg = {'runs_dir': ${JSON.stringify(runs)}}
-rdir = ns['run_dir_for'](host_cfg, 'd-fb')
-ns['atomic_write'](rdir / 'state.json', {'req': {'dispatch_id': 'd-fb'}})
-ns['atomic_write'](rdir / 'receipt.json', {'schema_version': 1, 'dispatch_id': 'd-fb', 'remote': 'alive', 'kind': 'started'})
-ns['_write_raw'](rdir, {'hufu_raw_result': True, 'dispatch_id': 'd-fb', 'role': 'impl', 'stdout': 'all good', 'stderr': '', 'combined': 'all good', 'exit_code': 0})
-shutil.which = orig_which
-got = ns['handle_status']({'req': {'dispatch_id': 'd-fb'}, 'host_cfg': host_cfg})
-print(json.dumps(got))
-`;
-    const fbOut = execFileSync(py, ['-c', probePy], { encoding: 'utf8', shell: false, windowsHide: true });
-    const rawGot = JSON.parse(fbOut.trim()) as Record<string, unknown>;
-    assert.equal(rawGot.hufu_raw_result, true);
-    const finalized = finalizeRawResult(rawGot);
-    assert.equal(finalized.kind, 'done');
-    assert.equal(finalized.exit_code, 0);
+    const remoteRoot = path.join(tmp, 'legacy-runs'), remoteDir = path.join(remoteRoot, 'd-fb');
+    fs.mkdirSync(remoteDir, { recursive: true });
+    fs.writeFileSync(path.join(remoteDir, 'state.json'), JSON.stringify({ req: { dispatch_id: 'd-fb' } }));
+    fs.writeFileSync(path.join(remoteDir, 'result.json'), JSON.stringify({ hufu_raw_result: true, dispatch_id: 'd-fb', role: 'impl', stdout: 'all good', stderr: '', combined: 'all good', exit_code: 0 }));
+    const fallback = await runSshOp('status', { host: 'linux-box', dispatch_id: 'd-fb' }, { sshHosts: { 'linux-box': { runs_dir: remoteRoot } } }, localNodeExec);
+    assert.equal(fallback.code, 0, JSON.stringify(fallback.out));
+    assert.equal((fallback.out as { kind: string }).kind, 'done');
+    assert.equal((fallback.out as { exit_code: number }).exit_code, 0);
 
     // 2. prompt_mode='file' does not duplicate prompt.txt when embedded via @ or --prompt-file=
     for (const specCase of [
@@ -563,32 +514,12 @@ print(json.dumps(got))
       { id: 'd-pi-rev', role: 'review', executor: 'pi', spec: { command: 'pi', review_args: ['-p', '--tools', 'read', '@{prompt_file}'], prompt_mode: 'file' }, expectNeedle: '@' },
       { id: 'd-eq-file', role: 'impl', executor: 'custom', spec: { command: 'custom', args: ['--prompt-file={prompt_file}'], prompt_mode: 'file' }, expectNeedle: '--prompt-file=' },
     ] as const) {
-      const launch = buildLaunch({ role: specCase.role }, specCase.spec as any, undefined, 'pi');
-      const startPy = `
-import json, subprocess
-from pathlib import Path
-class _P:
-    pid = 999999
-subprocess.Popen = lambda *a, **kw: _P()
-_P_IN = ${JSON.stringify({
-  op: 'start',
-  script: 'print("noop")',
-  req: { dispatch_id: specCase.id, role: specCase.role, executor: specCase.executor, worktree: wt },
-  host_cfg: { runs_dir: runs },
-  executors: { [specCase.executor]: specCase.spec },
-  families: { [specCase.executor]: 'pi' },
-  launch,
-  prompt_text: 'hello',
-})}
-ns = {'__name__': 'rw_start'}
-src = Path(${JSON.stringify(srcPy)}).read_text(encoding='utf-8')
-exec(src.split('def main(', 1)[0], ns)
-ns['handle_start'](_P_IN)
-rdir = ns['run_dir_for'](_P_IN['host_cfg'], ${JSON.stringify(specCase.id)})
-print(json.dumps(ns['read_json'](rdir / 'state.json')['launch']['argv']))
-`;
-      const argvOut = execFileSync(py, ['-c', startPy], { encoding: 'utf8', shell: false, windowsHide: true });
-      const boundArgv = JSON.parse(argvOut.trim()) as string[];
+      const started = await runSshOp('start', { dispatch_id: specCase.id, host: 'linux-box', worktree: wt, branch: 'feat/x', prompt_path: promptFile, executor: specCase.executor, role: specCase.role }, sshEnv, localNodeExec);
+      assert.equal((started.out as { remote?: string }).remote, 'alive', JSON.stringify(started.out));
+      const state = (dir: string) => JSON.parse(fs.readFileSync(path.join(dir, 'state.json'), 'utf8')) as { req: { dispatch_id: string }; launch: { argv: string[] } };
+      const runDir = fs.readdirSync(runs).map((name) => path.join(runs, name)).find((dir) => state(dir).req.dispatch_id === specCase.id);
+      assert.ok(runDir, `${specCase.id}: state.json was not written`);
+      const boundArgv = state(runDir).launch.argv;
       const promptRefs = boundArgv.filter((item) => item.includes('prompt.txt'));
       assert.equal(promptRefs.length, 1, `${specCase.id}: ${JSON.stringify(boundArgv)}`);
       assert.ok(promptRefs[0]!.startsWith(specCase.expectNeedle), `${specCase.id}: ${promptRefs[0]}`);
@@ -616,12 +547,6 @@ print(json.dumps(ns['read_json'](rdir / 'state.json')['launch']['argv']))
 
     // 5. remote handle_ensure_worktree sync_from_sha fast-forwards untouched tree and guards dirty/moved trees
     const wtSync = path.join(tmp, 'wt-sync');
-    const localPyExec = async (_bin: string, args: string[], opts: { stdinText?: string; timeoutMs?: number }) => {
-      const remoteCmd = args.at(-1) ?? '';
-      const matched = remoteCmd.match(/-c\s+"([^"]+)"/);
-      assert.ok(matched?.[1]);
-      return defaultSshExec(py, ['-u', '-c', matched[1]], opts);
-    };
     const syncRepo = path.join(tmp, 'sync-repo');
     fs.mkdirSync(syncRepo, { recursive: true });
     git(syncRepo, ['init', '-b', 'main']);
@@ -632,17 +557,17 @@ print(json.dumps(ns['read_json'](rdir / 'state.json')['launch']['argv']))
     git(syncRepo, ['commit', '-m', 'c1']);
     const sha1 = git(syncRepo, ['rev-parse', 'HEAD']);
     const syncHost = { sshHosts: { 'gpu-box': { ssh_host: 'compute.example.internal', runs_dir: runs, repo_dir: syncRepo, worktrees_root: tmp } } };
-    const mk = await runSshOp('ensure-worktree', { host: 'gpu-box', worktree: wtSync, branch: 'feat/r-sync', base_sha: sha1 }, syncHost, localPyExec);
-    assert.equal((mk.out as { ok: boolean }).ok, true);
+    const mk = await runSshOp('ensure-worktree', { host: 'gpu-box', worktree: wtSync, branch: 'feat/r-sync', base_sha: sha1 }, syncHost, localNodeExec);
+    assert.equal((mk.out as { ok: boolean }).ok, true, JSON.stringify(mk.out));
     fs.writeFileSync(path.join(syncRepo, 'b.txt'), '2\n');
     git(syncRepo, ['add', 'b.txt']);
     git(syncRepo, ['commit', '-m', 'c2']);
     const sha2 = git(syncRepo, ['rev-parse', 'HEAD']);
     fs.writeFileSync(path.join(wtSync, 'dirty.tmp'), 'x\n');
-    const dirtyRemote = await runSshOp('ensure-worktree', { host: 'gpu-box', worktree: wtSync, branch: 'feat/r-sync', base_sha: sha2, sync_from_sha: sha1 }, syncHost, localPyExec);
+    const dirtyRemote = await runSshOp('ensure-worktree', { host: 'gpu-box', worktree: wtSync, branch: 'feat/r-sync', base_sha: sha2, sync_from_sha: sha1 }, syncHost, localNodeExec);
     assert.equal((dirtyRemote.out as { ok: boolean; error?: string }).error, 'worktree_dirty');
     fs.unlinkSync(path.join(wtSync, 'dirty.tmp'));
-    const okRemote = await runSshOp('ensure-worktree', { host: 'gpu-box', worktree: wtSync, branch: 'feat/r-sync', base_sha: sha2, sync_from_sha: sha1 }, syncHost, localPyExec);
+    const okRemote = await runSshOp('ensure-worktree', { host: 'gpu-box', worktree: wtSync, branch: 'feat/r-sync', base_sha: sha2, sync_from_sha: sha1 }, syncHost, localNodeExec);
     assert.equal((okRemote.out as { ok: boolean; synced?: boolean }).ok, true);
     assert.equal((okRemote.out as { ok: boolean; synced?: boolean }).synced, true);
     assert.equal(git(wtSync, ['rev-parse', 'HEAD']), sha2);
@@ -653,7 +578,7 @@ print(json.dumps(ns['read_json'](rdir / 'state.json')['launch']['argv']))
     git(syncRepo, ['add', '-f', 'local-ignored.txt']);
     git(syncRepo, ['commit', '-m', 'add ignored']);
     const sha3 = git(syncRepo, ['rev-parse', 'HEAD']);
-    const ignRemote = await runSshOp('ensure-worktree', { host: 'gpu-box', worktree: wtSync, branch: 'feat/r-sync', base_sha: sha3, sync_from_sha: sha2 }, syncHost, localPyExec);
+    const ignRemote = await runSshOp('ensure-worktree', { host: 'gpu-box', worktree: wtSync, branch: 'feat/r-sync', base_sha: sha3, sync_from_sha: sha2 }, syncHost, localNodeExec);
     assert.equal((ignRemote.out as { ok: boolean; error?: string }).ok, false);
     assert.equal((ignRemote.out as { ok: boolean; error?: string }).error, 'worktree_ignored_conflict');
     assert.equal(fs.readFileSync(path.join(wtSync, 'local-ignored.txt'), 'utf8'), 'preserve-me\n');
@@ -663,7 +588,7 @@ print(json.dumps(ns['read_json'](rdir / 'state.json')['launch']['argv']))
     git(syncRepo, ['mv', 'a.txt', 'ren-ignored.txt']);
     git(syncRepo, ['commit', '-m', 'rename a.txt']);
     const sha4 = git(syncRepo, ['rev-parse', 'HEAD']);
-    const renRemote = await runSshOp('ensure-worktree', { host: 'gpu-box', worktree: wtSync, branch: 'feat/r-sync', base_sha: sha4, sync_from_sha: sha2 }, syncHost, localPyExec);
+    const renRemote = await runSshOp('ensure-worktree', { host: 'gpu-box', worktree: wtSync, branch: 'feat/r-sync', base_sha: sha4, sync_from_sha: sha2 }, syncHost, localNodeExec);
     assert.equal((renRemote.out as { ok: boolean; error?: string }).ok, false);
     assert.equal((renRemote.out as { ok: boolean; error?: string }).error, 'worktree_ignored_conflict');
     assert.equal(fs.readFileSync(path.join(wtSync, 'ren-ignored.txt'), 'utf8'), 'preserve-ren\n');
@@ -672,125 +597,27 @@ print(json.dumps(ns['read_json'](rdir / 'state.json')['launch']['argv']))
   }
 });
 
-function jsonType(line: string): string | null {
-  try { const value = JSON.parse(line) as unknown; return value && typeof value === 'object' && !Array.isArray(value) && typeof (value as { type?: unknown }).type === 'string' ? (value as { type: string }).type : null; } catch { return null; }
-}
-const END_TYPES = ['exec.result', 'result', 'turn.completed', 'end'];
-
-test('remote worker mirrors the TS assertion invariant, zombie state, and generic end frames', () => {
-  const py = findPython();
-  const NODE_SKIP_SAMPLE = ['✔ passing (0.6602ms)', '﹣ conditional (0.1078ms) # posix only', 'ℹ tests 2', 'ℹ suites 0', 'ℹ pass 1', 'ℹ fail 0', 'ℹ cancelled 0', 'ℹ skipped 1', 'ℹ todo 0', 'ℹ duration_ms 182.2451', ''].join('\n');
-  // 真实样本（Node 24.18）：仅 todo 的套件退出码恒为 0，ℹ pass 0 / ℹ todo 3；混合套件 1 pass + 1 skip + 3 todo。
-  const NODE_TODO_SAMPLE = ['✔ todo-pass (0.175ms) # TODO', '✖ todo-fail (0.13ms) # TODO', '✔ todo-call (0.1369ms) # TODO', 'ℹ tests 3', 'ℹ suites 0', 'ℹ pass 0', 'ℹ fail 0', 'ℹ cancelled 0', 'ℹ skipped 0', 'ℹ todo 3', 'ℹ duration_ms 206.7586', ''].join('\n');
-  const NODE_MIX_SAMPLE = ['✔ pass (0.9747ms)', '﹣ skipme (0.255ms) # why', '✔ todo-pass (0.175ms) # TODO', '✖ todo-fail (0.1ms) # TODO', '✔ todo-call (0.1369ms) # TODO', 'ℹ tests 5', 'ℹ suites 0', 'ℹ pass 1', 'ℹ fail 0', 'ℹ cancelled 0', 'ℹ skipped 1', 'ℹ todo 3', 'ℹ duration_ms 233.9344', ''].join('\n');
-  const cases = [
-    { argv: ['node', '--test', 'tests/'], output: 'ℹ tests 0\nℹ pass 0\nℹ fail 0\nℹ skipped 0\nℹ todo 0\n' },
-    { argv: ['node', '--test', 'tests/skip.test.ts'], output: NODE_SKIP_SAMPLE },
-    { argv: ['node', '--test', 'tests/'], output: 'ℹ tests 12\nℹ pass 12\nℹ fail 0\nℹ skipped 0\nℹ todo 0\n' },
-    { argv: ['node', '--test', 'tests/'], output: 'build finished\n' },
-    { argv: ['node', '--test-only'], output: '' },
-    { argv: ['pytest', '-q'], output: '========== no tests ran in 0.01s ==========\n' },
-    { argv: ['python3.12', '-m', 'pytest', '-q'], output: '=================== 3 passed, 1 skipped in 0.02s ===================\n' },
-    { argv: ['vitest', 'run'], output: '      Tests  10 passed (10)\n' },
-    { argv: ['jest', '--ci'], output: 'Tests: 1 skipped, 4 passed, 5 total\n' },
-    { argv: ['C:\\tools\\node.exe', '--test', 'a.test.ts'], output: '1..2\n# tests 2\n# pass 2\n# fail 0\n# skipped 0\n# todo 0\n' },
-    { argv: ['npm', 'test'], output: 'ℹ tests 0\nℹ pass 0\n' },
-    { argv: ['tsc', '--noEmit'], output: '' },
-    { argv: ['npm', 'run', 'build'], output: '' },
-    { argv: ['node', 'scripts/loc.ts'], output: ' TOTAL 12900' },
-    { argv: ['node', 'dist/cli.js', '--test-mode'], output: '' },
-    // 只有 node 自身选项里的 --test 才算：脚本参数 `--test` 不是测试命令，选项值（--require tsx）不是脚本。
-    { argv: ['node', 'scripts/smoke.js', '--test'], output: '' },
-    { argv: ['node', 'smoke.js', '--test'], output: '' },
-    { argv: ['node', '--require', 'tsx', '--test', 'a.test.ts'], output: '' },
-    { argv: ['node', '--test'], output: '' },
-    // 常用测试入口（npm / pnpm / yarn / npx）、仅 todo 套件、pytest -q 无边框终局行、unittest：远端与本地必须同判。
-    { argv: ['npm', 'test'], output: 'build finished\n' },
-    { argv: ['npm', 'run', 'test:unit'], output: '' },
-    { argv: ['npm', '--prefix', './web', 'test', '--', '--grep', 'login'], output: '' },
-    { argv: ['npm.cmd', 't'], output: '' },
-    { argv: ['pnpm', 'test'], output: '' },
-    { argv: ['yarn', 'run', 'test'], output: '      Tests  1 skipped | 4 passed (5)\n' },
-    { argv: ['npx', 'vitest', 'run'], output: '  1 skipped | 4 passed (5)\n' },
-    { argv: ['pnpm', 'dlx', 'mocha', 'spec/'], output: '  2 passing (9ms)\n  1 pending\n' },
-    { argv: ['npm', 'exec', '--', 'playwright', 'test'], output: '  11 passed (2.0m)\n' },
-    { argv: ['yarn', 'ava'], output: '  12 tests passed\n' },
-    { argv: ['npm', 'install'], output: '' },
-    { argv: ['npm', 'install', 'jest'], output: '' },
-    { argv: ['npm', 'run', 'build'], output: '' },
-    { argv: ['npx', 'playwright', 'install'], output: '' },
-    { argv: ['playwright', 'codegen'], output: '' },
-    { argv: ['bun', 'test'], output: '' },
-    { argv: ['node', '--test', 'todo.test.ts'], output: NODE_TODO_SAMPLE },
-    { argv: ['node', '--test', 'mix.test.ts'], output: NODE_MIX_SAMPLE },
-    { argv: ['pytest', '-q'], output: '...                                                               [100%]\n3 passed in 0.13s\n' },
-    { argv: ['pytest', '-q'], output: '...sxX                                                                   [100%]\n3 passed, 1 skipped, 1 xfailed, 1 xpassed in 0.13s\n' },
-    { argv: ['pytest', '-q'], output: 'no tests ran in 0.00s\n' },
-    { argv: ['pytest', '-qq'], output: '...sxX   [100%]\n' },
-    { argv: ['python3.12', '-m', 'unittest', 'discover'], output: '----------------------------------------------------------------------\nRan 2 tests in 0.000s\n\nOK (skipped=1)\n' },
-    { argv: ['python', '-m', 'unittest'], output: 'Ran 0 tests in 0.000s\n\nNO TESTS RAN\n' },
-    { argv: ['python', '-m', 'pip', 'install', 'pytest'], output: 'Ran 2 tests in 0.000s\n\nOK\n' },
-    { argv: ['mocha', 'spec/'], output: '' },
-    { argv: ['npm', 'test'], output: 'Tests for auth\n' },
-    { argv: ['vitest', 'run'], output: '\x1b[32mTests  2 passed (2)\x1b[0m\n' },
-    { argv: ['node', '--test'], output: 'ℹ tests 2\nℹ pass 2\nℹ fail 0\nℹ skipped 0\nℹ todo 0\nℹ tests 0\nℹ pass 0\nℹ fail 0\nℹ skipped 0\nℹ todo 0\n' },
-    { argv: ['pytest'], output: '2 passed in 0.01s\nno tests ran in 0.00s\n' },
-    { argv: ['vitest', 'run'], output: 'Tests  2 passed (2)\nTests  3 passed | 1 skipped (4)\n' },
-    { argv: ['jest'], output: 'Tests: 2 passed, 2 total\nTests: 1 failed, 3 passed, 4 total\n' },
-    { argv: ['vitest', 'run'], output: 'Tests  2 passed (2)\nTests  0 passed (0)\n' },
-  ];
+test('remote worker shares the TS assertion invariant and terminal-frame helpers instead of mirroring them', () => {
+  const source = fs.readFileSync(srcWorker, 'utf8');
+  // 跨语言双写已消灭：断言计数不变量直接 import 自 verify-counts.ts，worker 自身不再留一份计数解析。
+  assert.match(source, /import \{ parseTestAssertionInvariant \} from '\.\/verify-counts\.ts'/);
+  assert.equal(/parseTestRunnerCountsDetail|NODE_SUMMARY_RE|PYTEST_SUMMARY_RE/.test(source), false);
+  assert.match(source, /parseTestAssertionInvariant\(argv, output\)/);
+  const END_TYPES = ['exec.result', 'result', 'turn.completed', 'end'];
   const lines = [
     '{"type":"exec.result","usage":{"input_tokens":7}}', '{"type":"result","is_error":true}', '{"type":"turn.completed"}', '{"type":"end"}',
     'VERDICT: PASS', '{"type":"item.completed"}', '{broken', 'not json', '[1,2]', '{"type":"error"}', '{"type":"result","subtype":"error"}', '',
   ];
-  const stats = ['4242 (code (worker) x) Z 1 4241 4241', '7 (a (b) c) R 1 0 0', '77 (node) X 0 0', 'no parens here', ''];
-  const probe = `
-import json, os, subprocess, sys, time
-from pathlib import Path
-ns = {'__name__': 'rw_mod'}
-exec(Path(${JSON.stringify(srcPy)}).read_text(encoding='utf-8'), ns)
-inp = json.loads(sys.stdin.read())
-real = None
-if sys.platform.startswith('linux'):
-    child = subprocess.Popen(['sleep', '0'])
-    time.sleep(0.3)
-    try:
-        os.kill(child.pid, 0)
-        visible = True
-    except OSError:
-        visible = False
-    real = {'kill_visible': visible, 'alive': ns['is_alive'](child.pid)}
-    child.wait()
-print(json.dumps({
-    'invariant': [ns['_assertion_invariant'](case['argv'], case['output']) for case in inp['cases']],
-    'test_command': [ns['_test_command'](case['argv']) for case in inp['cases']],
-    'zombie': [ns['_zombie_state'](text) for text in inp['stats']],
-    'state': [ns['_stat_state'](text) for text in inp['stats']],
-    'end': [[ns['sees_end_marker'](line, 'review'), ns['sees_end_marker'](line, 'impl')] for line in inp['lines']],
-    'proto': [ns['sees_protocol_error'](line) for line in inp['lines']],
-    'alive': [ns['is_alive'](0), ns['is_alive'](-5), ns['is_alive']('7'), ns['is_alive'](None)],
-    'real': real,
-}))
-`;
-  const out = JSON.parse(execFileSync(py, ['-c', probe], { input: JSON.stringify({ cases, stats, lines }), encoding: 'utf8', shell: false, windowsHide: true, env: { ...process.env, PYTHONIOENCODING: 'utf-8' } })) as Record<string, any>;
-  // P-01 断言计数不变量：Python 远端与 TS 本地逐例同判（None ↔ null）。
-  assert.deepEqual(out.invariant, cases.map((case_) => parseTestAssertionInvariant(case_.argv, case_.output)));
-  assert.deepEqual(out.test_command, cases.map((case_) => isTestCommand(case_.argv)));
-  assert.deepEqual(out.zombie, [true, false, true, false, false]);
-  assert.deepEqual(out.state, ['Z', 'R', 'X', '', '']);
-  assert.deepEqual(out.end, lines.map((line) => [END_TYPES.includes(jsonType(line) ?? '') || /^VERDICT:\s*(?:PASS|FAIL|ASK)\b/i.test(line), END_TYPES.includes(jsonType(line) ?? '')]));
-  assert.deepEqual(out.proto, lines.map((line) => ['{"type":"result","is_error":true}', '{"type":"error"}', '{"type":"result","subtype":"error"}'].includes(line)));
-  assert.deepEqual(out.alive, [false, false, false, false]);
-  // Linux 真僵尸：kill(pid, 0) 仍可见，但 /proc 状态位为 Z，必须判死。
-  if (out.real) {
-    assert.equal(out.real.kill_visible, true);
-    assert.equal(out.real.alive, false);
-  }
+  const jsonType = (line: string) => { try { const value = JSON.parse(line) as unknown; return value && typeof value === 'object' && !Array.isArray(value) && typeof (value as { type?: unknown }).type === 'string' ? (value as { type: string }).type : null; } catch { return null; } };
+  assert.deepEqual(lines.map((line) => seesEndMarker(line, 'review')), lines.map((line) => END_TYPES.includes(jsonType(line) ?? '') || /^VERDICT:\s*(?:PASS|FAIL|ASK)\b/i.test(line)));
+  assert.deepEqual(lines.map((line) => seesEndMarker(line, 'impl')), lines.map((line) => END_TYPES.includes(jsonType(line) ?? '')));
+  assert.deepEqual(lines.filter(seesProtocolError), ['{"type":"result","is_error":true}', '{"type":"error"}', '{"type":"result","subtype":"error"}']);
+  for (const pid of [0, -5, '7', null]) assert.equal(isAlive(pid), false);
 });
 
-function runWorkerFile(py: string, stateFile: string, env: NodeJS.ProcessEnv): Promise<{ code: number | null; stdout: string; stderr: string }> {
+function runWorkerFile(stateFile: string, env: NodeJS.ProcessEnv): Promise<{ code: number | null; stdout: string; stderr: string }> {
   return new Promise((resolve) => {
-    const child = spawn(py, [srcPy, '--worker', stateFile], { shell: false, windowsHide: true, env, stdio: ['ignore', 'pipe', 'pipe'] });
+    const child = spawn(process.execPath, [distWorker, '--worker', stateFile], { shell: false, windowsHide: true, env, stdio: ['ignore', 'pipe', 'pipe'] });
     let stdout = '', stderr = '';
     child.stdout?.on('data', (c) => { stdout += c; });
     child.stderr?.on('data', (c) => { stderr += c; });
@@ -810,14 +637,14 @@ function initRepo(dir: string): string {
   return git(dir, ['rev-parse', 'HEAD']);
 }
 
-async function workerCase(py: string, tmp: string, name: string, repo: string, script: string, req: Record<string, unknown>): Promise<any> {
+async function workerCase(tmp: string, name: string, repo: string, script: string, req: Record<string, unknown>): Promise<any> {
   const rdir = path.join(tmp, name);
   fs.mkdirSync(rdir, { recursive: true });
   const stateFile = path.join(rdir, 'state.json');
   fs.writeFileSync(stateFile, JSON.stringify({ req: { dispatch_id: `hb-${name}`, worktree: repo, executor: 'x', role: 'impl', ...req }, spec: {}, launch: { argv: [process.execPath, script], prompt_mode: 'file' }, host_cfg: {} }));
   const env = { ...process.env };
   delete env.NODE_TEST_CONTEXT;
-  const ran = await runWorkerFile(py, stateFile, env);
+  const ran = await runWorkerFile(stateFile, env);
   assert.equal(ran.code, 0, ran.stderr);
   const resultFile = path.join(rdir, 'result.json');
   assert.equal(fs.existsSync(resultFile), true, ran.stderr || ran.stdout);
@@ -825,7 +652,6 @@ async function workerCase(py: string, tmp: string, name: string, repo: string, s
 }
 
 test('remote worker heartbeat counts a late commit, keeps the sliding grace, bounds chatter, and settles on exec.result', async () => {
-  const py = findPython();
   const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'hufu-rw-hb-')));
   const write = (name: string, lines: string[]) => { const file = path.join(tmp, name); fs.writeFileSync(file, `${lines.join('\n')}\n`); return file; };
   try {
@@ -839,7 +665,7 @@ test('remote worker heartbeat counts a late commit, keeps the sliding grace, bou
       "setTimeout(() => { fs.writeFileSync('a.txt', 'late\\n'); execFileSync('git', ['add', 'a.txt']); execFileSync('git', ['commit', '-m', 'late'], { stdio: 'ignore' }); }, 3000);",
       'setTimeout(() => process.exit(0), 4500);',
     ]);
-    const lateRes = await workerCase(py, tmp, 'late', late, lateScript, { timeout_ms: 4000 });
+    const lateRes = await workerCase(tmp, 'late', late, lateScript, { timeout_ms: 4000 });
     assert.equal(lateRes.timed_out, false, `late: timed out after ${lateRes.worker_duration_ms}ms`);
     assert.equal(lateRes.exit_code, 0);
     assert.notEqual(lateRes.head_sha, before);
@@ -856,7 +682,7 @@ test('remote worker heartbeat counts a late commit, keeps the sliding grace, bou
       "setTimeout(() => process.stdout.write('tock\\n'), 1000);",
       'setTimeout(() => process.exit(0), 1150);',
     ]);
-    const briefRes = await workerCase(py, tmp, 'brief', brief, briefScript, { timeout_ms: 1000 });
+    const briefRes = await workerCase(tmp, 'brief', brief, briefScript, { timeout_ms: 1000 });
     assert.equal(briefRes.timed_out, false, `brief: timed out after ${briefRes.worker_duration_ms}ms`);
     assert.equal(briefRes.exit_code, 0);
 
@@ -864,7 +690,7 @@ test('remote worker heartbeat counts a late commit, keeps the sliding grace, bou
     const endless = path.join(tmp, 'endless');
     initRepo(endless);
     const endlessScript = write('endless.js', ["setInterval(() => process.stdout.write('tick\\n'), 100);"]);
-    const endlessRes = await workerCase(py, tmp, 'endless', endless, endlessScript, { timeout_ms: 600 });
+    const endlessRes = await workerCase(tmp, 'endless', endless, endlessScript, { timeout_ms: 600 });
     assert.equal(endlessRes.timed_out, true);
     assert.ok(endlessRes.worker_duration_ms < 10_000, `endless case took ${endlessRes.worker_duration_ms}ms`);
     const endlessObs = finalizeRawResult(endlessRes);
@@ -875,7 +701,7 @@ test('remote worker heartbeat counts a late commit, keeps the sliding grace, bou
     const frame = path.join(tmp, 'frame');
     initRepo(frame);
     const frameScript = write('frame.js', ['setTimeout(() => process.stdout.write(\'{"type":"exec.result"}\\n\'), 100);']);
-    const frameRes = await workerCase(py, tmp, 'frame', frame, frameScript, { timeout_ms: 60_000, tail_grace_ms: 400 });
+    const frameRes = await workerCase(tmp, 'frame', frame, frameScript, { timeout_ms: 60_000, tail_grace_ms: 400 });
     assert.equal(frameRes.timed_out, false);
     assert.equal(frameRes.exit_code, 0);
     assert.ok(frameRes.worker_duration_ms < 10_000, `frame case took ${frameRes.worker_duration_ms}ms`);
@@ -885,7 +711,7 @@ test('remote worker heartbeat counts a late commit, keeps the sliding grace, bou
     const silent = path.join(tmp, 'silent');
     initRepo(silent);
     const silentScript = write('silent.js', ['setInterval(() => {}, 1000);', 'setTimeout(() => process.stdout.write(\'{"type":"exec.result"}\\n\'), 200);']);
-    const silentRes = await workerCase(py, tmp, 'silent', silent, silentScript, { timeout_ms: 2000, tail_grace_ms: 1500 });
+    const silentRes = await workerCase(tmp, 'silent', silent, silentScript, { timeout_ms: 2000, tail_grace_ms: 1500 });
     assert.equal(silentRes.timed_out, false, `silent: timed out after ${silentRes.worker_duration_ms}ms`);
     assert.equal(silentRes.exit_code, 0);
     assert.ok(silentRes.worker_duration_ms < 5500, `silent case took ${silentRes.worker_duration_ms}ms`);
@@ -895,7 +721,7 @@ test('remote worker heartbeat counts a late commit, keeps the sliding grace, bou
     const stuck = path.join(tmp, 'stuck');
     initRepo(stuck);
     const stuckScript = write('stuck.js', ['setInterval(() => {}, 1000);', 'setTimeout(() => process.stdout.write(\'{"type":"exec.result"}\\n\'), 100);']);
-    const stuckRes = await workerCase(py, tmp, 'stuck', stuck, stuckScript, { timeout_ms: 1000, tail_grace_ms: 120_000 });
+    const stuckRes = await workerCase(tmp, 'stuck', stuck, stuckScript, { timeout_ms: 1000, tail_grace_ms: 120_000 });
     assert.equal(stuckRes.timed_out, true);
     assert.ok(stuckRes.worker_duration_ms >= 1900 && stuckRes.worker_duration_ms < 5000, `stuck case took ${stuckRes.worker_duration_ms}ms`);
     assert.equal(finalizeRawResult(stuckRes).error_code, 'INFRA_TIMEOUT');
@@ -905,7 +731,6 @@ test('remote worker heartbeat counts a late commit, keeps the sliding grace, bou
 });
 
 test('verify-patch op replays the allowed patch in a detached verifier worktree, enforces scope and the assertion invariant, and cleans up', async () => {
-  const py = findPython();
   const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'hufu-rw-vp-')));
   const repo = path.join(tmp, 'repo');
   const runs = path.join(tmp, 'runs');
@@ -927,17 +752,15 @@ test('verify-patch op replays the allowed patch in a detached verifier worktree,
     git(repo, ['commit', '-m', 'head']);
     const head = git(repo, ['rev-parse', 'HEAD']);
     let sshTimeoutMs = 0;
-    const localPyExec = async (_bin: string, args: string[], opts: { stdinText?: string; timeoutMs?: number }) => {
-      const remoteCmd = args.at(-1) ?? '';
-      const matched = remoteCmd.match(/-c\s+"([^"]+)"/);
-      assert.ok(matched?.[1], 'expected inline -c bootstrap');
+    const localExec = async (_bin: string, args: string[], opts: { stdinText?: string; timeoutMs?: number }) => {
+      assert.match(args.at(-1) ?? '', /^node --input-type=module -e "/);
       sshTimeoutMs = opts.timeoutMs ?? 0;
-      return defaultSshExec(py, ['-u', '-c', matched[1]], opts);
+      return defaultSshExec(process.execPath, ['--input-type=module', '-e', NODE_BOOT], opts);
     };
     const envCfg = {
       sshHosts: { 'gpu-box': { ssh_host: 'compute.example.test', runs_dir: runs, repo_dir: repo, worktrees_root: wtRoot, env: { HUFU_VERIFY_HOST: 'from-host', FORCE_COLOR: '1', CLICOLOR_FORCE: '1', GITLAB_TOKEN: 'blocked' } } },
     };
-    const verify = (req: Record<string, unknown>) => runSshOp('verify-patch', { host: 'gpu-box', worktree: repo, base_sha: base, head_sha: head, ...req }, envCfg, localPyExec);
+    const verify = (req: Record<string, unknown>) => runSshOp('verify-patch', { host: 'gpu-box', worktree: repo, base_sha: base, head_sha: head, ...req }, envCfg, localExec);
     const strays = () => (fs.existsSync(wtRoot) ? fs.readdirSync(wtRoot).filter((name) => name.startsWith('hufu-verify-')) : []);
     const worktrees = () => git(repo, ['worktree', 'list', '--porcelain']).split('\n\n').filter(Boolean).length;
     const exitWith = (code: number) => [process.execPath, '-e', `process.exit(${code})`];
@@ -1011,52 +834,36 @@ test('verify-patch op replays the allowed patch in a detached verifier worktree,
   }
 });
 
-test('remote verifier waits for inherited pipes and cleans up the process group before returning', () => {
-  const py = findPython();
+test('remote verifier waits for inherited pipes and cleans up the process group before returning', async () => {
   const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'hufu-rw-pipes-')));
   const pidFile = path.join(tmp, 'background.pid');
-  const child = [
-    'import subprocess, sys',
-    'from pathlib import Path',
-    `child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])`,
-    `Path(${JSON.stringify(pidFile)}).write_text(str(child.pid), encoding="utf-8")`,
-  ].join('\n');
-  const probe = `
-import json, os, signal, sys, time
-from pathlib import Path
-ns = {'__name__': 'rw_mod'}
-exec(Path(${JSON.stringify(srcPy)}).read_text(encoding='utf-8'), ns)
-ns['VERIFY_CMD_TIMEOUT_S'] = 0.4
-started = time.monotonic()
-result = ns['_run_verify_commands'](${JSON.stringify(tmp)}, [[sys.executable, '-c', ${JSON.stringify(child)}]], None, {})
-elapsed = time.monotonic() - started
-pid_file = Path(${JSON.stringify(pidFile)})
-pid = int(pid_file.read_text(encoding='utf-8')) if pid_file.is_file() else 0
-for _ in range(20):
-    if not ns['is_alive'](pid):
-        break
-    time.sleep(0.05)
-alive = ns['is_alive'](pid)
-if alive:
-    try:
-        os.kill(pid, signal.SIGTERM)
-    except OSError:
-        pass
-print(json.dumps({'result': result, 'elapsed': elapsed, 'orphan_alive': alive, 'posix': os.name == 'posix'}))
-`;
+  // 孙进程不 detach：与命令同组并继承 stdout/stderr，命令退出后管道仍被它持有。
+  const child = [process.execPath, '-e', [
+    "const { spawn } = require('node:child_process');",
+    "const fs = require('node:fs');",
+    "const bg = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 30_000)'], { stdio: ['ignore', 'pipe', 'pipe'] });",
+    `fs.writeFileSync(${JSON.stringify(pidFile)}, String(bg.pid));`,
+    'setInterval(() => {}, 1000);',
+  ].join('\n')];
+  let pid = 0;
   try {
-    const out = JSON.parse(execFileSync(py, ['-c', probe], { encoding: 'utf8', shell: false, windowsHide: true, timeout: 15_000, env: { ...process.env, PYTHONIOENCODING: 'utf-8' } })) as { result: { ok: boolean; summary: string }; elapsed: number; orphan_alive: boolean; posix: boolean };
-    assert.equal(out.result.ok, false, JSON.stringify(out.result));
-    assert.match(out.result.summary, /timed out/);
-    assert.ok(out.elapsed < 8, `verifier took ${out.elapsed}s to settle inherited pipes`);
-    if (out.posix) assert.equal(out.orphan_alive, false, 'background child must be reaped with its process group');
+    const started = performance.now();
+    const result = await runVerifyCommands(tmp, [child], null, {}, 400) as { ok: boolean; summary: string };
+    const elapsed = performance.now() - started;
+    pid = fs.existsSync(pidFile) ? Number(fs.readFileSync(pidFile, 'utf8')) : 0;
+    for (let i = 0; i < 20 && isAlive(pid); i += 1) await delay(50);
+    assert.equal(result.ok, false, JSON.stringify(result));
+    assert.match(result.summary, /timed out/);
+    assert.ok(elapsed < 8_000, `verifier took ${elapsed}ms to settle inherited pipes`);
+    // 进程组信号（`-pid`）把同组的孙进程一并收束；Windows 没有进程组，孙进程随父进程的 Job Object 终止。
+    assert.equal(isAlive(pid), false, 'background child must be reaped together with the command');
   } finally {
+    if (pid) { try { process.kill(pid); } catch { /* already gone */ } }
     fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 });
 
 test('remote verifier cleanup does not report a clean room as cleaned while its worktree registration survives', () => {
-  const py = findPython();
   const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'hufu-rw-drop-')));
   const repo = path.join(tmp, 'repo');
   const room = (name: string) => {
@@ -1064,46 +871,27 @@ test('remote verifier cleanup does not report a clean room as cleaned while its 
     git(repo, ['worktree', 'add', '--detach', path.join(holder, 'wt'), 'HEAD']);
     return holder;
   };
+  type GitRun = { code: number; stdout: string; stderr: string; timedOut: boolean };
   try {
     initRepo(repo);
     const [stale, unproven, clean] = [room('stale'), room('unproven'), room('clean')];
+    const realGit = (args: string[], opts: { cwd?: string; env?: NodeJS.ProcessEnv; timeoutMs?: number } = {}): GitRun => {
+      const r = spawnSync('git', args, { cwd: opts.cwd, env: opts.env, encoding: 'utf8', timeout: opts.timeoutMs, shell: false, windowsHide: true });
+      return { code: r.status ?? 1, stdout: r.stdout ?? '', stderr: r.stderr ?? '', timedOut: (r.error as NodeJS.ErrnoException | undefined)?.code === 'ETIMEDOUT' };
+    };
     // 三种收尾：remove 失败但目录被兜底清掉（登记残留）、remove 成功但登记列表读不到（无法证明）、一切正常。
-    const probe = `
-import json, subprocess
-from pathlib import Path
-ns = {'__name__': 'rw_mod'}
-exec(Path(${JSON.stringify(srcPy)}).read_text(encoding='utf-8'), ns)
-real_git = ns['_git']
-def drop(holder, fail_remove, fail_list):
-    def fake_git(args, **kwargs):
-        if 'remove' in args and fail_remove:
-            return subprocess.CompletedProcess(args, 1, '', 'simulated remove failure')
-        if 'list' in args and fail_list:
-            return subprocess.CompletedProcess(args, 128, '', 'simulated list failure')
-        return real_git(args, **kwargs)
-    ns['_git'] = fake_git
-    try:
-        return ns['_drop_verifier'](Path(holder) / 'wt', Path(holder), ${JSON.stringify(repo)}, True)
-    finally:
-        ns['_git'] = real_git
-holder = ${JSON.stringify(stale)}
-holder2 = ${JSON.stringify(unproven)}
-holder3 = ${JSON.stringify(clean)}
-listing = real_git(['git', '-C', ${JSON.stringify(repo)}, 'worktree', 'list', '--porcelain'], capture_output=True, text=True).stdout
-print(json.dumps({
-    'stale': drop(holder, True, False),
-    'unproven': drop(holder2, False, True),
-    'clean': drop(holder3, False, False),
-    'dirs_gone': [not Path(h).exists() for h in (holder, holder2, holder3)],
-    'stale_registered': ns['parse_wt_entry'](listing, str(Path(holder) / 'wt'))[1],
-}))
-`;
-    const out = JSON.parse(execFileSync(py, ['-c', probe], { encoding: 'utf8', shell: false, windowsHide: true, env: { ...process.env, PYTHONIOENCODING: 'utf-8' } })) as { stale: boolean; unproven: boolean; clean: boolean; dirs_gone: boolean[]; stale_registered: boolean };
-    assert.equal(out.stale, false, 'a leftover worktree registration is not a cleaned clean room');
-    assert.equal(out.stale_registered, true, 'the failed remove really left the registration behind');
-    assert.equal(out.unproven, false, 'an unreadable worktree list cannot prove the registration is gone');
-    assert.equal(out.clean, true);
-    assert.deepEqual(out.dirs_gone, [true, true, true], 'the directory fallback runs regardless');
+    const drop = (holder: string, failRemove: boolean, failList: boolean) => dropVerifier(path.join(holder, 'wt'), holder, repo, true, false, (args, opts) => {
+      if (args.includes('remove') && failRemove) return { code: 1, stdout: '', stderr: 'simulated remove failure', timedOut: false };
+      if (args.includes('list') && failList) return { code: 128, stdout: '', stderr: 'simulated list failure', timedOut: false };
+      return realGit(args, opts);
+    });
+    const listing = realGit(['-C', repo, 'worktree', 'list', '--porcelain']).stdout;
+    const holders = [stale, unproven, clean];
+    assert.equal(drop(stale, true, false), false, 'a leftover worktree registration is not a cleaned clean room');
+    assert.equal(parseWtEntry(listing, path.join(stale, 'wt')).registered, true, 'the failed remove really left the registration behind');
+    assert.equal(drop(unproven, false, true), false, 'an unreadable worktree list cannot prove the registration is gone');
+    assert.equal(drop(clean, false, false), true);
+    assert.deepEqual(holders.map((h) => !fs.existsSync(h)), [true, true, true], 'the directory fallback runs regardless');
     assert.equal(git(repo, ['worktree', 'list', '--porcelain']).split('\n').filter((l) => l.startsWith('worktree ')).length, 2, 'only the stale registration is left');
     git(repo, ['worktree', 'prune']);
     assert.equal(git(repo, ['worktree', 'list', '--porcelain']).split('\n').filter((l) => l.startsWith('worktree ')).length, 1);

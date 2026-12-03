@@ -10,13 +10,24 @@ import { HufuEngine } from '../src/engine.ts';
 import { redactInlineDiff } from '../src/env.ts';
 import { HufuStore } from '../src/store.ts';
 import { loadConfig, type DispatchObservation, type DispatchRequest, type HufuConfig, type RunnerAdapter } from '../src/types.ts';
-import { runSshOp, defaultSshExec } from '../src/ssh-runner.ts';
+import { REMOTE_BOOT, runSshOp, defaultSshExec } from '../src/ssh-runner.ts';
 
 // 经 runSshOp('start') 的用例断言的是远端侧收尾产物，而远端收尾脚本就是打包产物 dist/ssh-runner.mjs 本身；
 // 净室裁判工作树（基于 base 的 detached 检出）里没有 dist（被 gitignore），缺失时先按项目构建脚本自建一次（约 1s，产物同样落在被忽略的 dist/）。
 if (!fs.existsSync(path.join(process.cwd(), 'dist', 'ssh-runner.mjs'))) {
   execFileSync(process.execPath, [path.join(process.cwd(), 'scripts', 'build.ts')], { stdio: 'ignore', shell: false, windowsHide: true });
 }
+
+/** 把 ssh 命令行里的 Node 引导器交给本机 node 执行、stdin 原样转发，模拟一台远端执行机（dist/remote-worker.mjs）。 */
+const NODE_BOOT = REMOTE_BOOT.match(/^node --input-type=module -e "([\s\S]+)"$/)?.[1] ?? '';
+assert.ok(NODE_BOOT, 'ssh-runner must bootstrap the remote worker through node --input-type=module -e');
+if (!fs.existsSync(path.join(process.cwd(), 'dist', 'remote-worker.mjs'))) {
+  execFileSync(process.execPath, [path.join(process.cwd(), 'scripts', 'build.ts')], { stdio: 'ignore', shell: false, windowsHide: true });
+}
+const remoteNodeExec = async (_bin: string, args: string[], opts: { stdinText?: string; timeoutMs?: number }) => {
+  assert.match(args.at(-1) ?? '', /^node --input-type=module -e "/);
+  return defaultSshExec(process.execPath, ['--input-type=module', '-e', NODE_BOOT], opts);
+};
 
 function git(cwd: string, args: string[]): string {
   return execFileSync('git', args, { cwd, encoding: 'utf8', shell: false }).trim();
@@ -446,7 +457,8 @@ test('v0.2.4 ssh-runner builds short BatchMode stdin bootstrap, enforces safety,
     const mockExec = async (bin: string, args: string[], opts: { stdinText?: string }) => {
       calls.push({ bin, args, stdinText: opts.stdinText });
       const payload = JSON.parse(opts.stdinText ?? '{}') as { op: string; script?: string };
-      assert.ok((payload.script ?? '').includes('run_worker'));
+      // 推送的是压缩后的打包文本：以稳定字面量认它，不依赖被压缩改写的函数名。
+      assert.ok((payload.script ?? '').includes('hufu_raw_result') && (payload.script ?? '').includes('--worker'));
       if (payload.op === 'start') return { code: 0, stdout: JSON.stringify({ schema_version: 1, dispatch_id: 'd1', remote: 'alive', kind: 'started' }), stderr: '' };
       if (payload.op === 'inspect') return { code: 0, stdout: JSON.stringify({ clean: false, missing: true, head_sha: null, stash_count: -1, extra_ignored: [], status_text: 'missing worktree' }), stderr: '' };
       if (payload.op === 'is-ancestor') return { code: 0, stdout: JSON.stringify({ is_ancestor: true }), stderr: '' };
@@ -496,11 +508,7 @@ test('v0.2.4 ssh-runner builds short BatchMode stdin bootstrap, enforces safety,
   }
 });
 
-test('v0.2.5 REMOTE_PY handles colon dispatch_id across start, status, and cancel', async () => {
-  const pyBin = (['python3', 'python'] as const).find((b) => {
-    try { execFileSync(b, ['--version'], { stdio: 'ignore', shell: false }); return true; } catch { return false; }
-  });
-  assert.ok(pyBin, 'python3/python required for REMOTE_PY runtime verification');
+test('v0.2.5 REMOTE_WORKER handles colon dispatch_id across start, status, and cancel', async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'hufu-py-colon-'));
   try {
     const wt = path.join(root, 'wt');
@@ -517,14 +525,9 @@ test('v0.2.5 REMOTE_PY handles colon dispatch_id across start, status, and cance
       sshHosts: { 'gpu-box': { ssh_host: 'compute.example.internal', runs_dir: runsDir, timeout_ms: 1500 } },
       executors: { 'coder-b': { command: process.execPath, args: ['-e', 'setTimeout(()=>{}, 30000)'], prompt_mode: 'stdin' as const, env: { LEAK_PROBE: 'probe-secret-value' } } },
     };
-    const localPyExec = async (_bin: string, args: string[], opts: { stdinText?: string; timeoutMs?: number }) => {
-      const remoteCmd = args[args.length - 1] ?? '';
-      const m = remoteCmd.match(/-c\s+"([^"]+)"/);
-      assert.ok(m?.[1], 'expected inline -c bootstrap');
-      return defaultSshExec(pyBin, ['-u', '-c', m[1]!], opts);
-    };
+    const localNodeExec = remoteNodeExec;
 
-    const st = await runSshOp('start', { dispatch_id: did, host: 'gpu-box', worktree: wt, branch: 'feat/x', prompt_path: promptPath, context_path: ctxPath, receipt_path: receiptPath, executor: 'coder-b', role: 'impl' }, envCfg, localPyExec);
+    const st = await runSshOp('start', { dispatch_id: did, host: 'gpu-box', worktree: wt, branch: 'feat/x', prompt_path: promptPath, context_path: ctxPath, receipt_path: receiptPath, executor: 'coder-b', role: 'impl' }, envCfg, localNodeExec);
     assert.equal(st.code, 0);
     assert.equal((st.out as { remote: string }).remote, 'alive');
     const hash16 = (s: string) => crypto.createHash('sha256').update(s, 'utf8').digest('hex').slice(0, 16);
@@ -542,11 +545,11 @@ test('v0.2.5 REMOTE_PY handles colon dispatch_id across start, status, and cance
     assert.equal(promptOut.includes(ctxPath), false);
     assert.notEqual(hash16('A:B'), hash16('A_B'));
 
-    const probe = await runSshOp('status', { dispatch_id: did, host: 'gpu-box', receipt_path: receiptPath }, envCfg, localPyExec);
+    const probe = await runSshOp('status', { dispatch_id: did, host: 'gpu-box', receipt_path: receiptPath }, envCfg, localNodeExec);
     assert.equal(probe.code, 0);
     assert.equal(['alive', 'dead'].includes((probe.out as { remote: string }).remote), true);
 
-    const can = await runSshOp('cancel', { dispatch_id: did, host: 'gpu-box', receipt_path: receiptPath }, envCfg, localPyExec);
+    const can = await runSshOp('cancel', { dispatch_id: did, host: 'gpu-box', receipt_path: receiptPath }, envCfg, localNodeExec);
     assert.equal(can.code, 0);
     assert.equal((can.out as { remote: string }).remote, 'dead');
 
@@ -571,24 +574,24 @@ test('v0.2.5 REMOTE_PY handles colon dispatch_id across start, status, and cance
     };
     const revPrompt = path.join(root, 'rev-prompt.md');
     fs.writeFileSync(revPrompt, '# Review Ticket\n');
-    const stRev = await runSshOp('start', { dispatch_id: revDid, host: 'gpu-box', worktree: gitWt, branch: 'feat/x', prompt_path: revPrompt, receipt_path: receiptPath, executor: 'reviewer-a', role: 'review', base_sha: baseRev, head_sha: headRev }, inlineCfg, localPyExec);
+    const stRev = await runSshOp('start', { dispatch_id: revDid, host: 'gpu-box', worktree: gitWt, branch: 'feat/x', prompt_path: revPrompt, receipt_path: receiptPath, executor: 'reviewer-a', role: 'review', base_sha: baseRev, head_sha: headRev }, inlineCfg, localNodeExec);
     assert.equal(stRev.code, 0);
     const revDir = path.join(runsDir, `${revDid.replace(/[^A-Za-z0-9._-]/g, '_').replace(/^[._]+|[._]+$/g, '').slice(0, 64)}_${hash16(revDid)}`);
     const inlinePrompt = fs.readFileSync(path.join(revDir, 'prompt.txt'), 'utf8');
     assert.match(inlinePrompt, /## Inline Diff/);
     assert.match(inlinePrompt, /diff truncated at 1024 bytes/);
     assert.equal(inlinePrompt.includes('INLINE_END_MARKER'), false);
-    await runSshOp('cancel', { dispatch_id: revDid, host: 'gpu-box', receipt_path: receiptPath }, inlineCfg, localPyExec);
+    await runSshOp('cancel', { dispatch_id: revDid, host: 'gpu-box', receipt_path: receiptPath }, inlineCfg, localNodeExec);
 
     // Inline review fails closed if base_sha object does not exist on remote worktree
-    const badInline = await runSshOp('start', { dispatch_id: `${revDid}-bad`, host: 'gpu-box', worktree: gitWt, branch: 'feat/x', prompt_path: revPrompt, receipt_path: receiptPath, executor: 'reviewer-a', role: 'review', base_sha: '0'.repeat(40), head_sha: headRev }, inlineCfg, localPyExec);
+    const badInline = await runSshOp('start', { dispatch_id: `${revDid}-bad`, host: 'gpu-box', worktree: gitWt, branch: 'feat/x', prompt_path: revPrompt, receipt_path: receiptPath, executor: 'reviewer-a', role: 'review', base_sha: '0'.repeat(40), head_sha: headRev }, inlineCfg, localNodeExec);
     assert.equal(badInline.code, 0);
     assert.equal((badInline.out as { remote: string; error_code?: string }).remote, 'dead');
     assert.equal((badInline.out as { error_code?: string }).error_code, 'SPAWN_FAIL');
 
     // Simulate Windows backslash context_path passed in prompt_text -> rewritten cleanly to remote path
     const winCtx = 'D:\\Code\\proj\\.git\\hufu\\runs\\r1\\context.json';
-    const winRes = await localPyExec('ssh', ['--', 'gpu-box', `python3 -u -c "import json,sys;getattr(sys.stdout,'reconfigure',lambda **k:None)(encoding='utf-8');p=json.loads(sys.stdin.buffer.read().decode('utf-8'));exec(p['script'],{'__name__':'__main__','_P':p})"`], {
+    const winRes = await localNodeExec('ssh', ['--', 'gpu-box', REMOTE_BOOT], {
       stdinText: JSON.stringify({
         script: JSON.parse(await (async () => {
           let captured = '';
@@ -614,7 +617,7 @@ test('v0.2.5 REMOTE_PY handles colon dispatch_id across start, status, and cance
     assert.equal(winPromptOut.includes(path.join(realWinRunDir, 'context.json')), true);
     const winStateOut = JSON.parse(fs.readFileSync(path.join(realWinRunDir, 'state.json'), 'utf8')) as { req: { context_path: string } };
     assert.equal(winStateOut.req.context_path, path.join(realWinRunDir, 'context.json'));
-    await runSshOp('cancel', { dispatch_id: `${did}-win`, host: 'gpu-box', receipt_path: receiptPath }, envCfg, localPyExec);
+    await runSshOp('cancel', { dispatch_id: `${did}-win`, host: 'gpu-box', receipt_path: receiptPath }, envCfg, localNodeExec);
   } finally {
     try { fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); } catch {}
   }
@@ -705,16 +708,8 @@ function bareCfg(): HufuConfig {
   };
 }
 
-function findPython(): string {
-  const pyBin = (['python3', 'python'] as const).find((b) => {
-    try { execFileSync(b, ['--version'], { stdio: 'ignore', shell: false, windowsHide: true }); return true; } catch { return false; }
-  });
-  assert.ok(pyBin, 'python3/python required for REMOTE_PY runtime verification');
-  return pyBin;
-}
 
 test('v0.2.8 host env merges under spec env and neither is written to state.json', async () => {
-  const pyBin = findPython();
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'hufu-env-merge-'));
   try {
     const wt = path.join(root, 'wt');
@@ -740,12 +735,7 @@ test('v0.2.8 host env merges under spec env and neither is written to state.json
         },
       },
     };
-    const localPyExec = async (_bin: string, args: string[], opts: { stdinText?: string; timeoutMs?: number }) => {
-      const remoteCmd = args[args.length - 1] ?? '';
-      const m = remoteCmd.match(/-c\s+"([^"]+)"/);
-      assert.ok(m?.[1], 'expected inline -c bootstrap');
-      return defaultSshExec(pyBin, ['-u', '-c', m[1]!], opts);
-    };
+    const localNodeExec = remoteNodeExec;
     const promptPath = path.join(root, 'prompt.md');
     const receiptPath = path.join(root, 'receipt.json');
     fs.writeFileSync(promptPath, 'implement\n');
@@ -753,7 +743,7 @@ test('v0.2.8 host env merges under spec env and neither is written to state.json
     const started = await runSshOp('start', {
       dispatch_id: did, host: 'gpu-box', worktree: wt, branch: 'feat/x', prompt_path: promptPath,
       receipt_path: receiptPath, executor: 'coder-b', role: 'impl',
-    }, envCfg, localPyExec);
+    }, envCfg, localNodeExec);
     assert.equal(started.code, 0);
     assert.equal((started.out as { remote?: string }).remote, 'alive');
     const hash16 = (s: string) => crypto.createHash('sha256').update(s, 'utf8').digest('hex').slice(0, 16);
@@ -777,8 +767,7 @@ test('v0.2.8 host env merges under spec env and neither is written to state.json
   }
 });
 
-test('v0.2.8 REMOTE_PY host-probe, resolve-ref, and ensure-worktree', async () => {
-  const pyBin = findPython();
+test('v0.2.8 REMOTE_WORKER host-probe, resolve-ref, and ensure-worktree', async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'hufu-wt-ops-'));
   const repo = path.join(root, 'repo');
   const wts = path.join(root, 'wts');
@@ -803,13 +792,8 @@ test('v0.2.8 REMOTE_PY host-probe, resolve-ref, and ensure-worktree', async () =
         },
       },
     };
-    const localPyExec = async (_bin: string, args: string[], opts: { stdinText?: string; timeoutMs?: number }) => {
-      const remoteCmd = args[args.length - 1] ?? '';
-      const m = remoteCmd.match(/-c\s+"([^"]+)"/);
-      assert.ok(m?.[1], 'expected inline -c bootstrap');
-      return defaultSshExec(pyBin, ['-u', '-c', m[1]!], opts);
-    };
-    const probe = await runSshOp('host-probe', { host: 'gpu-box' }, envCfg, localPyExec);
+    const localNodeExec = remoteNodeExec;
+    const probe = await runSshOp('host-probe', { host: 'gpu-box' }, envCfg, localNodeExec);
     assert.equal(probe.code, 0);
     const health = probe.out as { host: string; cpu_cores: number; mem_total_gib: number; disk_avail_gib: number; disk_used_pct: number; load1: number | null; load_ratio: number | null };
     assert.equal(health.host, 'gpu-box');
@@ -825,50 +809,50 @@ test('v0.2.8 REMOTE_PY host-probe, resolve-ref, and ensure-worktree', async () =
       assert.equal(typeof health.load_ratio, 'number');
     }
 
-    const head = await runSshOp('resolve-ref', { host: 'gpu-box', worktree: repo, ref: 'HEAD' }, envCfg, localPyExec);
+    const head = await runSshOp('resolve-ref', { host: 'gpu-box', worktree: repo, ref: 'HEAD' }, envCfg, localNodeExec);
     assert.equal((head.out as { sha: string }).sha, baseSha);
-    const byBranch = await runSshOp('resolve-ref', { host: 'gpu-box', worktree: repo, ref: 'main' }, envCfg, localPyExec);
+    const byBranch = await runSshOp('resolve-ref', { host: 'gpu-box', worktree: repo, ref: 'main' }, envCfg, localNodeExec);
     assert.equal((byBranch.out as { sha: string }).sha, baseSha);
-    const bySha = await runSshOp('resolve-ref', { host: 'gpu-box', worktree: repo, ref: baseSha }, envCfg, localPyExec);
+    const bySha = await runSshOp('resolve-ref', { host: 'gpu-box', worktree: repo, ref: baseSha }, envCfg, localNodeExec);
     assert.equal((bySha.out as { sha: string }).sha, baseSha);
     for (const ref of ['../HEAD', '-main', 'bad ref']) {
-      const bad = await runSshOp('resolve-ref', { host: 'gpu-box', worktree: repo, ref }, envCfg, localPyExec);
+      const bad = await runSshOp('resolve-ref', { host: 'gpu-box', worktree: repo, ref }, envCfg, localNodeExec);
       assert.equal(bad.code, 0);
       assert.equal((bad.out as { sha: string | null }).sha, null);
     }
 
     const wt = path.join(wts, 'feat-a');
-    const add = await runSshOp('ensure-worktree', { host: 'gpu-box', worktree: wt, branch: 'feat/a', base_sha: baseSha }, envCfg, localPyExec);
+    const add = await runSshOp('ensure-worktree', { host: 'gpu-box', worktree: wt, branch: 'feat/a', base_sha: baseSha }, envCfg, localNodeExec);
     assert.equal(add.code, 0, JSON.stringify(add.out));
     assert.equal((add.out as { ok: boolean }).ok, true, JSON.stringify(add.out));
     assert.equal(git(wt, ['rev-parse', '--abbrev-ref', 'HEAD']), 'feat/a');
-    const again = await runSshOp('ensure-worktree', { host: 'gpu-box', worktree: wt, branch: 'feat/a', base_sha: baseSha }, envCfg, localPyExec);
+    const again = await runSshOp('ensure-worktree', { host: 'gpu-box', worktree: wt, branch: 'feat/a', base_sha: baseSha }, envCfg, localNodeExec);
     assert.equal((again.out as { ok: boolean }).ok, true, JSON.stringify(again.out));
     const norm = (p: string) => { const abs = path.resolve(p); let r = abs; try { r = fs.realpathSync.native(abs); } catch {} return process.platform === 'win32' ? r.toLowerCase() : r; };
     assert.equal(norm((again.out as { worktree: string }).worktree), norm(wt));
-    const clash = await runSshOp('ensure-worktree', { host: 'gpu-box', worktree: wt, branch: 'feat/b', base_sha: baseSha }, envCfg, localPyExec);
+    const clash = await runSshOp('ensure-worktree', { host: 'gpu-box', worktree: wt, branch: 'feat/b', base_sha: baseSha }, envCfg, localNodeExec);
     assert.equal((clash.out as { ok: boolean }).ok, false);
     assert.match(String((clash.out as { error?: string }).error), /existing path conflict/);
     const decoyWt = path.join(wts, 'decoy');
     fs.mkdirSync(decoyWt, { recursive: true });
     git(decoyWt, ['init', '-b', 'feat/a']);
-    const decoyRes = await runSshOp('ensure-worktree', { host: 'gpu-box', worktree: decoyWt, branch: 'feat/a', base_sha: baseSha }, envCfg, localPyExec);
+    const decoyRes = await runSshOp('ensure-worktree', { host: 'gpu-box', worktree: decoyWt, branch: 'feat/a', base_sha: baseSha }, envCfg, localNodeExec);
     assert.equal((decoyRes.out as { ok: boolean }).ok, false);
     assert.match(String((decoyRes.out as { error?: string }).error), /existing path conflict/);
     git(wt, ['commit', '--allow-empty', '-m', 'advance feat/a']);
-    const staleBranch = await runSshOp('ensure-worktree', { host: 'gpu-box', worktree: path.join(wts, 'feat-a-dup'), branch: 'feat/a', base_sha: baseSha }, envCfg, localPyExec);
+    const staleBranch = await runSshOp('ensure-worktree', { host: 'gpu-box', worktree: path.join(wts, 'feat-a-dup'), branch: 'feat/a', base_sha: baseSha }, envCfg, localNodeExec);
     assert.equal((staleBranch.out as { ok: boolean }).ok, false);
     assert.match(String((staleBranch.out as { error?: string }).error), /different commit/);
-    const escape = await runSshOp('ensure-worktree', { host: 'gpu-box', worktree: path.join(root, 'escaped'), branch: 'feat/z', base_sha: baseSha }, envCfg, localPyExec);
+    const escape = await runSshOp('ensure-worktree', { host: 'gpu-box', worktree: path.join(root, 'escaped'), branch: 'feat/z', base_sha: baseSha }, envCfg, localNodeExec);
     assert.equal((escape.out as { ok: boolean }).ok, false);
     assert.match(String((escape.out as { error?: string }).error), /escapes allowed root/);
-    const dotdot = await runSshOp('ensure-worktree', { host: 'gpu-box', worktree: path.join(wts, '..', 'escaped2'), branch: 'feat/z', base_sha: baseSha }, envCfg, localPyExec);
+    const dotdot = await runSshOp('ensure-worktree', { host: 'gpu-box', worktree: path.join(wts, '..', 'escaped2'), branch: 'feat/z', base_sha: baseSha }, envCfg, localNodeExec);
     assert.equal((dotdot.out as { ok: boolean }).ok, false);
     assert.match(String((dotdot.out as { error?: string }).error), /escapes allowed root/);
-    const badBranch = await runSshOp('ensure-worktree', { host: 'gpu-box', worktree: path.join(wts, 'other'), branch: '../x', base_sha: baseSha }, envCfg, localPyExec);
+    const badBranch = await runSshOp('ensure-worktree', { host: 'gpu-box', worktree: path.join(wts, 'other'), branch: '../x', base_sha: baseSha }, envCfg, localNodeExec);
     assert.equal((badBranch.out as { ok: boolean; error?: string }).ok, false);
     assert.match(String((badBranch.out as { error?: string }).error), /invalid branch/);
-    const badSha = await runSshOp('ensure-worktree', { host: 'gpu-box', worktree: path.join(wts, 'other'), branch: 'feat/c', base_sha: 'abc' }, envCfg, localPyExec);
+    const badSha = await runSshOp('ensure-worktree', { host: 'gpu-box', worktree: path.join(wts, 'other'), branch: 'feat/c', base_sha: 'abc' }, envCfg, localNodeExec);
     assert.equal((badSha.out as { ok: boolean }).ok, false);
     assert.match(String((badSha.out as { error?: string }).error), /invalid base_sha/);
   } finally {
@@ -1057,8 +1041,7 @@ console.log('VERDICT: PASS');
   }
 });
 
-test('v0.2.8 REMOTE_PY redacts quoted/JSON secrets before inline truncation and resolves UTF-8 refs from repo_dir', async () => {
-  const pyBin = findPython();
+test('v0.2.8 REMOTE_WORKER redacts quoted/JSON secrets before inline truncation and resolves UTF-8 refs from repo_dir', async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'hufu-remote-inline-'));
   try {
     const { repo, baseSha } = setupRepo(root);
@@ -1103,37 +1086,32 @@ test('v0.2.8 REMOTE_PY redacts quoted/JSON secrets before inline truncation and 
         },
       },
     };
-    const localPyExec = async (_bin: string, args: string[], opts: { stdinText?: string; timeoutMs?: number }) => {
-      const remoteCmd = args[args.length - 1] ?? '';
-      const m = remoteCmd.match(/-c\s+"([^"]+)"/);
-      assert.ok(m?.[1], 'expected inline -c bootstrap');
-      return defaultSshExec(pyBin, ['-u', '-c', m[1]!], opts);
-    };
+    const localNodeExec = remoteNodeExec;
 
-    const utf8Ref = await runSshOp('resolve-ref', { host: 'gpu-box', worktree: unrelatedDir, ref: 'feat/中文' }, envCfg, localPyExec);
+    const utf8Ref = await runSshOp('resolve-ref', { host: 'gpu-box', worktree: unrelatedDir, ref: 'feat/中文' }, envCfg, localNodeExec);
     assert.equal(utf8Ref.code, 0);
     assert.equal((utf8Ref.out as { sha: string | null }).sha, headSha);
 
     // Branch priority over same-named lightweight tag
     git(repo, ['tag', 'same-ref', baseSha]);
     git(repo, ['branch', 'same-ref', headSha]);
-    const branchFirst = await runSshOp('resolve-ref', { host: 'gpu-box', worktree: unrelatedDir, ref: 'same-ref' }, envCfg, localPyExec);
+    const branchFirst = await runSshOp('resolve-ref', { host: 'gpu-box', worktree: unrelatedDir, ref: 'same-ref' }, envCfg, localNodeExec);
     assert.equal((branchFirst.out as { sha: string | null }).sha, headSha);
 
     // ensure-worktree (created+branch_created, reuse, attach existing branch) and gc keep_branch
     const wtNew = path.join(root, 'wt-ssh-new');
-    const ew1 = await runSshOp('ensure-worktree', { host: 'gpu-box', worktree: wtNew, branch: 'feat/ssh-new', base_sha: baseSha }, envCfg, localPyExec);
+    const ew1 = await runSshOp('ensure-worktree', { host: 'gpu-box', worktree: wtNew, branch: 'feat/ssh-new', base_sha: baseSha }, envCfg, localNodeExec);
     assert.deepEqual(ew1.out, { ok: true, worktree: fs.realpathSync.native(wtNew), created: true, branch_created: true });
-    const ew2 = await runSshOp('ensure-worktree', { host: 'gpu-box', worktree: wtNew, branch: 'feat/ssh-new', base_sha: baseSha }, envCfg, localPyExec);
+    const ew2 = await runSshOp('ensure-worktree', { host: 'gpu-box', worktree: wtNew, branch: 'feat/ssh-new', base_sha: baseSha }, envCfg, localNodeExec);
     assert.deepEqual(ew2.out, { ok: true, worktree: fs.realpathSync.native(wtNew), created: false, branch_created: false });
-    const gcDrop = await runSshOp('gc', { host: 'gpu-box', worktree: wtNew, branch: 'feat/ssh-new', expected_sha: baseSha, target_branch: 'main', allowed_ignored_dirs: [] }, envCfg, localPyExec);
+    const gcDrop = await runSshOp('gc', { host: 'gpu-box', worktree: wtNew, branch: 'feat/ssh-new', expected_sha: baseSha, target_branch: 'main', allowed_ignored_dirs: [] }, envCfg, localNodeExec);
     assert.equal((gcDrop.out as { removed: boolean }).removed, true);
 
     git(repo, ['branch', 'feat/pre-branch', baseSha]);
     const wtAttach = path.join(root, 'wt-ssh-attach');
-    const ew3 = await runSshOp('ensure-worktree', { host: 'gpu-box', worktree: wtAttach, branch: 'feat/pre-branch', base_sha: baseSha }, envCfg, localPyExec);
+    const ew3 = await runSshOp('ensure-worktree', { host: 'gpu-box', worktree: wtAttach, branch: 'feat/pre-branch', base_sha: baseSha }, envCfg, localNodeExec);
     assert.deepEqual(ew3.out, { ok: true, worktree: fs.realpathSync.native(wtAttach), created: true, branch_created: false });
-    const gcKeep = await runSshOp('gc', { host: 'gpu-box', worktree: wtAttach, branch: 'feat/pre-branch', expected_sha: baseSha, target_branch: 'main', keep_branch: true, allowed_ignored_dirs: [] }, envCfg, localPyExec);
+    const gcKeep = await runSshOp('gc', { host: 'gpu-box', worktree: wtAttach, branch: 'feat/pre-branch', expected_sha: baseSha, target_branch: 'main', keep_branch: true, allowed_ignored_dirs: [] }, envCfg, localNodeExec);
     assert.equal((gcKeep.out as { removed: boolean }).removed, true);
     assert.equal(fs.existsSync(wtAttach), false);
     assert.equal(git(repo, ['rev-parse', '--verify', 'refs/heads/feat/pre-branch']), baseSha);
@@ -1152,7 +1130,7 @@ test('v0.2.8 REMOTE_PY redacts quoted/JSON secrets before inline truncation and 
       role: 'review',
       base_sha: baseSha,
       head_sha: headSha,
-    }, envCfg, localPyExec);
+    }, envCfg, localNodeExec);
     assert.equal(started.code, 0, JSON.stringify(started.out));
     await waitUntil(() => fs.existsSync(outFile), 15000);
     const captured = fs.readFileSync(outFile, 'utf8');
@@ -1188,7 +1166,7 @@ test('v0.2.8 REMOTE_PY redacts quoted/JSON secrets before inline truncation and 
     const capDelScript = path.join(root, 'cap-del.mjs');
     fs.writeFileSync(capDelScript, `import fs from 'node:fs';\nfs.writeFileSync(${JSON.stringify(outDel)}, fs.readFileSync(0, 'utf8'));\nconsole.log('VERDICT: PASS');\n`);
     const envDel = { ...envCfg, executors: { 'rev-inline': { ...envCfg.executors['rev-inline'], args: [capDelScript], review_args: [capDelScript] } } };
-    const stDel = await runSshOp('start', { dispatch_id: 'T-REM:review:rev-inline:2', host: 'gpu-box', worktree: wt, branch: 'feat/中文', prompt_path: promptPath, receipt_path: path.join(root, 'receipt-del.json'), executor: 'rev-inline', role: 'review', base_sha: delBase, head_sha: delHead }, envDel, localPyExec);
+    const stDel = await runSshOp('start', { dispatch_id: 'T-REM:review:rev-inline:2', host: 'gpu-box', worktree: wt, branch: 'feat/中文', prompt_path: promptPath, receipt_path: path.join(root, 'receipt-del.json'), executor: 'rev-inline', role: 'review', base_sha: delBase, head_sha: delHead }, envDel, localNodeExec);
     assert.equal(stDel.code, 0, JSON.stringify(stDel.out));
     await waitUntil(() => fs.existsSync(outDel), 15000);
     const capDel = fs.readFileSync(outDel, 'utf8');
@@ -1199,7 +1177,7 @@ test('v0.2.8 REMOTE_PY redacts quoted/JSON secrets before inline truncation and 
     assert.equal(capDel.includes('foo-Bearer keepNotHeader'), true);
 
     // SSH resolve-ref strictly requires host_cfg.repo_dir
-    const missingRepoDir = await runSshOp('resolve-ref', { host: 'gpu-box', worktree: repo, ref: 'HEAD' }, { sshHosts: { 'gpu-box': { ssh_host: 'compute.example.internal', runs_dir: runsDir } }, executors: envCfg.executors }, localPyExec);
+    const missingRepoDir = await runSshOp('resolve-ref', { host: 'gpu-box', worktree: repo, ref: 'HEAD' }, { sshHosts: { 'gpu-box': { ssh_host: 'compute.example.internal', runs_dir: runsDir } }, executors: envCfg.executors }, localNodeExec);
     assert.equal((missingRepoDir.out as { sha: string | null }).sha, null);
 
     // Safe multi-line inline redaction parity: -Bearer line-start, `<8` char KV_NEXT_LINE, single-line unclosed quotes, +continue & opposite-sign preservation
@@ -1500,14 +1478,8 @@ if (mode === 'meta') {
     assert.match(String(rawSecret.summary), /REDACTED/);
     assert.ok((rawSecret.summary ?? '').length <= 1200);
 
-    const py = findPython();
     const runsDir = path.join(root, 'ssh-runs');
-    const localPyExec = async (_bin: string, args: string[], opts: { stdinText?: string; timeoutMs?: number }) => {
-      const remoteCmd = args[args.length - 1] ?? '';
-      const m = remoteCmd.match(/-c\s+"([^"]+)"/);
-      assert.ok(m?.[1], 'expected inline -c bootstrap');
-      return defaultSshExec(py, ['-u', '-c', m[1]!], opts);
-    };
+    const localNodeExec = remoteNodeExec;
     const sshEnv = {
       sshHosts: {
         'gpu-box': { ssh_host: 'compute.example.internal', runs_dir: runsDir },
@@ -1550,7 +1522,7 @@ if (mode === 'meta') {
     const sshStart = (did: string, executor: string, role: 'impl' | 'review', extra: Record<string, unknown> = {}, host = 'gpu-box') => sshLaunch(() => runSshOp('start', {
       dispatch_id: did, host, worktree: wt, branch: 'feat/local', prompt_path: promptPath,
       receipt_path: path.join(root, `${did}-local.json`), executor, role, ...extra,
-    }, sshEnv, localPyExec));
+    }, sshEnv, localNodeExec));
     const metaStartP = sshStart('dmeta', 'meta-ssh', 'impl', { model: 'fixture-req-model', thinking: 'high' });
     const noiseStartP = sshStart('dnoise', 'noise-ssh', 'impl');
     const quotaStartP = sshStart('dquota', 'quota-ssh', 'impl');
@@ -1576,13 +1548,13 @@ if (mode === 'meta') {
     assert.ok((rawSshMeta.worker_duration_ms ?? -1) >= 100, `ssh worker_duration_ms=${rawSshMeta.worker_duration_ms}`);
     const metaDir = sshRun('dmeta');
     assert.equal(fs.existsSync(runsDir), true);
-    assert.equal(fs.existsSync(path.join(metaDir, 'worker.py')), true);
+    assert.equal(fs.existsSync(path.join(metaDir, 'worker.mjs')), true);
     assert.equal(fs.existsSync(path.join(metaDir, 'output.log')), true);
     assert.equal(fs.existsSync(path.join(metaDir, 'receipt.json')), true);
     if (process.platform !== 'win32') {
       const modeOf = (p: string) => fs.statSync(p).mode & 0o777;
       assert.equal(modeOf(runsDir), 0o700);
-      assert.equal(modeOf(path.join(metaDir, 'worker.py')), 0o600);
+      assert.equal(modeOf(path.join(metaDir, 'worker.mjs')), 0o600);
       assert.equal(modeOf(path.join(metaDir, 'output.log')), 0o600);
       assert.equal(modeOf(path.join(metaDir, 'receipt.json')), 0o600);
     }

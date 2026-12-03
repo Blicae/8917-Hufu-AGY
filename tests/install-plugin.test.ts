@@ -24,7 +24,7 @@ const EXPECTED_PLUGIN_FILES = [
   'dist/hooks.mjs',
   'dist/local-runner.mjs',
   'dist/ssh-runner.mjs',
-  'dist/remote-worker.py',
+  'dist/remote-worker.mjs',
   'dist/app.html',
 ] as const;
 
