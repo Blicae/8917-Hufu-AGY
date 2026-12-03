@@ -52,11 +52,25 @@ test('overview controls show stream counts and only offer history when available
   assert.match(overviewControls(streams, null, 'zh', true), /仅当前计划/);
 });
 
-test('panorama compatibility mount leaves native scrolling and pointer events alone', () => {
-  const viewport = { querySelector: () => ({}), addEventListener: () => assert.fail('matrix must scroll natively') } as unknown as HTMLElement;
+test('panorama camera attaches drag and wheel listeners without hover jump and cleans up on unmount', () => {
+  const added: string[] = [];
+  let aborted = false;
+  const stage = { dataset: { w: '720', h: '260' }, offsetWidth: 720, offsetHeight: 260, style: { transform: '' }, classList: { toggle: () => {} }, querySelectorAll: () => [] };
+  const viewport = {
+    clientWidth: 800, clientHeight: 500, parentElement: null,
+    querySelector: (sel: string) => (sel === '.pan-stage' ? stage : null),
+    addEventListener: (ev: string, _fn: unknown, opts?: { signal?: AbortSignal }) => {
+      added.push(ev);
+      opts?.signal?.addEventListener('abort', () => { aborted = true; });
+    },
+  } as unknown as HTMLElement;
   const camera = createPanorama();
   camera.mount(viewport);
+  assert.ok(added.includes('pointerdown') && added.includes('pointermove') && added.includes('wheel'));
+  assert.equal(added.includes('pointerover'), false);
+  assert.match(stage.style.transform, /translate3d\(/);
   camera.mount(null);
+  assert.equal(aborted, true);
 });
 
 test('overview shows workload totals and a safely linkable milestone binding', () => {
@@ -144,20 +158,23 @@ test('runtime overview uses real ticket cells, live hosts and a separate route s
   assert.match(routes, /data-act="ov-stream"/);
 });
 
-test('swimlanes sort occupied wave headers and stack readable cards in the matching cells', () => {
+test('free-drag sandbox renders sorted wave headers, stream lanes, readable cards and DAG wires', () => {
   const snap: Snap = { flying: [
-    { id: 'T-2', title: '对照<&', stream_id: 'alpha', state: 'running', wave: 4, executor: 'codex' },
+    { id: 'T-2', title: '对照<&', stream_id: 'alpha', state: 'running', wave: 4, executor: 'codex', depends_on: ['T-1'] },
     { id: 'T-3', stream_id: 'alpha', state: 'reviewing', wave: 4 },
     { id: 'T-1', stream_id: 'beta', state: 'queued', wave: 2 },
   ] };
   const streams = [{ id: 'alpha', label: '甲线', merged: 1, total: 3 }, { id: 'beta', label: '乙线', merged: 0, total: 1 }];
   const html = panoramaHTML(snap, rowsOf(snap), streams, null, 'T-2', 'zh');
-  assert.match(html, /<th scope="col">路线<\/th><th scope="col">W2<\/th><th scope="col">W4<\/th>/);
-  assert.match(html, /甲线.*1\/3.*<td>.*—.*<\/td><td>.*data-id="T-2".*data-id="T-3".*<\/td>/s);
+  assert.match(html, /class="pan-col-tag">W2<.*class="pan-col-tag">W4</s);
+  assert.match(html, /甲线.*1\/3/s);
   assert.match(html, /data-id="T-2"[^>]*aria-expanded="true"/);
   assert.match(html, /<code class="tk-id">T-2<\/code>.*codex.*对照&lt;&amp;/s);
-  assert.match(html, /点击任意票卡查看详情 · Plan → Stream → Wave → Ticket/);
-  assert.doesNotMatch(html, /<svg|<path|transform:|<input\b|<select\b|<textarea\b|<form\b/);
+  assert.match(html, /<svg class="pan-wires"/);
+  assert.match(html, /class="pan-wire dep [^"]*wire-hi" data-from="T-1" data-to="T-2"/);
+  assert.match(html, /class="pan-hud"[^>]*>.*data-act="pan-fit".*data-act="pan-zoom-in"/s);
+  assert.match(html, /Plan → Stream → Wave → Ticket/);
+  assert.doesNotMatch(html, /<input\b|<select\b|<textarea\b|<form\b/);
   assert.doesNotMatch(panoramaHTML(snap, rowsOf(snap), streams, 'beta', undefined, 'zh'), />W4<|T-2|甲线/);
 });
 
@@ -166,9 +183,9 @@ test('428px layout removes the canvas and drawer toggle while wide ticket detail
   const src = readFileSync(new URL('../src/ui/panel.ts', import.meta.url), 'utf8');
   assert.match(css, /\.surface-narrow \.canvas-pane, \.surface-narrow \.drawer-ear \{[^}]*display: none !important;[^}]*width: 0;/);
   assert.match(css, /\.side-drawer \{[^}]*width: 100%;[^}]*max-width: 100%;/);
-  assert.match(css, /\.pan-viewport \{[^}]*overflow: auto;/);
-  assert.match(css, /\.pan-grid thead th \{[^}]*position: sticky;/);
-  assert.doesNotMatch(css, /\.pan-stage|\.pan-edge|\.pan-zone|\.pan-toolbar/);
+  assert.match(css, /\.pan-viewport \{[^}]*cursor: grab;/);
+  assert.match(css, /\.pan-wires \{[^}]*pointer-events: none;/);
+  assert.doesNotMatch(css, /\.pan-toolbar/);
   const canvas = src.match(/function canvasHTML\([^]*?\n\}/)?.[0] ?? '';
   assert.doesNotMatch(canvas, /panoramaDetailHTML/);
   assert.match(src, /selectedDetail: active \? panoramaDetailHTML\(active\)/);

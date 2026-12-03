@@ -73,8 +73,9 @@ test('panorama and route chips default to the active plan and can reveal older t
   assert.deepEqual(canvasRows(snap, true).map((row) => row.id), ['T-A', 'T-OLD', 'T-HIST']);
   const hidden = panoramaHTML(snap, all, streamsOf(snap, all), null, undefined, 'zh');
   assert.match(hidden, /data-id="T-A"/);
-  assert.match(hidden, /<th scope="col">W2<\/th>/);
-  assert.doesNotMatch(hidden, /T-OLD|T-HIST|>W1<|<svg|<path/);
+  assert.match(hidden, /class="pan-col-tag">W2</);
+  assert.match(hidden, /<svg class="pan-wires"/);
+  assert.doesNotMatch(hidden, /T-OLD|T-HIST|>W1</);
   const shown = panoramaHTML(snap, all, streamsOf(snap, all), null, undefined, 'zh', true);
   assert.match(shown, /T-OLD/);
   assert.match(shown, /T-HIST/);

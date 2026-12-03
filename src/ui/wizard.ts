@@ -22,21 +22,31 @@ export function poolOptions(s: Snap, rows: Row[]): Array<{ id: string; label: st
   ];
 }
 
-export function planDocumentText(s: Snap): string {
+export function planDocumentText(s: Snap, rows: Row[] = []): string {
   const plan = s.plan;
   if (!plan) return '尚未登记计划书。可先在主会话明确目标、路线、波次与验收标准。';
   const lines = [`# ${plan.goal || '当前计划'}`, ''];
   if (plan.campaign_id) lines.push(`计划编号：${plan.campaign_id}`);
   if (plan.doc) lines.push(`计划文件：${plan.doc}`);
   if (plan.milestone) lines.push(`里程碑：${plan.milestone}`);
-  if (plan.streams?.length) lines.push('', '## 业务战线', ...plan.streams.map((stream) => `- ${stream.label || stream.id}（${stream.id}）`));
+  if (plan.tracker_binding?.mode) lines.push(`同步模式：${plan.tracker_binding.mode}${plan.tracker_binding.project ? ` (${plan.tracker_binding.project})` : ''}`);
+  if (plan.streams?.length) {
+    lines.push('', '## 业务路线（Stream）');
+    for (const stream of plan.streams) {
+      const own = rows.filter((r) => r.streamId === stream.id);
+      const done = own.filter((r) => r.state === 'merged').length;
+      lines.push(`- ${stream.label || stream.id}（${stream.id}${own.length ? ` · ${done}/${own.length}` : ''}）${stream.summary ? `：${stream.summary}` : ''}`);
+    }
+  }
   const slots = Object.entries(plan.wave_slots ?? {});
   if (slots.length) {
-    lines.push('', '## 波次与黄金插槽');
+    lines.push('', '## 波次安排（Wave）');
     for (const [wave, raw] of slots) {
       const slot = typeof raw === 'string' ? { label: raw } : raw;
-      lines.push(`- 波次 ${wave}：${slot.label || slot.slot_id || '未命名插槽'}`);
-      if (typeof raw !== 'string' && raw.summary) lines.push(`  ${raw.summary}`);
+      const wRows = rows.filter((r) => r.wave === Number(wave));
+      lines.push(`- 波次 ${wave}：${slot.label || slot.slot_id || '未命名'}`);
+      if (typeof raw !== 'string' && raw.summary) lines.push(`  摘要：${raw.summary}`);
+      if (wRows.length) lines.push(`  工单：${wRows.map((r) => `${r.id} [${r.state}]`).join(' · ')}`);
       if (typeof raw !== 'string') for (const rule of raw.rules ?? []) lines.push(`  - ${rule}`);
     }
   }
@@ -80,12 +90,12 @@ export function reduceWizard(state: WizardState, act: string, value: string, s: 
   return next;
 }
 
-function previewHTML(s: Snap): string {
-  return `<div class="modal-veil"><section class="plan-modal" role="dialog" aria-modal="true" aria-label="计划书只读预览"><header><div><small>计划书 · 只读预览</small><h2>${esc(s.plan?.goal || '计划书')}</h2></div><button type="button" data-act="plan-close">关闭</button></header><pre>${esc(planDocumentText(s))}</pre><footer>仅展示快照中的计划资料，不写入仓库。</footer></section></div>`;
+function previewHTML(s: Snap, rows: Row[] = []): string {
+  return `<div class="modal-veil"><section class="plan-modal" role="dialog" aria-modal="true" aria-label="计划书只读预览"><header><div><small>计划书 · 只读预览</small><h2>${esc(s.plan?.goal || '计划书')}</h2></div><button type="button" data-act="plan-close">关闭</button></header><pre>${esc(planDocumentText(s, rows))}</pre><footer>仅展示快照中的计划资料，不写入仓库。</footer></section></div>`;
 }
 
 export function wizardHTML(s: Snap, state: WizardState, rows: Row[] = []): string {
-  if (state.planOpen) return previewHTML(s);
+  if (state.planOpen) return previewHTML(s, rows);
   if (!state.open) return '';
   const slots = s.slots ?? [], capsules = s.capsules ?? [], pools = poolOptions(s, rows);
   const steps = ['① 选编排模板', '② 经验规则摘要', '③ 选本机或远端算力池'];

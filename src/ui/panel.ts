@@ -7,7 +7,7 @@ import {
   safeHttpUrl, stLabel, tokenPair, translate, uiTerms, visibleBulletinsOf as filterBulletins,
   type Lang, type Row, type Snap, type Ticket,
 } from './views.ts';
-import { overviewControls, panoramaHTML, streamsOf } from './panorama.ts';
+import { createPanorama, overviewControls, panoramaHTML, streamsOf } from './panorama.ts';
 import { guardDockHTML, planHTML, policyHTML, routeStagesHTML, runtimeHTML, scoreHTML } from './views-tabs.ts';
 import { copyLaunchCommand, createWizardState, launchCommand, reduceWizard, wizardHTML } from './wizard.ts';
 
@@ -62,6 +62,7 @@ let docSeq = 0;
 let docPreview: { title: string; text: string; err?: string } | null = null;
 let drawerOpen = true, surfacePreference: 'auto' | 'wide' | 'narrow' = 'auto';
 let wizard = createWizardState();
+const panCtrl = createPanorama();
 const openTasks = new Set<string>(), openGates = new Set<string>(), openMrFiles = new Set<string>(), openMs = new Set<string>(), openStream = new Set<number>(), openDims = new Set<string>();
 const detailCache = new Map<string, { data?: DetailBody | null; loading?: boolean; err?: string }>();
 let seenSeq = 0, booted = false, lastViewHtml = '', lastCanvasHtml = '', lastWizardHtml = '', lastDocHtml = '', lastSyncIso = '', timer: ReturnType<typeof setTimeout> | undefined, last: PanelSnap = {};
@@ -346,7 +347,7 @@ function viewHTML(rows: Row[]): string {
     const feed = visibleBulletinsOf(last, rows);
     const emptyDigestMsg = !showDone && feed.hiddenFeedCount > 0 ? `${esc(t('feedFold'))} ${feed.hiddenFeedCount} ${esc(t('feedFoldTail'))}` : esc(t('digestEmpty'));
     body = boardHTML(last, rows, { lang, t, showDone, boardView, boardFilter, boardTicket, boardLimit, openMs, openStream, feed, emptyDigestMsg });
-  } else if (tab === 1) body = planHTML(last);
+  } else if (tab === 1) body = planHTML(last, rowsOf(last, true));
   else if (tab === 3) body = scoreHTML(last, rows, { lang, t, scoreMode, showLegacy, scoreKey, scoreHost, openDims });
   else if (tab === 4) body = policyHTML(last, rawCfgOpen, t, showDrafts);
   else body = overview(last, rows);
@@ -392,7 +393,9 @@ function render(): void {
   if (stripElapsed(nextHtml) !== stripElapsed(lastViewHtml)) { lastViewHtml = nextHtml; replaceScrollContent(viewEl, nextHtml); }
   const nextCanvas = canvasHTML(last);
   if (nextCanvas !== lastCanvasHtml) { lastCanvasHtml = nextCanvas; replaceScrollContent(canvasEl, nextCanvas); }
-  const nextWizard = wizardHTML(last, wizard, rows);
+  panCtrl.mount(wide && !last.unbound ? canvasEl.querySelector<HTMLElement>('.pan-viewport') : null);
+  panCtrl.highlightTicket(tab === 0 && drawerOpen ? panoramaTicket : null);
+  const nextWizard = wizardHTML(last, wizard, rowsOf(last, true));
   if (nextWizard !== lastWizardHtml) { lastWizardHtml = nextWizard; wizardRootEl.innerHTML = nextWizard; }
   const nextDoc = docPreviewHTML();
   if (nextDoc !== lastDocHtml) { lastDocHtml = nextDoc; docRootEl.innerHTML = nextDoc; }
@@ -612,10 +615,15 @@ board.addEventListener('click', (ev: MouseEvent): void => {
   if (act === 'ov-stream') {
     selectedStream = btn.dataset.stream ?? null;
     panoramaTicket = null;
+    panCtrl.reset();
     render();
     return;
   }
-  if (act === 'pan-history') { showHistory = !showHistory; if (!showHistory) progressTicket = null; render(); return; }
+  if (act === 'pan-history') { showHistory = !showHistory; if (!showHistory) progressTicket = null; panCtrl.reset(); render(); return; }
+  if (act === 'pan-fit') { panCtrl.fit(true); return; }
+  if (act === 'pan-zoom-in') { panCtrl.zoom(1.18); return; }
+  if (act === 'pan-zoom-out') { panCtrl.zoom(1 / 1.18); return; }
+  if (act === 'pan-zoom-100') { panCtrl.reset100(); return; }
   if (act === 'workload') { workloadOpen = !workloadOpen; render(); return; }
   if (act === 'parked') { parkedOpen = !parkedOpen; render(); return; }
   if (act === 'draft-caps') { showDrafts = !showDrafts; render(); return; }
