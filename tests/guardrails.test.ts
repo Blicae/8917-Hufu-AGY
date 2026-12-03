@@ -101,6 +101,43 @@ test('unsafe regexes fail closed to advisory/unknown; valid rules scan only adde
   assert.equal(evaluateGuardrail(output, { phase: 'pre_merge', verify_output: 'ok\ndangerous_call()\n' }).action, 'advise');
 });
 
+test('regex scanning stays bounded: oversized lines and the cumulative cap fail closed without hiding later hits', () => {
+  const key = generateCapsuleKeyPair(), trust = trustFor(signed(capsule(), key.private_key), key.public_key);
+  const diffRule = forbid(), output = { ...forbid(), predicate: 'verify_output_regex_forbid' as const };
+  const run = (rule: GuardrailRule, context: Parameters<typeof evaluateGuardrail>[1]) => evaluateGuardrail(rule, context, trust);
+  const at = (rule: GuardrailRule, verify_output: string) => run(rule, { phase: 'pre_merge', verify_output });
+  const oversized = (diff: string) => run(diffRule, { phase: 'pre_merge', diff });
+  const started = performance.now();
+  // (a) 单行超过 16_384：不切片求值，未命中即 unknown；同批后续短行的明确命中仍照常硬拦。
+  const tooLong = 'a'.repeat(20_000);
+  const skipped = oversized(`+${tooLong}`);
+  assert.equal(skipped.action, 'unknown');
+  assert.equal(skipped.reason, 'oversized_line');
+  assert.equal(at(output, `${tooLong}\n`).reason, 'oversized_line');
+  assert.equal(at({ ...output, mode: 'advisory' }, `${tooLong}\n`).reason, 'oversized_line');
+  assert.equal(oversized(`+${tooLong}\n+safe_call()\n+dangerous_call()`).action, 'block');
+  assert.equal(at({ ...output, mode: 'advisory' }, `+${tooLong}\ndangerous_call()`).action, 'advise');
+  // 恰到上限的行仍整行精确求值：带锚点未命中是确定放行，不是 unknown。
+  assert.equal(at({ ...output, regex: '^ERROR:' }, 'a'.repeat(16_384)).action, 'allow');
+  // (b) 累计超过 262_144：提前截止并 unknown；截止前的命中仍然有效。
+  const line = 'a'.repeat(8_192), many = (n: number) => Array.from({ length: n }, () => line).join('\n');
+  assert.equal(at(output, many(32)).action, 'allow', 'exactly the cumulative cap is still fully evaluated');
+  assert.equal(at(output, many(33)).reason, 'oversized_line');
+  const capped = oversized(many(33).replaceAll('\n', '\n+').replace(/^/, '+'));
+  assert.equal(capped.action, 'unknown');
+  assert.equal(capped.reason, 'oversized_line');
+  const added = (n: number) => many(n).replaceAll('\n', '\n+').replace(/^/, '+');
+  assert.equal(oversized(`${added(33)}\n+dangerous_call()`).action, 'unknown', 'lines past the cumulative cap are not evaluated');
+  assert.equal(oversized(`${added(16)}\n+dangerous_call()\n${added(16)}`).action, 'block');
+  // 回放走同一扫描路径，同步回放保持有界。
+  const replayed = replayGuardrails([
+    { ticket_id: 'T-big', revision: 1, head_sha: 'a'.repeat(40), gate_id: diffRule.gate_id, phase: 'pre_merge', actual: 'allow', diff: `+${tooLong}` },
+    { ticket_id: 'T-json', revision: 1, head_sha: 'b'.repeat(40), gate_id: output.gate_id, phase: 'pre_merge', actual: 'allow', verify_output: `${'b'.repeat(500_000)} dangerous_call()` },
+  ], [diffRule, output]);
+  assert.deepEqual(replayed.rules.map((s) => s.unknown), [1, 1]);
+  assert.ok(performance.now() - started < 2_000, 'bounded scan stays fast');
+});
+
 test('anchored regexes keep whole-line semantics: oversized lines neither fake a line start nor hide a span', () => {
   const rule = (regex: string): GuardrailRule => ({ ...forbid('advisory'), predicate: 'verify_output_regex_forbid', regex });
   const at = (regex: string, verify_output: string) => evaluateGuardrail(rule(regex), { phase: 'pre_merge', verify_output });

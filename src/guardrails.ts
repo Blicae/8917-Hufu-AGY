@@ -127,15 +127,23 @@ const globRe = (glob: string): RegExp => new RegExp(`^${escapeRe(glob).replace(/
 const globHit = (globs: readonly string[], files: readonly string[]): boolean => globs.some((g) => files.some((f) => {
   try { return globRe(g).test(f.replace(/\\/g, '/')); } catch { return false; }
 }));
+/** 两道确定性上限：静态校验仍放行未锚定的单个无界量词，其失败匹配最坏随行长二次增长，故不求值超长行并限制累计扫描量。 */
+const MAX_REGEX_LINE = 16_384, MAX_REGEX_TOTAL_CHARS = 262_144;
 /**
- * 单行扫描结果：每行都用原模式整行精确求值，不切片也不按行长跳过。
- * `^`/`$` 始终对齐真实行首行尾；正则已过静态 ReDoS 防呆（无嵌套量词、至多 1 个无界量词），
- * 求值与行长成线性关系，因此超长行里的明确命中仍是命中，带锚点未命中也是确定放行，不产生 unknown。
+ * 单行扫描结果：`^`/`$` 始终对齐真实行首行尾，不切片。
+ * 超过单行上限或累计上限的行不求值并标记 `oversized`（未命中时 fail closed 为 unknown，不静默放行）；
+ * 超长行本身不短路，同批其余可求值的行仍照常求值，明确命中仍是命中。
  */
-interface LineScan { hit?: string }
+interface LineScan { hit?: string; oversized: boolean }
 const scanLines = (re: RegExp, lines: readonly string[]): LineScan => {
-  for (const line of lines) if (re.test(line)) return { hit: line };
-  return {};
+  let oversized = false, scanned = 0;
+  for (const line of lines) {
+    if (line.length > MAX_REGEX_LINE) { oversized = true; continue; }
+    if (scanned + line.length > MAX_REGEX_TOTAL_CHARS) { oversized = true; break; }
+    scanned += line.length;
+    if (re.test(line)) return { hit: line, oversized };
+  }
+  return { oversized };
 };
 /** 只取新增行：`+++ ` 仅在 hunk 外（文件头）才丢弃，hunk 内以 `++ ` 开头的新增代码在 diff 中呈现为 `+++ `，必须保留。 */
 const addedLines = (diff: string): string[] => {
@@ -161,7 +169,7 @@ function matched(rule: GuardrailRule, context: GuardrailContext): Pick<Guardrail
     const source = rule.predicate === 'diff_regex_forbid' ? addedLines(context.diff ?? '') : (context.verify_output ?? '').split(/\r?\n/);
     const scan = scanLines(re, source);
     if (scan.hit !== undefined) return { action: 'advise', reason: `forbidden_line:${scan.hit.slice(0, 160)}` };
-    return { action: 'allow' };
+    return scan.oversized ? { action: 'unknown', reason: 'oversized_line' } : { action: 'allow' };
   }
   if (rule.predicate !== 'same_error_fingerprint_escalate') return { action: 'unknown', reason: 'unknown_predicate' };
   if (!context.error_text || context.revision === undefined) return { action: 'unknown', reason: 'error_revision_unavailable' };
