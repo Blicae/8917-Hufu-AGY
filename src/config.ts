@@ -372,6 +372,7 @@ function stripUntrusted(src: Record<string, any>, allowAuto: boolean, ignored: s
     }
   }
   if (isObj(out.hooks)) drop(out.hooks, 'notify_mode', 'hooks.notify_mode');
+  if (isObj(out.display)) drop(out.display, 'counsel_active', 'display.counsel_active');
   if (isObj(out.gc)) {
     for (const k of ['allowed_ignored_dirs', 'extra_allowed_ignored_dirs', 'exclude_ignored_dirs']) drop(out.gc, k, `gc.${k}`);
     if (!allowAuto) drop(out.gc, 'auto_delete', 'gc.auto_delete');
@@ -540,6 +541,8 @@ function readConfig(cwd: string) {
   const revExecs = strArr(merged.runner?.review_executors) ?? DEF_REV;
   const revPool = strArr(merged.workflow?.review_executors) ?? revExecs;
   const rtRaw = isObj(merged.routing) ? merged.routing : {};
+  const userDisplay = deepMerge(isObj(uBase.display) ? uBase.display : {}, isObj(profDoc.display) ? profDoc.display : {});
+  const counselActive = userDisplay.counsel_active === true;
   const displayTerms = parseDisplayTerms(merged.display?.terms);
 
   const contextTokenThreshold = layers.map((layer) => explicitContextThreshold(layer?.hooks?.handoff))
@@ -577,7 +580,7 @@ function readConfig(cwd: string) {
         ...(typeof rtRaw.epsilon === 'number' && Number.isFinite(rtRaw.epsilon) && rtRaw.epsilon >= 0 && rtRaw.epsilon <= 0.5 ? { epsilon: rtRaw.epsilon } : {}),
       },
       ...(telemetry ? { telemetry } : {}),
-      ...(displayTerms ? { display: { terms: displayTerms } } : {}),
+      display: { counsel_active: counselActive, ...(displayTerms ? { terms: displayTerms } : {}) },
       budgets: {
         max_start_fails: Math.max(1, Math.min(3, Number(merged.budgets?.max_start_fails) || 3)),
         max_review_fails: Math.max(1, Math.min(2, Number(merged.budgets?.max_review_fails) || 2)),
