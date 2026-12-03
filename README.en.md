@@ -146,11 +146,7 @@ restrict its write set to <files> and use <command> for verification.
    node <plugin_dir>/dist/hooks.mjs watch --cwd <repo>
    ```
 
-3. Observe through the read-only panel while the main chat receives only milestones and decision cards. `hooks.json` one-click init attaches `dist/hooks.mjs` on `SessionStart`. There is no resident installer:
-
-   ```bash
-   node <plugin_dir>/dist/hooks.mjs --event SessionStart
-   ```
+3. Observe through the read-only panel while the main chat receives only milestones and decision cards. One-click setup uses the actual installation entry point: run `npm run install:plugin` in a source checkout or enable the plugin from the Marketplace. Both register `dist/hooks.mjs` for `SessionStart`, `PreInvocation`, and `Stop` through the bundled `hooks.json`. `node <plugin_dir>/dist/hooks.mjs --event SessionStart` is the host's invocation after registration, not an init command; there is no separate resident installer.
 
    With a fully agreed Plan and trusted pre-authorization, use `hooks.mjs autopilot` instead.
 4. Verify the real commit, clean-room checks, and cross-family review. After manual or integration-branch completion, reconcile with `hufu_reconcile` / `hufu_close_ticket`.

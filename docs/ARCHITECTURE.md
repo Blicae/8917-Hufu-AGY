@@ -125,7 +125,7 @@ Monorepo 与净室会自动探测主仓里已被 Git 忽略的共享依赖目录
 
 `src/runbook.ts` 提供开放词表、值守手册匹配与专家急诊 / 会审仲裁纯函数；`src/hooks.ts` 负责陪伴锚和私有默契只读边界。后者安全读取 `~/.hufu/counsel-prefs.jsonl` 的尾部小窗口，逐行核验 `{ ts, kind, scene, takeaway }`，仅取最近 3 条有效观察并以 300 UTF-8 字节封顶；文件缺失、损坏、非普通文件或不可读均静默降级，Hook 绝不写入该文件。进入宿主模型上下文的只有“存在共振 / 摩擦”的固定非原文提示，`scene` 与 `takeaway` 原文始终留在本机。
 
-`hooks.json` 的一键接入（init）就是 `node dist/hooks.mjs --event SessionStart`，同文件还接 `PreInvocation` 与 `Stop`。没有单独的常驻安装器。
+一键接入走实际安装入口：源码仓运行 `npm run install:plugin`，Marketplace 则启用插件。随包 `hooks.json` 负责注册 `dist/hooks.mjs` 的 `SessionStart`、`PreInvocation` 与 `Stop`；`node dist/hooks.mjs --event SessionStart` 只是宿主完成注册后的调用命令，并不执行初始化。没有单独的常驻安装器。
 
 `node dist/hooks.mjs watch --cwd <repo>` 只读 SQLite，出现新卡片、提醒态或在途任务收敛时打印一次唤醒并退出。`node dist/hooks.mjs autopilot --cwd <repo>`（自动推进 / Autopilot）围绕已定案 Plan 使用 30 秒原子 PID 租约单活推进，支持同 `review_group` 串审、预授权自动合入与清树、冲突泊车及可信终验；收敛后将脱敏战报写入 `<git-common-dir>/hufu/autopilot-report.md`。两者都不是常驻服务。默认显示词是「自动推进」；面板运行态状态条目前写「无人值守」。`display.terms` 可覆盖。
 

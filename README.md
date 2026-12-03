@@ -146,11 +146,7 @@ git pull && npm ci && npm run install:plugin
    node <plugin_dir>/dist/hooks.mjs watch --cwd <repo>
    ```
 
-3. 看板只读观察；主会话只收里程碑与裁决卡。`hooks.json` 用 `dist/hooks.mjs` 的 `SessionStart` 做一键接入（init），没有单独的常驻安装器：
-
-   ```bash
-   node <plugin_dir>/dist/hooks.mjs --event SessionStart
-   ```
+3. 看板只读观察；主会话只收里程碑与裁决卡。一键接入使用实际安装入口：源码仓运行 `npm run install:plugin`，Marketplace 则启用插件；两者都通过随包 `hooks.json` 注册 `dist/hooks.mjs` 的 `SessionStart`、`PreInvocation` 与 `Stop`。`node <plugin_dir>/dist/hooks.mjs --event SessionStart` 是宿主完成注册后的调用命令，不是初始化命令，也没有单独的常驻安装器。
 
    整份 Plan 已定案且预授权齐备时，可改用 `hooks.mjs autopilot` 自动推进。
 4. 完成后核对真实提交、净室验证和异家族审查；手工或整合作业分支收尾后，用 `hufu_reconcile` / `hufu_close_ticket` 清账。
