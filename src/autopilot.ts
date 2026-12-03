@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { redactCommandArgv, redactInlineDiff, redactSecrets } from './env.ts';
+import type { HufuStore } from './store.ts';
 import { implDispatchArmed, isExternalAutopilotLive, quotaFreezeUntilMs, reviewTriggerReady, syncInflight } from './mcp-reconcile.ts';
 import { type Ctx, DONE, admissionFor, autoMergeEvidenceOk, depsOf, getKickPending, liveAuthorizedConfig, oneLine, openCtx, probeCached } from './mcp-snapshot.ts';
 import { effectiveExecutors, isSha40, normalizeVerifyCommands, resolveExecutorFamily, type AutopilotState, type AutopilotStatus, type CampaignPlan, type SessionPolicy, type TicketRecord } from './types.ts';
@@ -14,15 +15,86 @@ import type { AuditRecord, CardRecord, RunbookRule, Sha40 } from './types.ts';
 import { pendingLines, runVerifyCommand } from './verify-gate.ts';
 
 const LEASE_TTL_MS = 30_000, LEASE_RENEW_MS = 5_000;
+export const REPO_FREEZE_KEY = 'repo_dispatch_frozen';
+type RepoFreezeMark = { reason?: string; frozen_at?: string; pid?: number; phase?: 'cancelling' | 'settled'; epoch?: string };
+export const isDispatchFrozen = (store: HufuStore): boolean => store.getMetaJson(REPO_FREEZE_KEY) !== null;
+/** 逐票取消未结束（phase=cancelling 且持有者仍在）时拒绝解冻，避免取消名单固定后新派发重新启动。 */
+function freezeLiftBlocked(store: HufuStore): boolean {
+  const cur = store.getMetaJson<RepoFreezeMark>(REPO_FREEZE_KEY);
+  if (cur?.phase !== 'cancelling') return false;
+  const pid = Number(cur.pid);
+  if (!Number.isInteger(pid) || pid <= 0) return true;
+  return store.isProcessLockLive({ pid, expires_at: Date.now() + 60_000 });
+}
+export function liftRepoDispatch(store: HufuStore): boolean {
+  return store.tx(() => {
+    if (!isDispatchFrozen(store) || freezeLiftBlocked(store)) return false;
+    store.db.prepare('DELETE FROM meta WHERE key=?').run(REPO_FREEZE_KEY);
+    return true;
+  });
+}
+const submitLiftDepth = new WeakMap<HufuStore, number>();
+export function armSubmitUnfreeze(store: HufuStore): void {
+  submitLiftDepth.set(store, (submitLiftDepth.get(store) ?? 0) + 1);
+}
+export function disarmSubmitUnfreeze(store: HufuStore): void {
+  const next = (submitLiftDepth.get(store) ?? 0) - 1;
+  if (next > 0) submitLiftDepth.set(store, next);
+  else submitLiftDepth.delete(store);
+}
+
+type StoredAutopilotState = AutopilotState & { stopped_count?: number };
+const dispatchGuarded = new WeakSet<Ctx>();
+
+/** MCP 与 autopilot 共用的仓级冻结护栏；adapter.start 是最后防线，覆盖 await 期间发生的全停。 */
+export function guardRepoDispatch(c: Ctx): Ctx {
+  if (dispatchGuarded.has(c)) return c;
+  dispatchGuarded.add(c);
+  const kick = c.engine.kick.bind(c.engine), beginReviews = c.engine.beginReviews.bind(c.engine), continueReviewRound = c.engine.continueReviewRound.bind(c.engine);
+  c.engine.kick = async (...args) => isDispatchFrozen(c.store) ? { ok: false, reason: 'repo_frozen' } : kick(...args);
+  c.engine.beginReviews = async (...args) => isDispatchFrozen(c.store) ? { ok: false, reason: 'repo_frozen' } : beginReviews(...args);
+  c.engine.continueReviewRound = async (...args) => isDispatchFrozen(c.store) ? { ok: false, reason: 'repo_frozen', startedCount: 0 } : continueReviewRound(...args);
+  const claim = c.store.claimWorktreeDispatch.bind(c.store);
+  c.store.claimWorktreeDispatch = (...args) => c.store.tx(() => isDispatchFrozen(c.store) ? false : claim(...args));
+  // 新票写入与解冻同一事务：校验失败不会走到 saveTicket；取消阶段 lift 会被 freezeLiftBlocked 拒绝。
+  const saveTicket = c.store.saveTicket.bind(c.store);
+  c.store.saveTicket = (t) => {
+    const fresh = (submitLiftDepth.get(c.store) ?? 0) > 0 && !c.store.getTicket(t.id);
+    saveTicket(t);
+    if (fresh) liftRepoDispatch(c.store);
+  };
+  const start = c.adapter.start.bind(c.adapter);
+  c.adapter.start = async (req) => {
+    if (isDispatchFrozen(c.store)) throw new Error('repo_frozen');
+    return start(req);
+  };
+  return c;
+}
+
 export function renewAutopilotLeaseHeartbeat(saveState: () => boolean, failures: { count: number }): boolean {
   try {
     if (!saveState()) return false;
     failures.count = 0; return true;
   } catch { failures.count += 1; return failures.count < 3; }
 }
+/** 落进 autopilot_state 的泊车明细：票号 + 脱敏原因，供看板总览展开查看。 */
+function parkedList(dead: ReadonlyMap<string, string>): Array<{ id: string; reason: string }> {
+  return [...dead].map(([id, reason]) => ({ id, reason: cleanNote(reason, 120) }));
+}
 const PERM_MERGE_SKIPS = new Set(['review_evidence', 'merge_base', 'head', 'source_sha', 'target_branch', 'mr_state', 'not_ready', 'auth_revoked', 'mergeLocal_unsupported', 'mergeMr_unsupported', 'missing']);
 const URI_CRED_RE = /:\/\/[^/\s:@]+:[^/\s@]+@/g;
 
+/** 测试缝：事务外的冻结读已经通过后、领租事务开始前等待门闩。`.ready` 表示外层检查已结束。 */
+async function waitAutopilotClaimGate(): Promise<void> {
+  const gate = process.env.HUFU_AUTOPILOT_CLAIM_GATE;
+  if (!gate) return;
+  try { fs.writeFileSync(`${gate}.ready`, String(process.pid)); } catch { /* 只给测试观察窗口 */ }
+  const deadline = Date.now() + 8_000;
+  while (!fs.existsSync(gate)) {
+    if (Date.now() >= deadline) return;
+    await new Promise((r) => setTimeout(r, 20));
+  }
+}
 function argVal(argv: string[], key: string, fb: string): string {
   const i = argv.indexOf(key), v = i >= 0 ? argv[i + 1] : undefined;
   return v && !v.startsWith('--') ? v : fb;
@@ -269,7 +341,7 @@ export async function runAutopilot(argv: string[]): Promise<number> {
   const intervalMs = Math.max(250, Number(argVal(argv, '--interval', '3000')) || 3000);
   const maxMin = Math.max(1, Number(argVal(argv, '--max-minutes', '360')) || 360);
   const jsonOnly = argv.includes('--json'), rawTickets = argVal(argv, '--tickets', '');
-  const c = openCtx(cwd, '');
+  const c = guardRepoDispatch(openCtx(cwd, ''));
   const terms = resolveDisplayTerms(c.cfg.display?.terms, process.env.HUFU_LOCALE ?? 'zh');
   // The final report is itself a milestone: `milestone` keeps the one-line summary plus a compact
   // machine line, `verbose` keeps the legacy payload with the full parked map, `quiet` prints the
@@ -279,6 +351,7 @@ export async function runAutopilot(argv: string[]): Promise<number> {
   const hbFailures = { count: 0 };
   try {
     if (isExternalAutopilotLive(c.store)) { process.stderr.write('[hufu] autopilot already_running\n'); return 1; }
+    if (isDispatchFrozen(c.store)) { process.stderr.write('[hufu] autopilot repo_frozen\n'); return 1; }
     const plan = c.store.getMetaJson<CampaignPlan>('campaign_plan');
     if (!rawTickets && !plan) { process.stderr.write('[hufu] missing_autopilot_plan\n'); return 1; }
     const streamSet = plan?.streams?.length ? new Set(plan.streams.map((s) => s.id)) : null;
@@ -301,15 +374,18 @@ export async function runAutopilot(argv: string[]): Promise<number> {
     const preMerged = new Set(ticketIds.filter((id) => c.store.getTicket(id)?.state === 'merged'));
 
     const owner = `ap:${process.pid}:${crypto.randomBytes(4).toString('hex')}`, reportPath = path.join(c.store.dbDir, 'autopilot-report.md');
-    let state: AutopilotState = { owner, pid: process.pid, status: 'running', started_at: startedAt, heartbeat_at: startedAt, expires_at: startedMs + LEASE_TTL_MS, deadline_at: deadlineAt, ticket_ids: ticketIds, merged_count: preMerged.size, parked_count: 0, chain_waiting: 0, report_path: reportPath };
-    const saveState = (patch: Partial<AutopilotState>, claim = false): boolean => c.store.tx(() => {
-      const cur = c.store.getMetaJson<AutopilotState>('autopilot_state');
-      if (claim ? (cur && cur.owner !== owner && c.store.isProcessLockLive({ pid: cur.pid, expires_at: cur.expires_at })) : cur?.owner !== owner) return false;
+    let state: StoredAutopilotState = { owner, pid: process.pid, status: 'running', started_at: startedAt, heartbeat_at: startedAt, expires_at: startedMs + LEASE_TTL_MS, deadline_at: deadlineAt, ticket_ids: ticketIds, merged_count: preMerged.size, parked_count: 0, chain_waiting: 0, stopped_count: 0, report_path: reportPath };
+    const claimDeny = { reason: '' };
+    const saveState = (patch: Partial<StoredAutopilotState>, claim = false): boolean => c.store.tx(() => {
+      if (claim && isDispatchFrozen(c.store)) { claimDeny.reason = 'repo_frozen'; return false; }
+      const cur = c.store.getMetaJson<StoredAutopilotState>('autopilot_state');
+      if (claim ? (cur && cur.owner !== owner && c.store.isProcessLockLive({ pid: cur.pid, expires_at: cur.expires_at })) : cur?.owner !== owner) { claimDeny.reason = 'already_running'; return false; }
       state = { ...state, ...patch, heartbeat_at: new Date().toISOString(), expires_at: Date.now() + LEASE_TTL_MS };
       c.store.setMetaJson('autopilot_state', state);
       return true;
     });
-    if (!saveState({}, true)) { process.stderr.write('[hufu] autopilot already_running\n'); return 1; }
+    await waitAutopilotClaimGate();
+    if (!saveState({}, true)) { process.stderr.write(`[hufu] autopilot ${claimDeny.reason || 'already_running'}\n`); return 1; }
     hbTimer = setInterval(() => { if (!renewAutopilotLeaseHeartbeat(() => saveState({}), hbFailures)) { leaseLost = true; c.stale = true; } }, LEASE_RENEW_MS);
     hbTimer.unref?.();
     await c.engine.reconcileOnBoot(c.autopilotScope);
@@ -320,22 +396,24 @@ export async function runAutopilot(argv: string[]): Promise<number> {
     let lastSeq = -1, quietSince = 0, unchangedCycles = 0, outcome: AutopilotStatus = 'timeout', detailNote = '';
     while (Date.now() < deadline) {
       if (leaseLost || !saveState({})) { leaseLost = true; break; }
+      if (isDispatchFrozen(c.store)) { outcome = 'partial_parked'; detailNote = 'repo_frozen'; break; }
       await syncInflight(c, 'autopilot');
       await syncEscalationArbitrations(c.store, c.adapter, ticketIds);
-      if (leaseLost) break;
+      if (leaseLost || isDispatchFrozen(c.store)) { if (!leaseLost) { outcome = 'partial_parked'; detailNote = 'repo_frozen'; } break; }
       if (Date.now() >= deadline) { outcome = 'timeout'; break; }
       let cls = classifyPlanScope(c, ticketIds, { deadlineMs: deadline, mergeTries });
       if (cls.dead.size && await applyRunbookRules(c, cls, readRunbookRules())) cls = classifyPlanScope(c, ticketIds, { deadlineMs: deadline, mergeTries });
       c.autopilotParked = new Set(cls.dead.keys());
       const maxSeq = ((c.store.db.prepare(`SELECT COALESCE(MAX(seq), 0) AS s FROM audit_log`).get() as { s: number } | undefined)?.s ?? 0);
       const quietNeedMs = Math.max(intervalMs * 2, admissionFor(c, 'impl', c.targetHost || 'local').paceMs || 0);
-      if (!saveState({ merged_count: cls.merged, parked_count: cls.dead.size, chain_waiting: cls.chainWaiting })) { leaseLost = true; break; }
+      if (!saveState({ merged_count: cls.merged, parked_count: cls.dead.size, parked_tickets: parkedList(cls.dead), chain_waiting: cls.chainWaiting })) { leaseLost = true; break; }
 
       if (cls.active === 0 && cls.runnable === 0 && cls.pendingGc === 0 && cls.maxNotBefore <= Date.now()) {
         if (maxSeq === lastSeq) {
           if (!quietSince) quietSince = Date.now();
           if (Date.now() - quietSince >= quietNeedMs) {
-            outcome = cls.dead.size === 0 && cls.gcIssues.length === 0 ? 'completed' : 'partial_parked';
+            // 通关只认合入数等于原始计划总数；停 1 合 1 不得写成 completed。
+            outcome = cls.merged === ticketIds.length && cls.dead.size === 0 && cls.gcIssues.length === 0 ? 'completed' : 'partial_parked';
             if (cls.gcIssues.length) detailNote = `gc_attention(${cls.gcIssues.slice(0, 4).join(',')})`;
             break;
           }
@@ -396,18 +474,18 @@ export async function runAutopilot(argv: string[]): Promise<number> {
     }
 
     if (leaseLost) { c.stale = true; outcome = 'stale'; detailNote = 'lease_lost'; process.stderr.write('[hufu] autopilot lease_lost\n'); }
-    const effTotal = Math.max(0, ticketIds.length - finalCls.stopped), parkedEntries = [...finalCls.dead.entries()].map(([id, r]) => `${id}(${r})`);
-    const summary = () => cleanNote(`${outcome.toUpperCase()} · 已合 ${finalCls.merged}/${effTotal}${parkedEntries.length ? ` · 泊车 ${parkedEntries.slice(0, 6).join(', ')}` : ''}${detailNote ? ` · ${detailNote}` : ''}`, 220);
+    const total = ticketIds.length, parkedEntries = [...finalCls.dead.entries()].map(([id, r]) => `${id}(${r})`);
+    const summary = () => cleanNote(`${outcome.toUpperCase()} · 已合 ${finalCls.merged}/${total}${finalCls.stopped ? ` · 已停 ${finalCls.stopped}` : ''}${parkedEntries.length ? ` · 泊车 ${parkedEntries.slice(0, 6).join(', ')}` : ''}${detailNote ? ` · ${detailNote}` : ''}`, 220);
     let sumLine = summary();
     const dispStats = c.store.db.prepare(`SELECT COUNT(*) AS runs, COALESCE(SUM(input_tokens),0) AS in_tok, COALESCE(SUM(output_tokens),0) AS out_tok FROM dispatches WHERE ticket_id IN (${ticketIds.map(() => '?').join(',')})`).get(...ticketIds) as { runs: number; in_tok: number; out_tok: number };
     const runbookEvents = c.store.recentAudit(1000).filter((e) => ticketIds.includes(e.ticket_id) && e.created_at >= startedAt && (e.event_type === 'runbook_auto' || e.event_type === 'escalation_arbitrate' || e.event_type === 'escalation_arbitrate_result'));
     const candidates = runbookCandidateRecords(c, ticketIds, startedAt);
-    if (!leaseLost && !saveState({ status: outcome, merged_count: finalCls.merged, parked_count: finalCls.dead.size, chain_waiting: 0, summary: sumLine })) {
+    if (!leaseLost && !saveState({ status: outcome, merged_count: finalCls.merged, parked_count: finalCls.dead.size, parked_tickets: parkedList(finalCls.dead), stopped_count: finalCls.stopped, chain_waiting: 0, summary: sumLine })) {
       leaseLost = true; c.stale = true; outcome = 'stale'; detailNote = 'lease_lost'; sumLine = summary(); process.stderr.write('[hufu] autopilot lease_lost\n');
     }
     const reportMd = redactSecrets(redactInlineDiff([
       `# 虎符${terms.autopilot}${terms.report} (${path.basename(c.cwd)})`, `- 结论: **${outcome.toUpperCase()}**`, `- 起止: ${startedAt} → ${new Date().toISOString()}`,
-      `- 推进: 已合入 ${finalCls.merged}/${effTotal}（本轮新合 ${mergedNow.length}） · 泊车/受阻 ${finalCls.dead.size} · 已停止 ${finalCls.stopped}`,
+      `- 推进: 已合入 ${finalCls.merged}/${total}（本轮新合 ${mergedNow.length}） · 泊车/受阻 ${finalCls.dead.size} · 已停止 ${finalCls.stopped}`,
       `- 调用账本: 共 ${dispStats.runs} 次派发 · Token 入 ${dispStats.in_tok} / 出 ${dispStats.out_tok}`,
       parkedEntries.length ? `- 泊车明细: ${parkedEntries.join('；')}` : '- 泊车明细: 无', detailNote ? `- 附注: ${detailNote}` : '',
       ...runbookEvents.map((e) => `- ${e.event_type === 'runbook_auto' ? `${terms.runbook}自动处置` : '只读会审仲裁'}: ${e.ticket_id} · ${e.summary}`),
@@ -418,9 +496,9 @@ export async function runAutopilot(argv: string[]): Promise<number> {
       fs.writeFileSync(tmp, reportMd, { mode: 0o600 }); fs.renameSync(tmp, reportPath);
     }
     const payload = notifyMode === 'verbose'
-      ? { event: 'autopilot_done', outcome, merged: finalCls.merged, merged_in_run: mergedNow.length, total: effTotal, parked: Object.fromEntries(finalCls.dead), report_path: reportPath, summary: sumLine }
-      : { event: 'autopilot_done', outcome, merged: finalCls.merged, merged_in_run: mergedNow.length, total: effTotal, parked_count: finalCls.dead.size, report_path: reportPath, summary: sumLine };
-    if (notifyMode !== 'quiet' && !jsonOnly) process.stdout.write(`【虎符 · 无人值守战报】${sumLine}\n`);
+      ? { event: 'autopilot_done', outcome, merged: finalCls.merged, merged_in_run: mergedNow.length, total, stopped: finalCls.stopped, parked: Object.fromEntries(finalCls.dead), report_path: reportPath, summary: sumLine }
+      : { event: 'autopilot_done', outcome, merged: finalCls.merged, merged_in_run: mergedNow.length, total, stopped: finalCls.stopped, parked_count: finalCls.dead.size, report_path: reportPath, summary: sumLine };
+    if (notifyMode !== 'quiet' && !jsonOnly) process.stdout.write(`【虎符 · ${terms.autopilot}${terms.report}】${sumLine}\n`);
     process.stdout.write(`${JSON.stringify(payload)}\n`);
     return outcome === 'completed' ? 0 : outcome === 'timeout' ? 2 : 1;
   } finally {
