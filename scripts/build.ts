@@ -105,4 +105,6 @@ await esbuild.build({
   logLevel: 'silent',
 });
 console.log('[build] built dist/remote-worker.mjs');
+// 老环境升级后 dist 里可能还留着已退役的 Python worker，残留会让入口探测误判。
+fs.rmSync(path.join(distDir, 'remote-worker.py'), { force: true });
 await buildPanelHtml();

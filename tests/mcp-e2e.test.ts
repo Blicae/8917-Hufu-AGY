@@ -176,7 +176,7 @@ if (args[0] === 'mr' && args[1] === 'view') {
     const tools = listed.result.tools as Array<{ name: string; _meta?: any }>;
     const modelVisible = tools.filter((t) => !t._meta?.ui?.visibility?.includes('app')).map((t) => t.name);
     const appOnly = tools.filter((t) => t._meta?.ui?.visibility?.includes('app')).map((t) => t.name);
-    assert.deepEqual(modelVisible.sort(), ['hufu_answer_card', 'hufu_append_input', 'hufu_bind_mr', 'hufu_board_summary', 'hufu_close_ticket', 'hufu_gc_prune', 'hufu_reconcile', 'hufu_set_campaign', 'hufu_stop_ticket', 'hufu_submit_ticket', 'hufu_submit_wave', 'hufu_why']);
+    assert.deepEqual(modelVisible.sort(), ['hufu_answer_card', 'hufu_append_input', 'hufu_bind_mr', 'hufu_board_summary', 'hufu_close_ticket', 'hufu_gc_prune', 'hufu_reconcile', 'hufu_set_campaign', 'hufu_stop_all', 'hufu_stop_ticket', 'hufu_submit_ticket', 'hufu_submit_wave', 'hufu_why']);
     assert.deepEqual(appOnly.sort(), ['hufu_ui_doc_preview', 'hufu_ui_poll', 'hufu_ui_ticket_detail']);
     const boardTool = tools.find((t) => t.name === 'hufu_board_summary')!;
     assert.equal(boardTool._meta?.ui?.resourceUri, 'ui://hufu/panel');

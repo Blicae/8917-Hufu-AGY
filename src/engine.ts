@@ -67,8 +67,11 @@ export class HufuEngine {
   get adapter(): RunnerAdapter { return this.runnerAdapter; }
   set adapter(adapter: RunnerAdapter) {
     if (!this.portAdapters.has(adapter)) {
-      const start = adapter.start.bind(adapter);
-      adapter.start = (req) => start({ ...req, ...slotPortReq(this.store, req.ticket_id) });
+      // 轻量桩可能没有 start；只在真实适配器上包装槽位端口，避免对 undefined 调用 bind。
+      if (typeof adapter.start === 'function') {
+        const start = adapter.start.bind(adapter);
+        adapter.start = (req) => start({ ...req, ...slotPortReq(this.store, req.ticket_id) });
+      }
       this.guardrails.wrapVerifyPatch(adapter, this.store);
       this.portAdapters.add(adapter);
     }

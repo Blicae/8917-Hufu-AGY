@@ -496,7 +496,7 @@ test('verify_commands preserves raw executable argv while redacting display, fee
     assert.deepEqual(await engine.beginReviews('vf-lock'), { ok: false, reason: 'invalid_state' });
     store.releaseMetaLock('verify_lock:vf-lock', 'other-worker');
 
-    store.putTicket(ticket({ id: 'sh', worktree: box, verify_commands: [['node -e process.exit(0)']] }));
+    store.putTicket(ticket({ id: 'sh', worktree: box, verify_commands: [[process.execPath, '-e', 'process.exit(1)']] }));
     const shelled = await engine.beginReviews('sh');
     assert.equal(shelled.reason, 'verify_failed');
     assert.equal(store.getTicket('sh')!.state, 'queued');
@@ -506,6 +506,18 @@ test('verify_commands preserves raw executable argv while redacting display, fee
     assert.equal(ok.ok, true);
     assert.equal(store.getTicket('okv')!.state, 'reviewing');
     assert.ok(ad.starts >= 1);
+
+    // 整段 shell 文本不是可执行文件。ENOENT 归 verify_infra 并停在 waiting_human，不能经 shell 跑成退出码 0 后进审。
+    const startsAfterOk = ad.starts;
+    const boxMiss = path.join(dir, 'box-miss');
+    fs.mkdirSync(boxMiss);
+    store.putTicket(ticket({ id: 'sh-miss', worktree: boxMiss, verify_commands: [['node -e process.exit(0)']] }));
+    const missingBin = await engine.beginReviews('sh-miss');
+    assert.equal(missingBin.reason, 'verify_failed');
+    assert.equal(store.getTicket('sh-miss')!.state, 'waiting_human');
+    assert.equal(store.why('sh-miss').some((e) => e.event_type === 'verify_infra'), true);
+    assert.equal(reviewCount(store, 'sh-miss'), 0);
+    assert.equal(ad.starts, startsAfterOk);
   } finally { close(store, dir); }
 });
 
