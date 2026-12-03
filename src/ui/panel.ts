@@ -370,7 +370,7 @@ function render(): void {
   const nextHtml = viewHTML(rows), restoreFocus = captureFocus();
   if (stripElapsed(nextHtml) !== stripElapsed(lastViewHtml)) { lastViewHtml = nextHtml; viewEl.innerHTML = nextHtml; }
   const nextCanvas = canvasHTML(last, rows);
-  if (nextCanvas !== lastCanvasHtml) { lastCanvasHtml = nextCanvas; canvasEl.innerHTML = nextCanvas; }
+  if (stripElapsed(nextCanvas) !== stripElapsed(lastCanvasHtml)) { lastCanvasHtml = nextCanvas; canvasEl.innerHTML = nextCanvas; }
   camera.mount((wide ? canvasEl : viewEl).querySelector<HTMLElement>('.pan-viewport'));
   restoreFocus?.();
   const nextWizard = wizardHTML(last, wizard, rows);

@@ -176,7 +176,7 @@ ${lanes.join('')}${chassis.join('')}<svg class="pan-ink" viewBox="0 0 ${width} $
 }
 
 export function createPanorama() {
-  let viewport: HTMLElement | null = null, stage: HTMLElement | null = null;
+  let viewport: HTMLElement | null = null, stage: HTMLElement | null = null, ac: AbortController | null = null;
   let panX = 0, panY = 0, zoom = 1, fitted = true, positioned = false;
   let drag: { id: number; x: number; y: number } | null = null;
   const bounded = (z: number) => Math.max(0.55, Math.min(1.6, z));
@@ -210,6 +210,8 @@ export function createPanorama() {
   return {
     reset() { fitted = true; positioned = false; },
     mount(el: HTMLElement | null) {
+      if (el === viewport && stage === el?.querySelector('.pan-stage')) return;
+      ac?.abort(); ac = new AbortController();
       size.disconnect();
       viewport = el;
       stage = viewport?.querySelector<HTMLElement>('.pan-stage') ?? null;
@@ -221,14 +223,14 @@ export function createPanorama() {
         if (!(e.target instanceof HTMLElement) || !e.target.matches('.pan-node:focus-visible')) return;
         const area = (e.currentTarget as HTMLElement).getBoundingClientRect(), card = e.target.getBoundingClientRect();
         if (card.left < area.left || card.right > area.right || card.top < area.top || card.bottom > area.bottom) center(e.target);
-      });
+      }, { signal: ac.signal });
       viewport.addEventListener('pointerdown', (e) => {
         if (e.button !== 0 || drag || (e.target instanceof Element && e.target.closest('button'))) return;
         const surface = e.currentTarget as HTMLElement;
         drag = { id: e.pointerId, x: e.clientX, y: e.clientY };
         surface.setPointerCapture(e.pointerId);
         surface.classList.add('pan-dragging');
-      });
+      }, { signal: ac.signal });
       viewport.addEventListener('pointermove', (e) => {
         if (drag?.id !== e.pointerId) return;
         panX += e.clientX - drag.x;
@@ -236,11 +238,11 @@ export function createPanorama() {
         drag = { id: e.pointerId, x: e.clientX, y: e.clientY };
         fitted = false;
         paint();
-      });
+      }, { signal: ac.signal });
       viewport.addEventListener('lostpointercapture', (e) => {
         if (drag?.id === e.pointerId) drag = null;
         (e.currentTarget as HTMLElement).classList.remove('pan-dragging');
-      });
+      }, { signal: ac.signal });
       viewport.addEventListener('wheel', (e) => {
         e.preventDefault();
         const surface = e.currentTarget as HTMLElement;
@@ -253,7 +255,7 @@ export function createPanorama() {
         zoom = next;
         fitted = false;
         paint();
-      }, { passive: false });
+      }, { passive: false, signal: ac.signal });
     },
     fit,
     zoom(factor: number) {

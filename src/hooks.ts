@@ -117,8 +117,8 @@ function readCounselNotes(file: string, maxBytes: number): CounselNote[] {
 export function readCounselTakeaways(file = path.join(os.homedir(), '.hufu', 'counsel-prefs.jsonl'), maxBytes = 300): string {
   return readCounselNotes(file, maxBytes).map((note) => `- ${note.takeaway}`).join('\n');
 }
-function counselAnchor(display: CounselDisplay, reanchor: boolean, turns: number, newTurn: boolean): string {
-  if (!display.counsel_active || (!reanchor && (turns < 12 || !newTurn))) return '';
+function counselAnchor(display: CounselDisplay, notifyMode: NotifyMode, reanchor: boolean, turns: number, newTurn: boolean): string {
+  if (notifyMode === 'quiet' || !display.counsel_active || (!reanchor && (turns <= 0 || turns % 12 !== 0 || !newTurn))) return '';
   const notes = readCounselNotes(path.join(os.homedir(), '.hufu', 'counsel-prefs.jsonl'), 300);
   const cues = [
     notes.some((note) => note.kind === 'resonance') ? '延续已验证的顺畅节奏' : '',
@@ -660,7 +660,7 @@ export function runHook(event: string, cwd: string, transcriptPath?: string, con
 
     if (event === 'PreInvocation') {
       const mustReanchor = Boolean(cur.pending_reanchor);
-      const companion = counselAnchor(cfg.display, mustReanchor, cur.user_turns ?? 0, newInput || (tx?.userTurns ?? 0) > 0 || !prev);
+      const companion = counselAnchor(cfg.display, cfg.notify_mode, mustReanchor, cur.user_turns ?? 0, newInput || (tx?.userTurns ?? 0) > 0 || !prev);
       const userMd = warnPrompt(cur, cfg, conversationId, water);
       const resumeRes = wantsResume && cfg.handoff.enabled ? readFencedHandoff(anchorRoot, cfg.handoff.max_bytes, conversationId, true, resumeOwner) : { block: '', over: false };
       // Board pushes key on structured signals tracked per window, never on the STATE.md version or
