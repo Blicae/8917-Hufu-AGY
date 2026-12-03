@@ -3,7 +3,7 @@ import { App, applyDocumentTheme, applyHostStyleVariables } from '@modelcontextp
 import type { MergeGateView, MrDetail } from '../types.ts';
 import {
   ACTIVE, HOLD, HOT, boardHTML, bulletinTodayOf, clean, contextBand, dur, durMs, elapsedHtml, esc, execPill, fmtAgo, gateBannerHTML, hostTxt,
-  isArchivedRow, mrPreviewHTML, num, num0, overviewHTML, rowsOf,
+  isArchivedRow, mcpDriftNotice, mrPreviewHTML, num, num0, overviewHTML, rowsOf,
   safeHttpUrl, stLabel, tokenPair, translate, visibleBulletinsOf as filterBulletins,
   type Lang, type Row, type Snap, type Ticket,
 } from './views.ts';
@@ -208,6 +208,7 @@ function syncChrome(rows: Row[]): void {
   syncEl.classList.toggle('disconnected', connState !== 'ok');
   if (syncEl.textContent !== syncLabel) syncEl.textContent = syncLabel;
   const verMismatch = Boolean(last.server_version && last.server_version !== PANEL_VERSION);
+  const driftNotice = mcpDriftNotice(last);
   const verText = verMismatch ? `v${PANEL_VERSION} ≠ v${last.server_version}` : `v${PANEL_VERSION}`;
   if (verEl.textContent !== verText) verEl.textContent = verText;
   verEl.classList.toggle('warn', verMismatch);
@@ -227,6 +228,9 @@ function syncChrome(rows: Row[]): void {
   if (connState === 'lost') {
     connEl.className = 'conn-banner';
     connEl.innerHTML = '<span>MCP 重连中，正在无感自动恢复…</span><button type="button" class="conn-retry" data-act="reconnect">立即重试</button>';
+  } else if (driftNotice) {
+    connEl.className = 'conn-banner';
+    connEl.textContent = driftNotice;
   } else if (verMismatch) {
     connEl.className = 'conn-banner';
     connEl.textContent = '面板与 MCP 后端版本不一致，请重启 MCP 或重新打开虎符面板';
@@ -467,7 +471,7 @@ async function poll(force = false): Promise<void> {
         const matched = !activeWs || snap.unbound || snap.workspace_id === activeWs;
         accept(matched ? snap : {
           unbound: true, repo: '未绑定工作区', synced_at: snap.synced_at, server_version: snap.server_version,
-          workspaces: snap.workspaces?.map((w) => ({ ...w, current: false })),
+          mcp_drift: snap.mcp_drift, workspaces: snap.workspaces?.map((w) => ({ ...w, current: false })),
         });
         pollFails = 0; connState = 'ok'; render();
       } else { pollFails += 1; if (pollFails >= 2) connState = 'lost'; }

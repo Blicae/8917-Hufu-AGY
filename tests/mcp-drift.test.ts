@@ -6,6 +6,7 @@ import path from 'node:path';
 import test from 'node:test';
 import { detectMcpDrift, MCP_WRITE_TOOLS, mcpDriftGate, mcpDriftReloadText } from '../src/mcp-drift.ts';
 import { SERVER_VERSION } from '../src/mcp-snapshot.ts';
+import { mcpDriftNotice, type Snap } from '../src/ui/views.ts';
 
 const repoRoot = process.cwd();
 
@@ -196,6 +197,22 @@ test('mcp drift: the repository itself is self-consistent at startup', () => {
   assert.equal(info.running_version, SERVER_VERSION);
   assert.equal(info.mtime_changed, false, '入口脚本在进程运行期间不应变化');
   assert.equal(info.stale, false, '仓库内 package.json 与 plugin.json 版本必须一致');
+});
+
+test('mcp drift: panel shows reload notice even when panel and process versions match, and workspace fallback retains drift', () => {
+  const drift = { stale: true, running_version: '0.2.14', disk_version: '0.2.15', mtime_changed: false };
+  const snap: Snap = { server_version: '0.2.14', mcp_drift: drift };
+  assert.equal(
+    mcpDriftNotice(snap),
+    '⚠️ MCP 版本漂移：插件磁盘已更新至 0.2.15，当前 MCP 进程仍为 0.2.14，请在 Customizations 中关闭并重新开启 hufu-agy 重载后再操作（只读看板可继续查看，写入已被拦截）',
+  );
+  assert.equal(mcpDriftNotice({ ...snap, mcp_drift: { ...drift, stale: false } }), null);
+  assert.equal(mcpDriftNotice({ server_version: '0.2.14' }), null);
+
+  const panelSrc = fs.readFileSync(path.join(repoRoot, 'src', 'ui', 'panel.ts'), 'utf8');
+  assert.match(panelSrc, /connEl\.textContent = driftNotice/, '面板必须把漂移提示实际写入横幅');
+  const fallback = panelSrc.match(/accept\(matched \? snap : \{[^]*?\n\s*\}\);/)?.[0] ?? '';
+  assert.match(fallback, /mcp_drift: snap\.mcp_drift/, '工作区不匹配回退快照必须保留漂移字段');
 });
 
 class McpTestClient {
