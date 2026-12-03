@@ -1,4 +1,5 @@
 import { execFileSync } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import { oneLine, redactViewText } from './mcp-bulletin.ts';
 import { autoMergeEvidenceOk, liveAuthorizedConfig, probeIdentityOf, repoOriginHost, sameTarget, type Ctx } from './mcp-snapshot.ts';
@@ -31,7 +32,7 @@ export function markClosed(store: HufuStore, cur: TicketRecord, resolution: 'ind
   return cur;
 }
 const MR_FROZEN = new Set(['merging', 'merged', 'stopped', 'cancel_uncertain']);
-export async function bindMr(c: Ctx, ticketId: string, mrIid: number, mrUrl?: string): Promise<{ ok: true; ticket: TicketRecord } | { ok: false; err: string }> {
+export async function bindMr(c: Ctx, ticketId: string, mrIid: number, mrUrl?: string, current?: () => boolean): Promise<{ ok: true; ticket: TicketRecord } | { ok: false; err: string }> {
   const t = c.store.getTicket(ticketId);
   if (!t) return { ok: false, err: 'missing_ticket' };
   if (MR_FROZEN.has(t.state)) return { ok: false, err: `cannot bind mr in state ${t.state}` };
@@ -51,6 +52,7 @@ export async function bindMr(c: Ctx, ticketId: string, mrIid: number, mrUrl?: st
   const url = (mrUrl || tr.url || '').trim();
   if (!url) return { ok: false, err: 'missing_mr_url' };
   const saved = c.store.tx(() => {
+    if (current && !current()) return null;
     const cur = c.store.getTicket(ticketId);
     if (!cur || MR_FROZEN.has(cur.state)) return null;
     if (cur.mr_iid != null && cur.mr_iid !== mrIid) return null;
@@ -74,6 +76,7 @@ function pushAuthorized(c: Ctx, cfg: HufuConfig, current: () => unknown): () => 
 
 const PERM_PUBLISH_SKIPS = new Set(['auth_revoked', 'dirty', 'head_mismatch', 'tracker_auth', 'unsupported', 'push_auth', 'hook_failed']);
 const MAX_PUBLISH_ATTEMPTS = 3;
+const publishClaimKey = (t: TicketRecord) => `auto_publish_mr_attempt:${JSON.stringify([t.id, t.revision, t.reviewed_sha])}`;
 
 export function latestPublishSkip(audit: AuditRecord[], revision: number, lastBindSeq = audit.findLast((e) => e.event_type === 'bind_mr')?.seq ?? 0) {
   for (let i = audit.length - 1; i >= 0; i--) {
@@ -106,26 +109,29 @@ export async function reconcileReadyTicketMrs(c: Ctx, { bindMr, skipAuditDedup, 
     if (coolingDown && skip?.parked !== false) continue;
     const matchesRow = () => {
       const t = c.store.getTicket(row.id);
-      return t && t.mr_iid == null && t.state === row.state && t.revision === row.revision && t.reviewed_sha === sha &&
+      return !!t && t.mr_iid == null && t.state === row.state && t.revision === row.revision && t.reviewed_sha === sha &&
         t.host === row.host && t.worktree === row.worktree && t.branch === row.branch && t.target_branch === row.target_branch;
     };
-    const current = () => !expired() && c.adapter === adapter && probeIdentityOf(c) === identity && !c.store.isStopIntentLive(row.id) && matchesRow();
+    const current = () => !expired() && c.adapter === adapter && c.originUrlMemo !== undefined && probeIdentityOf(c) === identity && !c.store.isStopIntentLive(row.id) && matchesRow();
     if (!current()) continue;
     const hit = await adapter.findMrByBranch(project, row.branch, row.target_branch).catch(() => null);
     if (!current()) continue;
-    if (hit?.iid) {
-      if ((await bindMr(c, row.id, hit.iid, hit.url)).ok) changed = true;
+    if (hit?.iid && (hit.state !== 'merged' || hit.source_sha === (sha ?? row.head_sha))) {
+      if ((await bindMr(c, row.id, hit.iid, hit.url, current)).ok) changed = true;
       continue;
     }
     if (coolingDown) continue;
-    lookup.set(row.id, { mark, at: Date.now() });
-    if (row.state !== 'ready_to_merge' || skip?.parked === true || !isSha40(sha) || !adapter.publishMr) continue;
+    if (row.state !== 'ready_to_merge' || skip?.parked === true || !isSha40(sha) || !adapter.publishMr) {
+      lookup.set(row.id, { mark, at: Date.now() });
+      continue;
+    }
     const guard = pushAuthorized(c, cfg, current);
-    const key = `auto_publish_mr_attempt:${JSON.stringify([row.id, row.revision, sha])}`;
+    const key = publishClaimKey(row);
     if (isClaimed(c.store, key) || !guard()) continue;
     // MCP 与 autopilot 共享库。TTL 认领在事务内，推送在事务外；瞬时失败释放后允许恢复重试。
-    if (!claimAttempt(c.store, key, () => current() === true)) continue;
-    const release = () => c.store.tx(() => { c.store.db.prepare('DELETE FROM meta WHERE key=?').run(key); });
+    const release = claimAttempt(c.store, key, current);
+    if (!release) continue;
+    lookup.set(row.id, { mark, at: Date.now() });
     const { title, body } = ticketText(row);
     let res: PublishMrResult = { ok: false, code: 'auth_revoked' };
     let attempts = 0;
@@ -137,15 +143,18 @@ export async function reconcileReadyTicketMrs(c: Ctx, { bindMr, skipAuditDedup, 
       if (attempts < MAX_PUBLISH_ATTEMPTS) await delay(200 * attempts);
     }
     const exhausted = !res.ok && attempts === MAX_PUBLISH_ATTEMPTS;
+    let boundOk = false;
     if (res.ok && res.iid && res.url && current()) {
-      const result = await bindMr(c, row.id, res.iid, res.url).catch((e) => ({ ok: false as const, err: e instanceof Error ? e.message : String(e) }));
+      const result = await bindMr(c, row.id, res.iid, res.url, current).catch((e) => ({ ok: false as const, err: e instanceof Error ? e.message : String(e) }));
+      boundOk = result.ok;
       if (!result.ok) res = { ok: false, code: 'failed', error: `parse_response: ${result.err}` };
     }
-    if (res.ok && res.iid && res.url) {
+    if (boundOk) {
       c.store.audit(row.id, 'auto_publish_mr', `#${res.iid}`);
       changed = true;
     } else {
       release();
+      if (!current()) { lookup.delete(row.id); continue; }
       const code = res.error === 'auth_revoked' ? 'auth_revoked' : res.code ?? 'failed';
       const exit_code = res.exit_code ?? null;
       const error = oneLine(redactPublishDiagnostic(res.error || code), 400);
@@ -172,7 +181,7 @@ async function catchUpBehindMr(c: Ctx, hooks: Pick<MrHooks, 'skipAuditDedup' | '
   if (last?.mark === mark && Date.now() - last.at < 30_000) return false;
   const current = () => {
     const t = c.store.getTicket(row.id);
-    return Boolean(t && !hooks.expired() && c.adapter === adapter && probeIdentityOf(c) === identity && !c.store.isStopIntentLive(row.id) && !c.store.hasInflight(row.id)
+    return Boolean(t && !hooks.expired() && c.adapter === adapter && c.originUrlMemo !== undefined && probeIdentityOf(c) === identity && !c.store.isStopIntentLive(row.id) && !c.store.hasInflight(row.id)
       && t.state === 'ready_to_merge' && t.revision === row.revision && t.reviewed_sha === sha && t.mr_iid === iid && t.worktree === row.worktree && t.branch === row.branch);
   };
   if (!current()) return false;
@@ -190,8 +199,8 @@ async function catchUpBehindMr(c: Ctx, hooks: Pick<MrHooks, 'skipAuditDedup' | '
   if (isClaimed(c.store, key)) return false;
   if (!guard()) return hooks.skipAuditDedup(c, row.id, row.revision, 'auto_publish_skip', 'behind_mr: auto_publish_mr is not authorized');
   // 与缺 MR 发布共用认领纪律：认领在事务内，推送在事务外。
-  if (!claimAttempt(c.store, key, current)) return false;
-  const release = () => c.store.tx(() => { c.store.db.prepare('DELETE FROM meta WHERE key=?').run(key); });
+  const release = claimAttempt(c.store, key, current);
+  if (!release) return false;
   let res: PushBranchResult;
   try { res = await adapter.pushMrBranch(row.host, row.worktree, row.branch, sha, guard); }
   catch { res = { ok: false, code: 'failed' }; }
@@ -216,14 +225,22 @@ async function catchUpBehindMr(c: Ctx, hooks: Pick<MrHooks, 'skipAuditDedup' | '
 }
 
 const CLAIM_TTL_MS = 10 * 60_000;
-type Claim = { at: number };
+type Claim = { at: number; owner?: string };
 /** 一次性尝试认领：同一键只允许一个在途尝试（MCP 与 autopilot 共享库），进程崩溃遗留的认领过期后可重新认领。 */
 function isClaimed(store: HufuStore, key: string): boolean {
   const held = store.getMetaJson<Claim>(key);
   return Boolean(held && Date.now() - held.at < CLAIM_TTL_MS);
 }
-function claimAttempt(store: HufuStore, key: string, current: () => boolean): boolean {
-  return store.tx(() => { if (isClaimed(store, key) || !current()) return false; store.setMetaJson(key, { at: Date.now() } satisfies Claim); return true; });
+function claimAttempt(store: HufuStore, key: string, current: () => boolean): (() => void) | null {
+  const owner = randomUUID();
+  const claimed = store.tx(() => {
+    if (isClaimed(store, key) || !current()) return false;
+    store.setMetaJson(key, { at: Date.now(), owner } satisfies Claim);
+    return true;
+  });
+  return claimed ? () => store.tx(() => {
+    if (store.getMetaJson<Claim>(key)?.owner === owner) store.db.prepare('DELETE FROM meta WHERE key=?').run(key);
+  }) : null;
 }
 
 /** 就绪票自动合入。三 SHA 对齐（MR source === ci_head === reviewed）由引擎门禁以实时探测裁决，这里只管同领域串行与审查凭证。 */
@@ -236,6 +253,8 @@ export async function autoMergeReadyTickets(c: Ctx, hooks: Pick<MrHooks, 'skipAu
     if (c.autopilotParked?.has(row.id)) continue;
     const t = c.store.getTicket(row.id);
     if (!t || t.state !== 'ready_to_merge' || blocked.has(t.id) || c.engine.isStopIntentLive(t.id)) continue;
+    const isLocal = c.cfg.tracker.kind === 'local' || (c.cfg.tracker.kind === 'auto' && c.detectedTracker.kind === 'local');
+    if (!isLocal && t.mr_iid == null && liveCfg.workflow?.auto_publish_mr === true && isClaimed(c.store, publishClaimKey(t))) continue;
     if (hooks.groupInflight(t, blocked)) { if (hooks.skipAuditDedup(c, t.id, t.revision, 'auto_merge_skip', 'review_group_inflight')) changed = true; continue; }
     if (!autoMergeEvidenceOk(c, t, liveCfg)) { if (hooks.skipAuditDedup(c, t.id, t.revision, 'auto_merge_skip', 'review_evidence')) changed = true; continue; }
     try {

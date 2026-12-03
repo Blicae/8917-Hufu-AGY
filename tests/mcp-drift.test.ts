@@ -161,7 +161,7 @@ test('mcp drift: write tools are braked while read-only tools keep flowing', () 
   });
   assert.equal(info.stale, true);
 
-  for (const tool of ['hufu_submit_ticket', 'hufu_submit_wave', 'hufu_answer_card', 'hufu_stop_ticket', 'hufu_reconcile', 'hufu_close_ticket', 'hufu_gc_prune', 'hufu_set_campaign', 'hufu_append_input', 'hufu_bind_mr']) {
+  for (const tool of ['hufu_submit_ticket', 'hufu_submit_wave', 'hufu_answer_card', 'hufu_stop_ticket', 'hufu_stop_all', 'hufu_reconcile', 'hufu_close_ticket', 'hufu_gc_prune', 'hufu_set_campaign', 'hufu_append_input', 'hufu_bind_mr']) {
     assert.ok(MCP_WRITE_TOOLS.has(tool), `${tool} 必须登记为变更类工具`);
     assert.equal(mcpDriftGate(tool, info), mcpDriftReloadText(info), `${tool} 漂移时必须被拦截`);
   }

@@ -8,6 +8,7 @@ import { defaultExec, LocalRunnerAdapter, parseGlabMrOutput, type RunnerExec, ty
 import { classifyPlanScope } from '../src/autopilot.ts';
 import { loadConfig } from '../src/config.ts';
 import { runGcPrune, runReconcile, syncInflight } from '../src/mcp-reconcile.ts';
+import { autoMergeReadyTickets, bindMr, reconcileReadyTicketMrs } from '../src/mr-autopublish.ts';
 import { openCtx, probeIdentityOf, type Ctx } from '../src/mcp-snapshot.ts';
 import { defaultSshExec, runSshOp } from '../src/ssh-runner.ts';
 import { DEFAULT_ALLOWED_IGNORED_DIRS, type TicketRecord, type TrackerSnapshot } from '../src/types.ts';
@@ -30,6 +31,7 @@ function repo(t: TestContext, close?: () => void) {
 test('glab warning lines preserve MR JSON and detailed merge status', () => {
   const doc = { iid: 42, state: 'opened', sha: A, merge_status: 'can_be_merged', detailed_merge_status: 'checking' };
   assert.equal(parseGlabMrOutput(`warning: checking configuration\n${JSON.stringify(doc)}\n`).merge_status, 'checking');
+  assert.equal(parseGlabMrOutput(`warning: checking configuration\n${JSON.stringify(doc, null, 2)}\n`).merge_status, 'checking');
   assert.equal(parseGlabMrOutput(JSON.stringify({ ...doc, detailed_merge_status: null })).merge_status, 'can_be_merged');
   assert.equal(parseGlabMrOutput('warning only').iid, 0);
 });
@@ -39,15 +41,19 @@ test('glab retries unrouted API then falls back to mr create, while 401 and 403 
   git(dir, 'remote', 'add', 'origin', 'ssh://git@gitlab.example.test:2222/fixture/repo.git');
   const scenarios = [
     { name: 'unrouted', responses: [failure('HTTP 404 Not Found'), ok(`warning: configuration\n${JSON.stringify({ iid: 42, web_url: url })}`)], expected: { ok: true, iid: 42, url } },
-    { name: 'cli', responses: [failure('HTTP 404 Not Found'), failure('HTTP 502 Bad Gateway'), ok(`Creating merge request for feature into main\n${url}\n`)], expected: { ok: true, iid: 42, url } },
+    { name: 'cli', responses: [failure('HTTP 404 Not Found'), failure('HTTP 502 Bad Gateway'), ok(`Creating merge request for feature into main\n\x1b[32m${url}\x1b[0m\n`)], expected: { ok: true, iid: 42, url } },
+    { name: 'plain-cli', responses: [failure('HTTP 404 Not Found'), failure('HTTP 404 Not Found'), failure('unknown repository'), ok(url)], expected: { ok: true, iid: 42, url } },
     { name: 'auth', responses: [failure('HTTP 401 Unauthorized: token=fixture-secret-value', 9)], expected: { ok: false, code: 'tracker_auth', exit_code: 9, prefix: 'api_create:' } },
     { name: 'forbidden', responses: [failure('HTTP 403 Forbidden')], expected: { ok: false, code: 'tracker_auth', exit_code: 1, prefix: 'api_create:' } },
-    { name: 'timeout', responses: [failure('connection closed', null, true), failure('connection closed', null, true), failure('connection closed', null, true)], expected: { ok: false, code: 'failed', exit_code: null, prefix: 'timeout:' } },
+    { name: 'timeout', responses: Array.from({ length: 4 }, () => failure('connection closed', null, true)), expected: { ok: false, code: 'failed', exit_code: null, prefix: 'timeout:' } },
     { name: 'parse', responses: [ok('unrecognized output')], expected: { ok: false, code: 'failed', exit_code: 0, prefix: 'parse_response:' } },
   ];
   for (const { name, responses, expected } of scenarios) {
     const calls: string[][] = [];
-    const adapter = publishAdapter(dir, async (_bin, args) => {
+    const adapter = publishAdapter(dir, async (_bin, args, { env }) => {
+      assert.equal(env?.NO_COLOR, '1');
+      assert.equal(env?.FORCE_COLOR, undefined);
+      assert.equal(env?.CLICOLOR_FORCE, undefined);
       if (args[1] === 'list') return ok('[]');
       calls.push(args);
       return responses[calls.length - 1] ?? failure('unexpected request');
@@ -63,18 +69,51 @@ test('glab retries unrouted API then falls back to mr create, while 401 and 403 
     assert.equal(calls.length, responses.length, name);
     assert.deepEqual(calls[0]!.slice(-2), ['--hostname', 'gitlab.example.test']);
     if (calls[1]) assert.ok(!calls[1].includes('--hostname'));
-    if (calls[2]) assert.deepEqual(calls[2], ['mr', 'create', '--source-branch', 'feature', '--target-branch', 'main', '--title', 'Review', '--description', 'Body', '--yes']);
+    const create = ['--source-branch', 'feature', '--target-branch', 'main', '--title', 'Review', '--description', 'Body', '--yes'];
+    if (calls[2]) assert.deepEqual(calls[2], ['mr', 'create', '-R', `https://gitlab.example.test/${project}`, ...create]);
+    if (calls[3]) assert.deepEqual(calls[3], ['mr', 'create', '-R', project, ...create]);
   }
 });
 
-function publishAdapter(dir: string, glab: RunnerExec, pushResult: RunResult = ok()) {
+function publishAdapter(dir: string, tracker: RunnerExec, pushResult: RunResult = ok(), kind: 'gitlab' | 'github' = 'gitlab') {
   const cfg = loadConfig(dir);
-  cfg.tracker = { ...cfg.tracker, kind: 'gitlab', cli: 'glab' };
-  const ad = new LocalRunnerAdapter(cfg, { repoDir: dir, exec: async (bin, args, opts) => bin === 'git' ? args[2] === 'push' ? pushResult : ok(A) : glab(bin, args, opts) });
+  cfg.tracker = { ...cfg.tracker, kind, cli: kind === 'github' ? 'gh' : 'glab' };
+  const ad = new LocalRunnerAdapter(cfg, { repoDir: dir, baseEnv: { FORCE_COLOR: '1', CLICOLOR_FORCE: '1' }, exec: async (bin, args, opts) => bin === 'git' ? args[2] === 'push' ? pushResult : ok(A) : tracker(bin, args, opts) });
   ad.inspectWorktree = async () => ({ clean: true, head_sha: A, stash_count: 0, extra_ignored: [], status_text: '' });
   return ad;
 }
 const publish = (ad: LocalRunnerAdapter, dir: string) => ad.publishMr('local', dir, project, 'feature', 'main', A, 'Review', 'Body');
+
+for (const kind of ['gitlab', 'github'] as const) test(`${kind} creates a new MR for a reused branch and preserves live head-mismatch checks`, async (t) => {
+  const dir = repo(t);
+  const oldUrl = `${url}1`, prior = kind === 'github' ? { number: 421, url: oldUrl, headRefOid: B } : { iid: 421, web_url: oldUrl, sha: B };
+  let active = false, posts = 0;
+  const ad = publishAdapter(dir, async (_bin, args) => {
+    if (args[1] === 'list') return ok(active || args.includes('--merged') || args.includes('merged') ? JSON.stringify([prior], null, 2) : '[]');
+    assert.equal(args[0], 'api');
+    posts++;
+    return ok(JSON.stringify(kind === 'github' ? { number: 42, html_url: url } : { iid: 42, web_url: url }));
+  }, ok(), kind);
+  assert.equal((await ad.findMrByBranch(project, 'feature', 'main'))?.state, 'merged');
+  assert.deepEqual(await publish(ad, dir), { ok: true, iid: 42, url });
+  active = true;
+  assert.equal((await ad.findMrByBranch(project, 'feature', 'main'))?.state, 'opened');
+  assert.equal((await publish(ad, dir)).code, 'head_mismatch');
+  assert.equal(posts, 1);
+});
+
+test('GitHub recovers PR creation after a timeout or a 5xx response', async (t) => {
+  const dir = repo(t);
+  for (const error of [failure('connection closed', null, true), failure('HTTP 502 Bad Gateway')]) {
+    let posts = 0;
+    const ad = publishAdapter(dir, async (_bin, args) => {
+      if (args[0] === 'api') { posts++; return error; }
+      return ok(posts > 0 ? JSON.stringify([{ number: 42, url, headRefOid: A }]) : '[]');
+    }, ok(), 'github');
+    assert.deepEqual(await publish(ad, dir), { ok: true, iid: 42, url });
+    assert.equal(posts, 1);
+  }
+});
 
 test('GitLab reuses an MR created before an API timeout or 502 instead of falling back', async (t) => {
   const dir = repo(t);
@@ -139,6 +178,62 @@ function reviewed(c: Ctx, row: TicketRecord, kind: 'gitlab' | 'local') {
   c.store.insertDispatch({ ...d, state: 'pass', finished_at: c.store.now(), head_sha: row.reviewed_sha });
   c.store.audit(row.id, 'review_bound', 'single', d.dispatch_id, { review_mode: 'single', executors: ['reviewer'], round_handle: 'round', head_sha: row.reviewed_sha, merge_base: row.base_sha, target_tip: row.base_sha, target_branch: row.target_branch, tracker_kind: kind, project: kind === 'local' ? '' : project });
 }
+
+test('publication ignores a prior merged MR and audits only a current successful bind', async (t) => {
+  const c = context(t);
+  const row = ticket(c, 'reuse');
+  const key = `auto_publish_mr_attempt:${JSON.stringify([row.id, row.revision, A])}`;
+  const hooks = { bindMr, skipAuditDedup: () => assert.fail('a stale publish must be silent'), expired: () => false };
+  c.adapter.findMrByBranch = async () => ({ iid: 12, url, source_sha: B, state: 'merged' });
+  c.adapter.publishMr = async () => {
+    c.store.saveTicket({ ...row, state: 'queued', reviewed_sha: null });
+    return { ok: true, iid: 42, url };
+  };
+  assert.equal(await reconcileReadyTicketMrs(c, hooks), false);
+  assert.equal(c.store.getTicket(row.id)?.state, 'queued');
+  assert.equal(c.store.getMetaJson(key), null);
+  assert.equal(c.store.why(row.id).some((e) => e.event_type === 'auto_publish_mr'), false);
+
+  c.store.saveTicket(row);
+  c.adapter.publishMr = async () => ({ ok: true, iid: 42, url });
+  c.adapter.probeTracker = async () => {
+    c.store.saveTicket({ ...row, state: 'waiting_human' });
+    return snapshotOf(row);
+  };
+  assert.equal(await reconcileReadyTicketMrs(c, hooks), false);
+  assert.equal(c.store.getTicket(row.id)?.mr_iid, null);
+  assert.equal(c.store.getMetaJson(key), null);
+  assert.equal(c.store.why(row.id).some((e) => e.event_type === 'auto_publish_mr'), false);
+
+  c.store.saveTicket(row);
+  c.adapter.probeTracker = async (_project, iid) => {
+    assert.equal(iid, 42);
+    return snapshotOf(row);
+  };
+  assert.equal(await reconcileReadyTicketMrs(c, hooks), true);
+  assert.equal(c.store.getTicket(row.id)?.mr_iid, 42);
+  assert.equal(c.store.why(row.id).filter((e) => e.event_type === 'auto_publish_mr').length, 1);
+});
+
+test('an active publish claim does not cool down lookup or park automated merge', async (t) => {
+  const c = context(t);
+  const row = ticket(c, 'claim');
+  reviewed(c, row, 'gitlab');
+  const key = `auto_publish_mr_attempt:${JSON.stringify([row.id, row.revision, A])}`;
+  c.store.setMetaJson(key, { at: Date.now() });
+  c.adapter.findMrByBranch = async () => null;
+  let publishes = 0;
+  c.adapter.publishMr = async () => { publishes++; return { ok: true, iid: 42, url }; };
+  c.adapter.probeTracker = async () => snapshotOf(row);
+  const hooks = { bindMr, skipAuditDedup: () => assert.fail('active publication must not park merge'), expired: () => false, groupInflight: () => false };
+  assert.equal(await reconcileReadyTicketMrs(c, hooks), false);
+  assert.equal(await autoMergeReadyTickets(c, hooks), false);
+  assert.equal(publishes, 0);
+  c.store.db.prepare('DELETE FROM meta WHERE key=?').run(key);
+  assert.equal(await reconcileReadyTicketMrs(c, hooks), true);
+  assert.equal(publishes, 1);
+  assert.equal(c.store.getTicket(row.id)?.mr_iid, 42);
+});
 
 test('push authentication and pre-push hook failures park on the first attempt', async (t) => {
   const c = context(t);
@@ -253,7 +348,7 @@ test('merge-base fetches the exact missing target commit locally and through the
   for (const host of ['local', 'runner']) {
     git(origin, 'commit', '--allow-empty', '-m', host);
     const tip = git(origin, 'rev-parse', 'HEAD'), refs = git(work, 'show-ref');
-    const result = await ad.checkMergeBase(host, work, head, tip, undefined, 'main');
+    const result = await ad.checkMergeBase(host, work, head, tip, undefined, host === 'local' ? 'origin/main' : 'refs/heads/main');
     assert.equal(result.merge_base, base, host);
     assert.equal(result.is_ancestor, false, host);
     assert.equal(git(work, 'rev-parse', 'HEAD'), head);
@@ -262,6 +357,38 @@ test('merge-base fetches the exact missing target commit locally and through the
     assert.equal((await ad.checkMergeBase(host, work, head, tip, undefined, 'missing-target')).merge_base, base);
     assert.equal((await ad.checkMergeBase(host, work, head, C, undefined, 'missing-target')).error, 'merge_base_fetch_failed');
     assert.equal((await ad.checkMergeBase(host, work, head, C, undefined, 'main')).error, 'merge_base_fetch_failed', 'fetch did not obtain the exact snapshot');
+  }
+});
+
+test('merge-base retries old Git fetch and checks the configured or fallback PR head ref', async (t) => {
+  const origin = repo(t), work = repo(t);
+  git(work, 'remote', 'add', 'origin', origin);
+  git(work, 'push', 'origin', 'HEAD:refs/pull/42/head');
+  const head = git(work, 'rev-parse', 'HEAD');
+  const cfg = loadConfig(work);
+  const fetches: string[][] = [];
+  const ad = new LocalRunnerAdapter(cfg, { repoDir: work, exec: (bin, args, opts) => {
+    if (args.includes('fetch')) {
+      fetches.push(args.slice(2));
+      if (args.includes('--no-write-fetch-head')) return Promise.resolve(failure("error: unknown option `no-write-fetch-head'"));
+    }
+    return defaultExec(bin, args, opts);
+  } });
+  for (const kind of ['github', 'auto', 'gitlab'] as const) {
+    cfg.tracker.kind = kind;
+    fetches.length = 0;
+    git(origin, 'commit', '--allow-empty', '-m', kind);
+    if (kind === 'gitlab') git(origin, 'update-ref', 'refs/merge-requests/42/head', head);
+    const tip = git(origin, 'rev-parse', 'HEAD');
+    const result = await ad.checkMergeBase('local', work, head, tip, 42, 'origin/main');
+    assert.equal(result.error, undefined);
+    assert.equal(result.mr_head_contains, true);
+    const fetch = ['-c', 'gc.auto=0', 'fetch', '--no-tags', '--refmap='];
+    assert.deepEqual(fetches.slice(0, 2), [
+      [...fetch, '--no-write-fetch-head', 'origin', 'refs/heads/main'],
+      [...fetch, 'origin', 'refs/heads/main'],
+    ]);
+    assert.deepEqual(fetches.slice(2).map((args) => args.at(-1)), kind === 'github' ? ['refs/pull/42/head'] : kind === 'gitlab' ? ['refs/merge-requests/42/head'] : ['refs/merge-requests/42/head', 'refs/pull/42/head']);
   }
 });
 
@@ -293,11 +420,14 @@ for (const kind of ['gitlab', 'github'] as const) test(`${kind} reconciles rebas
   const c = context(t, kind);
   c.adapter.isAncestor = async () => false;
   c.adapter.inspectWorktree = async () => ({ clean: false, head_sha: null, stash_count: 0, extra_ignored: [], status_text: '' });
-  const manual = ticket(c, 'manual', { mr_iid: 42, mr_url: url });
+  const manual = ticket(c, 'manual', { mr_iid: 42, mr_url: url, state: 'queued', reviewed_sha: null });
   const sync = ticket(c, 'sync', { mr_iid: 43, mr_url: url });
   const source = ticket(c, 'source', { mr_iid: 44, mr_url: url });
   const target = ticket(c, 'target', { mr_iid: 45, mr_url: url });
-  const snaps = [snapshotOf(manual, { state: 'merged', source_sha: C }), snapshotOf(sync, { state: 'merged', source_sha: C, source_branch: null }), snapshotOf(source, { state: 'merged', source_sha: A, source_branch: 'feat/other' }), snapshotOf(target, { state: 'merged', source_sha: C, target_branch: 'other' })];
+  const queued = ticket(c, 'queued', { mr_iid: 46, mr_url: url, state: 'queued', reviewed_sha: null });
+  const waiting = ticket(c, 'waiting', { mr_iid: 47, mr_url: url, state: 'waiting_human' });
+  const unreviewed = ticket(c, 'unreviewed', { mr_iid: 48, mr_url: url, reviewed_sha: null });
+  const snaps = [snapshotOf(manual, { state: 'merged', source_sha: C }), snapshotOf(sync, { state: 'merged', source_sha: C, source_branch: null }), snapshotOf(source, { state: 'merged', source_sha: A, source_branch: 'feat/other' }), snapshotOf(target, { state: 'merged', source_sha: C, target_branch: 'other' }), ...[queued, waiting, unreviewed].map((row) => snapshotOf(row, { state: 'merged', source_sha: C }))];
   c.adapter.probeTracker = async (_p, iid) => snaps.find((s) => s.iid === iid)!;
   await runReconcile(c, { ticket_ids: [manual.id, source.id, target.id] }, { mutated: false });
   const ident = c.probeIdentity = probeIdentityOf(c);
@@ -307,7 +437,7 @@ for (const kind of ['gitlab', 'github'] as const) test(`${kind} reconciles rebas
     assert.equal(c.store.getTicket(row.id)?.state, 'merged');
     assert.equal(c.store.why(row.id).find((e) => e.event_type === 'reconcile_indirect_merge')?.summary, `MR !${row.mr_iid} 已在远端合入（rebase/squash）`);
   }
-  for (const row of [source, target]) assert.equal(c.store.getTicket(row.id)?.state, 'ready_to_merge');
+  for (const row of [source, target, queued, waiting, unreviewed]) assert.equal(c.store.getTicket(row.id)?.state, row.state);
 });
 
 function queueGc(c: Ctx, row: TicketRecord) {
@@ -348,6 +478,26 @@ test('GC acknowledges retired hosts only with evidence, and explicit prune_missi
   assert.equal(gcOf(c, unmerged.id)?.state, 'blocked');
   assert.deepEqual(c.store.listOpenCards().map((card) => card.ticket_id), [unmerged.id]);
   assert.ok(c.store.why(missing.id).some((e) => e.event_type === 'gc_pruned'));
+});
+
+test('GC checks external or explicitly listed runner hosts before pruning missing worktrees', async (t) => {
+  const c = context(t, 'local');
+  const row = ticket(c, 'remote', { host: 'runner', state: 'merged' });
+  queueGc(c, row);
+  let inspections = 0;
+  c.adapter.inspectWorktree = async (host) => {
+    assert.equal(host, row.host);
+    inspections++;
+    return { clean: false, missing: false, head_sha: null, stash_count: -1, extra_ignored: [], status_text: '' };
+  };
+  c.adapter.removeWorktreeSafe = async () => ({ removed: false, error: 'inspection_failed' });
+  for (const runner of [{ command: 'fixture-runner', hosts: [] }, { command: 'builtin', hosts: [row.host] }]) {
+    Object.assign(c.cfg.runner, runner);
+    await runGcPrune(c, { dry_run: false, confirm: true, prune_missing: true }, { mutated: false });
+    assert.equal(gcOf(c, row.id)?.state, 'blocked');
+    assert.equal(c.store.getMetaJson(`gc_lock:${row.id}`), null);
+  }
+  assert.equal(inspections, 2);
 });
 
 test('remote inspect and GC preserve configured ignored files and still block unexpected ignored files', async (t) => {

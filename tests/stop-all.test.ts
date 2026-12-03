@@ -294,6 +294,7 @@ if (op === 'cancel') {
         receipt_path: path.join(root, 'run.json'), created_at: now, finished_at: null, head_sha: null,
       });
       ticket(c, 'T-QUEUED', 'queued', path.join(root, 'draft'));
+      c.store.db.prepare('UPDATE tickets SET updated_at=? WHERE id=?').run(new Date(Date.now() + 60_000).toISOString(), 'T-RUN');
     } finally { c.stale = true; c.store.db.close(); }
   }
   const watch = fx.store();
@@ -304,6 +305,11 @@ if (op === 'cancel') {
   const stopping = mcp.tool('hufu_stop_all', { reason: 'race halt' }, 30_000);
   assert.ok(await waitFor(() => freezeOf(watch)?.phase === 'cancelling'), 'freeze must stay in cancelling while cancel is in flight');
 
+  const claimed = freezeOf(watch);
+  const concurrent = await mcp.request('tools/call', { name: 'hufu_stop_all', arguments: {} });
+  assert.equal(concurrent.result?.isError, true);
+  assert.match(concurrent.result.content[0].text, /stop_all_in_progress/);
+  assert.deepEqual(freezeOf(watch), claimed);
   const resume = await mcp.request('tools/call', { name: 'hufu_stop_all', arguments: { resume: true } });
   assert.equal(resume.result?.isError, true);
   assert.match(resume.result.content[0].text, /stop_all_in_progress/);
@@ -321,11 +327,14 @@ if (op === 'cancel') {
   assert.equal(watch.getTicket('T-NEW')?.state, 'queued');
   assert.equal(watch.inflight().some((d) => d.ticket_id === 'T-NEW'), false);
 
+  const queued = watch.getTicket('T-QUEUED')!;
+  watch.saveTicket({ ...queued, state: 'merged' });
   fs.writeFileSync(gate, 'go');
   const stopped = await stopping as { frozen: boolean; stopped_ids: string[]; uncertain_ids: string[] };
   assert.equal(stopped.frozen, true);
   assert.deepEqual(stopped.uncertain_ids, []);
-  assert.deepEqual([...stopped.stopped_ids].sort(), ['T-QUEUED', 'T-RUN']);
+  assert.deepEqual(stopped.stopped_ids, ['T-RUN']);
+  assert.equal(watch.getTicket('T-QUEUED')?.state, 'merged');
   assert.equal(freezeOf(watch)?.phase, 'settled');
   assert.equal(isDispatchFrozen(watch), true);
   assert.equal(watch.getTicket('T-NEW')?.state, 'queued', 'tickets created after the cancel snapshot stay queued and frozen');

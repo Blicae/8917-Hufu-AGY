@@ -98,7 +98,7 @@ test('hufu_submit_wave rejects unsupported globs and shares slot collision rules
   }
   try {
     const item = (id: string, pattern: string) => ({ id, title: id, base_sha, allowed_files: [pattern] });
-    for (const pattern of ['dir/?.py', 'dir/[ab].py', 'dir/a].py', 'dir/{a,b}.py', 'dir/a}.py', './!dir/*.py', '*', '**', './**/*', '**/*.ts']) {
+    for (const pattern of ['dir/?.py', 'dir/[ab].py', 'dir/a].py', 'dir/{a,b}.py', 'dir/a}.py', './!dir/*.py', '*', '**', './**/*', '**/*.ts', 'src/**.ts', 'src/a**/file', 'src/foo*/', 'src\\foo*\\']) {
       assert.equal(hasUnsupportedAllowedGlob(pattern), true, pattern);
       const ticket = { ...item('invalid', pattern), base_sha: undefined };
       const result = await runSubmitWave(ctx, { kick: false, target_branch: 'missing-ref', tickets: [ticket] }, { mutated: false });
