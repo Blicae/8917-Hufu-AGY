@@ -76,6 +76,28 @@ function publishAdapter(dir: string, glab: RunnerExec, pushResult: RunResult = o
 }
 const publish = (ad: LocalRunnerAdapter, dir: string) => ad.publishMr('local', dir, project, 'feature', 'main', A, 'Review', 'Body');
 
+test('GitLab reuses an MR created before an API timeout or 502 instead of falling back', async (t) => {
+  const dir = repo(t);
+  git(dir, 'remote', 'add', 'origin', 'ssh://git@gitlab.example.test:2222/fixture/repo.git');
+  for (const failedPosts of [[failure('connection closed', null, true)], [failure('HTTP 404 Not Found'), failure('HTTP 502 Bad Gateway')]]) {
+    const calls: string[] = [];
+    let posts = 0;
+    const adapter = publishAdapter(dir, async (_bin, args) => {
+      if (args[0] === 'api') {
+        calls.push('post');
+        return failedPosts[posts++] ?? failure('unexpected second creation');
+      }
+      assert.equal(args[1], 'list', 'must look up the branch before falling back to mr create');
+      calls.push('list');
+      return posts === failedPosts.length ? ok(JSON.stringify([{ iid: 42, web_url: url, sha: A }])) : ok('[]');
+    });
+    assert.deepEqual(await publish(adapter, dir), { ok: true, iid: 42, url });
+    assert.deepEqual(calls, failedPosts.length === 1
+      ? ['list', 'list', 'post', 'list']
+      : ['list', 'list', 'post', 'list', 'list', 'post', 'list']);
+  }
+});
+
 test('409 reuses a branch MR after one backoff and push failure never reaches glab', async (t) => {
   const dir = repo(t);
   let posts = 0, lists = 0;
@@ -118,6 +140,31 @@ function reviewed(c: Ctx, row: TicketRecord, kind: 'gitlab' | 'local') {
   c.store.audit(row.id, 'review_bound', 'single', d.dispatch_id, { review_mode: 'single', executors: ['reviewer'], round_handle: 'round', head_sha: row.reviewed_sha, merge_base: row.base_sha, target_tip: row.base_sha, target_branch: row.target_branch, tracker_kind: kind, project: kind === 'local' ? '' : project });
 }
 
+test('push authentication and pre-push hook failures park on the first attempt', async (t) => {
+  const c = context(t);
+  const auth = ticket(c, 'push_auth'), hook = ticket(c, 'hook_failed');
+  for (const row of [auth, hook]) reviewed(c, row, 'gitlab');
+  const attempts: string[] = [];
+  c.adapter.findMrByBranch = async () => null;
+  c.adapter.publishMr = async (_host, _wt, _project, branch) => {
+    attempts.push(branch);
+    return branch === auth.branch
+      ? { ok: false, code: 'push_auth', exit_code: 128, error: 'push: remote: Permission denied' }
+      : { ok: false, code: 'hook_failed', exit_code: 1, error: 'push: pre-push hook failed' };
+  };
+  await syncInflight(c, 'autopilot');
+  assert.deepEqual(attempts.sort(), [auth.branch, hook.branch].sort());
+  const scope = classifyPlanScope(c, [auth.id, hook.id]);
+  for (const row of [auth, hook]) {
+    const event = c.store.why(row.id).find((e) => e.event_type === 'auto_publish_skip')!;
+    assert.equal(JSON.parse(event.payload_json).parked, true);
+    assert.equal(scope.dead.get(row.id), event.summary);
+  }
+  c.mrLookupAt?.clear();
+  await syncInflight(c, 'autopilot');
+  assert.equal(attempts.length, 2);
+});
+
 test('publication retries exceptions and transient stderr twice, then audits the terminal diagnostic and exit code', async (t) => {
   const c = context(t);
   const row = ticket(c, 'retry');
@@ -145,10 +192,40 @@ test('publication retries exceptions and transient stderr twice, then audits the
   const event = c.store.why(row.id).find((x) => x.event_type === 'auto_publish_skip')!;
   assert.match(event.summary, /failed.*exit_code=128.*Connection reset by peer/);
   assert.doesNotMatch(event.summary + event.payload_json, /fixture-secret-value/);
-  assert.deepEqual(JSON.parse(event.payload_json), { rev: 1, code: 'failed', exit_code: 128, error: 'push: token=[REDACTED_SECRET] Connection reset by peer' });
+  assert.deepEqual(JSON.parse(event.payload_json), { rev: 1, code: 'failed', exit_code: 128, error: 'push: token=[REDACTED_SECRET] Connection reset by peer', parked: true });
   assert.equal(classifyPlanScope(c, [row.id]).dead.get(row.id), event.summary);
   assert.equal(attempts.get(thrown.branch), 3);
   assert.match(c.store.why(thrown.id).find((x) => x.event_type === 'auto_publish_skip')?.summary ?? '', /exit_code=null: tracker stream closed unexpectedly/);
+});
+
+test('autopilot adopts the created MR on the next cycle when the first bind probe lags', async (t) => {
+  const c = context(t);
+  const row = ticket(c, 'bind-lag');
+  reviewed(c, row, 'gitlab');
+  let visible = false, publishes = 0, lookups = 0;
+  c.adapter.findMrByBranch = async () => { lookups++; return visible ? { iid: 42, url, source_sha: A } : null; };
+  c.adapter.publishMr = async () => { publishes++; return { ok: true, iid: 42, url }; };
+  c.adapter.probeTracker = async () => snapshotOf(row, { state: visible ? 'opened' : 'unknown', target_tip: B });
+  c.adapter.inspectWorktree = async () => ({ clean: true, head_sha: A, stash_count: 0, extra_ignored: [], status_text: '' });
+  c.adapter.checkMergeBase = async () => ({ merge_base: B, is_ancestor: true });
+  c.adapter.isAncestor = async () => false;
+  c.adapter.mergeMr = async () => ({ merged: true });
+
+  await syncInflight(c, 'autopilot');
+  assert.equal(c.store.getTicket(row.id)?.mr_iid, null);
+  const skip = c.store.why(row.id).find((e) => e.event_type === 'auto_publish_skip')!;
+  assert.match(skip.summary, /parse_response: mr_not_opened/);
+  assert.equal(JSON.parse(skip.payload_json).parked, false);
+  const scope = classifyPlanScope(c, [row.id]);
+  assert.equal(scope.dead.get(row.id), undefined);
+  assert.equal(scope.runnable, 1);
+
+  c.autopilotParked = new Set(scope.dead.keys());
+  visible = true;
+  await syncInflight(c, 'autopilot');
+  assert.deepEqual([publishes, lookups], [1, 2]);
+  assert.equal(c.store.getTicket(row.id)?.mr_iid, 42);
+  assert.equal(c.store.getTicket(row.id)?.state, 'merged');
 });
 
 function sshLoopbackExec(bin: string, args: string[], opts: Parameters<RunnerExec>[2]) {

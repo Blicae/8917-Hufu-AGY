@@ -339,9 +339,10 @@ export abstract class TrackerOps {
       const diagnostic = redactPublishDiagnostic(failure).slice(0, 500) || (res.timedOut ? 'tracker request timed out' : 'tracker request failed');
       const error = `${res.timedOut ? 'timeout: api_create:' : 'api_create:'} ${diagnostic}`;
       if (TRACKER_AUTH.test(failure)) return { ok: false, code: 'tracker_auth', exit_code: res.code, error, guidance: `在控制面执行 ${cli} auth login 后重试。` };
-      if (!duplicateChecked && MR_EXISTS.test(failure)) {
-        duplicateChecked = true;
-        await delay(150);
+      const duplicate = MR_EXISTS.test(failure);
+      if ((!gh && argv === api) || (duplicate && !duplicateChecked)) {
+        duplicateChecked ||= duplicate;
+        if (duplicate || res.timedOut || /\b5\d\d\b/.test(failure)) await delay(150);
         const hit = await find();
         if (hit) return hit;
       }
