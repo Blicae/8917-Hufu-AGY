@@ -8,6 +8,7 @@ import { LocalRunnerAdapter } from './adapter.ts';
 import { BAD_BRANCH, parseWtEntry } from './adapter-tracker.ts';
 import { buildWorkerEnv, redactSecrets } from './env.ts';
 import { fileMatchesAllowed, isSha40, normalizeRepoPath, type HufuConfig } from './types.ts';
+import { appendRepoExclude, discoverSharedDepPaths, linkSharedDepPaths, unlinkSharedDepPaths } from './shared-deps.ts';
 import { parseTestAssertionInvariant } from './verify-counts.ts';
 import { finalizeRawResult, type RemoteRawResult } from './ssh-runner.ts';
 /** 远端无状态哑执行器（Node >= 20，不依赖任何数据库模块）：只管子进程托管与流式采样，裁决与脱敏一律由控制面的同一份 `finalizeRawResult` 收口。 */
@@ -20,7 +21,6 @@ const ANSI_RE = /\x1b\[[0-9;]*[A-Za-z]/g;
 const SIGNATURE_VALUE_RE = /("(?:signature|thinkingSignature)"\s*:\s*)"[A-Za-z0-9+/_=-]{256,}"/g;
 const DISPATCH_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,255}$/;
 const LEGACY_DIR_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
-const SHARED_DEP_LINKS = ['node_modules', '.venv'];
 const STDOUT_PARSE_MAX = 4 * 1024 * 1024, DIFF_CMD_TIMEOUT_MS = 15_000;
 const VERIFY_GIT_TIMEOUT_MS = 60_000, VERIFY_CMD_TIMEOUT_MS = 120_000;
 // 有引擎预算时，预算尾部留给掐断命令与清理裁判工作树的时间；远端须在 ssh 侧同一预算的硬超时之前收敛。
@@ -441,24 +441,15 @@ function handleResolveRef(payload: Json): Json {
   }
   return { sha: null, error: lastErr };
 }
-function ensureRootExclude(wtDir: string, name: string): void {
-  // POSIX 上 `.gitignore` 的目录模式 `name/` 不匹配软链：幂等追加根级 `/<name>` 到 info/exclude，绝不改受跟踪的 .gitignore。
-  const r = git(['-C', wtDir, 'rev-parse', '--path-format=absolute', '--git-common-dir']);
-  if (r.code !== 0) return;
-  const exclude = path.join(r.stdout.trim(), 'info', 'exclude'), text = readText(exclude);
-  if (text.split(/\r?\n/).includes(`/${name}`)) return;
-  try { fs.mkdirSync(path.dirname(exclude), { recursive: true }); fs.appendFileSync(exclude, `${text && !text.endsWith('\n') ? '\n' : ''}/${name}\n`); } catch { /* read-only common dir */ }
-}
-function linkSharedDeps(mainDir: string, wtDir: string): void {
+async function linkSharedDeps(mainDir: string, wtDir: string, hostCfg: Json): Promise<string[]> {
   const ignored = (spec: string) => git(['-C', wtDir, 'check-ignore', '-q', '--', spec]).code === 0;
-  for (const name of SHARED_DEP_LINKS) {
-    const src = path.join(mainDir, name), dst = path.join(wtDir, name);
-    try { if (!isDir(src) || fs.lstatSync(dst, { throwIfNoEntry: false })) continue; } catch { continue; }
-    if (!ignored(name) && ignored(`${name}/`)) ensureRootExclude(wtDir, name);
-    if (ignored(name)) { try { fs.symlinkSync(src, dst, WIN ? 'junction' : 'dir'); } catch { /* ignore fs restriction */ } }
-  }
+  const ensureExclude = (rel: string) => {
+    const r = git(['-C', wtDir, 'rev-parse', '--path-format=absolute', '--git-common-dir']);
+    if (r.code === 0) appendRepoExclude(r.stdout.trim(), rel);
+  };
+  return linkSharedDepPaths(mainDir, wtDir, discoverSharedDepPaths(mainDir, Array.isArray(hostCfg.shared_dep_paths) ? hostCfg.shared_dep_paths : undefined), ignored, ensureExclude);
 }
-function handleEnsureWorktree(payload: Json): Json {
+async function handleEnsureWorktree(payload: Json): Promise<Json> {
   const req: Json = payload.req ?? {}, hostCfg: Json = payload.host_cfg ?? {}, repoDir = expandUser(str(hostCfg.repo_dir).trim());
   const rawWt = str(req.worktree).trim(), branch = str(req.branch), base = str(req.base_sha).trim(), sync = req.sync_from_sha == null ? undefined : String(req.sync_from_sha).trim();
   const no = (worktree: string, error: string): Json => ({ ok: false, worktree, error });
@@ -477,7 +468,7 @@ function handleEnsureWorktree(payload: Json): Json {
     if (branchExists && chk.stdout.trim() !== base) return no(wtRes, `branch ${branch} already exists at different commit`);
     const r = git(['-C', repoDir, 'worktree', 'add', ...(branchExists ? [wtRes, branch] : ['-b', branch, wtRes, base])]);
     if (r.code !== 0) return no(wtRes, clip(r.stderr || r.stdout, 400) || 'worktree add failed');
-    linkSharedDeps(mainRes, wtRes);
+    await linkSharedDeps(mainRes, wtRes, hostCfg);
     return { ok: true, worktree: wtRes, created: true, branch_created: !branchExists };
   }
   const hit = entries.find((e) => normKey(e.dir) === normKey(wtRes)), resync = Boolean(sync && sync !== base);
@@ -499,7 +490,7 @@ function handleEnsureWorktree(payload: Json): Json {
     const ff = at(['merge', '--ff-only', base]), after = at(['rev-parse', '--verify', 'HEAD']);
     if (ff.code !== 0 || after.code !== 0 || after.stdout.trim() !== base) return no(wtRes, 'ff_merge_failed');
   }
-  linkSharedDeps(mainRes, wtRes);
+  await linkSharedDeps(mainRes, wtRes, hostCfg);
   return { ok: true, worktree: wtRes, created: false, branch_created: false, ...(resync ? { synced: true } : {}) };
 }
 const budgetExhausted = (): Json => ({ ok: false, exit_code: 1, summary: 'verify_patch: verify budget exhausted', budget_exhausted: true });
@@ -533,8 +524,6 @@ export async function runVerifyCommands(verifier: string, commands: string[][], 
 }
 /** 收尾裁判工作树：先摘共享依赖链接，再移除登记，最后兜底清目录；目录与登记双双消失才算清理干净。 */
 export function dropVerifier(verifier: string, holder: string, wt: string, created: boolean, addSent = false, gitFn: GitFn = git): boolean {
-  // Windows 上 git worktree remove 不跟随 junction 却会留下链接骨架。
-  for (const name of SHARED_DEP_LINKS) removeLink(path.join(verifier, name));
   if (created) {
     // 目录被刚掐断的命令进程占着时 remove 会短暂失败：稍候重试，成功后登记与目录一并移除（兜底删目录只会留下登记）。
     for (let attempt = 0; attempt < 4; attempt++) {
@@ -590,7 +579,7 @@ async function handleVerifyPatch(payload: Json): Promise<Json> {
   if (common.code !== 0 || !path.isAbsolute(commonDir)) return fail('verify_patch: git_common_dir_failed');
   const root = allowedRoot(hostCfg), holder = path.join(root, `hufu-verify-${process.pid}-${Date.now()}`), verifier = path.join(holder, 'wt'), patch = path.join(holder, 'patch.diff');
   if (!strictlyInside(verifier, root)) return fail('verify_patch: worktree escapes allowed root');
-  let result = fail('verify_patch: worktree_add_failed'), created = false, addSent = false, guardrailDiff = '';
+  let result = fail('verify_patch: worktree_add_failed'), created = false, addSent = false, guardrailDiff = '', linked: string[] = [];
   try {
     // 登记由 git 在检出完成前写入：add 一经发出，即使被预算掐断（created 仍为 false）也可能残留登记。
     fs.mkdirSync(holder, { recursive: true });
@@ -605,12 +594,13 @@ async function handleVerifyPatch(payload: Json): Promise<Json> {
       if (diff.code !== 0 || (applied !== null && applied.code !== 0)) result = fail(`verify_patch: patch_replay_failed: ${clip(err, 300)}`);
       else {
         if (req.guardrail_facts === true) guardrailDiff = readText(patch).slice(0, VERIFY_OUTPUT_MAX);
-        linkSharedDeps(mainRes, verifier); result = await runVerifyCommands(verifier, commands, deadline, hostCfg, VERIFY_CMD_TIMEOUT_MS, req.guardrail_facts === true);
+        linked = await linkSharedDeps(mainRes, verifier, hostCfg); result = await runVerifyCommands(verifier, commands, deadline, hostCfg, VERIFY_CMD_TIMEOUT_MS, req.guardrail_facts === true);
       }
     }
   } catch (e) {
     result = e === BUDGET ? budgetExhausted() : e === TIMEOUT ? fail('verify_patch: verify command timed out') : fail(`verify_patch: ${clip((e as Error).message, 300)}`);
   } finally {
+    unlinkSharedDepPaths(verifier, linked);
     result.verifier_cleaned = dropVerifier(verifier, holder, wt, created, addSent);
   }
   return req.guardrail_facts === true && result.ok

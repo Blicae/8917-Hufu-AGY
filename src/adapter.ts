@@ -8,6 +8,7 @@ import { buildRemoteRunnerEnv, buildWorkerEnv } from './env.ts';
 import { isSha40, SHA40_RE, type DispatchObservation, type DispatchRequest, type ExecutorSpec, type HostHealthSnapshot, type HufuConfig, type RemoveWorktreeResult, type RunnerAdapter, type Sha40, type VerifyPatchResult, type WorktreeInspection } from './types.ts';
 import { codexReviewArgs, dispatchCommandMark, hasDispatchMark, PRESETS, readPidFile, readProcessCommand } from './runner-shared.ts';
 import { BAD_BRANCH, normWtPath, parseWtEntry, TrackerOps } from './adapter-tracker.ts';
+import { appendRepoExclude, discoverSharedDepPaths, linkSharedDepPaths } from './shared-deps.ts';
 import { replayVerifyPatch, verifyPatchResponse, VERIFY_GIT_TIMEOUT_MS, VERIFY_PATCH_OP_TIMEOUT_MS } from './verify-gate.ts';
 export { buildWorkerEnv } from './env.ts';
 export { CODEX_REVIEW_ARGS_POSIX, CODEX_REVIEW_ARGS_WINDOWS, codexReviewArgs, dispatchCommandMark } from './runner-shared.ts';
@@ -224,6 +225,7 @@ export class LocalRunnerAdapter extends TrackerOps implements RunnerAdapter {
     const extraEnv: NodeJS.ProcessEnv = {};
     if (builtin && this.cfg.runner.families) extraEnv.HUFU_RUNNER_FAMILIES_JSON = JSON.stringify(this.cfg.runner.families);
     if (builtin && remote && this.cfg.runner.ssh_hosts) extraEnv.HUFU_SSH_HOSTS_JSON = JSON.stringify(this.cfg.runner.ssh_hosts);
+    if (builtin && remote && this.cfg.runner.shared_dep_paths?.length) extraEnv.HUFU_SHARED_DEP_PATHS_JSON = JSON.stringify(this.cfg.runner.shared_dep_paths);
     const configured = this.cfg.runner.executors;
     const executors = remote ? configured : withDefaultCodexReview(configured, this.platform);
     const exSpec = typeof payload.executor === 'string' ? (remote ? this.cfg.runner.ssh_hosts?.[host]?.executors?.[payload.executor] : undefined) ?? executors?.[payload.executor] : undefined;
@@ -290,26 +292,14 @@ export class LocalRunnerAdapter extends TrackerOps implements RunnerAdapter {
       return asHealth(host, parseJson(run.stdout));
     } catch { return null; }
   }
-  /** POSIX 上 `.gitignore` 的目录模式 `name/` 不匹配软链，建链后会把工作树打脏；幂等补写根级 `/<name>` 到 info/exclude（绝不改受跟踪的 .gitignore）。 */
-  private async ensureRootExclude(worktree: string, name: string): Promise<void> {
-    const common = await this.exec('git', ['-C', worktree, 'rev-parse', '--path-format=absolute', '--git-common-dir'], { env: this.wEnv(), timeoutMs: 5000 });
-    if (common.code !== 0) return;
-    const file = path.join(common.stdout.trim(), 'info', 'exclude');
-    let text = ''; try { text = fs.readFileSync(file, 'utf8'); } catch { /* no exclude file yet */ }
-    if (text.split(/\r?\n/).includes(`/${name}`)) return;
-    try {
-      fs.mkdirSync(path.dirname(file), { recursive: true });
-      fs.appendFileSync(file, `${text && !text.endsWith('\n') ? '\n' : ''}/${name}\n`);
-    } catch { /* read-only common dir */ }
-  }
-  private async linkSharedDeps(worktree: string): Promise<void> {
-    const ignored = async (spec: string) => (await this.exec('git', ['-C', worktree, 'check-ignore', '-q', '--', spec], { env: this.wEnv(), timeoutMs: 5000 })).code === 0;
-    for (const name of SHARED_DEP_LINKS) {
-      const src = path.join(this.repoDir, name), dst = path.join(worktree, name);
-      try { if (!fs.statSync(src).isDirectory() || fs.lstatSync(dst, { throwIfNoEntry: false })) continue; } catch { continue; }
-      if (!(await ignored(name)) && (await ignored(`${name}/`))) await this.ensureRootExclude(worktree, name);
-      if (await ignored(name)) { try { fs.symlinkSync(src, dst, process.platform === 'win32' ? 'junction' : 'dir'); } catch { /* ignore fs restriction */ } }
-    }
+  /** 把主仓里的共享依赖链进工作树。尾斜杠 gitignore 认不出 POSIX 软链时，补写 `/<rel>` 到 info/exclude。 */
+  private async linkSharedDeps(worktree: string): Promise<string[]> {
+    const ignored = (spec: string) => this.exec('git', ['-C', worktree, 'check-ignore', '-q', '--', spec], { env: this.wEnv(), timeoutMs: 5000 }).then((r) => r.code === 0);
+    const ensureExclude = async (rel: string) => {
+      const common = await this.exec('git', ['-C', worktree, 'rev-parse', '--path-format=absolute', '--git-common-dir'], { env: this.wEnv(), timeoutMs: 5000 });
+      if (common.code === 0) appendRepoExclude(common.stdout.trim(), rel);
+    };
+    return linkSharedDepPaths(this.repoDir, worktree, discoverSharedDepPaths(this.repoDir, this.cfg.runner.shared_dep_paths), ignored, ensureExclude);
   }
   async ensureWorktree(host: string, worktree: string, branch: string, baseSha: string, syncFromSha?: string): Promise<{ ok: boolean; worktree: string; created?: boolean; branch_created?: boolean; synced?: boolean; error?: string }> {
     if (BAD_BRANCH.test(branch) || !SHA40_RE.test(baseSha)) return { ok: false, worktree, error: 'invalid branch or base_sha' };

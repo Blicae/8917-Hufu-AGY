@@ -10,6 +10,7 @@ import { distillGateIncident } from './capsules.ts';
 import { fileMatchesAllowed, isSha40, normalizeRepoPath, type GcRecord, type RemoveWorktreeResult, type Sha40, type TicketRecord, type TrackerSnapshot, type VerifyPatchResult, type WorktreeInspection } from './types.ts';
 import { normWtKey } from './workspace.ts';
 import { parseWtEntry } from './adapter-tracker.ts';
+import { isVerifyInfraFailure, unlinkSharedDepPaths } from './shared-deps.ts';
 import { parseTestAssertionInvariant } from './verify-counts.ts';
 export { isTestCommand, parseTestAssertionInvariant, parseTestRunnerCounts } from './verify-counts.ts';
 
@@ -105,7 +106,7 @@ export function summarizeVerifyFailure(output: string): string {
 
 const runOneVerify = (t: TicketRecord, argv: string[]) => runVerifyCommand(t.worktree, argv, 120_000);
 
-const VERIFY_CMD_TIMEOUT_MS = 120_000, SHARED_DEPS = ['node_modules', '.venv'] as const;
+const VERIFY_CMD_TIMEOUT_MS = 120_000;
 export const VERIFY_GIT_TIMEOUT_MS = 60_000;
 /** 收尾时等待被掐断的 `worktree add` 结算的宽限：超过即挂迟到清理并按未清理上报，不无限等待。 */
 const VERIFY_ADD_GRACE_MS = 1_500;
@@ -156,7 +157,7 @@ export function verifyPatchResponse(run: RunResult): VerifyPatchDetail {
 
 export interface VerifyGitPort {
   git(cwd: string, args: string[]): Promise<{ code: number | null; stdout: string; stderr: string }>;
-  linkDeps(worktree: string): Promise<void>;
+  linkDeps(worktree: string): Promise<void | readonly string[]>;
 }
 /** 引擎交给净室/远端校验的剩余预算；缺省取 op 自身上限。 */
 export interface VerifyBudget { timeoutMs?: number }
@@ -220,8 +221,10 @@ export async function replayVerifyPatch(port: VerifyGitPort, worktree: string, b
     return Promise.race([run, timeout]);
   };
   let result: VerifyPatchDetail = verifyPatchFail('verify_patch: diff_read_failed'), created = false;
+  const linked: string[] = [];
+  const room: VerifyGitPort = { git: port.git, linkDeps: async (wt) => { const rels = await port.linkDeps(wt); if (Array.isArray(rels)) linked.push(...rels); } };
   const safeGit = async (args: string[]) => { try { return await port.git(worktree, args); } catch { return null; } };
-  try { result = await judgeInCleanRoom(boundedGit, port, worktree, verifier, patch, baseSha, headSha, allowedFiles, commands, deadline, () => { created = true; }); }
+  try { result = await judgeInCleanRoom(boundedGit, room, worktree, verifier, patch, baseSha, headSha, allowedFiles, commands, deadline, () => { created = true; }); }
   catch (e) { result = verifyPatchFail(`verify_patch: ${(e as Error).message.slice(0, 300)}`); }
   finally {
     for (const timer of timers) clearTimeout(timer);
@@ -230,8 +233,8 @@ export async function replayVerifyPatch(port: VerifyGitPort, worktree: string, b
     const settled = add.run ? await Promise.race([add.run.then((run) => run, () => null), grace]) : null;
     for (const timer of timers) clearTimeout(timer);
     if (settled && settled !== 'pending' && settled.code === 0) created = true;
-    // Windows 上 git worktree remove 不跟随 junction 却会留下链接骨架：先摘共享依赖软链，再移除登记，最后兜底清目录。
-    for (const name of SHARED_DEPS) { try { fs.unlinkSync(path.join(verifier, name)); } catch { try { fs.rmdirSync(path.join(verifier, name)); } catch { /* absent */ } } }
+    // Windows 上 git worktree remove 不跟随 junction 却会留下链接骨架：先按建链记录摘掉嵌套软链，再移除登记。
+    unlinkSharedDepPaths(verifier, linked);
     // 目录被刚掐断的命令进程占着时 remove 会短暂失败：稍候重试，成功后登记与目录一并移除（兜底删目录只会留下登记）。
     for (let attempt = 0; created && attempt < 4; attempt++) {
       if ((await safeGit(['worktree', 'remove', '--force', verifier]))?.code === 0) break;
@@ -385,22 +388,28 @@ export class EngineGates {
     this.noteScopeViolation(t.id, rev, hit);
     return 'scope_violation';
   }
-  private noteVerifyFailed(t: TicketRecord, rev: number, argv: string[], output: string, trace: Record<string, unknown> = {}): boolean {
-    const safeCmd = redactCommandArgv(argv);
-    const clipped = summarizeVerifyFailure(output);
+  private noteVerifyFailed(t: TicketRecord, rev: number, argv: string[], output: string, trace: Record<string, unknown> = {}, exitCode?: number | null): boolean {
+    const safeCmd = redactCommandArgv(argv), clipped = summarizeVerifyFailure(output);
+    const infra = isVerifyInfraFailure(`${output}\n${clipped}`, exitCode);
     const line = redactAuditText(`verify_failed: ${JSON.stringify(safeCmd)} :: ${clipped}`);
     const done: boolean = this.store.tx(() => {
       const cur = this.currentVerifyTicket(t, rev);
       if (!cur) return false;
+      if (infra) {
+        cur.state = 'waiting_human'; this.store.saveTicket(cur);
+        const body = `${clipped}\n\n这是校验环境起不来（命令缺失或无法启动），不是代码错误。请核对 shared_dep_paths 与工具链是否就绪。\n可用动作：retry_verify 原样重跑校验（不消耗编码轮次）；retry_impl 回编码；stop 终止。`;
+        this.store.db.prepare(`INSERT OR IGNORE INTO cards(id,ticket_id,expected_revision,kind,title,body,options_json,decision,decided_at) VALUES(?,?,?,?,?,?,?,?,?)`).run(`card:${cur.id}:verify_infra:${rev}`, cur.id, rev, 'ask', '校验环境异常（非代码错误）', body, JSON.stringify(['retry_verify', 'retry_impl', 'stop']), null, null);
+        this.audit(t.id, 'verify_infra', safeCmd[0] ?? 'verify', null, pay({ command: safeCmd, revision: rev, hop: cur.hops, exit_code: exitCode ?? null, ...trace }, clipped));
+        return true;
+      }
       const arr = pendingLines(cur.pending_input_json).filter((x) => !x.startsWith('verify_failed:'));
-      arr.push(line);
-      cur.pending_input_json = JSON.stringify(arr);
+      arr.push(line); cur.pending_input_json = JSON.stringify(arr);
       this.audit(t.id, 'verify_failed', safeCmd[0] ?? 'verify', null, pay({ command: safeCmd, revision: rev, hop: cur.hops, ...trace }, clipped));
       if (!this.parkOnGateCap(cur, rev, '校验命令已达返修上限', line)) { cur.state = 'queued'; this.store.saveTicket(cur); }
       return true;
     });
-    // 校验进程 ENOENT / 超时属编排层经验：事务提交后以微任务蒸馏带封签的 orchestrator 残页，供主会话软消费。
-    if (done && /\bENOENT\b|\bETIMEDOUT\b|timed out/i.test(output)) queueMicrotask(() => distillGateIncident({ ticket_id: t.id, revision: rev, trigger: 'verify_infra', title: t.title, failure_text: clipped, repo_id: this.engine.project }, ['orchestrator']));
+    // 环境起不来或命令超时属编排层经验：事务提交后以微任务蒸馏，供主会话软消费。代码失败不走这条。
+    if (done && (infra || /\bETIMEDOUT\b|timed out/i.test(output))) queueMicrotask(() => distillGateIncident({ ticket_id: t.id, revision: rev, trigger: 'verify_infra', title: t.title, failure_text: clipped, repo_id: this.engine.project }, ['orchestrator']));
     return done;
   }
   /** 命令全部通过后复核：占位仍归本次、工作树干净且 HEAD 未动、票据仍可进审。 */
@@ -432,7 +441,7 @@ export class EngineGates {
       if (detail.budget_exhausted || (this.engine.deadlineMs && Date.now() >= this.engine.deadlineMs)) return 'stale_or_busy';
       if (!commands.length) { this.noteScopeUnread(t.id, rev, live.base_sha, headSha); return 'scope_unread'; }
       const trace = detail.assertions_run !== undefined || detail.assertions_skipped !== undefined ? { assertions_run: detail.assertions_run ?? null, assertions_skipped: detail.assertions_skipped ?? null } : {};
-      return this.noteVerifyFailed(t, rev, detail.command ?? commands[0] ?? [], detail.summary, trace) ? 'verify_failed' : 'stale_or_busy';
+      return this.noteVerifyFailed(t, rev, detail.command ?? commands[0] ?? [], detail.summary, trace, detail.exit_code) ? 'verify_failed' : 'stale_or_busy';
     }
     // 裁判工作树须目录与 Git 登记均已移除：清理失败阻断本次进审，避免残留净室污染后续校验与 GC。
     if (detail.verifier_cleaned !== true) return this.noteVerifyFailed(t, rev, detail.command ?? commands[0] ?? [], 'verify_patch: verifier clean room was left behind') ? 'verify_failed' : 'stale_or_busy';
@@ -463,7 +472,7 @@ export class EngineGates {
         if (this.store.getMetaJson<{ owner?: string }>(this.verifyLockKey(t.id))?.owner !== owner) return 'stale_or_busy';
         if (hit.ok) continue;
         if (this.engine.deadlineMs && Date.now() >= this.engine.deadlineMs) return 'stale_or_busy';
-        return this.noteVerifyFailed(t, rev, hit.argv, hit.output) ? 'verify_failed' : 'stale_or_busy';
+        return this.noteVerifyFailed(t, rev, hit.argv, hit.output, {}, hit.code) ? 'verify_failed' : 'stale_or_busy';
       }
       // 必须 await：否则 finally 会先于尾检落定释放校验锁，尾检读不到占位而误判 stale_or_busy。
       return await this.verifySettled(t, rev, headSha, owner);
