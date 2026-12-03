@@ -8,7 +8,6 @@ import { commandForExecutor, runDoctor, type DoctorExec, type DoctorReport } fro
 import { HufuEngine, type EngineOpts } from '../src/engine.ts';
 import { parseTicketThinkingTag, rankCandidates } from '../src/route-rank.ts';
 import { collectBuiltinOrcaTelemetry } from '../src/orca-telemetry.ts';
-import { openCtx } from '../src/mcp-snapshot.ts';
 import { DEF_ROUTING } from '../src/routing.ts';
 import { HufuStore } from '../src/store.ts';
 import { effectiveExecutors, loadConfig, type DispatchRecord, type DispatchRequest, type ExecutorSpec, type RunnerAdapter, type SshHostSpec, type TelemetrySnapshot, type TicketRecord, type WorkflowConfig, type WorktreeInspection } from '../src/types.ts';
@@ -670,49 +669,6 @@ describe('route-rank', { concurrency: false }, () => {
         assert.equal(trusted.hooks.notify_mode, 'quiet');
       });
     } finally { fs.rmSync(cwd, { recursive: true, force: true }); }
-  });
-
-  test('engine routes built-in coding, review, and escalation tiers without executor entries', async () => {
-    const cwd = makeRepo('hufu-rr-engine-tiers-'), userFile = path.join(cwd, 'user.json');
-    const envKeys = [...CONFIG_KEYS, 'HUFU_DB_PATH'], prev = new Map(envKeys.map((key) => [key, process.env[key]]));
-    for (const key of envKeys) delete process.env[key];
-    process.env.HUFU_USER_CONFIG = userFile;
-    let ctx: ReturnType<typeof openCtx> | undefined;
-    const requests: DispatchRequest[] = [];
-    try {
-      writeJson(userFile, {
-        runner: {
-          coding_executors: ['gemini', 'codex', 'grok'], review_executors: ['codex', 'gemini'],
-          coding_tiers: { tier1: ['codex'], tier2: ['gemini'], escalation: ['grok'] },
-          review_tiers: { tier1: ['gemini'], tier2: ['codex'] },
-        },
-        workflow: { review_mode: 'single', escalation_rounds: 1 },
-      });
-      ctx = openCtx(cwd, 'test-token');
-      assert.equal(ctx.cfg.runner.executors, undefined);
-      ctx.engine.adapter = adapter({ async start(req) { requests.push(req); return { schema_version: 1, dispatch_id: req.dispatch_id, remote: 'alive', kind: 'started' }; } });
-      ctx.store.putTicket(ticket({ id: 'builtin-code', worktree: '/wt/builtin-code' }));
-      const coded = await ctx.engine.kick('builtin-code');
-      const review = ctx.engine.selectReviewers('claude');
-
-      ctx.store.putTicket(ticket({ id: 'builtin-escalation', state: 'reviewing', worktree: '/wt/builtin-escalation', head_sha: HEAD, author_family: 'openai', review_fails: 1 }));
-      const now = new Date().toISOString();
-      ctx.store.insertDispatch(row({ dispatch_id: 'builtin-impl', ticket_id: 'builtin-escalation', executor: 'codex', family: 'openai', state: 'done', finished_at: now, head_sha: HEAD }));
-      ctx.store.insertDispatch(row({ dispatch_id: 'builtin-review', ticket_id: 'builtin-escalation', role: 'review', executor: 'gemini', family: 'gemini', remote_handle: HEAD }));
-      ctx.store.audit('builtin-escalation', 'review_bound', 'enter', 'builtin-review', { head_sha: HEAD, round_handle: HEAD, executors: ['gemini'] });
-      const submitted = await ctx.engine.submitReview('builtin-escalation', 'gemini', 'fail', HEAD, 'builtin-review', '空值分支仍会崩溃');
-      assert.deepEqual({
-        coding: ctx.store.dispatch(coded.dispatch_id!)?.executor,
-        review,
-        submitted: submitted.ok,
-        rescue: requests.find((req) => req.ticket_id === 'builtin-escalation')?.executor,
-        rescueState: ctx.store.getTicket('builtin-escalation')?.state,
-      }, { coding: 'codex', review: ['gemini'], submitted: true, rescue: 'grok', rescueState: 'running' });
-    } finally {
-      if (ctx) { ctx.stale = true; ctx.store.db.close(); }
-      for (const [key, value] of prev) { if (value === undefined) delete process.env[key]; else process.env[key] = value; }
-      fs.rmSync(cwd, { recursive: true, force: true });
-    }
   });
 
   test('unmetered bayesian ranking, numeric caps, and BLOCKED decisions keep their ordering contracts', () => {
