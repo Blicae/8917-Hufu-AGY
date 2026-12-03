@@ -6,7 +6,6 @@ import path from 'node:path';
 import test from 'node:test';
 import { detectMcpDrift, MCP_WRITE_TOOLS, mcpDriftGate, mcpDriftReloadText } from '../src/mcp-drift.ts';
 import { SERVER_VERSION } from '../src/mcp-snapshot.ts';
-import { mcpDriftNotice, type Snap } from '../src/ui/views.ts';
 
 const repoRoot = process.cwd();
 
@@ -199,20 +198,27 @@ test('mcp drift: the repository itself is self-consistent at startup', () => {
   assert.equal(info.stale, false, '仓库内 package.json 与 plugin.json 版本必须一致');
 });
 
-test('mcp drift: panel shows reload notice even when panel and process versions match, and workspace fallback retains drift', () => {
-  const drift = { stale: true, running_version: '0.2.14', disk_version: '0.2.15', mtime_changed: false };
-  const snap: Snap = { server_version: '0.2.14', mcp_drift: drift };
-  assert.equal(
-    mcpDriftNotice(snap),
-    '⚠️ MCP 版本漂移：插件磁盘已更新至 0.2.15，当前 MCP 进程仍为 0.2.14，请在 Customizations 中关闭并重新开启 hufu-agy 重载后再操作（只读看板可继续查看，写入已被拦截）',
-  );
-  assert.equal(mcpDriftNotice({ ...snap, mcp_drift: { ...drift, stale: false } }), null);
-  assert.equal(mcpDriftNotice({ server_version: '0.2.14' }), null);
+test('mcp drift: unbound fallback snapshot and board summary still carry mcp_drift', async () => {
+  // 进程 cwd 落在插件自身目录（有 plugin.json、无 .git）且未设 HUFU_CWD：走 isSelfPluginDir 回退分支。
+  const { client } = await startResidentServer((dir) => writeManifest(dir, '9.9.10'));
+  try {
+    const html = (await client.request('resources/read', { uri: 'ui://hufu/panel' })).result.contents[0].text as string;
+    const uiToken = html.match(/__HUFU_UI_TOKEN__="([0-9a-f]+)"/)![1]!;
+    const poll = await client.callTool('hufu_ui_poll', { _ui_token: uiToken });
+    assert.notEqual(poll.result.isError, true);
+    assert.equal(poll.result.structuredContent.unbound, true, '未绑定工作区必须回退为 unbound 快照');
+    assert.equal(poll.result.structuredContent.mcp_drift.stale, true, '回退快照必须透传漂移字段');
+    assert.equal(poll.result.structuredContent.mcp_drift.disk_version, '9.9.10');
+    assert.equal(poll.result.structuredContent.mcp_drift.running_version, '9.9.9');
 
-  const panelSrc = fs.readFileSync(path.join(repoRoot, 'src', 'ui', 'panel.ts'), 'utf8');
-  assert.match(panelSrc, /connEl\.textContent = driftNotice/, '面板必须把漂移提示实际写入横幅');
-  const fallback = panelSrc.match(/accept\(matched \? snap : \{[^]*?\n\s*\}\);/)?.[0] ?? '';
-  assert.match(fallback, /mcp_drift: snap\.mcp_drift/, '工作区不匹配回退快照必须保留漂移字段');
+    const board = await client.callTool('hufu_board_summary', { compact: true });
+    assert.notEqual(board.result.isError, true);
+    assert.equal(board.result.structuredContent.unbound, true);
+    assert.equal(board.result.structuredContent.mcp_drift.stale, true, '回退看板必须透传漂移字段');
+    assert.match(board.result.content[0].text, /^⚠️ MCP 版本漂移：插件磁盘已更新至 9\.9\.10，当前 MCP 进程仍为 9\.9\.9/);
+  } finally {
+    await client.close();
+  }
 });
 
 class McpTestClient {
@@ -268,13 +274,17 @@ async function startResidentServer(mutate: (dir: string) => void, cwdOverride?: 
   fs.cpSync(path.join(repoRoot, 'src'), path.join(dir, 'src'), { recursive: true, preserveTimestamps: true });
   fs.writeFileSync(path.join(dir, 'package.json'), JSON.stringify({ name: 'hufu-agy', version: '9.9.9' }, null, 2));
   writeManifest(dir, '9.9.9');
+  fs.writeFileSync(path.join(dir, 'app.html'), '<!doctype html><html><head></head><body>stub</body></html>');
   const dbDir = tmpDir('hufu-drift-db-');
   const env: NodeJS.ProcessEnv = {
     ...process.env,
     HUFU_USER_CONFIG: path.join(dir, 'user-config.json'),
     HUFU_DB_PATH: path.join(dbDir, 'hufu.sqlite'),
+    // 面板资源只用于换取 ui token：用最小 HTML 桩，不依赖构建产物。
+    HUFU_APP_HTML: path.join(dir, 'app.html'),
   };
   delete env.HUFU_ALLOW_STALE_MCP;
+  delete env.HUFU_CWD;
   const client = new McpTestClient(path.join(dir, 'src', 'mcp-server.ts'), cwdOverride ?? dir, env);
   await client.request('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'hufu-drift-test', version: '1.0.0' } });
   mutate(dir);

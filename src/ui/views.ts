@@ -15,7 +15,6 @@ export type Ticket = {
 export type Snap = {
   unbound?: boolean;
   workspace_id?: string; workspaces?: WorkspaceSummary[]; synced_at?: string; server_version?: string;
-  mcp_drift?: { stale: boolean; running_version: string; disk_version: string | null; mtime_changed: boolean; hint?: string };
   repo?: string; target_branch?: string; tracker_kind?: TrackerKind; workflow?: WorkflowConfig; routing?: RoutingConfig; config_meta?: ConfigMeta; capabilities?: Capability[]; bulletin?: Bulletin[];
   cards?: Card[]; ready?: Ticket[]; flying?: Ticket[]; gc_queue?: Gc[]; done?: Ticket[]; waves?: WaveSummary[]; tracks?: TrackSummary[]; autopilot?: AutopilotView | null; streams?: Stream[]; release?: Release | null;
   plan?: (Plan & { streams?: Stream[]; tracker_binding?: { mode?: string; kind?: string; project?: string; milestone?: string; milestone_url?: string | null } | null }) | null;
@@ -28,11 +27,6 @@ export type Snap = {
   capsules?: Array<{ capsule_id: string; stack_bucket: string | null; summary: string; bytes: number; updated_at: string }>;
   state_doc?: { text: string; lines: string[]; bytes: number; truncated: boolean; version: number | null } | null;
 };
-export function mcpDriftNotice(s: Snap): string | null {
-  const drift = s.mcp_drift;
-  if (!drift?.stale) return null;
-  return `⚠️ MCP 版本漂移：插件磁盘已更新至 ${drift.disk_version ?? 'unknown'}，当前 MCP 进程仍为 ${drift.running_version}，请在 Customizations 中关闭并重新开启 hufu-agy 重载后再操作（只读看板可继续查看，写入已被拦截）`;
-}
 export type Row = {
   id: string; title: string; state: string; wave: number; host: string; executor: string; mv: string | null; th: string | null; liveActivity: string;
   pct: number; branch: string; target: string; mr: string | null; iid: number | null; elapsed: number | null;
