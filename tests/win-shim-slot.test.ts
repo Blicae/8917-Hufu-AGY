@@ -4,11 +4,12 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test, { type TestContext } from 'node:test';
+import { HufuEngine } from '../src/engine.ts';
 import { openCtx } from '../src/mcp-snapshot.ts';
 import { runSubmitTicket, runSubmitWave } from '../src/mcp-submit.ts';
 import { applySlot, slotPortReq } from '../src/slots.ts';
 import { HufuStore } from '../src/store.ts';
-import type { TicketRecord } from '../src/types.ts';
+import type { DispatchRequest, TicketRecord } from '../src/types.ts';
 import { resolveWinShim } from '../src/win-shim.ts';
 
 const BASE = 'a'.repeat(40);
@@ -76,6 +77,10 @@ function workspace(t: TestContext) {
 
 const text = (res: { content: Array<{ text?: string }> }) => res.content[0]!.text ?? '';
 const isErr = (res: { isError?: boolean; content: unknown }) => res.isError === true;
+function writeBudget(c: ReturnType<typeof openCtx>, maxOpenCards?: number): void {
+  fs.mkdirSync(path.dirname(c.cfgPath), { recursive: true });
+  fs.writeFileSync(c.cfgPath, JSON.stringify({ schema_version: 1, budgets: maxOpenCards === undefined ? {} : { max_open_cards: maxOpenCards } }));
+}
 
 test('resolveWinShim replays the npm 11 SET "VAR=%dp0%\\..." shim and the legacy one-line shim', (t) => {
   const dir = tmp(t, 'hufu-shim-');
@@ -97,6 +102,13 @@ test('resolveWinShim replays the npm 11 SET "VAR=%dp0%\\..." shim and the legacy
   const legacy = path.join(legacyDir, 'demo-shim.cmd');
   fs.writeFileSync(legacy, LEGACY_ONE_LINE_CMD);
   assert.deepEqual(resolveWinShim(legacy, ['a', 'b']), { bin: process.execPath, args: [legacyEntry, 'a', 'b'] });
+
+  const direct = path.join(legacyDir, 'direct.cmd');
+  fs.writeFileSync(direct, '"%~dp0\\node_modules\\demo-cli\\cli.mjs" %*\r\n');
+  assert.deepEqual(resolveWinShim(direct, []), { bin: process.execPath, args: [legacyEntry] });
+  const variable = path.join(legacyDir, 'variable.cmd');
+  fs.writeFileSync(variable, 'SET "CLI_DIR=%~dp0\\node_modules\\demo-cli"\r\n"%CLI_DIR%\\cli.mjs" %*\r\n');
+  assert.deepEqual(resolveWinShim(variable, ['x']), { bin: process.execPath, args: [legacyEntry, 'x'] });
 });
 
 test('resolveWinShim falls back to null when the shim has no resolvable script entry', (t) => {
@@ -200,11 +212,29 @@ test('submit with a golden slot persists slot_port:<ticket_id> in meta (schema_v
   assert.deepEqual(slotPortReq(c.store, 'PLAIN'), {});
 });
 
+test('engine reads the persisted slot port when constructing a local dispatch request', async (t) => {
+  const { c } = workspace(t);
+  c.store.setMetaJson('slot_port:ENGINE-SLOT', 3415);
+  let seen: (DispatchRequest & { slot_port?: number }) | undefined;
+  t.mock.method(c.adapter, 'start', async (req: DispatchRequest) => {
+    seen = req;
+    return { schema_version: 1, dispatch_id: req.dispatch_id, remote: 'alive', kind: 'started' };
+  });
+  const engine = new HufuEngine(c.store, c.adapter);
+  const request: DispatchRequest = {
+    schema_version: 1, ticket_id: 'ENGINE-SLOT', dispatch_id: 'd-engine-slot', revision: 1,
+    host: 'local', worktree: c.cwd, branch: 'test/engine-slot', prompt_path: path.join(c.cwd, 'prompt.md'),
+    receipt_path: path.join(c.cwd, 'receipt.json'), executor: 'env-probe', role: 'impl',
+  };
+  await engine.adapter.start(request);
+  assert.equal(seen?.slot_port, 3415);
+});
+
 test('exception budget: unset limit never blocks; a reached budgets.max_open_cards blocks new submits until cards are settled', async (t) => {
   const { c } = workspace(t);
   const item = (id: string) => ({ id, title: id, branch: `test/${id}`, worktree: path.join(c.cwd, id), base_sha: BASE });
   const flag = { mutated: false };
-  const budget = (max_open_cards?: number) => { c.cfg = { ...c.cfg, budgets: { ...c.cfg.budgets, ...(max_open_cards !== undefined ? { max_open_cards } : {}) } }; };
+  const budget = (maxOpenCards?: number) => writeBudget(c, maxOpenCards);
 
   c.store.putTicket(ticket({ id: 'OPEN-1' }));
   c.store.putCard({ id: 'card:OPEN-1', ticket_id: 'OPEN-1', expected_revision: 1, kind: 'ask', title: '裁决', body: '继续？', options_json: null, decision: null, decided_at: null });
@@ -235,7 +265,7 @@ test('exception budget: unset limit never blocks; a reached budgets.max_open_car
 
 test('exception budget counts open cards of other recent workspaces read-only and never throws on bad input', async (t) => {
   const { c, dir } = workspace(t);
-  const foreign = path.join(dir, 'foreign-repo');
+  const foreign = path.join(dir, 'foreign repo 中文');
   execFileSync('git', ['init', '-b', 'main', foreign], { shell: false, windowsHide: true, stdio: 'ignore' });
   const foreignDbPath = path.join(foreign, '.git', 'hufu', 'hufu.sqlite');
   const foreignStore = new HufuStore(foreignDbPath);
@@ -256,7 +286,7 @@ test('exception budget counts open cards of other recent workspaces read-only an
 
   const item = (id: string) => ({ id, title: id, branch: `test/${id}`, worktree: path.join(c.cwd, id), base_sha: BASE });
   const flag = { mutated: false };
-  c.cfg = { ...c.cfg, budgets: { ...c.cfg.budgets, max_open_cards: 1 } };
+  writeBudget(c, 1);
   const blocked = await runSubmitTicket(c, { ...item('CROSS') }, flag);
   assert.equal(isErr(blocked), true);
   assert.match(text(blocked), new RegExp(`^exception_budget_reached: 未决裁决卡 1 张已达上限 1（本仓 0；其他工作区 ${foreign.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}: 1）`));
@@ -281,7 +311,7 @@ test('exception budget counts open cards of other recent workspaces read-only an
   live.putTicket(ticket({ id: 'FOREIGN-2' }));
   live.putCard({ id: 'card:FOREIGN-2', ticket_id: 'FOREIGN-2', expected_revision: 1, kind: 'ask', title: '裁决', body: '继续？', options_json: null, decision: null, decided_at: null });
   assert.ok(fs.existsSync(`${foreignDbPath}-shm`), 'live writer keeps the shared-memory index in place');
-  c.cfg = { ...c.cfg, budgets: { ...c.cfg.budgets, max_open_cards: 2 } };
+  writeBudget(c, 2);
   fs.writeFileSync(recentFile, JSON.stringify([{ root: foreign, updated_at: new Date().toISOString() }]));
   assert.match(text(await runSubmitTicket(c, { ...item('CROSS-LIVE') }, flag)), /^exception_budget_reached: 未决裁决卡 2 张已达上限 2（本仓 0；其他工作区 /);
   live.db.close();

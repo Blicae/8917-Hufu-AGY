@@ -5,6 +5,7 @@ import { collectFixPass, distillCapsuleDraft } from './capsules.ts';
 import { toObs } from './adapter.ts';
 import { redactSecrets } from './env.ts';
 import { SANDBOX_INIT } from './scorecard.ts';
+import { slotPortReq } from './slots.ts';
 import { HufuStore } from './store.ts';
 import { DEFAULT_ALLOWED_IGNORED_DIRS, isSha40, normalizeFamilyName, type CodingTierMap, type DispatchObservation, type DispatchRecord, type ExecutorSpec, type GcRecord, type ReviewSeverity, type ReviewSeverityInfo, type ReviewTierMap, type RoutingConfig, type RunnerAdapter, type Sha40, type SshHostSpec, type TelemetrySnapshot, type TicketRecord, type TrackerKind, type WorkflowConfig } from './types.ts';
 import { DEF_CODE_POOL, DEF_REV_POOL, DEF_ROUTING, EngineRouting, executorFreezeKey, FULL_SUMMARY_MAX, extractReviewBlockers, isReviewSandboxInitFailure, reviewErrorCode, trustedSummaryPath, writeRunFile, type ReviewSiblingHint } from './routing.ts';
@@ -61,7 +62,16 @@ export class HufuEngine {
   executors?: Record<string, ExecutorSpec>; sshHosts?: Record<string, SshHostSpec>; routing: RoutingConfig; codingTiers?: CodingTierMap; reviewTiers?: ReviewTierMap;
   getTelemetry?: () => TelemetrySnapshot | null; telemetryMode: 'off' | 'display' | 'gate';
   trackerKind: TrackerKind; workflow: WorkflowConfig;
-  store: HufuStore; adapter: RunnerAdapter; readonly starting: Set<string>; readonly unstarted: Set<string>; policyKey: string; deadlineMs?: number; onQuota429?: (executor: string, host?: string) => void; private seq = 0; private readonly gates: EngineGates; private readonly routes: EngineRouting;
+  store: HufuStore; private runnerAdapter!: RunnerAdapter; private readonly portAdapters = new WeakSet<RunnerAdapter>(); readonly starting: Set<string>; readonly unstarted: Set<string>; policyKey: string; deadlineMs?: number; onQuota429?: (executor: string, host?: string) => void; private seq = 0; private readonly gates: EngineGates; private readonly routes: EngineRouting;
+  get adapter(): RunnerAdapter { return this.runnerAdapter; }
+  set adapter(adapter: RunnerAdapter) {
+    if (!this.portAdapters.has(adapter)) {
+      const start = adapter.start.bind(adapter);
+      adapter.start = (req) => start({ ...req, ...slotPortReq(this.store, req.ticket_id) });
+      this.portAdapters.add(adapter);
+    }
+    this.runnerAdapter = adapter;
+  }
   constructor(store: HufuStore, adapter: RunnerAdapter, opts: EngineOpts = {}) {
     this.store = store; this.adapter = adapter; this.project = opts.project ?? '';
     this.maxStart = Math.max(1, Math.min(opts.maxStartFails ?? 3, 3));

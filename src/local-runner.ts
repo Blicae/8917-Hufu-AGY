@@ -5,14 +5,16 @@ import path from 'node:path';
 import { performance } from 'node:perf_hooks';
 import { StringDecoder } from 'node:string_decoder';
 import { fileURLToPath } from 'node:url';
-import { buildWorkerEnv, redactInlineDiff, redactSecrets, slotPortEnv } from './env.ts';
+import { buildWorkerEnv, redactInlineDiff, redactSecrets } from './env.ts';
 import { resolveWinShim } from './win-shim.ts';
 import { addModelFlag, compactRunnerSignatures, diffCap, dispatchCommandMark, envJson, executorPreset, formatInlinePrompt, hasDispatchMark, launchedModel, parseVerdict, quotaFromStderrTail, readJson, readPidFile, readProcessCommand, redactRunnerText, resolvedThinking, runnerResultSummary, textField, thinkingFromArgs, writeJsonAtomic } from './runner-shared.ts';
 import { extractCliUsage } from './token-ledger.ts';
 import { isSha40, normalizeFamilyName, type DispatchObservation, type DispatchRequest, type ExecutorSpec } from './types.ts';
 
-type StateFile = { req: DispatchRequest; spec: ExecutorSpec; started_at: string };
+type SlotRequest = DispatchRequest & { slot_port?: unknown };
+type StateFile = { req: SlotRequest; spec: ExecutorSpec; started_at: string };
 type LimitFields = { hard_timeout_ms?: number; silence_ms?: number; tail_grace_ms?: number };
+const slotPortEnv = (port: unknown): NodeJS.ProcessEnv => Number.isInteger(port) && Number(port) > 0 && Number(port) <= 65535 ? { HUFU_SLOT_PORT: String(port) } : {};
 const MAX_MEM = 262144, ANSI_RE = /\x1b\[[0-9;]*[A-Za-z]/g, SILENCE_DEFAULT_MS = 15 * 60 * 1000, TAIL_GRACE_DEFAULT_MS = 30_000, SAFETY_CAP_MS = 6 * 60 * 60 * 1000;
 const MAX_DISK_LOG = 8 * 1024 * 1024, MAX_JSON_LOG = 4 * 1024 * 1024, STEP_KEEP = 8, STEP_MAX = 160, ACTIVITY_MAX = 120, LIVE_CONTEXT_LINES = 8;
 const DANGLING_KV_RE = /(?:^|[^A-Za-z0-9_])["']?[A-Za-z0-9_]*(?:token|secret|password|api_key|private_key|credential)["']?[ \t]*[:=][ \t]*["']?$/i;
@@ -168,7 +170,7 @@ function treeStamp(dir: string): number {
 }
 
 function handleStart(reqFile: string): number {
-  const req = readJson<DispatchRequest>(reqFile);
+  const req = readJson<SlotRequest>(reqFile);
   if (!req?.dispatch_id || !req.receipt_path || !req.worktree || !req.prompt_path || !req.executor) {
     process.stdout.write(JSON.stringify({ schema_version: 1, dispatch_id: req?.dispatch_id ?? '', remote: 'dead', kind: 'error', error_code: 'SPAWN_FAIL', summary: 'invalid dispatch request' }));
     return 1;

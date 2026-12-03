@@ -7,7 +7,7 @@ const NODE_RE = /^(?:node|node\.exe)$/i;
 
 /** 把 shim 行里的 `%~dp0` / `%dp0%` 与已登记的 `SET "VAR=..."` 变量展开成绝对路径。 */
 function expand(raw: string, shimDir: string, vars: ReadonlyMap<string, string>): string {
-  let s = raw.trim().replace(/%[~]*dp0%/gi, shimDir);
+  let s = raw.trim().replace(/%~?dp0%?/gi, shimDir);
   for (let i = 0; i < 8 && /%[A-Za-z_][A-Za-z0-9_]*%/i.test(s); i += 1) {
     s = s.replace(/%([A-Za-z_][A-Za-z0-9_]*)%/gi, (m, name: string) => vars.has(name.toUpperCase()) ? vars.get(name.toUpperCase())! : m);
   }

@@ -12,8 +12,6 @@ export interface DispatchRequest {
   host: string; worktree: string; branch: string; prompt_path: string; receipt_path: string;
   context_path?: string; executor: string; role: 'impl' | 'review'; author_family?: string; base_sha?: Sha40; head_sha?: Sha40;
   thinking?: string; timeout_ms?: number;
-  /** 黄金插槽分配的错峰端口；本机 runner 以 HUFU_SLOT_PORT 注入 Worker 子进程，未分配端口的票不带此字段。 */
-  slot_port?: number;
 }
 export interface DispatchObservation {
   schema_version: 1; dispatch_id: string; remote: 'alive' | 'dead' | 'unknown';
@@ -283,7 +281,7 @@ export interface HufuConfig {
   runner: { command: string; args: string[]; target_host: string; hosts?: string[]; local_fallback?: boolean; worktrees_root?: string; coding_executors: string[]; review_executors: string[]; executors?: Record<string, ExecutorSpec>; ssh_hosts?: Record<string, SshHostSpec>; families?: Record<string, string>; admission?: AdmissionConfig; coding_tiers?: CodingTierMap; review_tiers?: ReviewTierMap };
   workflow?: WorkflowConfig; routing?: RoutingConfig; telemetry?: TelemetryConfig;
   display?: { terms?: Partial<DisplayTerms> };
-  budgets: { max_start_fails: number; max_review_fails: number; max_hops: number; max_open_cards?: number };
+  budgets: { max_start_fails: number; max_review_fails: number; max_hops: number };
   hooks: { state_md_max_bytes: number; transcript_warn_bytes: number; compaction_warn_count?: number; notify_mode?: NotifyMode; handoff?: HandoffConfig };
   gc: GcConfig; config_meta?: ConfigMeta;
 }

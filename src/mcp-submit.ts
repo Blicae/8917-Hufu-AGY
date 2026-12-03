@@ -2,16 +2,59 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { DatabaseSync } from 'node:sqlite';
 import { applySlot, saveSlotPort } from './slots.ts';
-import { exceptionBudgetReached } from './exception-budget.ts';
 import type { HufuStore } from './store.ts';
 import { isTrackerBinding, syncBoundTrackerIssuesBestEffort, syncPlanTracker } from './tracker-sync.ts';
 import { assertSha40, fileMatchesAllowed, isSha40, isStreamId, normalizeRepoPath, normalizeReviewGroup, normalizeTicketSpec, normalizeTimeoutSeconds, streamIdFromTags, type CampaignPlan, type SessionPolicy, type TicketRecord, type TicketSpec, type TrackerSnapshot } from './types.ts';
-import { isInsideReal, isSelfPluginDir, normFsPath, resolveWorkspace } from './workspace.ts';
+import { isInsideReal, isSelfPluginDir, normFsPath, readRecentWorkspaces, resolveWorkspace } from './workspace.ts';
 import { type Ctx, DONE, admissionCfgFor, admissionFor, asObj, clearKickPending, isAutoMergeActive, depsOf, ensureFreshHostHealth, errRes, getKickPending, isExternalAutopilotLive, maybeReloadConfig, okRes, presentTicket, redactWorkflowForView, setKickPending, setKickPendingDirect, strArr } from './mcp-snapshot.ts';
 
 const submitRes = (data: unknown) => okRes(data, `【虎符 · 派单】\n${JSON.stringify(data)}`);
+
+type CardStore = { db: Pick<DatabaseSync, 'prepare'>; dbDir: string };
+type OpenCardCounts = { repo: string; open_cards: number };
+const countOpenCards = (db: Pick<DatabaseSync, 'prepare'>): number => Number((db.prepare(`SELECT COUNT(*) AS n FROM cards WHERE decision IS NULL`).get() as { n: number }).n);
+const positiveInt = (v: unknown): number | null => typeof v === 'number' && Number.isInteger(v) && v > 0 ? v : null;
+
+/** 配置加载器不认识的新增预算键由派单侧窄读取；显式非法值等同未配置，不阻断旧配置。 */
+function openCardLimit(c: Ctx): number | null {
+  try {
+    const raw = JSON.parse(fs.readFileSync(c.cfgPath, 'utf8')) as { budgets?: { max_open_cards?: unknown } };
+    return positiveInt(raw.budgets?.max_open_cards);
+  } catch { return null; }
+}
+
+/** 跨仓仅只读打开近期工作区数据库；任何条目失败都只跳过，不影响本仓派发。 */
+function foreignOpenCards(selfFile: string): OpenCardCounts[] {
+  const out: OpenCardCounts[] = [], seen = new Set<string>([normFsPath(selfFile)]);
+  for (const entry of readRecentWorkspaces()) {
+    try {
+      const common = resolveWorkspace(entry.root).gitCommonDir;
+      if (!common) continue;
+      const file = path.join(common, 'hufu', 'hufu.sqlite'), key = normFsPath(file);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      const target = !fs.existsSync(`${file}-shm`) ? `${pathToFileURL(file).href}?immutable=1&mode=ro` : file;
+      const db = new DatabaseSync(target, { readOnly: true });
+      try { out.push({ repo: entry.root, open_cards: countOpenCards(db) }); } finally { db.close(); }
+    } catch { /* 跨仓检查不得阻断派单 */ }
+  }
+  return out;
+}
+
+function exceptionBudgetReached(c: Ctx): string | null {
+  const max = openCardLimit(c);
+  if (max === null) return null;
+  const self = countOpenCards(c.store.db);
+  let others: OpenCardCounts[] = [];
+  try { others = foreignOpenCards(path.join(c.store.dbDir, 'hufu.sqlite')); } catch { /* 仅忽略跨仓失败 */ }
+  const total = self + others.reduce((n, o) => n + o.open_cards, 0);
+  if (total < max) return null;
+  const foreign = others.filter((o) => o.open_cards > 0).map((o) => `${o.repo}: ${o.open_cards}`).join(', ');
+  return `exception_budget_reached: 未决裁决卡 ${total} 张已达上限 ${max}（本仓 ${self}${foreign ? `；其他工作区 ${foreign}` : ''}）。先裁决或停止现有卡片后再派新单；stop / 裁决与查询通道不受影响。`;
+}
 
 function withSubmitLock<T>(c: Ctx, fn: (owner: string, lockAtMs: number) => Promise<T>): Promise<T> {
   const prev = c.submitTail ?? Promise.resolve();
@@ -330,7 +373,7 @@ async function persistSubmission(c: Ctx, items: PreparedTicket[], kind: SubmitKi
   const preCheck = c.store.tx(() => validateSubmission(c.store, items, kind));
   if (preCheck) return preCheck;
   // 注意力例外预算：本仓 + 近期工作区的未决裁决卡达到 budgets.max_open_cards 就拒绝新派发；未配置上限时是空操作。
-  const budget = exceptionBudgetReached(c.store, c.cfg.budgets.max_open_cards);
+  const budget = exceptionBudgetReached(c);
   if (budget) return budget;
   const created: CreatedWorktree[] = [];
   const prompts: string[] = [];

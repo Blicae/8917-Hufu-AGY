@@ -28,12 +28,6 @@ export function buildWorkerEnv(base: NodeJS.ProcessEnv = process.env, passthroug
   return env;
 }
 
-/** 插槽端口只随显式分配了端口的派发进入 Worker 环境；无端口票据连带清掉宿主可能残留的同名变量。 */
-export function slotPortEnv(port: unknown): NodeJS.ProcessEnv {
-  const n = typeof port === 'number' ? port : NaN;
-  return Number.isInteger(n) && n > 0 && n <= 65535 ? { HUFU_SLOT_PORT: String(n) } : {};
-}
-
 export function buildRemoteRunnerEnv(base: NodeJS.ProcessEnv = process.env, passthrough?: readonly string[]): NodeJS.ProcessEnv {
   const env = stripHostEnv(base, false);
   if (Array.isArray(passthrough)) {

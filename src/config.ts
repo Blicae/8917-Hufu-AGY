@@ -582,7 +582,6 @@ function readConfig(cwd: string) {
         max_start_fails: Math.max(1, Math.min(3, Number(merged.budgets?.max_start_fails) || 3)),
         max_review_fails: Math.max(1, Math.min(2, Number(merged.budgets?.max_review_fails) || 2)),
         max_hops: Math.max(1, Math.min(8, Number(merged.budgets?.max_hops) || 8)),
-        ...(Number.isInteger(merged.budgets?.max_open_cards) && merged.budgets.max_open_cards > 0 ? { max_open_cards: merged.budgets.max_open_cards } : {}),
       },
       hooks: {
         state_md_max_bytes: Math.min(repoTrusted ? 8192 : 2048, Math.max(512, Number(merged.hooks?.state_md_max_bytes) || 2048)),
