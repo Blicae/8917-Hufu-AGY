@@ -81,9 +81,9 @@ test('single and wave submissions persist stream IDs and expose ordered stream s
   assert.equal(s.flying.find((x) => x.id === 'tagged')?.stream_id, 'observed');
   assert.equal(s.tracks.find((x) => x.active_id === 'explicit')?.stream_id, 'domain');
   assert.deepEqual(s.streams, [
-    { id: 'empty', label: '后续事项', total: 0, merged: 0, ready: 0, active: 0, attention: 0, failed: 0 },
-    { id: 'domain', label: '领域', summary: '核心模型', total: 3, merged: 1, ready: 0, active: 0, attention: 1, failed: 0, stopped: 1 },
-    { id: 'observed', label: 'observed', total: 1, merged: 0, ready: 0, active: 1, attention: 0, failed: 0 },
+    { id: 'empty', label: '后续事项', total: 0, merged: 0, ready: 0, active: 0, attention: 0, failed: 0, waves: [] },
+    { id: 'domain', label: '领域', summary: '核心模型', total: 3, merged: 1, ready: 0, active: 0, attention: 1, failed: 0, stopped: 1, waves: [1] },
+    { id: 'observed', label: 'observed', total: 1, merged: 0, ready: 0, active: 1, attention: 0, failed: 0, waves: [1] },
   ]);
   assert.deepEqual((boardSummary(c, { compact: true }, []).structuredContent as typeof s).streams, s.streams);
   assert.deepEqual(unboundSnapshot().streams, []);

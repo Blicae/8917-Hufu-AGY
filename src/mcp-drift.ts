@@ -69,7 +69,8 @@ export function detectMcpDrift(opts: McpDriftOptions = {}): McpDriftInfo {
   const ttl = opts.cache_ms ?? CACHE_MS;
   const key = `${scriptPath}|${manifestPath}|${baseline}|${running}`;
   const hit = cache.get(key);
-  if (hit && now - hit.at < ttl) return hit.info;
+  // `cache_ms: 0`：既不读也不写缓存。面板快照每拍看真实磁盘，且启动期快照不替写入类门禁提前缓存结论。
+  if (hit && ttl > 0 && now - hit.at < ttl) return hit.info;
 
   const diskVersion = readManifestVersion(manifestPath);
   const current = statMtimeMs(scriptPath);
@@ -83,6 +84,7 @@ export function detectMcpDrift(opts: McpDriftOptions = {}): McpDriftInfo {
     mtime_changed: mtimeChanged,
     ...(stale ? { hint: MCP_DRIFT_RELOAD_HINT } : {}),
   };
+  if (ttl <= 0) return info;
   if (cache.size > 32) cache.clear();
   cache.set(key, { at: now, info });
   return info;

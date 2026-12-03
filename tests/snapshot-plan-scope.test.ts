@@ -1,0 +1,175 @@
+import assert from 'node:assert/strict';
+import { mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { test } from 'node:test';
+import { openCtx, SERVER_VERSION, snapshot } from '../src/mcp-snapshot.ts';
+import { collectBuiltinOrcaTelemetry } from '../src/orca-telemetry.ts';
+import type { TicketRecord } from '../src/types.ts';
+
+const BASE = 'a'.repeat(40), SHA = (n: number) => String(n % 10).repeat(40);
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+function ticket(overrides: Partial<TicketRecord> = {}): TicketRecord {
+  return {
+    id: 'T-1', title: '测试票据', state: 'running', revision: 1, host: 'local', worktree: '/test/worktree',
+    branch: 'test/domain', target_branch: 'main', base_sha: BASE, head_sha: null, reviewed_sha: SHA(1),
+    author_family: 'alpha', mr_iid: null, mr_url: null, start_fails: 0, review_fails: 0, hops: 0,
+    pending_input_json: '[]', updated_at: '2026-12-02T03:00:00.000Z', ...overrides,
+  };
+}
+function isolate(t: { after: (fn: () => void) => void }) {
+  const dir = mkdtempSync(path.join(os.tmpdir(), 'hufu-plan-scope-'));
+  const env = { HUFU_DB_PATH: path.join(dir, 'hufu.sqlite'), HUFU_USER_CONFIG: path.join(dir, 'absent-user.json') };
+  for (const [key, value] of Object.entries(env)) {
+    const previous = process.env[key];
+    process.env[key] = value;
+    t.after(() => { if (previous === undefined) delete process.env[key]; else process.env[key] = previous; });
+  }
+  const c = openCtx(dir, 'test');
+  t.after(() => { c.store.db.close(); rmSync(dir, { recursive: true, force: true }); });
+  return c;
+}
+const STREAMS = [{ id: 'core', label: '新核心战线' }];
+const CURRENT = ['P-1', 'P-2', 'P-3'];
+const seedCurrent = (c: ReturnType<typeof isolate>) => {
+  c.store.putTicket(ticket({ id: 'P-1', state: 'merged', branch: 'feat/p1', stream_id: 'core', wave: 1, updated_at: '2026-12-03T01:00:00.000Z' }));
+  c.store.putTicket(ticket({ id: 'P-2', state: 'running', branch: 'feat/p2', stream_id: 'core', wave: 2, updated_at: '2026-12-03T02:00:00.000Z' }));
+  c.store.putTicket(ticket({ id: 'P-3', state: 'queued', branch: 'feat/p3', stream_id: 'core', wave: 2, updated_at: '2026-12-03T03:00:00.000Z' }));
+};
+
+test('current plan reusing a stream name from an old campaign keeps its own denominator', (t) => {
+  const c = isolate(t);
+  for (let i = 0; i < 4; i += 1) c.store.putTicket(ticket({ id: `OLD-${i}`, state: 'merged', stream_id: 'core', wave: 7, branch: `old/${i}`, updated_at: `2026-11-0${i + 1}T00:00:00.000Z` }));
+  seedCurrent(c);
+  c.store.setMetaJson('campaign_plan', { goal: '新战役', ticket_ids: CURRENT, streams: STREAMS });
+  const s = snapshot(c);
+  assert.equal(s.plan_progress?.total, 3);
+  assert.equal(s.plan_progress?.merged, 1);
+  assert.equal(s.plan_progress?.active, 2);
+  assert.equal(s.plan_progress?.pct, 33);
+  const core = s.streams.find((x) => x.id === 'core');
+  assert.deepEqual([core?.total, core?.merged, core?.active, core?.waves], [3, 1, 2, [1, 2]]);
+  assert.deepEqual(s.done.map((x) => x.id), ['P-1']);
+  assert.deepEqual(s.plan_scope, { scoped: true, basis: 'ticket_ids', member_ids: CURRENT, history: { done_total: 5, done_outside: 4, live_outside: 0 } });
+  // 旧战役的终态票不再占据画布波次。
+  assert.deepEqual(s.waves.map((w) => w.wave).sort(), [1, 2]);
+  assert.deepEqual(s.tracks.map((x) => x.active_id).sort(), CURRENT);
+});
+
+test('more than 200 historical done tickets never truncate the current plan denominator', (t) => {
+  const c = isolate(t);
+  for (let i = 0; i < 205; i += 1) c.store.putTicket(ticket({ id: `HIST-${i}`, state: i % 5 ? 'merged' : 'failed', branch: `hist/${i}`, updated_at: `2026-10-01T00:00:00.000Z` }));
+  seedCurrent(c);
+  c.store.setMetaJson('campaign_plan', { goal: '新战役', ticket_ids: CURRENT, streams: STREAMS });
+  const s = snapshot(c);
+  assert.equal(s.plan_progress?.total, 3);
+  assert.equal(s.plan_progress?.merged, 1);
+  assert.equal(s.plan_progress?.pct, 33);
+  assert.equal(s.done.length, 1);
+  assert.equal(s.plan_scope?.history.done_total, 206);
+  assert.equal(s.plan_scope?.history.done_outside, 205);
+});
+
+test('plans without a roster degrade: legacy stream roster, then no isolation at all', (t) => {
+  const c = isolate(t);
+  seedCurrent(c);
+  c.store.putTicket(ticket({ id: 'LOOSE', state: 'running', updated_at: '2026-12-03T04:00:00.000Z' }));
+  c.store.setMetaJson('campaign_plan', { goal: '旧计划', streams: STREAMS });
+  let s = snapshot(c);
+  // 旧计划缺名单：标出声明过战线，但不猜测归属、不隔离，免得把在途票藏出看板。
+  assert.equal(s.plan_progress?.basis, 'streams');
+  assert.equal(s.plan_progress?.scoped, false);
+  assert.deepEqual([s.plan_progress?.total, s.plan_progress?.merged], [4, 1]);
+  assert.deepEqual(s.plan_scope?.member_ids, []);
+  c.store.setMetaJson('campaign_plan', { goal: '空名单', ticket_ids: [], streams: [] });
+  s = snapshot(c);
+  assert.equal(s.plan_progress?.basis, 'all');
+  assert.equal(s.plan_progress?.scoped, false);
+  assert.equal(s.plan_progress?.total, 4);
+  c.store.setMetaJson('campaign_plan', null);
+  s = snapshot(c);
+  assert.equal(s.plan_progress, null);
+  assert.equal(s.plan_scope?.basis, 'all');
+});
+
+test('live tickets of a previous campaign stay on the canvas while history is hidden', (t) => {
+  const c = isolate(t);
+  seedCurrent(c);
+  c.store.putTicket(ticket({ id: 'OLD-LIVE', state: 'reviewing', stream_id: 'core', wave: 6, updated_at: '2026-12-03T05:00:00.000Z' }));
+  c.store.setMetaJson('campaign_plan', { goal: '新战役', ticket_ids: CURRENT, streams: STREAMS });
+  const s = snapshot(c);
+  assert.equal(s.plan_progress?.total, 3);
+  assert.equal(s.plan_scope?.history.live_outside, 1);
+  assert.ok(s.flying.some((x) => x.id === 'OLD-LIVE'));
+  assert.ok(s.tracks.some((x) => x.active_id === 'OLD-LIVE'));
+  assert.ok(s.waves.some((w) => w.wave === 6));
+});
+
+test('snapshot passes through mcp_drift, coding tiers, today events and empty remote scorecards', (t) => {
+  const c = isolate(t);
+  seedCurrent(c);
+  c.cfg.runner.coding_tiers = { tier1: ['alpha'], tier2: ['beta'], escalation: ['gamma'] };
+  c.cfg.runner.review_tiers = { tier1: ['rev-a'] };
+  c.cfg.runner.ssh_hosts = { 'idle-remote': { ssh_host: 'compute.example' } };
+  c.store.setMetaJson('campaign_plan', { goal: '新战役', ticket_ids: CURRENT });
+  const s = snapshot(c);
+  assert.equal(typeof s.mcp_drift?.stale, 'boolean');
+  assert.equal(s.mcp_drift?.running_version, SERVER_VERSION);
+  assert.equal(s.telemetry_source_label, '');
+  assert.deepEqual(s.executors.coding_tiers, { tier1: ['alpha'], tier2: ['beta'], escalation: ['gamma'] });
+  assert.deepEqual(s.executors.review_tiers, { tier1: ['rev-a'] });
+  // 已配置但当日零样本的远端主机：显式空数组，不混用全仓样本。
+  assert.deepEqual(s.scorecard_by_host['idle-remote'], []);
+  assert.equal(s.events_total, (c.store.db.prepare(`SELECT COUNT(*) AS c FROM audit_log`).get() as { c: number }).c);
+  const todayStart = new Date(new Date().setHours(0, 0, 0, 0)).toISOString();
+  assert.equal(s.today_events_count, (c.store.db.prepare(`SELECT COUNT(*) AS c FROM audit_log WHERE created_at>=?`).get(todayStart) as { c: number }).c);
+});
+
+test('capsule digest carries title, mode and fitness, and the cache drops once an outcome rewrites the page', (t) => {
+  const c = isolate(t), rootDir = mkdtempSync(path.join(os.tmpdir(), 'hufu-capsule-view-'));
+  const previous = process.env.HUFU_CAPSULES_DIR;
+  process.env.HUFU_CAPSULES_DIR = rootDir;
+  t.after(() => {
+    if (previous === undefined) delete process.env.HUFU_CAPSULES_DIR; else process.env.HUFU_CAPSULES_DIR = previous;
+    rmSync(rootDir, { recursive: true, force: true });
+  });
+  const page = (saves: number) => ({
+    capsule_id: 'cap-gate', schema_version: 1, scope: 'orchestrator', stack_bucket: 'general', status: 'active',
+    guardrail: { schema_version: 1, gate_id: 'g1', phase: 'pre_merge', mode: 'enforce', predicate: {} },
+    match: { engines: [], platforms: [], file_globs: [], error_regex: '', excludes: [] },
+    patch: { coder_hint: '合入前必须跑类型检查。其余从略', reviewer_rule: '确认门禁', verify_guard_regex: '' },
+    fitness: { confidence: 0.8, verified_saves: saves, false_alarms: 1, last_verified_at: new Date().toISOString(), dep_major: null }, provenance_chain: [],
+  });
+  const file = path.join(rootDir, 'cap-gate.json');
+  writeFileSync(file, JSON.stringify(page(2)));
+  const first = snapshot(c).capsules;
+  assert.deepEqual(first.map((x) => [x.capsule_id, x.title, x.status, x.mode, x.gate_kind, x.verified_saves, x.false_alarms]), [['cap-gate', 'general: 合入前必须跑类型检查。', 'active', 'enforce', 'pre_merge', 2, 1]]);
+  // 结局账本原地改写残页（目录 mtime 不变）：缓存必须按文件内容失效。
+  writeFileSync(file, JSON.stringify(page(9)));
+  utimesSync(file, new Date(Date.now() + 5000), new Date(Date.now() + 5000));
+  assert.equal(snapshot(c).capsules[0]?.verified_saves, 9);
+});
+
+test('SSH quota snapshot denied with Permission denied records permission_denied and no host or path', async () => {
+  const cfg = { runner: { ssh_hosts: { 'secret-alias': { ssh_host: 'box.internal', quota_snapshot_path: '/opt/quota/snap.json' } } } } as unknown as Parameters<typeof collectBuiltinOrcaTelemetry>[0];
+  const run = (cmd: string) => Promise.resolve(cmd === 'ssh' ? { ok: false, stdout: '', stderr: 'cat: /opt/quota/snap.json: Permission denied', code: null } : { ok: false, stdout: '' });
+  const denied = await collectBuiltinOrcaTelemetry(cfg, { run });
+  assert.equal(denied.error_code, 'permission_denied');
+  assert.equal(denied.source_label, '');
+  assert.doesNotMatch(JSON.stringify(denied), /secret-alias|box\.internal|snap\.json/);
+  const localDenied = await collectBuiltinOrcaTelemetry(cfg, { run: (cmd) => Promise.resolve(cmd === 'ssh' ? { ok: false, stdout: '', code: 'EACCES' } : { ok: false, stdout: '' }) });
+  assert.equal(localDenied.error_code, 'permission_denied');
+  const other = await collectBuiltinOrcaTelemetry(cfg, { run: () => Promise.resolve({ ok: false, stdout: '', stderr: 'ssh: connect timed out' }) });
+  assert.equal(other.error_code, undefined);
+});
+
+test('telemetry source_label is Orca for the built-in collector and Custom for an external command', async (t) => {
+  const orca = await collectBuiltinOrcaTelemetry({ runner: {} } as unknown as Parameters<typeof collectBuiltinOrcaTelemetry>[0], { run: () => Promise.resolve({ ok: true, stdout: JSON.stringify([{ pool: 'shared', used_pct: 40 }]) }) });
+  assert.equal(orca.source_label, 'Orca');
+  const c = isolate(t);
+  c.cfg.telemetry = { command: process.execPath, args: ['-e', 'process.stdout.write(JSON.stringify({source:"quota",pools:{}}))'], ttl_ms: 60000, mode: 'display' };
+  for (let i = 0; i < 40 && !c.telemetryCache; i += 1) { snapshot(c); await sleep(25); }
+  assert.equal(c.telemetryCache?.source_label, 'Custom');
+  assert.equal(snapshot(c).telemetry_source_label, 'Custom');
+});
