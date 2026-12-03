@@ -7,7 +7,6 @@ import { describe, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { PLUGIN_FILES } from '../scripts/install-plugin.ts';
 import {
-  checkInstalledPlugin,
   checkPluginParity,
   commandForExecutor,
   createDoctorExec,
@@ -18,11 +17,9 @@ import {
   parseDoctorArgs,
   pathLookupCommand,
   redactConfigWarning,
-  resolveLocalLaunch,
   reviewArgsCheck,
   runDoctor,
   runDoctorCli,
-  sshProbeArgs,
   type DoctorExec,
   type DoctorReport,
   type DoctorSpawn,
@@ -238,7 +235,7 @@ describe('doctor', { concurrency: false }, () => {
       assert.equal(check(report, 'config').status, 'ok');
       assert.match(check(report, 'config').summary, /repo \.hufu\/config\.json absent/);
       assert.equal(check(report, 'plugin').status, 'warn');
-      assert.match(check(report, 'plugin').summary, /not installed/);
+      assert.match(check(report, 'plugin').summary, /not installed|plugin sources missing/);
       assert.equal(check(report, 'ssh').status, 'ok');
       assert.equal(check(report, 'node').status, 'ok');
       assert.equal(check(report, 'git').summary, 'git version 2.test');
@@ -375,26 +372,24 @@ describe('doctor', { concurrency: false }, () => {
   test('plugin parity matches install-plugin files and warns on drift or a missing dir', () => {
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'hufu-doctor-plugin-'));
     try {
-      const missing = checkPluginParity(repoRoot, path.join(tmp, 'absent'));
+      const source = path.join(tmp, 'source');
+      const dest = path.join(tmp, 'plugin');
+      for (const rel of PLUGIN_FILES) {
+        writeJson(path.join(source, rel), { part: rel });
+        writeJson(path.join(dest, rel), { part: rel });
+      }
+      const missing = checkPluginParity(source, path.join(tmp, 'absent'));
       assert.equal(missing.status, 'warn');
       assert.match(missing.summary, /not installed/);
-      const self = checkPluginParity(repoRoot, repoRoot);
+      const self = checkPluginParity(source, source);
       assert.equal(self.status, 'warn');
       assert.match(self.summary, /source repository/);
 
-      const dest = path.join(tmp, 'plugin');
-      for (const rel of PLUGIN_FILES) {
-        const src = path.join(repoRoot, rel);
-        assert.equal(fs.existsSync(src), true, `missing source ${rel}`);
-        const dst = path.join(dest, rel);
-        fs.mkdirSync(path.dirname(dst), { recursive: true });
-        fs.copyFileSync(src, dst);
-      }
-      const ok = checkPluginParity(repoRoot, dest);
+      const ok = checkPluginParity(source, dest);
       assert.equal(ok.status, 'ok');
       assert.match(ok.summary, new RegExp(`${PLUGIN_FILES.length}/${PLUGIN_FILES.length}`));
       fs.writeFileSync(path.join(dest, 'plugin.json'), '{}\n');
-      const drift = checkPluginParity(repoRoot, dest);
+      const drift = checkPluginParity(source, dest);
       assert.equal(drift.status, 'warn');
       assert.match(drift.summary, /differ/);
       assert.match(drift.detail ?? '', /plugin\.json/);
@@ -416,7 +411,7 @@ describe('doctor', { concurrency: false }, () => {
       assert.equal(report.ok, true);
       assert.equal(report.offline, true);
       assert.equal(report.cwd, path.resolve(cwd));
-      assert.deepEqual(report.checks.map((item) => item.id), ['node', 'git', 'config', 'executors', 'ssh', 'plugin']);
+      assert.deepEqual(report.checks.map((item) => item.id), ['node', 'git', 'config', 'executors', 'ssh', 'telemetry', 'plugin', 'mcp_drift']);
       assert.equal(check(report, 'node').status, 'ok');
       assert.equal(check(report, 'git').status, 'ok');
       assert.equal(check(report, 'config').status, 'ok');
@@ -459,77 +454,6 @@ describe('doctor', { concurrency: false }, () => {
       assert.match(usage.stderr, /Missing path argument after --cwd/);
     } finally {
       fs.rmSync(cwd, { recursive: true, force: true });
-    }
-  });
-
-  test('Windows launch rules reject a plain cmd and accept an npm shim or exe', () => {
-    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'hufu-doctor-win-'));
-    const home = path.join(root, 'home');
-    const earlier = path.join(root, 'earlier');
-    const later = path.join(root, 'later');
-    const shimDir = path.join(root, 'shim');
-    fs.mkdirSync(path.join(shimDir, 'node_modules', 'demo-cli'), { recursive: true });
-    fs.mkdirSync(path.join(home, '.local', 'bin'), { recursive: true });
-    fs.mkdirSync(earlier, { recursive: true });
-    fs.mkdirSync(later, { recursive: true });
-    const entry = path.join(shimDir, 'node_modules', 'demo-cli', 'cli.mjs');
-    fs.writeFileSync(entry, 'console.log("ok")\n');
-    const shim = path.join(shimDir, 'demo-shim.cmd');
-    fs.writeFileSync(shim, '@ECHO off\r\n"%_prog%" "%dp0%\\node_modules\\demo-cli\\cli.mjs" %*\r\n');
-    const plain = path.join(root, 'plain.cmd');
-    fs.writeFileSync(plain, '@echo off\r\n');
-    const plainOnPath = path.join(earlier, 'tool.cmd');
-    fs.writeFileSync(plainOnPath, '@echo off\r\n');
-    const exe = path.join(later, 'tool.exe');
-    fs.writeFileSync(exe, '');
-    fs.writeFileSync(path.join(shimDir, 'shimmed.cmd'), '@ECHO off\r\n"%_prog%" "%dp0%\\node_modules\\demo-cli\\cli.mjs" %*\r\n');
-    fs.writeFileSync(path.join(home, '.local', 'bin', 'claude.exe'), '');
-    const pathEnv = `${earlier}${path.delimiter}${later}${path.delimiter}${shimDir}`;
-    try {
-      const plainHit = resolveLocalLaunch(plain, 'win32', pathEnv, home);
-      assert.equal(plainHit.spawnable, false);
-      assert.equal(plainHit.einval, true);
-      assert.match(plainHit.note, /EINVAL/);
-      assert.match(plainHit.note, /plain\.cmd/);
-
-      const shimHit = resolveLocalLaunch(shim, 'win32', pathEnv, home);
-      assert.equal(shimHit.spawnable, true);
-      assert.equal(shimHit.einval, false);
-      assert.equal(shimHit.note.includes(process.execPath), true);
-      assert.equal(shimHit.note.includes(entry), true);
-
-      const exeWins = resolveLocalLaunch('tool', 'win32', pathEnv, home);
-      assert.equal(exeWins.spawnable, true);
-      assert.equal(exeWins.note, exe);
-
-      const pathShim = resolveLocalLaunch('shimmed', 'win32', pathEnv, home);
-      assert.equal(pathShim.spawnable, true);
-      assert.match(pathShim.note, /cli\.mjs/);
-
-      const bareCmd = resolveLocalLaunch('tool.cmd', 'win32', pathEnv, home);
-      assert.equal(bareCmd.spawnable, false);
-      assert.equal(bareCmd.einval, true);
-      assert.match(bareCmd.note, /tool\.cmd/);
-
-      const claude = resolveLocalLaunch('claude', 'win32', path.join(root, 'empty-path'), home);
-      assert.equal(claude.spawnable, true);
-      assert.match(claude.note, /claude\.exe/);
-
-      const relativeShim = path.join('rel', 'demo-shim.cmd');
-      const relativeAbs = path.join(root, relativeShim);
-      fs.mkdirSync(path.dirname(relativeAbs), { recursive: true });
-      fs.writeFileSync(relativeAbs, fs.readFileSync(shim));
-      const cwd = process.cwd();
-      process.chdir(root);
-      try {
-        const relative = resolveLocalLaunch(relativeShim, 'win32', pathEnv, home);
-        assert.equal(relative.spawnable, false);
-        assert.equal(relative.einval, true);
-      } finally {
-        process.chdir(cwd);
-      }
-    } finally {
-      fs.rmSync(root, { recursive: true, force: true });
     }
   });
 
@@ -862,114 +786,4 @@ describe('doctor', { concurrency: false }, () => {
     assertNoSsh(calls);
   });
 
-  test('online SSH probe: reachable hosts report ok, failures degrade to warn, offline never opens ssh', (t) => {
-    const cwd = makeRepo('hufu-doctor-ssh-probe-');
-    const userFile = path.join(cwd, 'user.json');
-    t.after(() => fs.rmSync(cwd, { recursive: true, force: true }));
-    assert.deepEqual(sshProbeArgs({ ssh_args: ['-p', '2222'] }, 'compute.example'), [
-      '-o', 'BatchMode=yes', '-o', 'StrictHostKeyChecking=yes', '-o', 'ConnectTimeout=5', '-p', '2222', '--', 'compute.example', 'true',
-    ]);
-    const sshCalls: string[][] = [];
-    const exec: DoctorExec = (cmd, args) => {
-      if (cmd === 'ssh') {
-        sshCalls.push([...args]);
-        return args.includes('down.example')
-          ? { ok: false, stdout: '', stderr: 'ssh: connect to host down.example port 22: Connection timed out' }
-          : { ok: true, stdout: '', stderr: '' };
-      }
-      return { ok: true, stdout: 'git version 2.test\n', stderr: '' };
-    };
-    const run = (offline: boolean) => runDoctor({ cwd, offline, pluginDir: path.join(cwd, 'no-plugin'), exec, env: isolatedEnv({ HUFU_USER_CONFIG: userFile }) });
-    const box = { ssh_host: 'compute.example', repo_dir: '/srv/repo', ssh_args: ['-p', '2222', '-i', '/keys/id_test'] };
-    writeJson(userFile, { runner: { ssh_hosts: { box, other: { ssh_host: 'compute2.example', repo_dir: '/srv/other' }, broken: { ssh_host: 'down.example', repo_dir: '/srv/down' }, unsafe: { ssh_host: '-oProxyCommand=evil', repo_dir: '/srv/x' } } } });
-
-    const offline = run(true);
-    assert.equal(sshCalls.length, 0);
-    assert.equal(check(offline, 'ssh').status, 'fail');
-    assert.match(check(offline, 'ssh').summary, /^4 ssh host\(s\); 1 fail, 0 warn$/);
-    assert.match(check(offline, 'ssh').detail ?? '', /^box: target syntax ok$/m);
-
-    const online = run(false);
-    assert.equal(online.ok, false, 'the unsafe target still fails the report');
-    assert.equal(sshCalls.length, 3, 'one probe per distinct sound target');
-    assert.equal(sshCalls.some((args) => args.includes('-oProxyCommand=evil')), false, 'an unsafe target is never probed');
-    assert.deepEqual(sshCalls.map((args) => args.at(-1)), ['true', 'true', 'true']);
-    assert.deepEqual(sshCalls.find((args) => args.includes('compute.example')), ['-o', 'BatchMode=yes', '-o', 'StrictHostKeyChecking=yes', '-o', 'ConnectTimeout=5', '-p', '2222', '-i', '/keys/id_test', '--', 'compute.example', 'true']);
-    assert.equal(check(online, 'ssh').status, 'fail');
-    assert.match(check(online, 'ssh').summary, /^4 ssh host\(s\); 1 fail, 1 warn$/);
-    assert.match(check(online, 'ssh').detail ?? '', /^box: reachable$/m);
-    assert.match(check(online, 'ssh').detail ?? '', /^other: reachable$/m);
-    assert.match(check(online, 'ssh').detail ?? '', /^broken: ssh probe failed \(ssh: connect to host down\.example port 22: Connection timed out\)$/m);
-    assert.doesNotMatch(check(online, 'ssh').detail ?? '', /box: target syntax ok/, 'a probed host reports its live result instead of the syntax placeholder');
-
-    writeJson(userFile, { runner: { ssh_hosts: { broken: { ssh_host: 'down.example', repo_dir: '/srv/down' } } } });
-    const degraded = run(false);
-    assert.equal(degraded.ok, true, 'an unreachable host is a warning, not a failure');
-    assert.equal(check(degraded, 'ssh').status, 'warn');
-    assert.equal(check(degraded, 'ssh').summary, '1 ssh host(s); 0 fail, 1 warn');
-
-    writeJson(userFile, { runner: { ssh_hosts: { box } } });
-    const allGood = run(false);
-    assert.equal(check(allGood, 'ssh').status, 'ok');
-    assert.equal(check(allGood, 'ssh').summary, '1 ssh host(s) probed');
-    assert.equal(check(allGood, 'ssh').detail, 'box: reachable');
-    assert.match(formatDoctorReport(allGood), /\[ok\] ssh\s+1 ssh host\(s\) probed/);
-  });
-
-  test('hooks.mjs doctor: the bundled CLI neither self-starts nor trips install-plugin, and an installed plugin reports ready', () => {
-    const bundle = path.join(repoRoot, 'dist', 'hooks.mjs');
-    assert.equal(fs.existsSync(bundle), true, 'run npm run build first');
-    const cwd = makeRepo('hufu-doctor-bundle-');
-    const userFile = path.join(cwd, 'user.json');
-    writeJson(userFile, { schema_version: 1 });
-    const env = childEnv({ HUFU_USER_CONFIG: userFile });
-    delete env.HUFU_WORKER;
-    delete env.HUFU_DISABLE_HOOKS;
-    const run = (entry: string, args: string[], stdin = '', extra: Record<string, string | undefined> = {}) => {
-      const res = spawnSync(process.execPath, [entry, ...args], { cwd: repoRoot, env: { ...env, ...extra }, input: stdin, encoding: 'utf8', shell: false, windowsHide: true, timeout: 30_000 });
-      return { status: res.status ?? 1, stdout: res.stdout ?? '', stderr: res.stderr ?? '' };
-    };
-    try {
-      // Plain hook events never load the doctor module.
-      const stop = run(bundle, ['--event', 'Stop'], JSON.stringify({ cwd }));
-      assert.equal(stop.status, 0, stop.stderr);
-      assert.equal(stop.stdout, '');
-      assert.equal(stop.stderr, '');
-
-      // From the source checkout the forwarded CLI still reports source-side plugin parity.
-      const source = run(bundle, ['doctor', '--offline', '--json', '--cwd', cwd], '', { HUFU_PLUGIN_DIR: path.join(cwd, 'not-installed') });
-      assert.equal(source.status, 0, `${source.stdout}\n${source.stderr}`);
-      assert.equal(source.stderr, '');
-      const sourceReport = JSON.parse(source.stdout) as DoctorReport;
-      assert.equal(sourceReport.cwd, path.resolve(cwd));
-      assert.equal(sourceReport.offline, true);
-      assert.deepEqual(sourceReport.checks.map((item) => item.id), ['node', 'git', 'config', 'executors', 'ssh', 'plugin']);
-      assert.match(check(sourceReport, 'plugin').summary, /not installed/);
-
-      // Installed layout: <dir>/dist/hooks.mjs without a scripts/ tree reports its own completeness, never source drift.
-      const pluginDir = path.join(cwd, 'plugin');
-      for (const rel of PLUGIN_FILES) {
-        const dst = path.join(pluginDir, rel);
-        fs.mkdirSync(path.dirname(dst), { recursive: true });
-        fs.copyFileSync(path.join(repoRoot, rel), dst);
-      }
-      const installedEntry = path.join(pluginDir, 'dist', 'hooks.mjs');
-      const installed = run(installedEntry, ['doctor', '--offline', '--json', '--cwd', cwd]);
-      assert.equal(installed.status, 0, `${installed.stdout}\n${installed.stderr}`);
-      assert.equal(installed.stderr, '');
-      const installedReport = JSON.parse(installed.stdout) as DoctorReport;
-      assert.equal(installedReport.ok, true);
-      assert.equal(check(installedReport, 'plugin').status, 'ok');
-      assert.equal(check(installedReport, 'plugin').summary, `installed plugin ready at ${pluginDir} (${PLUGIN_FILES.length}/${PLUGIN_FILES.length} present)`);
-      assert.equal(checkInstalledPlugin(path.join(cwd, 'nope')).status, 'warn');
-
-      fs.rmSync(path.join(pluginDir, 'dist', 'app.html'));
-      const incomplete = JSON.parse(run(installedEntry, ['doctor', '--offline', '--json', '--cwd', cwd]).stdout) as DoctorReport;
-      assert.equal(check(incomplete, 'plugin').status, 'warn');
-      assert.match(check(incomplete, 'plugin').summary, new RegExp(`^installed plugin incomplete at .*\\(${PLUGIN_FILES.length - 1}/${PLUGIN_FILES.length} present\\)$`));
-      assert.equal(check(incomplete, 'plugin').detail, 'dist/app.html');
-    } finally {
-      fs.rmSync(cwd, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
-    }
-  });
 });

@@ -730,6 +730,11 @@ function eventArg(argv: string[]): string {
 
 async function main(): Promise<void> {
   const argv = process.argv.slice(2);
+  if (argv[0] === 'init') {
+    const { runInitCli } = await import('./init-scaffold.ts');
+    process.exitCode = runInitCli(argv.slice(1));
+    return;
+  }
   if (argv[0] === 'watch') {
     try { await runWatch(argv.slice(1)); } catch { /* standby watcher stays exit 0 */ }
     process.exit(0);
