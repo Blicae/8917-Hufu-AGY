@@ -10,7 +10,7 @@ import { HufuStore } from './store.ts';
 import { DEFAULT_ALLOWED_IGNORED_DIRS, isSha40, normalizeFamilyName, type CodingTierMap, type DispatchObservation, type DispatchRecord, type ExecutorSpec, type GcRecord, type ReviewSeverity, type ReviewSeverityInfo, type ReviewTierMap, type RoutingConfig, type RunnerAdapter, type Sha40, type SshHostSpec, type TelemetrySnapshot, type TicketRecord, type TrackerKind, type WorkflowConfig } from './types.ts';
 import { DEF_CODE_POOL, DEF_REV_POOL, DEF_ROUTING, EngineRouting, executorFreezeKey, FULL_SUMMARY_MAX, extractReviewBlockers, isReviewSandboxInitFailure, reviewErrorCode, trustedSummaryPath, writeRunFile, type ReviewSiblingHint } from './routing.ts';
 import { EngineGates, clipNote, pay, redactAuditText } from './verify-gate.ts';
-import { appendInput, answerCard, approveMerge, gcWorktree, reconcileOnBoot, retryInPlace, stopAllTickets, stopTicket, isDispatchFrozen, type MergeHost } from './engine-merge.ts';
+import { appendInput, answerCard, approveMerge, gcWorktree, reconcileOnBoot, retryInPlace, stopTicket, type MergeHost } from './engine-merge.ts';
 
 export { executorFreezeKey, familyOf, reviewExecutors, type ReviewSiblingHint } from './routing.ts';
 
@@ -172,8 +172,6 @@ export class HufuEngine {
     return this.routes.continueReviewRound(id, maxParallel, maxHostInFlight, siblings);
   }
   isStopIntentLive(id: string): boolean { return this.store.isStopIntentLive(id); }
-  isDispatchFrozen(): boolean { return isDispatchFrozen(this.store); }
-  stopAll(reason?: string): ReturnType<typeof stopAllTickets> { return stopAllTickets(this.mergeHost(), reason); }
   private acquireStopIntent(id: string, owner: string): void {
     this.store.setMetaJson(this.store.stopIntentKey(id), { owner, pid: process.pid, expires_at: Date.now() + 120_000 });
   }

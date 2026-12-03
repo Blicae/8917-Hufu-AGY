@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { redactCommandArgv, redactInlineDiff, redactSecrets } from './env.ts';
-import { isDispatchFrozen } from './engine-merge.ts';
+import type { HufuStore } from './store.ts';
 import { implDispatchArmed, isExternalAutopilotLive, quotaFreezeUntilMs, reviewTriggerReady, syncInflight } from './mcp-reconcile.ts';
 import { type Ctx, DONE, admissionFor, autoMergeEvidenceOk, depsOf, getKickPending, liveAuthorizedConfig, oneLine, openCtx, probeCached } from './mcp-snapshot.ts';
 import { effectiveExecutors, isSha40, normalizeVerifyCommands, resolveExecutorFamily, type AutopilotState, type AutopilotStatus, type CampaignPlan, type SessionPolicy, type TicketRecord } from './types.ts';
@@ -15,6 +15,37 @@ import type { AuditRecord, CardRecord, RunbookRule, Sha40 } from './types.ts';
 import { pendingLines, runVerifyCommand } from './verify-gate.ts';
 
 const LEASE_TTL_MS = 30_000, LEASE_RENEW_MS = 5_000;
+export const REPO_FREEZE_KEY = 'repo_dispatch_frozen';
+export const isDispatchFrozen = (store: HufuStore): boolean => store.getMetaJson(REPO_FREEZE_KEY) !== null;
+export function liftRepoDispatch(store: HufuStore): boolean {
+  return store.tx(() => {
+    if (!isDispatchFrozen(store)) return false;
+    store.db.prepare('DELETE FROM meta WHERE key=?').run(REPO_FREEZE_KEY);
+    return true;
+  });
+}
+
+type StoredAutopilotState = AutopilotState & { stopped_count?: number };
+const dispatchGuarded = new WeakSet<Ctx>();
+
+/** MCP 与 autopilot 共用的仓级冻结护栏；adapter.start 是最后防线，覆盖 await 期间发生的全停。 */
+export function guardRepoDispatch(c: Ctx): Ctx {
+  if (dispatchGuarded.has(c)) return c;
+  dispatchGuarded.add(c);
+  const kick = c.engine.kick.bind(c.engine), beginReviews = c.engine.beginReviews.bind(c.engine), continueReviewRound = c.engine.continueReviewRound.bind(c.engine);
+  c.engine.kick = async (...args) => isDispatchFrozen(c.store) ? { ok: false, reason: 'repo_frozen' } : kick(...args);
+  c.engine.beginReviews = async (...args) => isDispatchFrozen(c.store) ? { ok: false, reason: 'repo_frozen' } : beginReviews(...args);
+  c.engine.continueReviewRound = async (...args) => isDispatchFrozen(c.store) ? { ok: false, reason: 'repo_frozen', startedCount: 0 } : continueReviewRound(...args);
+  const claim = c.store.claimWorktreeDispatch.bind(c.store);
+  c.store.claimWorktreeDispatch = (...args) => c.store.tx(() => isDispatchFrozen(c.store) ? false : claim(...args));
+  const start = c.adapter.start.bind(c.adapter);
+  c.adapter.start = async (req) => {
+    if (isDispatchFrozen(c.store)) throw new Error('repo_frozen');
+    return start(req);
+  };
+  return c;
+}
+
 export function renewAutopilotLeaseHeartbeat(saveState: () => boolean, failures: { count: number }): boolean {
   try {
     if (!saveState()) return false;
@@ -274,7 +305,7 @@ export async function runAutopilot(argv: string[]): Promise<number> {
   const intervalMs = Math.max(250, Number(argVal(argv, '--interval', '3000')) || 3000);
   const maxMin = Math.max(1, Number(argVal(argv, '--max-minutes', '360')) || 360);
   const jsonOnly = argv.includes('--json'), rawTickets = argVal(argv, '--tickets', '');
-  const c = openCtx(cwd, '');
+  const c = guardRepoDispatch(openCtx(cwd, ''));
   const terms = resolveDisplayTerms(c.cfg.display?.terms, process.env.HUFU_LOCALE ?? 'zh');
   // The final report is itself a milestone: `milestone` keeps the one-line summary plus a compact
   // machine line, `verbose` keeps the legacy payload with the full parked map, `quiet` prints the
@@ -307,9 +338,9 @@ export async function runAutopilot(argv: string[]): Promise<number> {
     const preMerged = new Set(ticketIds.filter((id) => c.store.getTicket(id)?.state === 'merged'));
 
     const owner = `ap:${process.pid}:${crypto.randomBytes(4).toString('hex')}`, reportPath = path.join(c.store.dbDir, 'autopilot-report.md');
-    let state: AutopilotState = { owner, pid: process.pid, status: 'running', started_at: startedAt, heartbeat_at: startedAt, expires_at: startedMs + LEASE_TTL_MS, deadline_at: deadlineAt, ticket_ids: ticketIds, merged_count: preMerged.size, parked_count: 0, chain_waiting: 0, stopped_count: 0, report_path: reportPath };
-    const saveState = (patch: Partial<AutopilotState>, claim = false): boolean => c.store.tx(() => {
-      const cur = c.store.getMetaJson<AutopilotState>('autopilot_state');
+    let state: StoredAutopilotState = { owner, pid: process.pid, status: 'running', started_at: startedAt, heartbeat_at: startedAt, expires_at: startedMs + LEASE_TTL_MS, deadline_at: deadlineAt, ticket_ids: ticketIds, merged_count: preMerged.size, parked_count: 0, chain_waiting: 0, stopped_count: 0, report_path: reportPath };
+    const saveState = (patch: Partial<StoredAutopilotState>, claim = false): boolean => c.store.tx(() => {
+      const cur = c.store.getMetaJson<StoredAutopilotState>('autopilot_state');
       if (claim ? (cur && cur.owner !== owner && c.store.isProcessLockLive({ pid: cur.pid, expires_at: cur.expires_at })) : cur?.owner !== owner) return false;
       state = { ...state, ...patch, heartbeat_at: new Date().toISOString(), expires_at: Date.now() + LEASE_TTL_MS };
       c.store.setMetaJson('autopilot_state', state);
@@ -326,9 +357,10 @@ export async function runAutopilot(argv: string[]): Promise<number> {
     let lastSeq = -1, quietSince = 0, unchangedCycles = 0, outcome: AutopilotStatus = 'timeout', detailNote = '';
     while (Date.now() < deadline) {
       if (leaseLost || !saveState({})) { leaseLost = true; break; }
+      if (isDispatchFrozen(c.store)) { outcome = 'partial_parked'; detailNote = 'repo_frozen'; break; }
       await syncInflight(c, 'autopilot');
       await syncEscalationArbitrations(c.store, c.adapter, ticketIds);
-      if (leaseLost) break;
+      if (leaseLost || isDispatchFrozen(c.store)) { if (!leaseLost) { outcome = 'partial_parked'; detailNote = 'repo_frozen'; } break; }
       if (Date.now() >= deadline) { outcome = 'timeout'; break; }
       let cls = classifyPlanScope(c, ticketIds, { deadlineMs: deadline, mergeTries });
       if (cls.dead.size && await applyRunbookRules(c, cls, readRunbookRules())) cls = classifyPlanScope(c, ticketIds, { deadlineMs: deadline, mergeTries });

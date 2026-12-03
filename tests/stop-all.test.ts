@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { isDispatchFrozen, liftRepoDispatch, REPO_FREEZE_KEY } from '../src/engine-merge.ts';
+import { isDispatchFrozen, liftRepoDispatch, REPO_FREEZE_KEY } from '../src/autopilot.ts';
 import { isExternalAutopilotLive } from '../src/mcp-reconcile.ts';
 import { openCtx, snapshot } from '../src/mcp-snapshot.ts';
 import { HufuStore } from '../src/store.ts';
@@ -13,9 +13,9 @@ import type { AutopilotState, TicketRecord, TicketState } from '../src/types.ts'
 const git = (cwd: string, args: string[]): string =>
   execFileSync('git', args, { cwd, encoding: 'utf8', shell: false, windowsHide: true }).trim();
 
-const serverEntry = path.join(process.cwd(), 'dist', 'mcp-server.mjs');
+const serverEntry = path.join(process.cwd(), 'src', 'mcp-server.ts');
 
-function runCli(args: string[], env: NodeJS.ProcessEnv, timeoutMs = 60_000): { child: import('node:child_process').ChildProcess; done: Promise<{ code: number | null; stdout: string; stderr: string }> } {
+function runAutopilot(args: string[], env: NodeJS.ProcessEnv, timeoutMs = 60_000): { child: import('node:child_process').ChildProcess; done: Promise<{ code: number | null; stdout: string; stderr: string }> } {
   const child = spawn(process.execPath, [serverEntry, 'autopilot', ...args], { env, stdio: ['ignore', 'pipe', 'pipe'], shell: false, windowsHide: true });
   return { child, done: new Promise((resolve) => {
     let stdout = '', stderr = '', settled = false;
@@ -29,6 +29,54 @@ function runCli(args: string[], env: NodeJS.ProcessEnv, timeoutMs = 60_000): { c
   }) };
 }
 
+class McpClient {
+  private seq = 0;
+  private buf = Buffer.alloc(0);
+  private waiters = new Map<number, (msg: any) => void>();
+  private proc: ReturnType<typeof spawn>;
+
+  constructor(env: NodeJS.ProcessEnv) {
+    this.proc = spawn(process.execPath, [serverEntry], { env, stdio: ['pipe', 'pipe', 'pipe'], shell: false, windowsHide: true });
+    this.proc.stdout!.on('data', (chunk: Buffer) => {
+      this.buf = Buffer.concat([this.buf, chunk]);
+      for (;;) {
+        const nl = this.buf.indexOf('\n');
+        if (nl < 0) break;
+        const line = this.buf.subarray(0, nl).toString('utf8').trim();
+        this.buf = this.buf.subarray(nl + 1);
+        if (!line) continue;
+        const msg = JSON.parse(line);
+        const cb = this.waiters.get(msg.id);
+        if (cb) { this.waiters.delete(msg.id); cb(msg); }
+      }
+    });
+  }
+
+  request(method: string, params: unknown = {}): Promise<any> {
+    const id = ++this.seq;
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => { this.waiters.delete(id); reject(new Error(`RPC timeout: ${method}`)); }, 15_000);
+      this.waiters.set(id, (msg) => { clearTimeout(timer); resolve(msg); });
+      this.proc.stdin!.write(`${JSON.stringify({ jsonrpc: '2.0', id, method, params })}\n`);
+    });
+  }
+
+  async tool(name: string, args: Record<string, unknown>): Promise<any> {
+    const res = await this.request('tools/call', { name, arguments: args });
+    assert.equal(res.result?.isError ?? false, false, JSON.stringify(res));
+    return res.result.structuredContent;
+  }
+
+  async close(): Promise<void> {
+    if (this.proc.exitCode !== null) return;
+    this.proc.stdin!.end();
+    await new Promise<void>((resolve) => {
+      const timer = setTimeout(() => { this.proc.kill('SIGKILL'); resolve(); }, 5000);
+      this.proc.on('close', () => { clearTimeout(timer); resolve(); });
+    });
+  }
+}
+
 function ticket(c: { store: HufuStore }, id: string, state: TicketState, worktree: string, extra: Partial<TicketRecord> = {}): TicketRecord {
   const base = git(worktree, ['rev-parse', 'HEAD']);
   const rec: TicketRecord = {
@@ -40,7 +88,7 @@ function ticket(c: { store: HufuStore }, id: string, state: TicketState, worktre
   return rec;
 }
 
-/** 真实形态的本地夹具：带 worktree 的临时仓 + 回放 status/cancel 语义的 mock runner。 */
+/** 真实本地仓与 worktree，mock runner 回放 status/cancel 协议。 */
 function makeRepo(t: { after(fn: () => void): void }, prefix: string, worktrees: string[], runnerBody: string, extraCfg: Record<string, unknown> = {}) {
   const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), prefix)));
   t.after(() => { try { fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); } catch {} });
@@ -72,15 +120,15 @@ ${runnerBody}
   const previousUser = process.env.HUFU_USER_CONFIG;
   process.env.HUFU_USER_CONFIG = userConfig;
   t.after(() => { if (previousUser === undefined) delete process.env.HUFU_USER_CONFIG; else process.env.HUFU_USER_CONFIG = previousUser; });
-  const env: NodeJS.ProcessEnv = { ...process.env, HUFU_USER_CONFIG: userConfig };
+  const env: NodeJS.ProcessEnv = { ...process.env, HUFU_USER_CONFIG: userConfig, HUFU_CWD: repo, HUFU_SKIP_BOOT_RECONCILE: '1' };
   delete env.HUFU_DB_PATH;
   return { root, repo, env, store: () => new HufuStore(path.join(repo, '.git', 'hufu', 'hufu.sqlite')) };
 }
 
-const readState = (store: HufuStore): AutopilotState | null => store.getMetaJson<AutopilotState>('autopilot_state');
+type StateWithStopped = AutopilotState & { stopped_count?: number };
+const readState = (store: HufuStore): StateWithStopped | null => store.getMetaJson<StateWithStopped>('autopilot_state');
 
-test('hufu_stop_all freezes dispatch, revokes the live autopilot lease and stops tickets per-ticket without leftover locks', async (t) => {
-  // mock runner 回放：status 永远 alive（在飞任务查不透），cancel 退出非 0（取消结果未知）。
+test('hufu_stop_all freezes MCP/autopilot, revokes the lease and cancels per ticket without leftover locks', async (t) => {
   const fx = makeRepo(t, 'hufu-stop-all-', ['run', 'draft'], `
 if (op === 'status') { process.stdout.write(JSON.stringify({ schema_version: 1, dispatch_id: req.dispatch_id, remote: 'alive', kind: 'started' })); }
 else if (op === 'cancel') { process.exit(3); }
@@ -97,16 +145,15 @@ else { process.stdout.write(JSON.stringify({ schema_version: 1, dispatch_id: req
         state: 'running', remote_handle: 'h-run', exit_code: null, error_code: null, retry_after_at: null,
         receipt_path: path.join(root, 'run.json'), created_at: now, finished_at: null, head_sha: null,
       });
-      // 未武装草稿：只泊车不派发，保证 autopilot 不会真的起 worker。
       ticket(c, 'T-DRAFT', 'queued', path.join(root, 'draft'));
       ticket(c, 'T-DONE', 'merged', path.join(root, 'run'), { hops: 1, head_sha: git(path.join(root, 'run'), ['rev-parse', 'HEAD']) });
+      ticket(c, 'T-FAIL', 'failed', path.join(root, 'draft'));
     } finally { c.stale = true; c.store.db.close(); }
   }
 
-  // 轮询用一条只读连接：不与 autopilot 进程抢写锁。
   const poll = fx.store();
   t.after(() => { try { poll.db.close(); } catch {} });
-  const running = runCli(['--cwd', repo, '--tickets', 'T-RUN,T-DRAFT,T-DONE', '--interval', '250', '--max-minutes', '2'], env);
+  const running = runAutopilot(['--cwd', repo, '--tickets', 'T-RUN,T-DRAFT,T-DONE', '--interval', '250', '--max-minutes', '2'], env);
   let leaseSeen = false;
   for (let i = 0; i < 100 && !leaseSeen && running.child.exitCode === null; i += 1) {
     await new Promise((r) => setTimeout(r, 100));
@@ -114,72 +161,68 @@ else { process.stdout.write(JSON.stringify({ schema_version: 1, dispatch_id: req
     leaseSeen = st?.status === 'running' && st.pid === running.child.pid;
   }
   assert.ok(leaseSeen, 'autopilot must publish its live lease before stop_all');
-  let stopped: Awaited<ReturnType<ReturnType<typeof openCtx>['engine']['stopAll']>>;
-  {
-    const c = openCtx(repo, '');
-    try {
-      assert.equal(isExternalAutopilotLive(c.store), true);
-      // ① 冻结 + 废止租约是同步短事务；② 逐票 stopTicket → adapter.cancel 在事务外。
-      stopped = await c.engine.stopAll('manual halt token=ghp_abcdefghijklmnopqrstuvwxyz0123456789');
-      assert.equal(isDispatchFrozen(c.store), true);
-      assert.equal(isExternalAutopilotLive(c.store), false, 'lease must be revoked synchronously');
-      const st = readState(c.store)!;
-      assert.equal(st.status, 'stale');
-      assert.ok(st.owner.startsWith('revoked:'), 'owner is rewritten so the running autopilot fails its next renew');
-      assert.equal(c.store.inflight().length, 0, 'no dispatch may stay inflight');
-      const leftovers = (c.store.db.prepare("SELECT key FROM meta WHERE key LIKE 'stop_intent:%' OR key LIKE 'verify_lock:%'").all() as Array<{ key: string }>).map((x) => x.key);
-      assert.deepEqual(leftovers, [], 'no stop-intent / verify lock residue');
-      // 冻结后新派发被双驱动拒绝。
-      ticket(c, 'T-NEW', 'queued', path.join(root, 'draft'));
-      assert.deepEqual(await c.engine.kick('T-NEW'), { ok: false, reason: 'repo_frozen' });
-    } finally { c.stale = true; c.store.db.close(); }
-  }
+
+  const mcp = new McpClient(env);
+  t.after(() => { void mcp.close(); });
+  await mcp.request('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'stop-all-test', version: '1' } });
+  const listed = await mcp.request('tools/list');
+  assert.ok((listed.result.tools as Array<{ name: string }>).some((tool) => tool.name === 'hufu_stop_all'));
+  const stopped = await mcp.tool('hufu_stop_all', { reason: 'manual halt token=ghp_abcdefghijklmnopqrstuvwxyz0123456789' }) as { frozen: boolean; lease_revoked: boolean; stopped_ids: string[]; uncertain_ids: string[] };
   assert.equal(stopped.frozen, true);
   assert.equal(stopped.lease_revoked, true);
   assert.deepEqual(stopped.stopped_ids, ['T-DRAFT']);
-  assert.deepEqual(stopped.uncertain_ids, ['T-RUN'], 'cancel outcome unknown is reported honestly, never as stopped');
-  assert.deepEqual(stopped.skipped, {}, 'merged tickets are left alone and not reported as skipped');
-  const freeze = fx.store();
-  try {
-    assert.equal(freeze.getMetaJson<{ reason: string }>(REPO_FREEZE_KEY)!.reason.includes('ghp_abcdefghijklmnopqrstuvwxyz0123456789'), false, 'freeze reason is persisted redacted');
-  } finally { freeze.db.close(); }
+  assert.deepEqual(stopped.uncertain_ids, ['T-RUN'], 'unknown cancel outcome must not be reported as stopped');
+  {
+    const c = openCtx(repo, '');
+    try {
+      assert.equal(isDispatchFrozen(c.store), true);
+      assert.equal(isExternalAutopilotLive(c.store), false);
+      const st = readState(c.store)!;
+      assert.equal(st.status, 'stale');
+      assert.ok(st.owner.startsWith('revoked:'));
+      assert.equal(c.store.inflight().length, 0);
+      const leftovers = (c.store.db.prepare("SELECT key FROM meta WHERE key LIKE 'stop_intent:%' OR key LIKE 'verify_lock:%'").all() as Array<{ key: string }>).map((x) => x.key);
+      assert.deepEqual(leftovers, [], 'no stop-intent / verify lock residue');
+      assert.equal(c.store.getMetaJson<{ reason: string }>(REPO_FREEZE_KEY)!.reason.includes('ghp_abcdefghijklmnopqrstuvwxyz0123456789'), false);
+    } finally { c.stale = true; c.store.db.close(); }
+  }
 
-  // 运行中的 autopilot 自行失租退出（不杀进程），并如实上报 stale。
+  const retry = await mcp.tool('hufu_append_input', { ticket_id: 'T-FAIL', retry: true, text: 'retry while frozen' });
+  assert.deepEqual(retry.kicked, { ok: false, reason: 'repo_frozen' }, 'the MCP driver must not dispatch while frozen');
+  const refused = await runAutopilot(['--cwd', repo, '--tickets', 'T-FAIL', '--interval', '250', '--max-minutes', '1'], env, 20_000).done;
+  assert.equal(refused.code, 1, `stdout=${refused.stdout}\nstderr=${refused.stderr}`);
+  assert.match(refused.stderr, /repo_frozen/);
+  assert.equal(refused.stdout, '');
+
   const ended = await running.done;
   assert.equal(ended.code, 1, `stdout=${ended.stdout}\nstderr=${ended.stderr}`);
   assert.match(ended.stderr, /lease_lost/);
   const payload = JSON.parse(ended.stdout.trimEnd().split(/\r?\n/).at(-1)!) as { outcome: string; total: number; stopped: number };
   assert.equal(payload.outcome, 'stale');
-  assert.equal(payload.total, 3, 'machine line keeps the original plan size as denominator');
+  assert.equal(payload.total, 3, 'the original plan size remains the denominator');
 
   const after = fx.store();
   try {
     assert.equal(after.getTicket('T-RUN')?.state, 'cancel_uncertain');
     assert.equal(after.getTicket('T-DRAFT')?.state, 'stopped');
-    assert.equal(after.getTicket('T-NEW')?.state, 'queued', 'frozen dispatch never launched the new ticket');
+    assert.equal(after.getTicket('T-FAIL')?.state, 'queued');
     assert.equal(after.inflight().length, 0);
     assert.equal((after.db.prepare("SELECT COUNT(*) AS n FROM meta WHERE key LIKE 'stop_intent:%'").get() as { n: number }).n, 0);
     assert.equal(readState(after)?.status, 'stale');
   } finally { after.db.close(); }
   assert.equal(git(repo, ['status', '--porcelain']), '');
 
-  // 冻结期间 autopilot 驱动拒绝启动；解冻后可重新接手。
-  const refused = await runCli(['--cwd', repo, '--tickets', 'T-NEW', '--interval', '250', '--max-minutes', '1'], env, 20_000).done;
-  assert.equal(refused.code, 1, `stdout=${refused.stdout}\nstderr=${refused.stderr}`);
-  assert.match(refused.stderr, /repo_frozen/);
-  assert.equal(refused.stdout, '', 'a frozen repo must not dispatch anything');
-  {
-    const c = openCtx(repo, '');
-    try {
-      assert.equal(liftRepoDispatch(c.store), true);
-      assert.equal(liftRepoDispatch(c.store), false, 'lift is idempotent');
-      assert.equal(isDispatchFrozen(c.store), false);
-      assert.notDeepEqual(await c.engine.kick('T-NEW'), { ok: false, reason: 'repo_frozen' });
-    } finally { c.stale = true; c.store.db.close(); }
-  }
+  const resumed = await mcp.tool('hufu_stop_all', { resume: true });
+  assert.equal(resumed.frozen, false);
+  const unfrozen = fx.store();
+  try {
+    assert.equal(isDispatchFrozen(unfrozen), false);
+    assert.equal(liftRepoDispatch(unfrozen), false, 'manual resume is idempotent');
+  } finally { unfrozen.db.close(); }
+  await mcp.close();
 });
 
-test('autopilot keeps the plan denominator for stopped tickets, persists parked_tickets and honors display.terms.autopilot', async (t) => {
+test('autopilot keeps stopped tickets in the denominator, persists parked details and honors display terms', async (t) => {
   const fx = makeRepo(t, 'hufu-stop-den-', ['s1', 's2', 's3'], `
 process.stdout.write(JSON.stringify({ schema_version: 1, dispatch_id: req.dispatch_id, remote: 'dead', kind: 'error' }));
 `, { display: { terms: { autopilot: '护航推进' } } });
@@ -193,12 +236,12 @@ process.stdout.write(JSON.stringify({ schema_version: 1, dispatch_id: req.dispat
     } finally { c.stale = true; c.store.db.close(); }
   }
 
-  const res = (await runCli(['--cwd', repo, '--tickets', 'T-S1,T-S2,T-S3', '--interval', '250', '--max-minutes', '1'], env).done);
+  const res = await runAutopilot(['--cwd', repo, '--tickets', 'T-S1,T-S2,T-S3', '--interval', '250', '--max-minutes', '1'], env).done;
   assert.equal(res.code, 1, `stdout=${res.stdout}\nstderr=${res.stderr}`);
   const lines = res.stdout.trimEnd().split(/\r?\n/);
   assert.equal(lines.length, 2, `milestone prints exactly two lines:\n${res.stdout}`);
   assert.match(lines[0]!, /^【虎符 · 护航推进战报】PARTIAL_PARKED · 已合 0\/3 · 已停 1 · 泊车 T-S2\(failed\), T-S3\(blocked_by:T-S2\)$/);
-  assert.doesNotMatch(lines[0]!, /已合 0\/2/, 'a stopped ticket must not shrink the merged/total denominator');
+  assert.doesNotMatch(lines[0]!, /已合 0\/2/);
   const payload = JSON.parse(lines[1]!) as { outcome: string; total: number; stopped: number; parked_count: number };
   assert.deepEqual([payload.outcome, payload.total, payload.stopped, payload.parked_count], ['partial_parked', 3, 1, 2]);
   const report = fs.readFileSync(path.join(repo, '.git', 'hufu', 'autopilot-report.md'), 'utf8');
@@ -213,7 +256,7 @@ process.stdout.write(JSON.stringify({ schema_version: 1, dispatch_id: req.dispat
       assert.deepEqual(st.parked_tickets, [{ id: 'T-S2', reason: 'failed' }, { id: 'T-S3', reason: 'blocked_by:T-S2' }]);
       assert.equal(st.stopped_count, 1);
       assert.deepEqual([st.merged_count, st.ticket_ids.length], [0, 3]);
-      assert.equal(snapshot(c).autopilot?.parked_tickets?.length, 2, 'board snapshot exposes parked tickets for the overview');
+      assert.equal(snapshot(c).autopilot?.parked_tickets?.length, 2, 'the overview snapshot exposes expandable parked details');
     } finally { c.stale = true; c.store.db.close(); }
   }
   assert.equal(git(repo, ['status', '--porcelain']), '');

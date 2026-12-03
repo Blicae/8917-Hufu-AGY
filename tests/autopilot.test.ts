@@ -353,7 +353,7 @@ if (op === 'start') {
     delete env.HUFU_DB_PATH;
     const res = await runCli(path.join(process.cwd(), 'dist', 'hooks.mjs'), ['autopilot', '--cwd', repo, '--interval', '250', '--max-minutes', '2'], env);
     assert.equal(res.code, 0, `stdout=${res.stdout}\nstderr=${res.stderr}`);
-    assert.match(res.stdout, /【虎符 · 自动推进战报】COMPLETED · 已合 3\/3/);
+    assert.match(res.stdout, /【虎符 · 无人值守战报】COMPLETED · 已合 3\/3/);
     // Default notify_mode "milestone": one summary line plus one compact machine line (no parked map).
     const [summaryLine, payloadLine, ...extraLines] = res.stdout.trimEnd().split(/\r?\n/);
     assert.equal(extraLines.length, 0, `milestone prints exactly two lines:\n${res.stdout}`);
@@ -361,7 +361,7 @@ if (op === 'start') {
     assert.equal(payload.event, 'autopilot_done');
     assert.deepEqual([payload.outcome, payload.merged, payload.merged_in_run, payload.total, payload.parked_count], ['completed', 3, 3, 3, 0]);
     assert.equal('parked' in payload, false);
-    assert.equal(payload.summary, summaryLine!.replace('【虎符 · 自动推进战报】', ''));
+    assert.equal(payload.summary, summaryLine!.replace('【虎符 · 无人值守战报】', ''));
     assert.equal(fs.existsSync(verifyMarker), true, 'trusted final_verify_commands must execute');
     const report = fs.readFileSync(path.join(repo, '.git', 'hufu', 'autopilot-report.md'), 'utf8');
     assert.match(report, /^# 虎符自动推进战报 \(repo\)/);
@@ -432,7 +432,7 @@ if (op === 'start') {
     const res2 = await runCli(path.join(process.cwd(), 'dist', 'mcp-server.mjs'), ['autopilot', '--cwd', repo, '--tickets', 'T-CONF,T-DOWN,T-DRAFT', '--interval', '250', '--max-minutes', '1', '--notify-mode', 'verbose'], env);
     assert.equal(res2.code, 1, `stdout=${res2.stdout}\nstderr=${res2.stderr}`);
     assert.match(res2.stdout, /PARTIAL_PARKED/);
-    assert.match(res2.stdout, /【虎符 · 自动推进战报】/);
+    assert.match(res2.stdout, /【虎符 · 无人值守战报】/);
     const verbosePayload = JSON.parse(res2.stdout.trimEnd().split(/\r?\n/).at(-1)!) as { outcome: string; parked: Record<string, string> };
     assert.equal(verbosePayload.outcome, 'partial_parked');
     assert.ok(verbosePayload.parked['T-CONF'], 'verbose keeps the parked map in the machine line');
