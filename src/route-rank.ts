@@ -77,6 +77,13 @@ function hostPenalty(ex: string, ctx: RankContext, now: number): { pen: number; 
 }
 type Cand = { ex: string; idx: number; prio: number; tagHits: number; effPressure: number; pressure: number; bayes: number; effTier: number; base: number; timedOut: boolean; cool: boolean; untilMs: number | null };
 
+/** 只检查固定的角色、主机和家族资格，额度与暂时占用不影响可复审性。 */
+export function hasReviewFamilies(pool: readonly string[], host: string, authorFams: ReadonlySet<string>, need: number, executors: Record<string, ExecutorSpec>, routing: RoutingConfig, family: (ex: string) => string): boolean {
+  if (need === 0) return true;
+  const { ordered } = rankCandidates('review', pool, { host, authorFams, includeFrozen: true, ignoreCooldown: true }, executors, routing, null, family, () => false);
+  return new Set(ordered.map(family)).size >= need;
+}
+
 /** 纯排序：梯队、注水压力、并发上限、同票超时与主机冷却。调用方负责查库。 */
 export function rankCandidates(role: 'impl' | 'review', rawPool: readonly string[], ctx: RankContext, executors: Record<string, ExecutorSpec> | undefined, routing: RoutingConfig, tel: TelemetrySnapshot | null, family: (ex: string) => string, isFrozen: (ex: string) => boolean, tiers?: Pick<HufuConfig['runner'], 'coding_tiers' | 'review_tiers'>): RankResult {
   const skips: string[] = [], telCapped: Array<{ ex: string; used: number }> = [], frozen: string[] = [], concurrencyCapped: string[] = [], rows: Cand[] = [];

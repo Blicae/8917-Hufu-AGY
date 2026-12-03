@@ -276,7 +276,8 @@ test('ready tickets check immediately, claim successful publication and retry tr
     c.mrLookupAt?.clear();
     assert.equal(await mrAutopublish.reconcileReadyTicketMrs(c, hooks), true);
     assert.deepEqual(publishCalls, [good.branch, denied.branch, denied.branch]);
-    assert.deepEqual(events, ['auto_publish_skip/push_auth: git push, then hufu_bind_mr', 'auto_publish_skip/push_auth: git push, then hufu_bind_mr']);
+    const deniedAudit = 'auto_publish_skip/push_auth exit_code=null: push_auth · git push, then hufu_bind_mr';
+    assert.deepEqual(events, [deniedAudit, deniedAudit]);
   } finally { c.store.db.close(); }
 });
 
@@ -726,4 +727,14 @@ test('submit accepts ticket timeout_seconds and a wave slot, rejects malformed v
     assert.match(c.store.getTicket('W-B')?.tips ?? '', /slot_port: 3110/);
     assert.equal(c.store.getTicket('W-B')?.wave, 1, 'the slot plan never rewrites the declared campaign wave');
   } finally { c.store.db.close(); }
+});
+
+test('review group mode defaults to serial and accepts context_only', (t) => {
+  const { dir, write } = trackerRepo(t);
+  const mode = () => loadConfigWithSig(dir).cfg.workflow?.review_group_mode;
+  assert.equal(mode(), 'serial');
+  write('user.json', { workflow: { review_group_mode: 'context_only' } });
+  assert.equal(mode(), 'context_only');
+  write('user.json', { workflow: { review_group_mode: 'unknown' } });
+  assert.equal(mode(), 'serial');
 });

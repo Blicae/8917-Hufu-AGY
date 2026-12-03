@@ -1,7 +1,6 @@
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
-import { executorFreezeKey, type ReviewSiblingHint } from './engine.ts';
 import { commandMarksFor, defaultProbePid, judgeMarkedLiveness, toObs, type PidMarkProbe } from './adapter.ts';
 import { closeGcBlocked, isDecommissionedHost, trackerMergedTicket } from './adapter-tracker.ts';
 import { readProcessCommand } from './runner-shared.ts';
@@ -13,196 +12,18 @@ import { pruneTerminalRuns } from './runs-gc.ts';
 import { autoMergeReadyTickets, bindMr, markClosed, markMerged, reconcileReadyTicketMrs } from './mr-autopublish.ts';
 import { scopedTickets, syncBoundTrackerIssuesBestEffort } from './tracker-sync.ts';
 import { isSha40, type AutopilotState, type DispatchObservation, type DispatchRecord, type SessionPolicy, type TicketRecord, type TrackerSnapshot } from './types.ts';
-import { resolveRefDirFor, sameWorktree } from './mcp-submit.ts';
+import { sameWorktree } from './mcp-submit.ts';
 import { decideCardAction } from './mcp-cards.ts';
 import { syncEscalationArbitrations } from './runbook.ts';
 import { BOOT_ID } from './verify-gate.ts';
-import { type Ctx, DONE, admissionCfgFor, admissionFor, autoMergeEvidenceOk, clearKickPending, depsOf, enter, errRes, getKickPending, isExternalAutopilotLive, leave, liveAuthorizedConfig, maybeReloadConfig, okRes, oneLine, presentTicket, probeCached, probeIdentityOf, refreshHostHealth, repoOriginHost, sameTarget, setKickPending, strArr, writeStateMd } from './mcp-snapshot.ts';
+import { type Ctx, DONE, clearKickPending, enter, errRes, isExternalAutopilotLive, leave, liveAuthorizedConfig, maybeReloadConfig, okRes, oneLine, presentTicket, probeCached, probeIdentityOf, refreshHostHealth, repoOriginHost, sameTarget, strArr, writeStateMd } from './mcp-snapshot.ts';
 
+import { dispatchReadyTickets, reviewGroupInflight } from './sync-dispatch.ts';
+
+export { implDispatchArmed, quotaFreezeActive, quotaFreezeUntilMs, reviewTriggerReady } from './sync-dispatch.ts';
 export { isExternalAutopilotLive };
 export { bindMr } from './mr-autopublish.ts';
 export { runSubmitTicket, runSubmitWave } from './mcp-submit.ts';
-
-function pendingOf(t: TicketRecord): string[] {
-  try {
-    const v = JSON.parse(t.pending_input_json || '[]') as unknown;
-    return Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string') : [];
-  } catch { return []; }
-}
-function depBlocked(c: Ctx, t: TicketRecord): boolean {
-  return depsOf(t).some((id) => c.store.getTicket(id)?.state !== 'merged');
-}
-function executorFreezeActive(c: Ctx, ex: string, host: string): boolean {
-  const rec = c.store.getMetaJson<{ until?: unknown }>(executorFreezeKey(ex, host));
-  const ms = typeof rec?.until === 'string' ? Date.parse(rec.until) : NaN;
-  return Number.isFinite(ms) && ms > Date.now();
-}
-export function quotaFreezeActive(c: Ctx, p: TicketRecord): boolean {
-  if (c.store.lastEvent(p.id) !== 'quota_freeze') return false;
-  const until = c.store.lastPayload(p.id, 'quota_freeze')?.until;
-  const ms = typeof until === 'string' ? Date.parse(until) : typeof until === 'number' ? until : NaN;
-  return Number.isFinite(ms) && ms > Date.now();
-}
-export function quotaFreezeUntilMs(c: Ctx, p: TicketRecord): number {
-  let max = 0;
-  if (c.store.lastEvent(p.id) === 'quota_freeze') {
-    const until = c.store.lastPayload(p.id, 'quota_freeze')?.until;
-    const ms = typeof until === 'string' ? Date.parse(until) : typeof until === 'number' ? until : NaN;
-    if (Number.isFinite(ms) && ms > Date.now()) max = ms;
-    const row = c.store.db.prepare(`SELECT retry_after_at FROM dispatches WHERE ticket_id=? ORDER BY rowid DESC LIMIT 1`).get(p.id) as { retry_after_at: string | null } | undefined;
-    const rMs = row?.retry_after_at ? Date.parse(row.retry_after_at) : NaN;
-    if (Number.isFinite(rMs) && rMs > Date.now() && rMs > max) max = rMs;
-  }
-  const exUntil = (ex: string) => {
-    const u = c.store.getMetaJson<{ until?: unknown }>(executorFreezeKey(ex, p.host))?.until;
-    const ms = typeof u === 'string' ? Date.parse(u) : NaN;
-    return Number.isFinite(ms) && ms > Date.now() ? ms : 0;
-  };
-  const kp = getKickPending(c, p.id);
-  if (kp) {
-    if (kp.executor) max = Math.max(max, exUntil(kp.executor));
-    else if (c.engine.codingPool.length) {
-      const us = c.engine.codingPool.map(exUntil);
-      if (us.every((x) => x > 0)) max = Math.max(max, Math.min(...us));
-    }
-  }
-  return max;
-}
-const rawLastEvent = (c: Ctx, id: string): string | null => (c.store.db.prepare(`SELECT event_type FROM audit_log WHERE ticket_id=? ORDER BY seq DESC LIMIT 1`).get(id) as { event_type: string } | undefined)?.event_type ?? null;
-function verifyInfraRetry(c: Ctx, id: string): boolean {
-  const row = c.store.db.prepare(`SELECT event_type FROM audit_log WHERE ticket_id=? AND event_type IN ('retry_verify','retry_impl','append','retry_in_place','review_verdict','review_void','decide_card','impl_done','verify_infra','quota_freeze','start_fail','stop') AND (event_type!='decide_card' OR summary!='retry_verify') ORDER BY seq DESC LIMIT 1`).get(id) as { event_type: string } | undefined;
-  return row?.event_type === 'retry_verify';
-}
-/** 与 syncInflight 的实现派发条件对齐：只把即将或正在编码的同组票当成阻塞。仅 upsert、未 kick 或已冻结的排队票不阻塞同组。`retry_verify` 直接重进审查，不当编码触发。 */
-export function implDispatchArmed(c: Ctx, p: TicketRecord): boolean {
-  if (p.hops >= c.engine.maxHops || p.start_fails >= c.engine.maxStart) return false;
-  if (verifyInfraRetry(c, p.id) && pendingOf(p).length === 0) return false;
-  // 观察模式的审前决策不是返修信号：审查槽位腾出后进审，不能因此再派一轮编码。
-  if (rawLastEvent(c, p.id) === 'guardrail_decision' && pendingOf(p).length === 0 && c.store.lastPayload(p.id, 'guardrail_decision')?.action !== 'block') return false;
-  const kp = getKickPending(c, p.id);
-  if (kp) {
-    if (kp.executor) return !executorFreezeActive(c, kp.executor, p.host);
-    if (c.engine.codingPool.length && c.engine.codingPool.every((ex) => executorFreezeActive(c, ex, p.host))) return false;
-    return true;
-  }
-  const pend = pendingOf(p);
-  const ev = c.store.lastEvent(p.id);
-  if (ev === 'append' || ev === 'retry_in_place' || ev === 'review_verdict' || ev === 'review_void' || (ev === 'decide_card' && !verifyInfraRetry(c, p.id))) return true;
-  if (ev === 'start_fail') return p.start_fails < c.engine.maxStart;
-  if (ev === 'quota_freeze') {
-    const role = c.store.lastPayload(p.id, 'quota_freeze')?.role;
-    const lastDisp = c.store.db.prepare(`SELECT role FROM dispatches WHERE ticket_id=? ORDER BY rowid DESC LIMIT 1`).get(p.id) as { role: string } | undefined;
-    const reviewFreeze = p.hops > 0 && pend.length === 0 && (role === 'review' || (!role && lastDisp?.role === 'review'));
-    return !reviewFreeze && !quotaFreezeActive(c, p);
-  }
-  if (pend.length > 0) return true;
-  if (p.hops === 0 && depsOf(p).length) {
-    const depEv = (c.store.db.prepare(`SELECT event_type FROM audit_log WHERE ticket_id=? AND event_type IN ('dep_wait','dep_unlocked','impl_done','start_fail','quota_freeze') ORDER BY seq DESC LIMIT 1`).get(p.id) as { event_type: string } | undefined)?.event_type;
-    if (depEv === 'dep_wait' || depEv === 'dep_unlocked') return true;
-  }
-  return false;
-}
-export function reviewTriggerReady(c: Ctx, t: TicketRecord): boolean {
-  const pend = pendingOf(t);
-  if (t.hops <= 0 || pend.length > 0) return false;
-  // 同组等待等调度事件不覆盖尚未执行的重验意图。
-  const raw = rawLastEvent(c, t.id);
-  const ev = verifyInfraRetry(c, t.id) ? 'retry_verify' : raw === 'guardrail_decision' ? 'guardrail_decision' : c.store.lastEvent(t.id);
-  if (ev === 'retry_verify' && pend.length === 0) return true;
-  if (ev === 'guardrail_decision') {
-    const p = c.store.lastPayload(t.id, 'guardrail_decision');
-    const open = c.store.db.prepare(`SELECT 1 AS x FROM cards WHERE ticket_id=? AND decision IS NULL LIMIT 1`).get(t.id);
-    const impl = c.store.db.prepare(`SELECT 1 AS x FROM dispatches WHERE ticket_id=? AND revision=? AND role='impl' AND state='done' LIMIT 1`).get(t.id, t.revision);
-    if (p && p.action !== 'block' && p.revision === t.revision && !open && impl) return true;
-  }
-  if (ev === 'impl_done') return true;
-  if (ev === 'decide_card' && /^card:.+:review_stuck:\d+$/.test(String(c.store.lastPayload(t.id, 'decide_card')?.id ?? ''))) return true;
-  if (ev === 'quota_freeze') {
-    const lastDisp = c.store.db.prepare(`SELECT role FROM dispatches WHERE ticket_id=? ORDER BY rowid DESC LIMIT 1`).get(t.id) as { role: string } | undefined;
-    const qfRole = c.store.lastPayload(t.id, 'quota_freeze')?.role;
-    return (qfRole === 'review' || (!qfRole && lastDisp?.role === 'review')) && quotaCanRetryNow(c, t, true);
-  }
-  return false;
-}
-/** 同组仍在编码：launching/running 且尚未 impl_done，或 queued 且真有派发意图。失败、停止、待人、取消未定、额度冻结、依赖阻塞、以及只登记未 kick 的票不等。 */
-function peerStillCoding(c: Ctx, self: TicketRecord, open: Set<string>): boolean {
-  const group = self.review_group?.trim();
-  if (!group) return false;
-  for (const p of scopedTickets(c)) {
-    if (p.id === self.id || p.review_group !== group) continue;
-    const pend = pendingOf(p);
-    if (p.hops > 0 && pend.length === 0) continue;
-    if (p.state === 'launching' || p.state === 'running') return true;
-    if (p.state !== 'queued' || open.has(p.id) || depBlocked(c, p) || quotaFreezeActive(c, p)) continue;
-    if (implDispatchArmed(c, p)) return true;
-  }
-  return false;
-}
-/** 同领域偏序串审：同组已有票在 reviewing，或存在排序键 (wave, id) 更小且已就绪进审的兄弟票时排队等候。 */
-function peerAheadInReview(c: Ctx, self: TicketRecord, open: Set<string>): boolean {
-  const group = self.review_group?.trim();
-  if (!group) return false;
-  const cmp = (a: TicketRecord, b: TicketRecord) => ((a.wave ?? 1) - (b.wave ?? 1)) || a.id.localeCompare(b.id);
-  for (const p of scopedTickets(c)) {
-    if (p.id === self.id || p.review_group !== group || c.engine.isStopIntentLive(p.id)) continue;
-    if (p.state === 'reviewing') return true;
-    if (p.state === 'queued' && !open.has(p.id) && !depBlocked(c, p) && reviewTriggerReady(c, p) && cmp(p, self) < 0) return true;
-  }
-  return false;
-}
-function reviewGroupInflight(c: Ctx, self: TicketRecord, open: Set<string>): boolean {
-  const group = self.review_group?.trim();
-  if (!group) return false;
-  for (const p of scopedTickets(c)) {
-    if (p.id === self.id || p.review_group !== group || c.engine.isStopIntentLive(p.id)) continue;
-    if (p.state === 'launching' || p.state === 'running' || p.state === 'reviewing') return true;
-    if (p.state === 'queued' && !open.has(p.id) && !depBlocked(c, p) && !quotaFreezeActive(c, p) && (reviewTriggerReady(c, p) || implDispatchArmed(c, p))) return true;
-  }
-  return false;
-}
-function shaOrNull(v: unknown): string | null {
-  if (typeof v !== 'string') return null;
-  const s = v.trim().toLowerCase();
-  return isSha40(s) ? s : null;
-}
-/** 票据 head_sha 要到进审才更新，返工后可能仍指向上一轮。优先读最新成功 impl 派发与 impl_done 的 SHA，最后才兜底票据字段。 */
-function siblingHeadSha(c: Ctx, p: TicketRecord): string | null {
-  const row = c.store.db.prepare(`SELECT head_sha, receipt_path FROM dispatches WHERE ticket_id=? AND role='impl' AND state='done' ORDER BY rowid DESC LIMIT 1`).get(p.id) as { head_sha: string | null; receipt_path: string } | undefined;
-  const dispatched = shaOrNull(row?.head_sha);
-  if (dispatched) return dispatched;
-  const audited = shaOrNull(c.store.lastPayload(p.id, 'impl_done')?.head_sha);
-  if (audited) return audited;
-  if (row?.receipt_path) {
-    try {
-      const raw = JSON.parse(fs.readFileSync(row.receipt_path, 'utf8')) as { head_sha?: unknown };
-      const fromReceipt = shaOrNull(raw.head_sha);
-      if (fromReceipt) return fromReceipt;
-    } catch {}
-  }
-  return shaOrNull(p.head_sha);
-}
-function reviewSiblingHints(c: Ctx, self: TicketRecord): ReviewSiblingHint[] {
-  const group = self.review_group?.trim();
-  if (!group) return [];
-  const out: ReviewSiblingHint[] = [];
-  for (const p of scopedTickets(c)) {
-    if (p.id === self.id || p.review_group !== group) continue;
-    const pend = pendingOf(p);
-    const ready = p.state === 'queued' && p.hops > 0 && pend.length === 0;
-    if (!ready && p.state !== 'reviewing' && p.state !== 'ready_to_merge' && p.state !== 'merged') continue;
-    const sHead = siblingHeadSha(c, p);
-    const rv = c.store.db.prepare(`SELECT summary, payload_json FROM audit_log WHERE ticket_id=? AND event_type='review_verdict' ORDER BY seq DESC LIMIT 1`).get(p.id) as { summary: string; payload_json: string } | undefined;
-    let verdict: string | null = null;
-    if (rv) {
-      let note = '', vHead: string | null = null;
-      try { const pay = JSON.parse(rv.payload_json) as { summary?: unknown; head?: unknown }; note = String(pay.summary ?? ''); vHead = shaOrNull(pay.head); } catch {}
-      if (!vHead || !sHead || vHead === sHead) verdict = oneLine(`${rv.summary}${note ? ` (${note})` : ''}`, 140);
-    }
-    out.push({ ticket_id: p.id, branch: p.branch, head_sha: sHead, verdict, allowed_files: p.allowed_files ?? null });
-    if (out.length >= 12) break;
-  }
-  return out;
-}
 
 function skipAuditDedup(c: Ctx, ticketId: string, revision: number, event: string, reason: string, payload?: Record<string, unknown>): boolean {
   const rows = c.store.db.prepare(`SELECT payload_json FROM audit_log WHERE ticket_id=? AND event_type=? AND summary=?`).all(ticketId, event, reason) as Array<{ payload_json: string }>;
@@ -214,25 +35,6 @@ function skipAuditDedup(c: Ctx, ticketId: string, revision: number, event: strin
   return true;
 }
 
-function ticketTags(t: TicketRecord): string[] {
-  try {
-    const v = JSON.parse(t.tags_json || '[]') as unknown;
-    return Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string' && x.trim() !== '') : [];
-  } catch { return []; }
-}
-function quotaCanRetryNow(c: Ctx, t: TicketRecord, isReview: boolean): boolean {
-  const payUntil = c.store.lastPayload(t.id, 'quota_freeze')?.until;
-  const payMs = typeof payUntil === 'string' ? Date.parse(payUntil) : typeof payUntil === 'number' ? payUntil : NaN;
-  if (Number.isFinite(payMs) && payMs > Date.now()) return false;
-  if (isReview ? (c.engine.workflow.review_mode === 'none' || c.engine.selectReviewers(t.author_family, false, t.host, ticketTags(t)).length > 0) : c.engine.codingPool.some((ex) => !executorFreezeActive(c, ex, t.host))) {
-    const isCooled = Boolean(payUntil && Number.isFinite(payMs));
-    if (!isReview && isCooled && Date.now() < payMs) return false;
-    return true;
-  }
-  const row = c.store.db.prepare(`SELECT retry_after_at FROM dispatches WHERE ticket_id=? ORDER BY rowid DESC LIMIT 1`).get(t.id) as { retry_after_at: string | null } | undefined;
-  const untilMs = row?.retry_after_at ? Date.parse(row.retry_after_at) : NaN;
-  return !Number.isFinite(untilMs) || Date.now() >= untilMs;
-}
 const RECONCILE_FLYING = new Set(['launching', 'running', 'reviewing', 'merging', 'cancel_uncertain']);
 async function reconcileTicketMerge(c: Ctx, row: TicketRecord, opts: { mode: 'sync_tracker' | 'sync_branch' | 'manual'; allowTerminal?: boolean; tracker?: TrackerSnapshot | null; detail?: string }): Promise<'merged' | 'state_changed' | 'no'> {
   const ident = probeIdentityOf(c);
@@ -318,36 +120,6 @@ function consumableTerminal(obs: { remote?: string; kind?: string; review?: { he
   if (!obs || obs.remote !== 'dead') return false;
   if (obs.kind === 'done' || obs.kind === 'error' || obs.kind === 'ask') return true;
   return obs.kind === 'started' && isSha40(obs.review?.head_sha);
-}
-async function maybeSyncDepBase(c: Ctx, t: TicketRecord): Promise<boolean> {
-  if (!depsOf(t).length || t.hops !== 0 || t.state !== 'queued' || !t.worktree || !t.branch || !t.target_branch) return false;
-  if (c.engine.isStopIntentLive(t.id) || c.store.worktreeBusy(t.worktree, t.host)) return false;
-  if (!c.adapter.resolveRef || !c.adapter.ensureWorktree) return false;
-  const refDir = resolveRefDirFor(c, t.host);
-  let latestTip = await c.adapter.resolveRef(t.host, refDir, t.target_branch).catch(() => null);
-  if (c.cfg.tracker.kind !== 'local' && !t.target_branch.startsWith('origin/')) {
-    const remoteTip = await c.adapter.resolveRef(t.host, refDir, `origin/${t.target_branch}`).catch(() => null);
-    if (isSha40(remoteTip) && (!isSha40(latestTip) || (remoteTip !== latestTip && c.adapter.isAncestor && await c.adapter.isAncestor(t.host, t.worktree, latestTip, remoteTip).catch(() => false)))) {
-      latestTip = remoteTip;
-    }
-  }
-  if (!isSha40(latestTip) || latestTip === t.base_sha) return false;
-  const ew = await c.adapter.ensureWorktree(t.host, t.worktree, t.branch, latestTip, t.base_sha).catch((e): { ok: boolean; worktree: string; synced?: boolean; error?: string } => ({ ok: false, worktree: t.worktree, error: (e as Error).message }));
-  if (ew.ok && ew.synced) {
-    return c.store.tx(() => {
-      const cur = c.store.getTicket(t.id);
-      if (!cur || cur.base_sha !== t.base_sha) return false;
-      const oldBase = cur.base_sha;
-      cur.base_sha = latestTip!;
-      c.store.saveTicket(cur);
-      c.store.audit(t.id, 'base_synced', `${oldBase.slice(0, 8)}->${latestTip!.slice(0, 8)}`, null, { old_base_sha: oldBase, base_sha: latestTip });
-      return true;
-    });
-  }
-  if (!ew.ok) {
-    skipAuditDedup(c, t.id, t.revision, 'base_sync_skip', ew.error || 'sync_failed');
-  }
-  return false;
 }
 function receiptExtras(row: DispatchRecord, obs?: DispatchObservation): { reasoning_tokens: number | null; post_commit_linger_ms: number | null } {
   let raw: Record<string, unknown> = {};
@@ -485,81 +257,7 @@ export async function syncInflight(c: Ctx, driver: 'mcp' | 'autopilot' = 'mcp'):
       }
     }
     refreshHostHealth(c, c.targetHost || 'local');
-    const open = new Set(c.store.listOpenCards().map((x) => x.ticket_id));
-    const startedByHost = new Map<string, number>();
-    const hostBudgetLeft = (host: string, role: 'impl' | 'review'): number => {
-      const dec = admissionFor(c, role, host);
-      if (dec.zone === 'red') return 0;
-      return Math.max(0, dec.allowCount - (startedByHost.get(host) ?? 0));
-    };
-    const markStartedHost = (host: string, count = 1) => {
-      if (count > 0) startedByHost.set(host, (startedByHost.get(host) ?? 0) + count);
-    };
-    for (const t of scopedTickets(c)) {
-      if (expired()) break;
-      if (c.engine.isStopIntentLive(t.id)) continue;
-      const admission = admissionCfgFor(c, t.host), maxConc = admission?.max_concurrency, reviewMax = admission?.max_review_concurrency ?? maxConc;
-      if (t.state === 'reviewing' && !open.has(t.id) && !c.store.hasInflight(t.id) && !c.store.worktreeBusy(t.worktree, t.host, t.id)) {
-        const left = hostBudgetLeft(t.host, 'review');
-        if (left > 0) {
-          const cr = await c.engine.continueReviewRound(t.id, left, reviewMax, t.review_group ? reviewSiblingHints(c, t) : undefined);
-          if (cr.startedCount > 0) { markStartedHost(t.host, cr.startedCount); changed = true; }
-        }
-        continue;
-      }
-      if (t.state !== 'queued' || open.has(t.id) || c.store.worktreeBusy(t.worktree, t.host)) continue;
-      const deps = depsOf(t);
-      if (deps.some((id) => c.store.getTicket(id)?.state !== 'merged')) continue;
-      const pend = JSON.parse(t.pending_input_json || '[]') as unknown[], ev = c.store.lastEvent(t.id);
-      const lastDisp = c.store.db.prepare(`SELECT role FROM dispatches WHERE ticket_id=? ORDER BY rowid DESC LIMIT 1`).get(t.id) as { role: string } | undefined;
-      const qfRole = ev === 'quota_freeze' ? c.store.lastPayload(t.id, 'quota_freeze')?.role : undefined;
-      const isRevFreeze = ev === 'quota_freeze' && t.hops > 0 && pend.length === 0 && (qfRole === 'review' || (!qfRole && lastDisp?.role === 'review'));
-      const kp = getKickPending(c, t.id);
-      if (reviewTriggerReady(c, t)) {
-        const left = hostBudgetLeft(t.host, 'review');
-        if (left <= 0) continue;
-        const needRev = c.engine.workflow.review_mode === 'dual' ? 2 : 1;
-        const hostInFlight = c.store.inflight().filter((d) => d.host === t.host).length;
-        if (needRev > 1 && left < needRev && hostInFlight > 0 && (reviewMax == null || reviewMax >= needRev)) continue;
-        if (t.review_group && peerStillCoding(c, t, open)) {
-          if (skipAuditDedup(c, t.id, t.revision, 'review_group_wait', t.review_group)) changed = true;
-          continue;
-        }
-        if (t.review_group && peerAheadInReview(c, t, open)) {
-          if (skipAuditDedup(c, t.id, t.revision, 'review_group_chain_wait', t.review_group)) changed = true;
-          continue;
-        }
-        const siblings = t.review_group ? reviewSiblingHints(c, t) : undefined;
-        if (t.verify_commands?.length || (t.host !== 'local' && t.allowed_files?.length)) {
-          c.store.audit(t.id, 'verify_started', String(t.hops), null, { revision: t.revision, hop: t.hops });
-        }
-        const br = await c.engine.beginReviews(t.id, Math.min(needRev, left), reviewMax, siblings);
-        if (br.ok && br.executors?.length) markStartedHost(t.host, br.executors.length);
-        if (br.reason === 'clean_commit_nudge') { changed = true; c.syncQueued = true; }
-        else if (br.ok || br.reason === 'clean_commit' || br.reason === 'all_reviewers_frozen') changed = true;
-      } else if (ev === 'append' || ev === 'retry_in_place' || kp != null || ev === 'review_verdict' || ev === 'review_void' || ev === 'decide_card' || (ev === 'start_fail' && t.start_fails < c.engine.maxStart) || (ev === 'quota_freeze' && !isRevFreeze && quotaCanRetryNow(c, t, false)) || (pend.length > 0 && (ev !== 'quota_freeze' || quotaCanRetryNow(c, t, false)))) {
-        if (kp?.not_before_ms && Date.now() < kp.not_before_ms && ev !== 'append' && ev !== 'retry_in_place' && ev !== 'decide_card') continue;
-        if (hostBudgetLeft(t.host, 'impl') <= 0) continue;
-        if (deps.length && t.hops === 0 && await maybeSyncDepBase(c, t)) changed = true;
-        const rk = await c.engine.kick(t.id, kp?.executor ?? undefined, maxConc);
-        if (kp != null) {
-          const after = c.store.getTicket(t.id);
-          if (rk.ok || !after || after.state !== 'queued' || rk.reason?.startsWith('executor_rejected:')) clearKickPending(c, t.id);
-        }
-        if (rk.ok) markStartedHost(t.host);
-        if (rk.ok || rk.reason) changed = true;
-      } else if (deps.length && t.hops === 0) {
-        const depEv = (c.store.db.prepare(`SELECT event_type FROM audit_log WHERE ticket_id=? AND event_type IN ('dep_wait','dep_unlocked','impl_done','start_fail','quota_freeze') ORDER BY seq DESC LIMIT 1`).get(t.id) as { event_type: string } | undefined)?.event_type;
-        if (depEv === 'dep_wait' || depEv === 'dep_unlocked') {
-          if (depEv === 'dep_wait') c.store.audit(t.id, 'dep_unlocked', deps.join(','));
-          if (hostBudgetLeft(t.host, 'impl') <= 0) continue;
-          if (await maybeSyncDepBase(c, t)) changed = true;
-          const rk = await c.engine.kick(t.id, undefined, maxConc);
-          if (rk.ok) markStartedHost(t.host);
-          if (rk.ok || rk.reason) changed = true;
-        }
-      }
-    }
+    if (await dispatchReadyTickets(c, expired, skipAuditDedup)) changed = true;
     if (await reconcileReadyTicketMrs(c, { bindMr, skipAuditDedup, expired })) changed = true;
     if (c.project && c.cfg.tracker.kind !== 'local') {
       for (const row of scopedTickets(c)) {

@@ -178,11 +178,11 @@ CREATE TABLE IF NOT EXISTS audit_log (seq INTEGER PRIMARY KEY AUTOINCREMENT, tic
   executorActiveCount(executor: string, host: string): number {
     return Number((this.db.prepare(`SELECT COUNT(*) c FROM dispatches WHERE host=? AND executor=? AND finished_at IS NULL`).get(host, executor) as { c: number | bigint }).c);
   }
-  claimWorktreeDispatch(ticketId: string, d: DispatchRecord, authorFamily?: string, maxHostInFlight?: number | null, maxExecInFlight?: number | null): boolean {
+  claimWorktreeDispatch(ticketId: string, d: DispatchRecord, authorFamily?: string, maxHostInFlight?: number | null, maxExecInFlight?: number | null, separateSlots = false): boolean {
     return this.tx(() => {
       const t = this.getTicket(ticketId);
       if (!t || this.isStopIntentLive(ticketId) || this.isWorktreeProtected(t.worktree, t.host) || t.state !== 'queued') return false;
-      if (maxHostInFlight != null && this.hostActiveCount(t.host) >= maxHostInFlight) return false;
+      if (maxHostInFlight != null && this.hostActiveCount(t.host, separateSlots ? d.role : undefined) >= maxHostInFlight) return false;
       if (maxExecInFlight != null && this.executorActiveCount(d.executor, t.host) >= maxExecInFlight) return false;
       t.state = 'launching'; if (authorFamily) t.author_family = authorFamily;
       this.saveTicket(t); this.insertDispatch(d); this.audit(ticketId, 'claim_worktree', d.dispatch_id, d.dispatch_id);
@@ -270,7 +270,7 @@ CREATE TABLE IF NOT EXISTS audit_log (seq INTEGER PRIMARY KEY AUTOINCREMENT, tic
   }
   lastEvent(ticketId: string): string | null { return (this.db.prepare(`SELECT event_type FROM audit_log WHERE ticket_id=? AND event_type IN ('impl_done','append','retry_in_place','review_verdict','review_void','decide_card','start_fail','quota_freeze','upsert') ORDER BY seq DESC LIMIT 1`).get(ticketId) as { event_type: string } | undefined)?.event_type ?? null; }
   inflight(): DispatchRecord[] { return this.db.prepare(`SELECT * FROM dispatches WHERE finished_at IS NULL AND state IN ('launching','running','inflight')`).all() as unknown as DispatchRecord[]; }
-  hostActiveCount(host: string): number {
+  hostActiveCount(host: string, role?: 'impl' | 'review'): number {
     const inf = this.inflight().filter((x) => x.host === host);
     const infDispIds = new Set(inf.map((x) => x.dispatch_id));
     const infTicketIds = new Set(inf.map((x) => x.ticket_id));
@@ -279,11 +279,20 @@ CREATE TABLE IF NOT EXISTS audit_log (seq INTEGER PRIMARY KEY AUTOINCREMENT, tic
     let extraCu = 0;
     for (const c of cuCards) {
       cuTicketWithCard.add(c.ticket_id);
-      if (!c.body || !infDispIds.has(c.body)) extraCu += 1;
+      if (!c.body || !infDispIds.has(c.body)) {
+        // 无派发引用的校验停票占审查槽；无法识别的旧卡两边都保留安全占位。
+        const kind = role && (c.body ? this.dispatch(c.body)?.role : 'review');
+        if (!kind || kind === role) extraCu += 1;
+      }
     }
     const cuNoCard = (this.db.prepare(`SELECT id FROM tickets WHERE host=? AND state='cancel_uncertain'`).all(host) as Array<{ id: string }>)
-      .filter((t) => !cuTicketWithCard.has(t.id) && !infTicketIds.has(t.id)).length;
-    return inf.length + extraCu + cuNoCard;
+      .filter((t) => !cuTicketWithCard.has(t.id) && !infTicketIds.has(t.id))
+      .filter((t) => {
+        if (!role) return true;
+        const last = this.db.prepare('SELECT role FROM dispatches WHERE ticket_id=? ORDER BY rowid DESC LIMIT 1').get(t.id) as { role: string } | undefined;
+        return !last || last.role === role;
+      }).length;
+    return (role ? inf.filter((d) => d.role === role).length : inf.length) + extraCu + cuNoCard;
   }
   acquireMetaLock(key: string, owner: string, ttlMs = 120_000): boolean {
     return this.tx(() => {

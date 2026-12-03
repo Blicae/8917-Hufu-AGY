@@ -136,6 +136,7 @@ export function openCtx(dir: string, uiToken: string): Ctx {
   const detectedTracker = detectRepoTracker(root, cfg);
   const ctx: Ctx = { cwd: root, managedTicketWorktree, cfg, cfgPath, cfgSig, project: detectedTracker.project, detectedTracker, maxBytes: Math.max(256, Math.min(Number(cfg.hooks.state_md_max_bytes) || 2048, 2048)), targetBranch: cfg.tracker.target_branch, targetHost: cfg.runner.target_host, uiToken, sessionId, store, adapter, engine: null as unknown as HufuEngine, ops: 0, stale: false, stateVersion: initVer, trackers429: new Map(), waveTimers: new Set(), hostHealthMap: new Map() };
   ctx.engine = new HufuEngine(store, adapter, engineOpts(cfg, trackerProjectForAdapter(cfg, detectedTracker), undefined, undefined, sessionId, () => ctx.telemetryCache ?? null, (ex, h) => recordHost429(ctx, ex, h)));
+  ctx.engine.separateHostSlots = (host) => admissionCfgFor(ctx, host)?.max_review_concurrency != null;
   refreshHostHealth(ctx, ctx.targetHost || 'local');
   return ctx;
 }
@@ -255,13 +256,13 @@ export function admissionCfgFor(c: Ctx, host: string) {
   return base || perHost ? { ...base, ...perHost } : undefined;
 }
 function liveHostSnapshot(c: Ctx, host: string): HostHealthSnapshot | null {
-  const inFlight = c.store.inflight().filter((d) => d.host === host).length;
+  const inFlight = c.store.hostActiveCount(host);
   const recent429 = countHost429(c, host);
   const entry = c.hostHealthMap.get(host);
   const cached = entry?.snap && Date.now() - entry.at <= HEALTH_MAX_AGE_MS ? entry.snap : null;
   if (!cached) return null;
   const cfg = admissionCfgFor(c, host);
-  const dec = evaluateAdmission({ ...cached, in_flight: inFlight, recent_429_count_60s: recent429 }, cfg, { inFlight, role: 'impl', recent429 });
+  const dec = evaluateAdmission({ ...cached, in_flight: inFlight, recent_429_count_60s: recent429 }, cfg, { inFlight, roleInFlight: c.store.hostActiveCount(host, 'impl'), role: 'impl', recent429 });
   return { ...cached, in_flight: inFlight, recent_429_count_60s: recent429, zone: dec.zone, reason: dec.reason };
 }
 async function probeHostPromise(c: Ctx, host: string): Promise<HostHealthSnapshot | null> {
@@ -306,11 +307,12 @@ export async function ensureFreshHostHealth(c: Ctx, host: string): Promise<HostH
 export function admissionFor(c: Ctx, role: 'impl' | 'review', host: string) {
   const cfg = admissionCfgFor(c, host);
   const inFlight = c.store.hostActiveCount(host);
+  const roleInFlight = c.store.hostActiveCount(host, role);
   const recent429 = countHost429(c, host);
   const entry = c.hostHealthMap.get(host);
   const fresh = entry?.snap && Date.now() - entry.at <= HEALTH_MAX_AGE_MS ? entry.snap : null;
   if (!fresh) refreshHostHealth(c, host);
-  const dec = evaluateAdmission(fresh, cfg, { inFlight, role, recent429 });
+  const dec = evaluateAdmission(fresh, cfg, { inFlight, roleInFlight, role, recent429 });
   const diskOk = Boolean(fresh && fresh.disk_avail_gib >= 15 && fresh.disk_used_pct < 90);
   const loadOk = Boolean(fresh && (fresh.load_ratio == null || fresh.load_ratio < 2.0));
   if (inFlight === 0 && cfg?.enabled !== false && cfg?.mem_reserve_gib === undefined && fresh && fresh.mem_avail_gib >= 2.0 && diskOk && loadOk && recent429 === 0 && ((dec.zone === 'red' && dec.reason === 'mem_low') || (role === 'review' && dec.zone === 'yellow' && dec.reason === 'mem_warm'))) {

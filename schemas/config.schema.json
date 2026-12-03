@@ -257,6 +257,7 @@
       "description": "审查、技能发现、终验与自动合入策略。",
       "properties": {
         "review_mode": { "enum": ["standard", "matt", "single", "dual", "none"] },
+        "review_group_mode": { "enum": ["serial", "context_only"], "default": "serial", "description": "同组票据串审并等待合流，或仅向审查提示词注入同组上下文。" },
         "review_executors": { "$ref": "#/$defs/stringArray" },
         "auto_detect_skills": { "type": "boolean" },
         "enabled_skills": { "$ref": "#/$defs/stringArray" },

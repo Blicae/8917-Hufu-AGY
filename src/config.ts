@@ -565,7 +565,8 @@ function readConfig(cwd: string) {
         ...(families ? { families } : {}), ...(admission ? { admission } : {}), ...(sharedDeps ? { shared_dep_paths: sharedDeps } : {}),
       },
       workflow: {
-        review_mode: rMode, review_executors: revPool, auto_detect_skills: merged.workflow?.auto_detect_skills ?? true,
+        review_mode: rMode, review_group_mode: merged.workflow?.review_group_mode === 'context_only' ? 'context_only' : 'serial',
+        review_executors: revPool, auto_detect_skills: merged.workflow?.auto_detect_skills ?? true,
         enabled_skills: strArr(merged.workflow?.enabled_skills) ?? [], extra_instructions: strArr(merged.workflow?.extra_instructions) ?? [],
         auto_merge: merged.workflow?.auto_merge === true,
         auto_publish_mr: Boolean(merged.workflow?.auto_publish_mr),
