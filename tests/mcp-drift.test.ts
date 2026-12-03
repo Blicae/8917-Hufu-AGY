@@ -1,0 +1,326 @@
+import assert from 'node:assert/strict';
+import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+import { detectMcpDrift, MCP_WRITE_TOOLS, mcpDriftGate, mcpDriftReloadText } from '../src/mcp-drift.ts';
+import { SERVER_VERSION } from '../src/mcp-snapshot.ts';
+
+const repoRoot = process.cwd();
+
+/** 所有夹具都落在 os.tmpdir() 隔离目录，绝不触碰仓库或真实插件目录。 */
+function tmpDir(prefix: string): string {
+  return fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), prefix)));
+}
+
+function writeManifest(dir: string, version: string): string {
+  fs.mkdirSync(dir, { recursive: true });
+  const file = path.join(dir, 'plugin.json');
+  fs.writeFileSync(file, JSON.stringify({ name: 'hufu-agy', version }, null, 2));
+  return file;
+}
+
+function writeEntry(dir: string, name = 'mcp-server.mjs'): string {
+  const file = path.join(dir, name);
+  fs.writeFileSync(file, '// hufu entry script\n');
+  return file;
+}
+
+test('mcp drift: disk manifest, entry script mtime and in-memory version agree means no drift', () => {
+  const dir = tmpDir('hufu-drift-consistent-');
+  const script = writeEntry(dir);
+  const manifest = writeManifest(dir, '0.2.14');
+  const info = detectMcpDrift({
+    script_path: script,
+    manifest_path: manifest,
+    baseline_mtime_ms: fs.statSync(script).mtimeMs,
+    running_version: '0.2.14',
+  });
+  assert.equal(info.stale, false);
+  assert.equal(info.disk_version, '0.2.14');
+  assert.equal(info.running_version, '0.2.14');
+  assert.equal(info.mtime_changed, false);
+  assert.equal(info.hint, undefined);
+});
+
+test('mcp drift: upgraded plugin.json on disk marks the resident process stale', () => {
+  const dir = tmpDir('hufu-drift-upgrade-');
+  const script = writeEntry(dir);
+  const manifest = writeManifest(dir, '0.2.15');
+  const info = detectMcpDrift({
+    script_path: script,
+    manifest_path: manifest,
+    baseline_mtime_ms: fs.statSync(script).mtimeMs,
+    running_version: '0.2.14',
+  });
+  assert.equal(info.stale, true);
+  assert.equal(info.disk_version, '0.2.15');
+  assert.equal(info.running_version, '0.2.14');
+  assert.equal(info.mtime_changed, false);
+  assert.equal(info.hint, '请在 Customizations 中关闭并重新开启 hufu-agy 重载后再操作');
+  assert.equal(
+    mcpDriftReloadText(info),
+    'reload_required: 插件磁盘已更新至 0.2.15，当前 MCP 进程仍为 0.2.14，请在 Customizations 中关闭并重新开启 hufu-agy 重载后再操作',
+  );
+});
+
+test('mcp drift: changed entry script mtime alone is enough to mark the resident process stale', () => {
+  const dir = tmpDir('hufu-drift-mtime-');
+  const script = writeEntry(dir);
+  const manifest = writeManifest(dir, '0.2.14');
+  const baseline = fs.statSync(script).mtimeMs;
+  const bumped = new Date(baseline + 10_000);
+  fs.utimesSync(script, bumped, bumped);
+  const info = detectMcpDrift({
+    script_path: script,
+    manifest_path: manifest,
+    baseline_mtime_ms: baseline,
+    running_version: '0.2.14',
+  });
+  assert.equal(info.stale, true);
+  assert.equal(info.mtime_changed, true);
+  assert.equal(info.disk_version, '0.2.14');
+  assert.equal(info.running_version, '0.2.14');
+});
+
+test('mcp drift: missing or broken manifest degrades safely instead of crashing', () => {
+  const dir = tmpDir('hufu-drift-degraded-');
+  const script = writeEntry(dir);
+  const baseline = fs.statSync(script).mtimeMs;
+
+  const missing = detectMcpDrift({
+    script_path: script,
+    manifest_path: path.join(dir, 'plugin.json'),
+    baseline_mtime_ms: baseline,
+    running_version: '0.2.14',
+  });
+  assert.equal(missing.stale, false);
+  assert.equal(missing.disk_version, null);
+  assert.equal(missing.mtime_changed, false);
+
+  const brokenFile = path.join(dir, 'broken-plugin.json');
+  fs.writeFileSync(brokenFile, '{ "version": ');
+  const broken = detectMcpDrift({
+    script_path: script,
+    manifest_path: brokenFile,
+    baseline_mtime_ms: baseline,
+    running_version: '0.2.14',
+  });
+  assert.equal(broken.stale, false);
+  assert.equal(broken.disk_version, null);
+
+  const versionlessFile = path.join(dir, 'versionless-plugin.json');
+  fs.writeFileSync(versionlessFile, JSON.stringify({ name: 'hufu-agy' }));
+  const versionless = detectMcpDrift({
+    script_path: script,
+    manifest_path: versionlessFile,
+    baseline_mtime_ms: baseline,
+    running_version: '0.2.14',
+  });
+  assert.equal(versionless.stale, false);
+  assert.equal(versionless.disk_version, null);
+
+  const missingScript = detectMcpDrift({
+    script_path: path.join(dir, 'absent-entry.mjs'),
+    manifest_path: writeManifest(path.join(dir, 'nested'), '0.2.14'),
+    baseline_mtime_ms: baseline,
+    running_version: '0.2.14',
+  });
+  assert.equal(missingScript.stale, false);
+  assert.equal(missingScript.mtime_changed, false);
+});
+
+test('mcp drift: read-only check is cached for 5 seconds and re-reads afterwards', () => {
+  const dir = tmpDir('hufu-drift-cache-');
+  const script = writeEntry(dir);
+  const manifest = writeManifest(dir, '0.2.14');
+  const base = { script_path: script, manifest_path: manifest, baseline_mtime_ms: fs.statSync(script).mtimeMs, running_version: '0.2.14' };
+
+  const first = detectMcpDrift({ ...base, now: 1_000 });
+  assert.equal(first.stale, false);
+
+  writeManifest(dir, '0.2.99');
+  const cached = detectMcpDrift({ ...base, now: 2_000 });
+  assert.equal(cached.stale, false, '5s 缓存窗口内不应重复读盘');
+
+  const refreshed = detectMcpDrift({ ...base, now: 7_000 });
+  assert.equal(refreshed.stale, true);
+  assert.equal(refreshed.disk_version, '0.2.99');
+});
+
+test('mcp drift: write tools are braked while read-only tools keep flowing', () => {
+  const dir = tmpDir('hufu-drift-gate-');
+  const script = writeEntry(dir);
+  const manifest = writeManifest(dir, '0.2.15');
+  const info = detectMcpDrift({
+    script_path: script,
+    manifest_path: manifest,
+    baseline_mtime_ms: fs.statSync(script).mtimeMs,
+    running_version: '0.2.14',
+  });
+  assert.equal(info.stale, true);
+
+  for (const tool of ['hufu_submit_ticket', 'hufu_submit_wave', 'hufu_answer_card', 'hufu_stop_ticket', 'hufu_reconcile', 'hufu_close_ticket', 'hufu_gc_prune', 'hufu_set_campaign', 'hufu_append_input', 'hufu_bind_mr']) {
+    assert.ok(MCP_WRITE_TOOLS.has(tool), `${tool} 必须登记为变更类工具`);
+    assert.equal(mcpDriftGate(tool, info), mcpDriftReloadText(info), `${tool} 漂移时必须被拦截`);
+  }
+  for (const tool of ['hufu_board_summary', 'hufu_why', 'hufu_ui_poll', 'hufu_ui_ticket_detail', 'hufu_ui_doc_preview']) {
+    assert.equal(MCP_WRITE_TOOLS.has(tool), false, `${tool} 不属于变更类工具`);
+    assert.equal(mcpDriftGate(tool, info), null, `${tool} 漂移时必须继续放行`);
+  }
+
+  const cleanDir = tmpDir('hufu-drift-clean-');
+  const cleanScript = writeEntry(cleanDir);
+  const fresh = detectMcpDrift({
+    script_path: cleanScript,
+    manifest_path: writeManifest(cleanDir, '0.2.14'),
+    baseline_mtime_ms: fs.statSync(cleanScript).mtimeMs,
+    running_version: '0.2.14',
+  });
+  assert.equal(fresh.stale, false);
+  assert.equal(mcpDriftGate('hufu_submit_ticket', fresh), null, '无漂移时写入必须放行');
+
+  const prev = process.env.HUFU_ALLOW_STALE_MCP;
+  process.env.HUFU_ALLOW_STALE_MCP = '1';
+  try {
+    assert.equal(mcpDriftGate('hufu_submit_ticket', info), null, 'HUFU_ALLOW_STALE_MCP=1 时显式放行');
+  } finally {
+    if (prev === undefined) delete process.env.HUFU_ALLOW_STALE_MCP;
+    else process.env.HUFU_ALLOW_STALE_MCP = prev;
+  }
+});
+
+test('mcp drift: the repository itself is self-consistent at startup', () => {
+  const info = detectMcpDrift();
+  assert.equal(info.running_version, SERVER_VERSION);
+  assert.equal(info.mtime_changed, false, '入口脚本在进程运行期间不应变化');
+  assert.equal(info.stale, false, '仓库内 package.json 与 plugin.json 版本必须一致');
+});
+
+class McpTestClient {
+  private seq = 0;
+  private buf = Buffer.alloc(0);
+  private waiters = new Map<number, (msg: any) => void>();
+  private stderr = '';
+  readonly proc: ChildProcessWithoutNullStreams;
+
+  constructor(script: string, cwd: string, env: NodeJS.ProcessEnv) {
+    this.proc = spawn(process.execPath, [script], { cwd, env, stdio: ['pipe', 'pipe', 'pipe'], shell: false, windowsHide: true });
+    this.proc.stderr.on('data', (chunk: Buffer) => { this.stderr += chunk.toString('utf8'); });
+    this.proc.stdout.on('data', (chunk: Buffer) => {
+      this.buf = Buffer.concat([this.buf, chunk]);
+      for (;;) {
+        const nl = this.buf.indexOf('\n');
+        if (nl === -1) break;
+        const line = this.buf.subarray(0, nl).toString('utf8').trim();
+        this.buf = this.buf.subarray(nl + 1);
+        if (!line) continue;
+        const msg = JSON.parse(line);
+        const cb = this.waiters.get(msg.id);
+        if (cb) { this.waiters.delete(msg.id); cb(msg); }
+      }
+    });
+  }
+
+  request(method: string, params: unknown = {}): Promise<any> {
+    const id = ++this.seq;
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error(`RPC timeout: ${method}\n${this.stderr}`)), 20000);
+      this.waiters.set(id, (msg) => { clearTimeout(timer); resolve(msg); });
+      this.proc.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id, method, params })}\n`);
+    });
+  }
+
+  callTool(name: string, args: Record<string, unknown> = {}): Promise<any> {
+    return this.request('tools/call', { name, arguments: args });
+  }
+
+  async close(): Promise<void> {
+    this.proc.stdin.end();
+    await new Promise<void>((resolve) => {
+      const timer = setTimeout(() => { this.proc.kill(); resolve(); }, 5000);
+      this.proc.on('close', () => { clearTimeout(timer); resolve(); });
+    });
+  }
+}
+
+/** 在隔离目录里复制一份插件源码并拉起常驻 MCP 进程，再模拟磁盘侧升级。 */
+async function startResidentServer(mutate: (dir: string) => void, cwdOverride?: string): Promise<{ client: McpTestClient; dir: string }> {
+  const dir = tmpDir('hufu-drift-e2e-');
+  fs.cpSync(path.join(repoRoot, 'src'), path.join(dir, 'src'), { recursive: true, preserveTimestamps: true });
+  fs.writeFileSync(path.join(dir, 'package.json'), JSON.stringify({ name: 'hufu-agy', version: '9.9.9' }, null, 2));
+  writeManifest(dir, '9.9.9');
+  const dbDir = tmpDir('hufu-drift-db-');
+  const env: NodeJS.ProcessEnv = {
+    ...process.env,
+    HUFU_USER_CONFIG: path.join(dir, 'user-config.json'),
+    HUFU_DB_PATH: path.join(dbDir, 'hufu.sqlite'),
+  };
+  delete env.HUFU_ALLOW_STALE_MCP;
+  const client = new McpTestClient(path.join(dir, 'src', 'mcp-server.ts'), cwdOverride ?? dir, env);
+  await client.request('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'hufu-drift-test', version: '1.0.0' } });
+  mutate(dir);
+  return { client, dir };
+}
+
+test('mcp drift: resident MCP server brakes write tools after an on-disk upgrade but still serves the read-only board', async () => {
+  const { client } = await startResidentServer((dir) => writeManifest(dir, '9.9.10'));
+  try {
+    const write = await client.callTool('hufu_submit_ticket', { title: '漂移期写入' });
+    assert.equal(write.result.isError, true);
+    assert.match(write.result.content[0].text, /^reload_required: 插件磁盘已更新至 9\.9\.10，当前 MCP 进程仍为 9\.9\.9，请在 Customizations 中关闭并重新开启 hufu-agy 重载后再操作$/);
+    assert.equal(write.result.structuredContent.error, 'reload_required');
+    assert.equal(write.result.structuredContent.mcp_drift.stale, true);
+    assert.equal(write.result.structuredContent.mcp_drift.disk_version, '9.9.10');
+    assert.equal(write.result.structuredContent.mcp_drift.running_version, '9.9.9');
+
+    const board = await client.callTool('hufu_board_summary', {});
+    assert.notEqual(board.result.isError, true);
+    assert.match(board.result.content[0].text, /^⚠️ MCP 版本漂移：插件磁盘已更新至 9\.9\.10，当前 MCP 进程仍为 9\.9\.9/);
+    assert.equal(board.result.structuredContent.mcp_drift.stale, true);
+    assert.equal(board.result.structuredContent.mcp_drift.disk_version, '9.9.10');
+
+    const why = await client.callTool('hufu_why', { ticket_id: 'T1' });
+    assert.doesNotMatch(String(why.result?.content?.[0]?.text ?? ''), /reload_required/, '只读工具不得被漂移刹车拦截');
+  } finally {
+    await client.close();
+  }
+});
+
+test('mcp drift: the plugin manifest is resolved from the script location, never from the business cwd', async () => {
+  const workspace = tmpDir('hufu-drift-workspace-');
+  // 业务工作区里放一份同名 manifest，版本刻意不同：漂移自检绝不能采信它。
+  fs.writeFileSync(path.join(workspace, 'plugin.json'), JSON.stringify({ name: 'other-plugin', version: '0.0.1-bogus' }, null, 2));
+  const { client } = await startResidentServer((dir) => writeManifest(dir, '9.9.10'), workspace);
+  try {
+    const board = await client.callTool('hufu_board_summary', {});
+    assert.notEqual(board.result.isError, true);
+    assert.equal(board.result.structuredContent.mcp_drift.disk_version, '9.9.10', '必须读插件自身根目录的 manifest');
+    assert.notEqual(board.result.structuredContent.mcp_drift.disk_version, '0.0.1-bogus', '绝不能读业务 cwd 下的 manifest');
+    const write = await client.callTool('hufu_submit_ticket', { title: '漂移期写入' });
+    assert.equal(write.result.isError, true);
+    assert.match(String(write.result.content[0].text), /^reload_required: /);
+  } finally {
+    await client.close();
+  }
+});
+
+test('mcp drift: a rebuilt entry script on disk also trips the write brake', async () => {
+  const { client, dir } = await startResidentServer((root) => {
+    const entry = path.join(root, 'src', 'mcp-drift.ts');
+    const st = fs.statSync(entry);
+    const bumped = new Date(st.mtimeMs + 20_000);
+    fs.utimesSync(entry, bumped, bumped);
+  });
+  try {
+    const write = await client.callTool('hufu_set_campaign', { plan: { goal: '漂移期写入' } });
+    assert.equal(write.result.isError, true);
+    assert.match(write.result.content[0].text, /^reload_required: /);
+    assert.equal(write.result.structuredContent.mcp_drift.mtime_changed, true);
+    assert.equal(write.result.structuredContent.mcp_drift.stale, true);
+  } finally {
+    await client.close();
+  }
+  assert.ok(fs.existsSync(path.join(dir, 'src', 'mcp-drift.ts')));
+});

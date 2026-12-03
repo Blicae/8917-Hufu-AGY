@@ -10,6 +10,7 @@ import { type CardAnnotation, verifyApproveOverride, verifyCancelDead, decideCar
 import { bindMr, isExternalAutopilotLive, runCloseTicket, runGcPrune, runReconcile, runSubmitTicket, runSubmitWave, syncInflight } from './mcp-reconcile.ts';
 import { runAutopilot } from './autopilot.ts';
 import { type Ctx, FLYING, SERVER_VERSION, admissionCfgFor, admissionFor, boardSummary, clearKickPending, depsOf, detectCapabilities, docPreviewRel, ensureFreshHostHealth, enter, errRes, formatWhy, leave, maybeReloadConfig, okRes, openCtx, presentTicket, readDocPreview, readPanelHtml, redactEvents, setCampaign, snapshot, ticketDetail, unboundBoardSummary, unboundSnapshot, writeStateMd } from './mcp-snapshot.ts';
+import { detectMcpDrift, mcpDriftGate, type McpDriftInfo } from './mcp-drift.ts';
 
 export { detectCapabilities };
 
@@ -34,6 +35,18 @@ const TOOLS = [
   { name: 'hufu_ui_ticket_detail', description: '面板只读读取票据与 MR/CI 详情', inputSchema: { type: 'object', required: ['ticket_id'], properties: { ticket_id: S_OPT, workspace: S_OPT } }, _meta: APP_META },
   { name: 'hufu_ui_doc_preview', description: '面板只读预览当前工作区的 STATE.md 或 HANDOFF 交接文档（脱敏纯文本，不提供写入）', inputSchema: { type: 'object', required: ['doc'], properties: { doc: S_OPT, owner: S_OPT, workspace: S_OPT } }, _meta: APP_META },
 ];
+/** 面板顶部的醒目漂移提示：只读看板可继续看，写入已被拦截。 */
+const driftNoticeText = (info: McpDriftInfo): string => `⚠️ MCP 版本漂移：插件磁盘已更新至 ${info.disk_version ?? 'unknown'}，当前 MCP 进程仍为 ${info.running_version}，请在 Customizations 中关闭并重新开启 hufu-agy 重载后再操作（只读看板可继续查看，写入已被拦截）`;
+
+/** 把 mcp_drift 挂到 structuredContent 供面板消费；notice=true 时在文本顶部插入漂移横幅。 */
+function attachDrift(res: any, info: McpDriftInfo, notice = false): any {
+  const base = res && typeof res === 'object' ? res : {};
+  const first = Array.isArray(base.content) ? base.content[0] : undefined;
+  const text = typeof first?.text === 'string' ? first.text : '';
+  const body = base.structuredContent && typeof base.structuredContent === 'object' ? base.structuredContent : {};
+  return { ...base, content: [{ type: 'text', text: notice && info.stale ? `${driftNoticeText(info)}\n${text}` : text }], structuredContent: { ...body, mcp_drift: info } };
+}
+
 const uriToDir = (u: unknown): string | null => { if (typeof u !== 'string' || !u) return null; try { return u.startsWith('file:') ? fileURLToPath(u) : path.resolve(u); } catch { return null; } };
 
 function loadOrCreateUiToken(): string {
@@ -209,6 +222,10 @@ async function main(): Promise<void> {
         return { isError: true, content: [{ type: 'text', text: 'token_stale: MCP 服务已重启，请关闭并重新打开虎符面板' }], structuredContent: { error: 'token_stale', server_version: SERVER_VERSION } };
       }
     }
+    // 三方漂移自检：变更类工具在漂移期间刹车，只读工具继续放行。
+    const drift = detectMcpDrift();
+    const driftBlock = mcpDriftGate(name, drift);
+    if (driftBlock) return { isError: true, content: [{ type: 'text', text: driftBlock }], structuredContent: { error: 'reload_required', mcp_drift: drift } };
     let bound: Ctx | undefined;
     try {
       if (name === 'hufu_ui_doc_preview') {
@@ -265,21 +282,21 @@ async function main(): Promise<void> {
     } catch (e) { return errRes((e as Error).message); }
     const targetCtx = bound ?? holder.cur;
     if (isSelfPluginDir(targetCtx.cwd) && !pinnedRoot) {
-      if (name === 'hufu_ui_poll') return okRes(unboundSnapshot(listWorkspaceSummaries('')));
-      if (name === 'hufu_board_summary') return unboundBoardSummary(args, listWorkspaceSummaries(''));
+      if (name === 'hufu_ui_poll') return attachDrift(okRes(unboundSnapshot(listWorkspaceSummaries(''))), drift);
+      if (name === 'hufu_board_summary') return attachDrift(unboundBoardSummary(args, listWorkspaceSummaries('')), drift, true);
       if (name === 'hufu_ui_doc_preview' || name === 'hufu_ui_ticket_detail') return errRes('unknown_workspace');
       return errRes('unbound_workspace: pass local repo cwd or configure HUFU_CWD');
     }
     const c = enter(targetCtx); const flag = { mutated: false };
     try {
-      if (name === 'hufu_board_summary') return boardSummary(c, args, listWorkspaceSummaries(c.cwd));
+      if (name === 'hufu_board_summary') return attachDrift(boardSummary(c, args, listWorkspaceSummaries(c.cwd)), drift, true);
       if (name === 'hufu_ui_poll') {
         if (args.force === true && !isSelfPluginDir(c.cwd)) {
           await Promise.race([syncInflight(c).catch(() => {}), new Promise<void>((r) => setTimeout(r, 4000))]);
         } else {
           const st = setTimeout(() => void syncInflight(c), 0); st.unref?.();
         }
-        return okRes(snapshot(c, listWorkspaceSummaries(c.cwd)));
+        return attachDrift(okRes(snapshot(c, listWorkspaceSummaries(c.cwd))), drift);
       }
       if (name === 'hufu_ui_ticket_detail') return await ticketDetail(c, args);
       if (name === 'hufu_ui_doc_preview') {
