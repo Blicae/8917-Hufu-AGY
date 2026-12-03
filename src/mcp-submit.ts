@@ -385,6 +385,8 @@ async function persistSubmission(c: Ctx, items: PreparedTicket[], kind: SubmitKi
       if (!c.store.renewMetaLock('submit_lock', owner, 120_000)) return 'submit_busy: submit lock lost';
       const validation = validateSubmission(c.store, items, kind, true);
       if (validation) return validation;
+      const finalBudget = exceptionBudgetReached(c);
+      if (finalBudget) return finalBudget;
       for (const { record, prompt } of items) {
         if (prompt == null) continue;
         const saved = c.engine.savePromptExclusive(record.id, prompt, lockAtMs);

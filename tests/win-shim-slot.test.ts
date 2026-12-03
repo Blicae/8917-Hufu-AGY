@@ -104,7 +104,7 @@ test('resolveWinShim replays the npm 11 SET "VAR=%dp0%\\..." shim and the legacy
   assert.deepEqual(resolveWinShim(legacy, ['a', 'b']), { bin: process.execPath, args: [legacyEntry, 'a', 'b'] });
 
   const direct = path.join(legacyDir, 'direct.cmd');
-  fs.writeFileSync(direct, '"%~dp0\\node_modules\\demo-cli\\cli.mjs" %*\r\n');
+  fs.writeFileSync(direct, '"%~dp0node_modules\\demo-cli\\cli.mjs" %*\r\n');
   assert.deepEqual(resolveWinShim(direct, []), { bin: process.execPath, args: [legacyEntry] });
   const variable = path.join(legacyDir, 'variable.cmd');
   fs.writeFileSync(variable, 'SET "CLI_DIR=%~dp0\\node_modules\\demo-cli"\r\n"%CLI_DIR%\\cli.mjs" %*\r\n');
@@ -261,6 +261,27 @@ test('exception budget: unset limit never blocks; a reached budgets.max_open_car
   c.store.putTicket(ticket({ id: 'OPEN-2' }));
   c.store.putCard({ id: 'card:OPEN-2', ticket_id: 'OPEN-2', expected_revision: 1, kind: 'ask', title: '裁决', body: '继续？', options_json: null, decision: null, decided_at: null });
   assert.equal(isErr(await runSubmitTicket(c, { ...item('UNDER') }, flag)), false, 'below the limit must pass');
+});
+
+test('exception budget rechecks after automatic worktree creation before saving the ticket', async (t) => {
+  const { c } = workspace(t);
+  writeBudget(c, 1);
+  const originalEnsureWorktree = c.adapter.ensureWorktree;
+  c.adapter.ensureWorktree = async (_host: string, worktree: string) => {
+    c.store.putTicket(ticket({ id: 'OPEN-RACE' }));
+    c.store.putCard({ id: 'card:OPEN-RACE', ticket_id: 'OPEN-RACE', expected_revision: 1, kind: 'ask', title: '裁决', body: '继续？', options_json: null, decision: null, decided_at: null });
+    return { ok: true, worktree, created: false };
+  };
+  t.after(() => {
+    if (originalEnsureWorktree) c.adapter.ensureWorktree = originalEnsureWorktree;
+    else delete c.adapter.ensureWorktree;
+  });
+  const flag = { mutated: false };
+  const blocked = await runSubmitTicket(c, { id: 'RACE', title: 'RACE', branch: 'test/race', base_sha: BASE }, flag);
+  assert.equal(isErr(blocked), true);
+  assert.match(text(blocked), /^exception_budget_reached: 未决裁决卡 1 张已达上限 1（本仓 1）/);
+  assert.equal(c.store.getTicket('RACE'), undefined, 'a card opened during worktree creation must block the final save');
+  assert.equal(flag.mutated, false);
 });
 
 test('exception budget counts open cards of other recent workspaces read-only and never throws on bad input', async (t) => {
