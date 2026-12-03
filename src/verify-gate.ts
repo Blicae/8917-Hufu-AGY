@@ -113,6 +113,14 @@ const VERIFY_ADD_GRACE_MS = 1_500;
 export const VERIFY_PATCH_OP_TIMEOUT_MS = 1_100_000;
 /** verify-patch 只判范围（无校验命令）：一次 git diff 加 ssh 连接余量。 */
 export const VERIFY_SCOPE_TIMEOUT_MS = 90_000;
+/** 净室命令输出只留在内存里给护栏比对，不写进回执、也不进 SQLite。 */
+const CLEAN_ROOM_OUTPUT_MAX = 262_144;
+const cleanRoomOutputs = new Map<string, string>();
+const noteCleanRoomOutput = (worktree: string, headSha: string, output: string): void => {
+  cleanRoomOutputs.set(`${normWtKey(worktree)}|${headSha}`, output.slice(0, CLEAN_ROOM_OUTPUT_MAX));
+  while (cleanRoomOutputs.size > 32) { const oldest = cleanRoomOutputs.keys().next().value; if (oldest === undefined) break; cleanRoomOutputs.delete(oldest); }
+};
+export const cleanRoomOutput = (worktree: string, headSha: string): string | undefined => cleanRoomOutputs.get(`${normWtKey(worktree)}|${headSha}`);
 /** 引擎交给净室/远端校验的剩余预算：无截止时间取 op 上限，有 deadlineMs 时绝不超过剩余部分（与逐条命令旧路径同一口径）。 */
 export const verifyPatchBudgetMs = (deadlineMs: number | undefined, now = Date.now()): number => Math.min(VERIFY_PATCH_OP_TIMEOUT_MS, deadlineMs ? deadlineMs - now : Infinity);
 /** W0 共享接口固定 6 参；门禁经此扩展类型把剩余预算作为第 7 参传给 adapter（旧桩适配器忽略即可）。 */
@@ -121,7 +129,7 @@ export type VerifyPatchCall = (host: string, worktree: string, baseSha: Sha40, h
 const SCOPE_ONLY_TRIGGER: string[][] = [[]];
 
 /** verifyPatch 的完整回执：`code` / `outside` / `command` 供门禁分流到越界或校验失败反馈；`budget_exhausted` 表示耗尽的是引擎截止预算而非票据问题。 */
-export type VerifyPatchDetail = VerifyPatchResult & { code?: 'scope_violation'; outside?: string[]; allowed_files?: string[]; command?: string[]; budget_exhausted?: boolean };
+export type VerifyPatchDetail = VerifyPatchResult & { code?: 'scope_violation'; outside?: string[]; allowed_files?: string[]; command?: string[]; budget_exhausted?: boolean; verify_output?: string; files?: string[]; diff?: string };
 const verifyPatchFail = (summary: string, extra: Record<string, unknown> = {}): VerifyPatchDetail => ({ ok: false, exit_code: 1, summary, ...extra });
 const budgetExhausted = (): VerifyPatchDetail => verifyPatchFail('verify_patch: verify budget exhausted', { budget_exhausted: true });
 const parseJsonObject = (text: string): Record<string, unknown> | null => { try { const v = JSON.parse(text.trim()) as unknown; return v && typeof v === 'object' && !Array.isArray(v) ? v as Record<string, unknown> : null; } catch { return null; } };
@@ -140,6 +148,9 @@ export function verifyPatchResponse(run: RunResult): VerifyPatchDetail {
     ...(doc.budget_exhausted === true ? { budget_exhausted: true } : {}),
     ...(doc.code === 'scope_violation' ? { code: 'scope_violation' as const, outside: stringList(doc.outside), allowed_files: stringList(doc.allowed_files) } : {}),
     ...(Array.isArray(doc.command) ? { command: stringList(doc.command) } : {}),
+    ...(typeof doc.verify_output === 'string' ? { verify_output: doc.verify_output.slice(0, CLEAN_ROOM_OUTPUT_MAX) } : {}),
+    ...(Array.isArray(doc.files) ? { files: stringList(doc.files) } : {}),
+    ...(typeof doc.diff === 'string' ? { diff: doc.diff.slice(0, CLEAN_ROOM_OUTPUT_MAX) } : {}),
   };
 }
 
@@ -153,6 +164,7 @@ export interface VerifyBudget { timeoutMs?: number }
 /** 顺序执行校验命令：任一命令非零退出或触发断言计数不变量即判失败，并带回失败命令与用例计数留痕；每条命令的时限取 120s 与剩余预算的较小者，预算耗尽即止。 */
 async function runInvariantCommands(cwd: string, commands: readonly string[][], deadline: number): Promise<VerifyPatchDetail> {
   let run = 0, skipped = 0, counted = false;
+  const outputs: string[] = [];
   for (const argv of commands) {
     const left = Math.floor(deadline - Date.now());
     if (left <= 0) return budgetExhausted();
@@ -160,11 +172,12 @@ async function runInvariantCommands(cwd: string, commands: readonly string[][], 
     // 时限被预算压短后掐断：耗尽的是引擎截止时间，不是票据问题。
     if (!hit.ok && hit.timedOut && left < VERIFY_CMD_TIMEOUT_MS) return budgetExhausted();
     if (!hit.ok) return verifyPatchFail(summarizeVerifyFailure(hit.output), { exit_code: hit.code ?? 1, command: [...argv] });
+    outputs.push(hit.output);
     const inv = parseTestAssertionInvariant(argv, hit.output);
     if (inv?.fail) return { ok: false, exit_code: 0, summary: inv.fail, assertions_run: inv.run, assertions_skipped: inv.skipped, command: [...argv] };
     if (inv) { run += inv.run; skipped += inv.skipped; counted = true; }
   }
-  return { ok: true, exit_code: 0, summary: 'verify_patch: ok', ...(counted ? { assertions_run: run, assertions_skipped: skipped } : {}) };
+  return { ok: true, exit_code: 0, summary: 'verify_patch: ok', ...(counted ? { assertions_run: run, assertions_skipped: skipped } : {}), verify_output: outputs.join('\n').slice(0, CLEAN_ROOM_OUTPUT_MAX) };
 }
 
 type VerifyGitFn = VerifyGitPort['git'];
@@ -230,6 +243,9 @@ export async function replayVerifyPatch(port: VerifyGitPort, worktree: string, b
     const list = created ? await safeGit(['worktree', 'list', '--porcelain']) : null;
     result = { ...result, verifier_cleaned: settled !== 'pending' && !fs.existsSync(verifier) && (!created || (list?.code === 0 && !parseWtEntry(list.stdout, verifier).registered)) };
   }
+  // 公开回执不带长输出（既有断言按字段全等）；成功时的净室输出只进内存，供护栏读取。
+  if (result.ok && typeof result.verify_output === 'string') noteCleanRoomOutput(worktree, headSha, result.verify_output);
+  delete result.verify_output;
   return result;
 }
 

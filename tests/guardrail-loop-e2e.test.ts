@@ -9,7 +9,8 @@ import { attestCapsuleFitness, capsuleContentDigest, ensureCapsuleKeyPair } from
 import { errorFingerprint, type GuardrailRule } from '../src/guardrails.ts';
 import { HufuEngine } from '../src/engine.ts';
 import { decideCardAction } from '../src/mcp-cards.ts';
-import { reviewTriggerReady } from '../src/mcp-reconcile.ts';
+import { implDispatchArmed, reviewTriggerReady } from '../src/mcp-reconcile.ts';
+import { replayVerifyPatch, type VerifyGitPort } from '../src/verify-gate.ts';
 import { defaultSshExec, runSshOp, type SshExecFn } from '../src/ssh-runner.ts';
 import { HufuStore } from '../src/store.ts';
 import type { DispatchObservation, DispatchRequest, RunnerAdapter, TicketRecord, WorkflowConfig } from '../src/types.ts';
@@ -53,6 +54,18 @@ function ensureRemoteWorker(): void {
   if (!fs.existsSync(path.join(process.cwd(), 'dist', 'remote-worker.mjs'))) execFileSync(process.execPath, ['scripts/build.ts'], { stdio: 'ignore', shell: false, windowsHide: true });
 }
 /** 把 ssh 命令行里的 Node 引导器交给本机 node 执行、stdin 原样转发，模拟一台远端执行机。 */
+/** 净室 git：非零退出不抛，把 stdout/stderr 交回裁判。 */
+const gitPort = (): VerifyGitPort => ({
+  async git(cwd, args) {
+    try {
+      return { code: 0, stdout: execFileSync('git', ['-c', 'safe.directory=*', '-C', cwd, ...args], { encoding: 'utf8', shell: false, windowsHide: true, env: { ...process.env, GIT_TERMINAL_PROMPT: '0' } }), stderr: '' };
+    } catch (e) {
+      const err = e as { status?: number | null; stdout?: unknown; stderr?: unknown };
+      return { code: typeof err.status === 'number' ? err.status : 1, stdout: String(err.stdout ?? ''), stderr: String(err.stderr ?? '') };
+    }
+  },
+  async linkDeps() {},
+});
 const localNodeExec: SshExecFn = async (_bin, args, opts) => {
   const match = (args.at(-1) ?? '').match(/^node --input-type=module -e "([\s\S]+)"$/);
   assert.ok(match?.[1], `unexpected Node bootstrap: ${args.at(-1)}`);
@@ -133,7 +146,9 @@ test('observation mode lets the ticket through to review and only records the ad
   const busy = w.engine.blank(w.store.getTicket('T-REVIEW-BUSY')!, 'review', 'gemini', 'gemini');
   w.store.insertDispatch(busy);
   assert.equal((await w.engine.beginReviews('T-ADVISE')).reason, 'max_concurrency_reached');
-  assert.equal(reviewTriggerReady({ store: w.store } as Parameters<typeof reviewTriggerReady>[0], w.store.getTicket('T-ADVISE')!), true);
+  const adviseCtx = { store: w.store, engine: w.engine } as Parameters<typeof reviewTriggerReady>[0];
+  assert.equal(reviewTriggerReady(adviseCtx, w.store.getTicket('T-ADVISE')!), true);
+  assert.equal(implDispatchArmed(adviseCtx, w.store.getTicket('T-ADVISE')!), false);
   w.store.finishDispatch(busy.dispatch_id, 'pass', null, 0, null);
   const begun = await w.engine.beginReviews('T-ADVISE');
   assert.equal(begun.ok, true, begun.reason);
@@ -207,6 +222,63 @@ test('authorized enforce consumes successful verify output and SSH diff facts', 
   await v.implRound('T-SSH-DIFF');
   assert.equal((await v.engine.beginReviews('T-SSH-DIFF')).reason, 'guardrail:gate:no-dangerous-call');
   assert.match(String(v.events('T-SSH-DIFF', 'guardrail_decision')[0]!.payload.reason), /dangerous_call/);
+});
+
+test('authorized enforce blocks clean-room index output that the committed worktree does not show', async (t) => {
+  const w = workspace(t, (adapter) => {
+    adapter.verifyPatch = (host, worktree, baseSha, headSha, allowedFiles, commands) => host === 'local'
+      ? replayVerifyPatch(gitPort(), worktree, baseSha, headSha, allowedFiles, commands) : Promise.resolve(null);
+  });
+  const outputRule: GuardrailRule = { schema_version: 1, gate_id: 'gate:cached-name', phase: 'pre_review', mode: 'enforce', predicate: 'verify_output_regex_forbid', regex: 'leak\\.ts' };
+  armEnforce(w.root, capsule('cap_cleanroom001', outputRule));
+  w.ticket('T-CLEAN-ROOM', { allowed_files: ['src/leak.ts'], verify_commands: [['git', 'diff', '--cached', '--name-only']] });
+  w.commit('leak.ts', 'export const leak = 1;\n');
+  await w.implRound('T-CLEAN-ROOM');
+  assert.equal(git(w.repo, ['diff', '--cached', '--name-only']), '');
+  assert.equal((await w.engine.beginReviews('T-CLEAN-ROOM')).reason, 'guardrail:gate:cached-name');
+  assert.match(String(w.events('T-CLEAN-ROOM', 'guardrail_decision')[0]!.payload.reason), /leak\.ts/);
+});
+
+test('a confirmed verify-output hit and a confirmed SSH diff hit both count as verified saves once the fix passes review', async (t) => {
+  const w = workspace(t, (adapter) => {
+    adapter.verifyPatch = (host, worktree, baseSha, headSha, allowedFiles, commands) => host === 'local'
+      ? replayVerifyPatch(gitPort(), worktree, baseSha, headSha, allowedFiles, commands) : Promise.resolve(null);
+  });
+  const outputRule: GuardrailRule = { schema_version: 1, gate_id: 'gate:verify-output', phase: 'pre_review', mode: 'advisory', predicate: 'verify_output_regex_forbid', regex: 'forbidden diagnostic' };
+  const file = saveCapsule(capsule('cap_outputsave01', outputRule), w.root);
+  w.ticket('T-OUTPUT-SAVE', { allowed_files: ['src/mark.ts'], verify_commands: [[process.execPath, '-e', "process.stdout.write(require('fs').readFileSync('src/mark.ts','utf8'))"]] });
+  w.commit('mark.ts', 'forbidden diagnostic\n');
+  await w.implRound('T-OUTPUT-SAVE');
+  assert.equal((await w.engine.beginReviews('T-OUTPUT-SAVE')).ok, true);
+  await w.engine.submitReview('T-OUTPUT-SAVE', 'gemini', 'fail', w.head(), w.openReview('T-OUTPUT-SAVE'), 'gate:verify-output：forbidden diagnostic 必须消失');
+  assert.equal(readCapsule(file)!.fitness.verified_saves, 3);
+  w.commit('mark.ts', 'export const mark = 1;\n');
+  await w.implRound('T-OUTPUT-SAVE');
+  assert.equal((await w.engine.beginReviews('T-OUTPUT-SAVE')).ok, true);
+  await w.engine.submitReview('T-OUTPUT-SAVE', 'gemini', 'pass', w.head(), w.openReview('T-OUTPUT-SAVE'));
+  assert.equal(readCapsule(file)!.fitness.verified_saves, 4);
+  assert.deepEqual(w.events('T-OUTPUT-SAVE', 'guardrail_outcome').map((e) => e.payload.result), ['verified_save']);
+
+  ensureRemoteWorker();
+  const v = workspace(t, (adapter, dir) => {
+    const remote = { sshHosts: { box: { ssh_host: 'compute.example.test', runs_dir: path.join(dir, 'remote-runs'), worktrees_root: path.join(dir, 'remote-wt'), repo_dir: path.join(dir, 'repo') } } };
+    Object.assign(adapter, {
+      runner: async (op: string, payload: Record<string, unknown>) => { const run = await runSshOp(op, payload, remote, localNodeExec); return { code: run.code, stdout: JSON.stringify(run.out), stderr: '' }; },
+      verifyPatch: async () => null,
+    });
+  });
+  const sshFile = saveCapsule(capsule('cap_sshdiffsave1', diffRule('advisory')), v.root);
+  v.ticket('T-SSH-SAVE', { host: 'box', allowed_files: ['src/bad.ts'], verify_commands: [[process.execPath, '--version']] });
+  v.commit('bad.ts', 'export const bad = dangerous_call(1);\n');
+  await v.implRound('T-SSH-SAVE');
+  assert.equal((await v.engine.beginReviews('T-SSH-SAVE')).ok, true);
+  await v.engine.submitReview('T-SSH-SAVE', 'gemini', 'fail', v.head(), v.openReview('T-SSH-SAVE'), 'gate:no-dangerous-call：dangerous_call 必须移除');
+  v.commit('bad.ts', 'export const bad = safe_call(1);\n');
+  await v.implRound('T-SSH-SAVE');
+  assert.equal((await v.engine.beginReviews('T-SSH-SAVE')).ok, true);
+  await v.engine.submitReview('T-SSH-SAVE', 'gemini', 'pass', v.head(), v.openReview('T-SSH-SAVE'));
+  assert.equal(readCapsule(sshFile)!.fitness.verified_saves, 4);
+  assert.deepEqual(v.events('T-SSH-SAVE', 'guardrail_outcome').map((e) => e.payload.result), ['verified_save']);
 });
 
 test('authorized enforce blocks before review, returns the ticket to coding once, then parks idempotently', async (t) => {

@@ -9,7 +9,7 @@ import { errorFingerprint, evaluateGuardrail, recordGuardrailOutcome, type Guard
 import type { HufuStore } from './store.ts';
 import { isSha40, normalizeFamilyName, type CardRecord, type DispatchRecord, type DispatchObservation, type GcRecord, type RunnerAdapter, type Sha40, type TicketRecord, type VerifyPatchResult, type WorkflowConfig } from './types.ts';
 import { normWtKey } from './workspace.ts';
-import { BOOT_ID, pendingLines, redactAuditText, runVerifyCommand, VERIFY_PATCH_OP_TIMEOUT_MS, verifyPatchBudgetMs, verifyPatchResponse, type EngineGates } from './verify-gate.ts';
+import { BOOT_ID, cleanRoomOutput, pendingLines, redactAuditText, runVerifyCommand, VERIFY_PATCH_OP_TIMEOUT_MS, verifyPatchBudgetMs, verifyPatchResponse, type EngineGates, type VerifyPatchDetail } from './verify-gate.ts';
 import { buildArbitrationPrompt, buildEscalationChart, isHardRedlineBlocked, stopEscalationArbitration } from './runbook.ts';
 
 /** 合入审批与终态收尾所需的引擎切面：只暴露这些职责真正用到的成员，`engine.ts` 以绑定闭包的方式提供。 */
@@ -351,23 +351,38 @@ export class GuardrailRuntime {
     return exclude_family ? { fingerprint: last.fingerprint, revisions, exclude_family } : null;
   }
 
-  /** 审前事实的远端入口：适配器带底层 runner 时带 `guardrail_facts` 直取真实回执（变更文件、diff、校验输出）并暂存；没有 runner 的桩适配器原样调用，不带事实。 */
+  /** 审前事实入口：远端带 `guardrail_facts` 取回执；本地净室输出由 `replayVerifyPatch` 留在内存。两路都按 HEAD 保留到结局回写，不在求值后丢掉。 */
   wrapVerifyPatch(adapter: RunnerAdapter, store: HufuStore): void {
     const original = (adapter.verifyPatch as VerifyCall | undefined)?.bind(adapter);
+    if (!original) return;
     const runner = (adapter as unknown as { runner?: UnderlyingRunner }).runner?.bind(adapter);
-    if (!original || !runner) return;
     const wrapped: VerifyCall = async (host, worktree, baseSha, headSha, allowedFiles, verifyCommands, opts = {}) => {
-      if (host === 'local') return original(host, worktree, baseSha, headSha, allowedFiles, verifyCommands, opts);
       const timeoutMs = opts.timeoutMs && opts.timeoutMs > 0 ? Math.min(VERIFY_PATCH_OP_TIMEOUT_MS, Math.floor(opts.timeoutMs)) : undefined;
-      const run = await runner('verify-patch', { host, worktree, base_sha: baseSha, head_sha: headSha, allowed_files: allowedFiles, verify_commands: verifyCommands, ...(timeoutMs ? { timeout_ms: timeoutMs } : {}), guardrail_facts: true }, undefined, timeoutMs);
-      const detail = verifyPatchResponse(run), doc = payloadOf(run.stdout);
-      if (detail.ok && this.wantsFacts(store, host, worktree, headSha)) this.remoteFacts.set(`${host}|${normWtKey(worktree)}|${headSha}`, {
-        verify_output: typeof doc.verify_output === 'string' ? doc.verify_output : undefined,
-        files: Array.isArray(doc.files) ? doc.files.map(String) : undefined, diff: typeof doc.diff === 'string' ? doc.diff : undefined,
-      });
+      const detail: VerifyPatchDetail | null = host !== 'local' && runner
+        ? verifyPatchResponse(await runner('verify-patch', { host, worktree, base_sha: baseSha, head_sha: headSha, allowed_files: allowedFiles, verify_commands: verifyCommands, ...(timeoutMs ? { timeout_ms: timeoutMs } : {}), guardrail_facts: true }, undefined, timeoutMs))
+        : await original(host, worktree, baseSha, headSha, allowedFiles, verifyCommands, opts) as VerifyPatchDetail | null;
+      this.keepFacts(store, host, worktree, headSha, detail);
       return detail;
     };
     adapter.verifyPatch = wrapped;
+  }
+
+  /** 按 `host|worktree|head` 留下脱敏前的内存事实。只在本次注入了审前规则时保留，避免无护栏的票堆积 diff。 */
+  private keepFacts(store: HufuStore, host: string, worktree: string, headSha: string, detail: VerifyPatchDetail | null): void {
+    if (!detail?.ok || !this.wantsFacts(store, host, worktree, headSha)) return;
+    const room = host === 'local' ? cleanRoomOutput(worktree, headSha) : undefined;
+    const verify_output = typeof detail.verify_output === 'string' ? detail.verify_output : room;
+    const files = Array.isArray(detail.files) ? detail.files.map(String) : undefined;
+    const diff = typeof detail.diff === 'string' ? detail.diff : undefined;
+    if (verify_output === undefined && !files && diff === undefined) return;
+    const key = `${host}|${normWtKey(worktree)}|${headSha}`;
+    const prev = this.remoteFacts.get(key) ?? {};
+    this.remoteFacts.set(key, {
+      ...prev,
+      ...(verify_output !== undefined ? { verify_output: verify_output.slice(0, MAX_DIFF_CHARS) } : {}),
+      ...(files ? { files } : {}),
+      ...(diff !== undefined ? { diff: diff.slice(0, MAX_DIFF_CHARS) } : {}),
+    });
   }
 
   /** 该工作树的票据是否注入过带审前规则的残页（归因按产出当前 HEAD 的派发；审前时票面 head_sha 尚未落，只按工作树找票）：没有就不必为护栏多取一分事实。 */
@@ -376,26 +391,29 @@ export class GuardrailRuntime {
     return rows.some(({ id }) => this.injectedCapsules(store, store.getTicket(id)!, headSha).some((c) => c.guardrail?.phase === 'pre_review'));
   }
 
-  /** 审前评估用的真实事实。远端取校验门暂存的回执；本地的变更文件与 diff 由 context 现读 Git，校验输出只在本次注入含 `verify_output_regex_forbid` 规则时于实现工作树复跑取得（复跑不改变净室结论，失败只是拿不到输出）。 */
+  /** 审前评估用的真实事实。远端与本地净室回执按 HEAD 保留（结局回写还要看修复后的 HEAD）。没有净室回执时，才在实现工作树补跑一次输出规则需要的命令。 */
   async preReviewFacts(store: HufuStore, t: TicketRecord, headSha: string, deadlineMs?: number): Promise<PreReviewFacts> {
     const verified = Boolean(t.verify_commands?.length);
-    if (t.host !== 'local') {
-      const cached = this.remoteFacts.get(`${t.host}|${normWtKey(t.worktree)}|${headSha}`);
-      this.remoteFacts.delete(`${t.host}|${normWtKey(t.worktree)}|${headSha}`);
-      return { head_sha: headSha, verified, ...cached };
+    const key = `${t.host}|${normWtKey(t.worktree)}|${headSha}`;
+    const kept: Omit<PreReviewFacts, 'head_sha' | 'verified'> = { ...(this.remoteFacts.get(key) ?? {}) };
+    if (t.host === 'local' && kept.verify_output === undefined) {
+      const room = cleanRoomOutput(t.worktree, headSha);
+      if (room !== undefined) kept.verify_output = room.slice(0, MAX_DIFF_CHARS);
     }
-    const facts: PreReviewFacts = { head_sha: headSha, verified };
-    if (!verified || !this.injectedCapsules(store, t, headSha).some((c) => c.guardrail?.predicate === 'verify_output_regex_forbid')) return facts;
+    if (kept.verify_output !== undefined || kept.diff !== undefined || kept.files) this.remoteFacts.set(key, kept);
+    const needsOutput = t.host === 'local' && verified && kept.verify_output === undefined && this.injectedCapsules(store, t, headSha).some((c) => c.guardrail?.predicate === 'verify_output_regex_forbid');
+    if (!needsOutput) return { head_sha: headSha, verified, ...kept };
     const outputs: string[] = [];
     for (const argv of t.verify_commands!) {
       const budget = verifyPatchBudgetMs(deadlineMs);
-      if (budget <= 0) return facts;
+      if (budget <= 0) return { head_sha: headSha, verified, ...kept };
       const hit = await runVerifyCommand(t.worktree, argv, Math.min(120_000, budget));
-      if (!hit.ok) return facts;
+      if (!hit.ok) return { head_sha: headSha, verified, ...kept };
       outputs.push(hit.output);
     }
-    facts.verify_output = outputs.join('\n').slice(0, MAX_DIFF_CHARS);
-    return facts;
+    kept.verify_output = outputs.join('\n').slice(0, MAX_DIFF_CHARS);
+    this.remoteFacts.set(key, kept);
+    return { head_sha: headSha, verified, ...kept };
   }
 
   preReview(t: TicketRecord, store: HufuStore, audit: GuardrailAudit, facts: PreReviewFacts): { blocked?: GuardrailDecision } {
@@ -490,11 +508,20 @@ export class GuardrailRuntime {
     return text.includes(row.gate_id.toLowerCase()) || text.includes(row.capsule_id.toLowerCase());
   }
 
+  /** 修复后的 HEAD 过审时用的事实：本地 diff 仍现读 Git；校验输出与远端 diff 用审前留下的那一份，缺了就不能把「没看到」当成已修复。 */
+  private factsOf(t: TicketRecord, headSha: string): PreReviewFacts {
+    const key = `${t.host}|${normWtKey(t.worktree)}|${headSha}`;
+    const kept = this.remoteFacts.get(key);
+    const room = t.host === 'local' && kept?.verify_output === undefined ? cleanRoomOutput(t.worktree, headSha) : undefined;
+    return { head_sha: headSha, verified: true, ...kept, ...(room !== undefined ? { verify_output: room.slice(0, MAX_DIFF_CHARS) } : {}) };
+  }
+
   private resolvedAt(store: HufuStore, ticketId: string, row: DecisionRow, headSha: string): boolean {
     const t = store.getTicket(ticketId), capsule = readCapsule(row.file), rule = capsule?.guardrail;
     if (!t || !rule || rule.phase !== 'pre_review' || rule.gate_id !== row.gate_id) return false;
-    if (rule.predicate === 'verify_output_regex_forbid') return false;
-    const current = this.context(t, store, { head_sha: headSha, verified: true });
+    const facts = this.factsOf(t, headSha);
+    if (rule.predicate === 'verify_output_regex_forbid' && facts.verify_output === undefined) return false;
+    const current = this.context(t, store, facts);
     if (rule.predicate === 'diff_regex_forbid' && current.gitUnavailable) return false;
     return evaluateGuardrail(rule, current.context).action === 'allow';
   }
