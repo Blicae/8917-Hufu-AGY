@@ -289,7 +289,7 @@ test('replayVerifyPatch replays only the allowed patch into a detached clean roo
   assert.equal(worktreeCount(repo), 1);
 
   // 空白名单等价于不限制：整段补丁重放；白名单内的删除同样重放。
-  const unrestricted = await verify(wide, [], [guard([[`${read('README.md')} === 'base\\nmore\\n'`, 'unrestricted replay carries every change']])]);
+  const unrestricted = await verify(wide, [], [guard([[`${read('README.md')}.replace(/\\r\\n/g, '\\n') === 'base\\nmore\\n'`, 'unrestricted replay carries every change']])]);
   assert.equal(unrestricted?.ok, true);
   fs.rmSync(path.join(repo, 'src', 'ok.ts'));
   const deleted = commitAll(repo, 'delete');

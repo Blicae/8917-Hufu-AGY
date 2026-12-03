@@ -27,7 +27,7 @@ const FIXTURE_FAMILIES: Record<string, string> = {
 };
 
 function tmp(): string {
-  return fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'hufu-t1-')));
+  return fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'hufu-t1-')));
 }
 function ticket(p: Partial<TicketRecord> = {}): TicketRecord {
   return {
