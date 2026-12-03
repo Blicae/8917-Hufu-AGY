@@ -267,8 +267,6 @@ test('ready tickets check immediately, auto-publish once per reviewed SHA and pr
     c.store.saveTicket({ ...good, state: 'ready_to_merge' });
     assert.equal(await mrAutopublish.reconcileReadyTicketMrs(c, hooks), true);
     assert.equal(c.store.getTicket(good.id)?.mr_iid, 42);
-    const goodClaim = c.store.getMetaJson(`auto_publish_mr_attempt:${JSON.stringify([good.id, good.revision, reviewedSha])}`);
-    assert.equal(typeof (goodClaim as { at?: unknown })?.at, 'number');
     assert.deepEqual(findCalls, [good.branch, good.branch]);
     assert.ok(c.store.why(good.id).some((entry) => entry.event_type === 'auto_publish_mr' && entry.summary === '#42'));
     c.store.putTicket(denied);
@@ -276,10 +274,9 @@ test('ready tickets check immediately, auto-publish once per reviewed SHA and pr
     assert.equal(c.store.getTicket(denied.id)?.state, 'ready_to_merge');
     assert.equal(c.store.getTicket(denied.id)?.mr_iid, null);
     c.mrLookupAt?.clear();
-    assert.equal(await mrAutopublish.reconcileReadyTicketMrs(c, hooks), true);
-    assert.deepEqual(publishCalls, [good.branch, denied.branch, denied.branch]);
-    assert.equal(c.store.getMetaJson(`auto_publish_mr_attempt:${JSON.stringify([denied.id, denied.revision, reviewedSha])}`), null);
-    assert.deepEqual(events, ['auto_publish_skip/push_auth: git push, then hufu_bind_mr', 'auto_publish_skip/push_auth: git push, then hufu_bind_mr']);
+    assert.equal(await mrAutopublish.reconcileReadyTicketMrs(c, hooks), false);
+    assert.deepEqual(publishCalls, [good.branch, denied.branch]);
+    assert.deepEqual(events, ['auto_publish_skip/push_auth: git push, then hufu_bind_mr']);
   } finally { c.store.db.close(); }
 });
 
@@ -550,17 +547,15 @@ test('a transient catch-up failure releases its claim and the same reviewed SHA 
   });
 });
 
-test('a push that leaves the bound MR behind is rechecked with backoff without a permanent skip marker', async (t) => {
+test('a push that leaves the bound MR behind is never recorded as a catch-up and is retried', async (t) => {
   await catchUpFixture(t, { auto_publish_mr: true }, async ({ c, pushes, hooks, pushed }) => {
     c.store.putTicket(boundTicket('T-lag', 7));
-    let probes = 0;
     // git push 回执成功，但 tracker 侧 MR 源提交没有跟上。
-    t.mock.method(c.adapter, 'probeTracker', async (_project: string, iid: number) => { probes++; return { schema_version: 1, project: github.project, kind: 'github', iid, url: `https://github.com/${github.project}/pull/${iid}`, forked: false, state: 'opened', source_sha: behindSha, result_sha: null, target_tip: null, ci_state: 'unknown', ci_head_sha: null, source_branch: 'hufu/T-lag', target_branch: 'main' }; });
-    assert.equal(await mrAutopublish.reconcileReadyTicketMrs(c, hooks), false);
+    t.mock.method(c.adapter, 'probeTracker', async (_project: string, iid: number) => ({ schema_version: 1, project: github.project, kind: 'github', iid, url: `https://github.com/${github.project}/pull/${iid}`, forked: false, state: 'opened', source_sha: behindSha, result_sha: null, target_tip: null, ci_state: 'unknown', ci_head_sha: null, source_branch: 'hufu/T-lag', target_branch: 'main' }));
+    assert.equal(await mrAutopublish.reconcileReadyTicketMrs(c, hooks), true);
     assert.equal(pushes.length, 1);
-    assert.equal(probes, 4);
-    assert.equal(c.store.why('T-lag').some((e) => e.event_type === 'auto_publish_mr' || e.event_type === 'auto_publish_skip'), false);
-    assert.equal(c.store.getMetaJson(`auto_catchup_mr_attempt:${JSON.stringify(['T-lag', 1, reviewedSha, behindSha])}`), null);
+    assert.equal(c.store.why('T-lag').some((e) => e.event_type === 'auto_publish_mr'), false);
+    assert.ok(c.store.why('T-lag').some((e) => e.event_type === 'auto_publish_skip' && e.summary === 'catchup_unconfirmed: #7 source cccccccc != reviewed'));
     assert.equal(pushed.size, 1);
   });
 });
