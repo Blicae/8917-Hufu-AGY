@@ -407,14 +407,67 @@ export function normalizeRepoPath(raw: unknown): string | null {
   const out = parts.join('/');
   return out && out.length <= 512 ? out : null;
 }
-/** 精确路径，或作为目录前缀（`src` 与 `src/` 都覆盖 `src/...`，不覆盖 `src2`）。 */
+export function hasUnsupportedAllowedGlob(raw: string): boolean {
+  const pattern = normalizeRepoPath(raw) ?? raw.trim();
+  return /[?\[\]{}]/.test(pattern) || pattern.startsWith('!') || pattern.startsWith('*');
+}
+
+const isAllowedGlob = (pattern: string): boolean => pattern.includes('*') && !hasUnsupportedAllowedGlob(pattern);
+
+/** 两个模式的状态对各访问一次。通配符可跳过自身，也可消费对方的一个字符或路径段。 */
+function globIntersects(
+  left: string | readonly (string | null)[], right: string | readonly (string | null)[],
+  leftStar: string | null, rightStar: string | null, compatible: (a: string, b: string) => boolean,
+): boolean {
+  let row = new Uint8Array(right.length + 1), next = new Uint8Array(right.length + 1);
+  row[0] = 1;
+  for (let i = 0; i <= left.length; i += 1) {
+    const a = left[i], aStar = a === leftStar;
+    next.fill(0);
+    for (let j = 0; j <= right.length; j += 1) {
+      if (!row[j]) continue;
+      const b = right[j], bStar = b === rightStar;
+      if (aStar) next[j] = 1;
+      if (bStar) row[j + 1] = 1;
+      if (a === undefined || b === undefined) continue;
+      if (aStar) row[j + 1] = 1;
+      else if (bStar) next[j] = 1;
+      else if (a !== null && b !== null && compatible(a, b)) next[j + 1] = 1;
+    }
+    if (i === left.length) return row[right.length] === 1;
+    [row, next] = [next, row];
+  }
+  return false;
+}
+
+function allowedPathSegments(pattern: string, glob: boolean): Array<string | null> {
+  const segments = pattern.split('/');
+  return glob ? segments.map((s) => s === '**' ? null : s) : [...segments, null];
+}
+
+function segmentIntersects(a: string, b: string, aGlob: boolean, bGlob: boolean): boolean {
+  const aStar = aGlob && a.includes('*') ? '*' : null, bStar = bGlob && b.includes('*') ? '*' : null;
+  return a === b || ((aStar !== null || bStar !== null) && globIntersects(a, b, aStar, bStar, (x, y) => x === y));
+}
+
+/** 普通路径保留目录前缀语义，Glob 必须匹配完整路径。 */
 export function fileMatchesAllowed(file: string, allowed: readonly string[]): boolean {
   const f = normalizeRepoPath(file);
   if (!f) return false;
   return allowed.some((raw) => {
     const a = normalizeRepoPath(raw);
-    return Boolean(a) && (f === a || f.startsWith(`${a}/`));
+    if (!a) return false;
+    if (!isAllowedGlob(a)) return f === a || f.startsWith(`${a}/`);
+    return globIntersects(allowedPathSegments(a, true), f.split('/'), null, null, (x, y) => segmentIntersects(x, y, true, false));
   });
+}
+
+/** 写集按目标文件系统的大小写语义比较；缺省采用本平台的常见文件系统设置。 */
+export function allowedPatternsOverlap(left: string, right: string, ignoreCase = process.platform === 'win32' || process.platform === 'darwin'): boolean {
+  const fold = (raw: string) => { const p = normalizeRepoPath(raw) ?? raw; return ignoreCase ? p.toLowerCase() : p; };
+  const a = fold(left), b = fold(right), aGlob = isAllowedGlob(a), bGlob = isAllowedGlob(b);
+  if (!aGlob && !bGlob) return a === b || a.startsWith(`${b}/`) || b.startsWith(`${a}/`);
+  return globIntersects(allowedPathSegments(a, aGlob), allowedPathSegments(b, bGlob), null, null, (x, y) => segmentIntersects(x, y, aGlob, bGlob));
 }
 function specList(v: unknown): unknown[] {
   if (Array.isArray(v)) return v;

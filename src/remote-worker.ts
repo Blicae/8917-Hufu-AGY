@@ -10,6 +10,7 @@ import { buildWorkerEnv, redactSecrets } from './env.ts';
 import { fileMatchesAllowed, isSha40, normalizeRepoPath, type HufuConfig } from './types.ts';
 import { appendRepoExclude, discoverSharedDepPaths, linkSharedDepPaths, unlinkSharedDepPaths } from './shared-deps.ts';
 import { parseTestAssertionInvariant } from './verify-counts.ts';
+import { verifyPatchDiffArgs } from './verify-gate.ts';
 import { finalizeRawResult, type RemoteRawResult } from './ssh-runner.ts';
 /** 远端无状态哑执行器（Node >= 20，不依赖任何数据库模块）：只管子进程托管与流式采样，裁决与脱敏一律由控制面的同一份 `finalizeRawResult` 收口。 */
 type Json = Record<string, any>;
@@ -562,16 +563,17 @@ async function handleVerifyPatch(payload: Json): Promise<Json> {
     if (r.timedOut) throw window < VERIFY_GIT_TIMEOUT_MS ? BUDGET : TIMEOUT;
     return r;
   };
-  let names: Run, common: Run;
+  let matchedFiles: string[], common: Run;
   try {
-    names = vgit(['diff', '--no-renames', '--name-only', '-z', `${base}..${head}`, '--']);
+    const names = vgit(['diff', '--no-renames', '--name-only', '-z', `${base}..${head}`, '--']);
     if (names.code !== 0) return fail(`verify_patch: diff_read_failed: ${clip(names.stderr || names.stdout, 300)}`);
-    const outside = names.stdout.split('\0').filter((f) => f && allowed.length > 0 && !fileMatchesAllowed(f, allowed)).sort();
+    matchedFiles = names.stdout.split('\0').filter(Boolean);
+    const outside = allowed.length ? matchedFiles.filter((f) => !fileMatchesAllowed(f, allowed)).sort() : [];
     if (outside.length) return fail(`scope_violation: ${outside.slice(0, 20).join(', ')}`, { code: 'scope_violation', outside: outside.slice(0, 100), allowed_files: allowed });
     // 未配置校验命令 = 只判范围：不建裁判工作树，自然无残留。
     if (!commands.length) {
       const diff = req.guardrail_facts === true ? vgit(['diff', '--no-renames', '--unified=0', `${base}..${head}`, '--']).stdout.slice(0, VERIFY_OUTPUT_MAX) : '';
-      return { ok: true, exit_code: 0, summary: 'verify_patch: ok', verifier_cleaned: true, ...(req.guardrail_facts === true ? { files: names.stdout.split('\0').filter(Boolean), diff } : {}) };
+      return { ok: true, exit_code: 0, summary: 'verify_patch: ok', verifier_cleaned: true, ...(req.guardrail_facts === true ? { files: matchedFiles, diff } : {}) };
     }
     common = vgit(['rev-parse', '--path-format=absolute', '--git-common-dir']);
   } catch (e) { return e === TIMEOUT ? fail('verify_patch: verify command timed out') : budgetExhausted(); }
@@ -588,7 +590,7 @@ async function handleVerifyPatch(payload: Json): Promise<Json> {
     if (add.code !== 0) result = fail(`verify_patch: worktree_add_failed: ${clip(add.stderr || add.stdout, 300)}`);
     else {
       created = true;
-      const diff = vgit(['diff', '--binary', '--no-renames', '--full-index', `--output=${patch}`, base, head, '--', ...allowed]);
+      const diff = vgit(verifyPatchDiffArgs(base, head, patch, allowed, matchedFiles));
       const applied = diff.code === 0 && exists(patch) && fs.statSync(patch).size > 0 ? vgit(['apply', '--index', '--whitespace=nowarn', patch], verifier) : null;
       const err = applied ? applied.stderr || applied.stdout : diff.stderr || diff.stdout;
       if (diff.code !== 0 || (applied !== null && applied.code !== 0)) result = fail(`verify_patch: patch_replay_failed: ${clip(err, 300)}`);
@@ -604,7 +606,7 @@ async function handleVerifyPatch(payload: Json): Promise<Json> {
     result.verifier_cleaned = dropVerifier(verifier, holder, wt, created, addSent);
   }
   return req.guardrail_facts === true && result.ok
-    ? { ...result, files: names.stdout.split('\0').filter(Boolean), diff: guardrailDiff }
+    ? { ...result, files: matchedFiles, diff: guardrailDiff }
     : result;
 }
 const HANDLERS: Record<string, (payload: Json) => Json | Promise<Json>> = {
