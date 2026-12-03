@@ -2,7 +2,8 @@ import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { executorFreezeKey, type ReviewSiblingHint } from './engine.ts';
-import { toObs } from './adapter.ts';
+import { commandMarksFor, defaultProbePid, judgeMarkedLiveness, toObs, type PidMarkProbe } from './adapter.ts';
+import { readProcessCommand } from './runner-shared.ts';
 import { redactSecrets } from './hooks.ts';
 import type { HufuStore } from './store.ts';
 import { appendLedgerEntry, buildTicketSummaryLedger, classifyFailureKind, parseGitShortstat } from './token-ledger.ts';
@@ -11,6 +12,7 @@ import { scopedTickets, syncBoundTrackerIssuesBestEffort } from './tracker-sync.
 import { isSha40, type AutopilotState, type DispatchObservation, type DispatchRecord, type SessionPolicy, type TicketRecord, type TrackerSnapshot } from './types.ts';
 import { resolveRefDirFor, sameWorktree } from './mcp-submit.ts';
 import { decideCardAction } from './mcp-cards.ts';
+import { syncEscalationArbitrations } from './runbook.ts';
 import { type Ctx, DONE, admissionCfgFor, admissionFor, autoMergeEvidenceOk, clearKickPending, depsOf, enter, errRes, getKickPending, isExternalAutopilotLive, leave, liveAuthorizedConfig, maybeReloadConfig, okRes, oneLine, presentTicket, probeCached, probeIdentityOf, refreshHostHealth, repoOriginHost, sameTarget, setKickPending, strArr, writeStateMd } from './mcp-snapshot.ts';
 
 export { isExternalAutopilotLive };
@@ -81,7 +83,7 @@ export function implDispatchArmed(c: Ctx, p: TicketRecord): boolean {
     const reviewFreeze = p.hops > 0 && pend.length === 0 && (role === 'review' || (!role && lastDisp?.role === 'review'));
     return !reviewFreeze && !quotaFreezeActive(c, p);
   }
-  if (p.hops > 0 && pend.length > 0) return true;
+  if (pend.length > 0) return true;
   if (p.hops === 0 && depsOf(p).length) {
     const depEv = (c.store.db.prepare(`SELECT event_type FROM audit_log WHERE ticket_id=? AND event_type IN ('dep_wait','dep_unlocked','impl_done','start_fail','quota_freeze') ORDER BY seq DESC LIMIT 1`).get(p.id) as { event_type: string } | undefined)?.event_type;
     if (depEv === 'dep_wait' || depEv === 'dep_unlocked') return true;
@@ -297,15 +299,17 @@ function readPidFile(file: string): number | null {
     return Number.isInteger(n) && n > 0 ? n : null;
   } catch { return null; }
 }
-function pidAlive(pid: number | null): boolean {
-  if (!pid) return false;
-  try { process.kill(pid, 0); return true; } catch (e) { return (e as NodeJS.ErrnoException).code === 'EPERM'; }
-}
-/** 回执目录里没有仍存活的 worker.pid / child.pid 才算 worker 已结束。缺文件视为不存活；没有回执路径则无法确认。 */
-function workerConfirmedGone(receiptPath: string | null | undefined): boolean {
+/** 回执目录里没有仍存活的 worker.pid / child.pid 才算 worker 已结束；存活 PID 还需命令行标记核对。 */
+export function workerConfirmedGone(receiptPath: string | null | undefined, dispatchId: string, probePid: (pid: number) => boolean | 'unknown' = defaultProbePid, readCommand: (pid: number) => string | null = readProcessCommand): boolean {
   if (!receiptPath) return false;
-  const dir = path.dirname(receiptPath);
-  return !pidAlive(readPidFile(path.join(dir, 'worker.pid'))) && !pidAlive(readPidFile(path.join(dir, 'child.pid')));
+  const dir = path.dirname(receiptPath), probes: PidMarkProbe[] = [];
+  for (const [role, file] of [['worker', 'worker.pid'], ['child', 'child.pid']] as const) {
+    const pid = readPidFile(path.join(dir, file));
+    if (pid == null) continue;
+    const alive = probePid(pid);
+    probes.push({ role, alive, command: alive === true ? readCommand(pid) : null });
+  }
+  return probes.every((p) => p.alive === false) || judgeMarkedLiveness(commandMarksFor(dispatchId, receiptPath), probes) === 'dead';
 }
 function consumableTerminal(obs: { remote?: string; kind?: string; review?: { head_sha?: string } } | undefined): boolean {
   if (!obs || obs.remote !== 'dead') return false;
@@ -424,7 +428,7 @@ export async function syncInflight(c: Ctx, driver: 'mcp' | 'autopilot' = 'mcp'):
   const run = (async () => {
     try {
     const inScope = (tid: string) => !c.autopilotScope || c.autopilotScope.has(tid);
-    const expired = () => c.stale || Boolean(c.autopilotDeadlineMs && Date.now() >= c.autopilotDeadlineMs);
+    const expired = () => c.stale || Boolean(c.autopilotDeadlineMs && Date.now() >= c.autopilotDeadlineMs) || (driver === 'mcp' && isExternalAutopilotLive(c.store));
     let changed = maybeReloadConfig(c);
     const lastProbe = c.lastProbe ?? (c.lastProbe = new Map());
     for (const d of c.store.inflight()) {
@@ -439,7 +443,7 @@ export async function syncInflight(c: Ctx, driver: 'mcp' | 'autopilot' = 'mcp'):
           const row = raw && typeof raw === 'object' ? raw as { schema_version?: unknown } : null;
           const obs = row?.schema_version === 1 ? toObs(d.dispatch_id, raw, 'unknown') : undefined;
           if (obs && consumableTerminal(obs)) {
-            if (workerConfirmedGone(d.receipt_path)) {
+            if (workerConfirmedGone(d.receipt_path, d.dispatch_id)) {
               await ingestTerminal(c, obs); changed = true; handled = true;
             } else {
               sawDiskTerminal = true;
@@ -456,12 +460,13 @@ export async function syncInflight(c: Ctx, driver: 'mcp' | 'autopilot' = 'mcp'):
             if (obs.activity && obs.activity !== d.live_activity) c.store.updateDispatchActivity(d.dispatch_id, obs.activity);
           } else if (obs.remote === 'unknown') {
             c.engine.noteLivenessUnknown(d, obs);
-          } else if (consumableTerminal(obs) && (workerConfirmedGone(d.receipt_path) || obs.summary?.startsWith('pid reused:'))) {
+          } else if (consumableTerminal(obs) && (workerConfirmedGone(d.receipt_path, d.dispatch_id) || obs.summary?.startsWith('pid reused:'))) {
             await ingestTerminal(c, obs); changed = true;
           }
         }
       }
     }
+    if (!expired() && await syncEscalationArbitrations(c.store, c.adapter, scopedTickets(c).map((t) => t.id))) changed = true;
     const cuAt = c.cuProbeAt ?? (c.cuProbeAt = new Map());
     for (const card of c.store.listOpenCards()) {
       if (expired()) break;
@@ -528,7 +533,7 @@ export async function syncInflight(c: Ctx, driver: 'mcp' | 'autopilot' = 'mcp'):
         if (br.ok && br.executors?.length) markStartedHost(t.host, br.executors.length);
         if (br.reason === 'clean_commit_nudge') { changed = true; c.syncQueued = true; }
         else if (br.ok || br.reason === 'clean_commit' || br.reason === 'all_reviewers_frozen') changed = true;
-      } else if (ev === 'append' || ev === 'retry_in_place' || kp != null || ev === 'review_verdict' || ev === 'review_void' || ev === 'decide_card' || (ev === 'start_fail' && t.start_fails < c.engine.maxStart) || (ev === 'quota_freeze' && !isRevFreeze && quotaCanRetryNow(c, t, false)) || (t.hops > 0 && pend.length > 0 && (ev !== 'quota_freeze' || quotaCanRetryNow(c, t, false)))) {
+      } else if (ev === 'append' || ev === 'retry_in_place' || kp != null || ev === 'review_verdict' || ev === 'review_void' || ev === 'decide_card' || (ev === 'start_fail' && t.start_fails < c.engine.maxStart) || (ev === 'quota_freeze' && !isRevFreeze && quotaCanRetryNow(c, t, false)) || (pend.length > 0 && (ev !== 'quota_freeze' || quotaCanRetryNow(c, t, false)))) {
         if (kp?.not_before_ms && Date.now() < kp.not_before_ms && ev !== 'append' && ev !== 'retry_in_place' && ev !== 'decide_card') continue;
         if (hostBudgetLeft(t.host, 'impl') <= 0) continue;
         if (deps.length && t.hops === 0 && await maybeSyncDepBase(c, t)) changed = true;

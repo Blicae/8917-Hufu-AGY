@@ -50,7 +50,7 @@ function streamIdFromTagsJson(json?: string): string | null {
 export class HufuStore {
   db: DatabaseSync;
   readonly dbDir: string;
-  private inTx = false;
+  private txDepth = 0;
   constructor(dbPath: string) {
     this.dbDir = path.dirname(dbPath);
     fs.mkdirSync(this.dbDir, { recursive: true });
@@ -93,11 +93,19 @@ CREATE TABLE IF NOT EXISTS audit_log (seq INTEGER PRIMARY KEY AUTOINCREMENT, tic
     cols.add(name);
   }
   tx<T>(fn: () => T): T {
-    if (this.inTx) return fn();
-    this.db.exec('BEGIN IMMEDIATE'); this.inTx = true;
+    if (this.txDepth > 0) {
+      const depth = this.txDepth, savepoint = `sp_${depth}`;
+      this.db.exec(`SAVEPOINT ${savepoint}`); this.txDepth += 1;
+      try { const v = fn(); this.db.exec(`RELEASE SAVEPOINT ${savepoint}`); return v; }
+      catch (e) {
+        try { this.db.exec(`ROLLBACK TO SAVEPOINT ${savepoint}`); this.db.exec(`RELEASE SAVEPOINT ${savepoint}`); } catch { /* keep original */ }
+        throw e;
+      } finally { this.txDepth = depth; }
+    }
+    this.db.exec('BEGIN IMMEDIATE'); this.txDepth = 1;
     try { const v = fn(); this.db.exec('COMMIT'); return v; }
     catch (e) { try { this.db.exec('ROLLBACK'); } catch { /* keep original */ } throw e; }
-    finally { this.inTx = false; }
+    finally { this.txDepth = 0; }
   }
   now(): string { return new Date().toISOString(); }
   audit(ticketId: string, event: string, summary: string, dispatchId: string | null = null, payload: unknown = {}): void {
@@ -128,6 +136,10 @@ CREATE TABLE IF NOT EXISTS audit_log (seq INTEGER PRIMARY KEY AUTOINCREMENT, tic
     this.db.prepare(`INSERT INTO tickets(${TICKET_COLS})
       VALUES(${placeholders(TICKET_COLS)})
       ON CONFLICT(id) DO UPDATE SET title=excluded.title,state=excluded.state,revision=excluded.revision,host=excluded.host,worktree=excluded.worktree,branch=excluded.branch,target_branch=excluded.target_branch,base_sha=excluded.base_sha,head_sha=excluded.head_sha,reviewed_sha=excluded.reviewed_sha,author_family=excluded.author_family,mr_iid=excluded.mr_iid,mr_url=excluded.mr_url,start_fails=excluded.start_fails,review_fails=excluded.review_fails,hops=excluded.hops,pending_input_json=excluded.pending_input_json,updated_at=excluded.updated_at,wave=excluded.wave,depends_on_json=excluded.depends_on_json,skills_json=excluded.skills_json,tags_json=excluded.tags_json,tips=excluded.tips,allowed_files=excluded.allowed_files,verify_commands=excluded.verify_commands,review_group=excluded.review_group,stream_id=excluded.stream_id,timeout_seconds=excluded.timeout_seconds`).run(bindCols(TICKET_COLS, row));
+    if (t.state !== 'merging') {
+      const key = `merge_lock:${t.target_branch}`, lock = this.getMetaJson<{ ticket_id?: unknown }>(key);
+      if (lock?.ticket_id === t.id) this.db.prepare(`DELETE FROM meta WHERE key=?`).run(key);
+    }
   }
   putTicket(t: TicketRecord): TicketRecord { return this.tx(() => { this.saveTicket(t); this.audit(t.id, 'upsert', t.state); return t; }); }
   /** 与 putTicket 相同的 upsert，返回读回后的规范化票据。 */
@@ -150,7 +162,15 @@ CREATE TABLE IF NOT EXISTS audit_log (seq INTEGER PRIMARY KEY AUTOINCREMENT, tic
     const d = this.db.prepare(`SELECT d.ticket_id FROM dispatches d JOIN tickets t ON t.id=d.ticket_id WHERE RTRIM(LOWER(REPLACE(t.worktree,'\\','/')),'/')=?${host ? ' AND d.host=?' : ''}${dExClause} AND d.finished_at IS NULL LIMIT 1`).get(...args) as { ticket_id: string } | undefined;
     if (d) return d.ticket_id;
     const gExClause = excludeTicketId ? ' AND ticket_id!=?' : '';
-    return (this.db.prepare(`SELECT ticket_id FROM gc_queue WHERE RTRIM(LOWER(REPLACE(worktree,'\\','/')),'/')=?${hClause}${gExClause} AND state='running'`).get(...args) as { ticket_id: string } | undefined)?.ticket_id;
+    const gc = (this.db.prepare(`SELECT ticket_id FROM gc_queue WHERE RTRIM(LOWER(REPLACE(worktree,'\\','/')),'/')=?${hClause}${gExClause} AND state='running'`).get(...args) as { ticket_id: string } | undefined)?.ticket_id;
+    if (gc) return gc;
+    for (const row of this.db.prepare(`SELECT value FROM meta WHERE key LIKE 'escalation_arbitration:%'`).all() as Array<{ value: string }>) {
+      try {
+        const a = JSON.parse(row.value) as { ticket_id?: string; host?: string; worktree?: string; status?: string };
+        if (a.ticket_id && a.ticket_id !== excludeTicketId && (a.status === 'pending' || a.status === 'stopping') && normWtKey(a.worktree ?? '') === key && (!host || a.host === host)) return a.ticket_id;
+      } catch {}
+    }
+    return undefined;
   }
   worktreeBusy(worktree: string, host?: string, excludeTicketId?: string): string | undefined {
     return this.isWorktreeProtected(worktree, host, excludeTicketId);
@@ -198,7 +218,15 @@ CREATE TABLE IF NOT EXISTS audit_log (seq INTEGER PRIMARY KEY AUTOINCREMENT, tic
       const other = this.db.prepare(`SELECT id FROM tickets WHERE target_branch=? AND state='merging' AND id!=?`).get(t.target_branch, ticketId) as { id: string } | undefined;
       if (other) return false;
       t.state = 'merging'; this.saveTicket(t); this.audit(ticketId, 'claim_merge', t.target_branch);
+      this.setMetaJson(`merge_lock:${t.target_branch}`, { pid: process.pid, ticket_id: ticketId, ts: Date.now() });
       return true;
+    });
+  }
+  releaseBranchMerge(ticketId: string, targetBranch: string): void {
+    const key = `merge_lock:${targetBranch}`;
+    this.tx(() => {
+      const lock = this.getMetaJson<{ ticket_id?: unknown }>(key);
+      if (!lock || lock.ticket_id === ticketId) this.db.prepare(`DELETE FROM meta WHERE key=?`).run(key);
     });
   }
   decideCard(id: string, decision: string, apply?: () => boolean | void): boolean {

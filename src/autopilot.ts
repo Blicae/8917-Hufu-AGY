@@ -14,6 +14,12 @@ import type { AuditRecord, CardRecord, RunbookRule, Sha40 } from './types.ts';
 import { pendingLines, runVerifyCommand } from './verify-gate.ts';
 
 const LEASE_TTL_MS = 30_000, LEASE_RENEW_MS = 5_000;
+export function renewAutopilotLeaseHeartbeat(saveState: () => boolean, failures: { count: number }): boolean {
+  try {
+    if (!saveState()) return false;
+    failures.count = 0; return true;
+  } catch { failures.count += 1; return failures.count < 3; }
+}
 const PERM_MERGE_SKIPS = new Set(['review_evidence', 'merge_base', 'head', 'source_sha', 'target_branch', 'mr_state', 'not_ready', 'auth_revoked', 'mergeLocal_unsupported', 'mergeMr_unsupported', 'missing']);
 const URI_CRED_RE = /:\/\/[^/\s:@]+:[^/\s@]+@/g;
 
@@ -45,8 +51,18 @@ function classifyMergeState(c: Ctx, t: TicketRecord, mergeTries?: Map<string, nu
   if (!autoMergeEvidenceOk(c, t)) return { blocked: 'review_evidence', ciWaiting: false };
   const audit = c.store.why(t.id);
   const lastBindSeq = audit.findLast((e) => e.event_type === 'bind_mr')?.seq ?? 0;
-  const publishSkip = audit.findLast((e) => e.event_type === 'auto_publish_skip' && e.seq > lastBindSeq);
-  if (publishSkip) return { blocked: publishSkip.summary || 'auto_publish_skip', ciWaiting: false };
+  const publishSkip = audit.findLast((e) => {
+    if (e.event_type !== 'auto_publish_skip' || e.seq <= lastBindSeq) return false;
+    try {
+      const p = JSON.parse(e.payload_json) as { rev?: unknown; revision?: unknown };
+      return typeof p.rev !== 'number' && typeof p.revision !== 'number' || p.rev === t.revision || p.revision === t.revision;
+    } catch { return true; }
+  });
+  if (publishSkip) {
+    const published = audit.some((e) => e.event_type === 'auto_publish_mr' && e.seq > publishSkip.seq);
+    const caughtUp = Boolean(t.mr_iid != null && t.reviewed_sha && probeCached(c, t.mr_iid)?.source_sha === t.reviewed_sha);
+    if (!published && !caughtUp) return { blocked: publishSkip.summary || 'auto_publish_skip', ciWaiting: false };
+  }
   const rows = audit.filter((e) => {
     if (e.event_type !== 'auto_merge_skip' || (e.summary === 'not_ready' && t.mr_iid != null && e.seq < lastBindSeq)) return false;
     try { const p = JSON.parse(e.payload_json) as { rev?: unknown; revision?: unknown }; return p.rev === t.revision || p.revision === t.revision; } catch { return true; }
@@ -55,6 +71,7 @@ function classifyMergeState(c: Ctx, t: TicketRecord, mergeTries?: Map<string, nu
   for (const r of rows) {
     const s = r.summary || 'merge_failed';
     if (s === 'branch_busy' || s === 'review_group_inflight' || s === 'stopping') continue;
+    if (s === 'source_sha' && (audit.some((e) => e.event_type === 'auto_publish_mr' && e.seq > r.seq) || Boolean(t.mr_iid != null && t.reviewed_sha && probeCached(c, t.mr_iid)?.source_sha === t.reviewed_sha))) continue;
     if (s === 'ci' || /ci_pending|ci_running/i.test(s)) {
       if ((t.mr_iid != null ? probeCached(c, t.mr_iid)?.ci_state : undefined) === 'failed') return { blocked: 'ci_failed', ciWaiting: false };
       ciWaiting = true; continue;
@@ -178,9 +195,10 @@ function durableRunbookCounts(c: Ctx): Record<string, number> {
 function runbookExpert(c: Ctx, t: TicketRecord, logs: readonly AuditRecord[]): string | undefined {
   if ((c.engine.workflow.escalation_rounds ?? 1) < 1 || logs.some((e) => e.event_type === 'escalation_dispatch')) return undefined;
   const opts = { host: t.host, executors: c.engine.executors, families: c.engine.families, sshHosts: c.engine.sshHosts };
-  const author = resolveExecutorFamily(t.author_family, opts);
-  return Object.entries(effectiveExecutors(c.engine.executors, c.engine.sshHosts, t.host)).sort(([a], [b]) => a.localeCompare(b)).find(([name, spec]) =>
-    spec.coding_tier === 'escalation' && (!spec.roles || spec.roles.includes('impl')) && resolveExecutorFamily(name, opts) && resolveExecutorFamily(name, opts) !== author)?.[0];
+  const author = resolveExecutorFamily(t.author_family, opts), specs = effectiveExecutors(c.engine.executors, c.engine.sshHosts, t.host);
+  const names = new Set(c.cfg.runner.coding_tiers?.escalation ?? []);
+  for (const [name, spec] of Object.entries(specs)) if (spec.coding_tier === 'escalation') names.add(name);
+  return [...names].sort().find((name) => (!specs[name]?.roles || specs[name]!.roles!.includes('impl')) && resolveExecutorFamily(name, opts) && resolveExecutorFamily(name, opts) !== author);
 }
 function ticketTags(t: TicketRecord): string[] {
   try { const raw = JSON.parse(t.tags_json || '[]') as unknown; return Array.isArray(raw) ? raw.filter((x): x is string => typeof x === 'string') : []; } catch { return []; }
@@ -257,6 +275,7 @@ export async function runAutopilot(argv: string[]): Promise<number> {
   // machine line only. `--notify-mode` overrides `hooks.notify_mode`.
   const notifyMode = resolveNotifyMode(argv, c.cfg.hooks.notify_mode);
   let hbTimer: ReturnType<typeof setInterval> | undefined, leaseLost = false;
+  const hbFailures = { count: 0 };
   try {
     if (isExternalAutopilotLive(c.store)) { process.stderr.write('[hufu] autopilot already_running\n'); return 1; }
     const plan = c.store.getMetaJson<CampaignPlan>('campaign_plan');
@@ -290,7 +309,7 @@ export async function runAutopilot(argv: string[]): Promise<number> {
       return true;
     });
     if (!saveState({}, true)) { process.stderr.write('[hufu] autopilot already_running\n'); return 1; }
-    hbTimer = setInterval(() => { if (!saveState({})) { leaseLost = true; c.stale = true; } }, LEASE_RENEW_MS);
+    hbTimer = setInterval(() => { if (!renewAutopilotLeaseHeartbeat(() => saveState({}), hbFailures)) { leaseLost = true; c.stale = true; } }, LEASE_RENEW_MS);
     hbTimer.unref?.();
     await c.engine.reconcileOnBoot(c.autopilotScope);
 
@@ -299,17 +318,17 @@ export async function runAutopilot(argv: string[]): Promise<number> {
     const mergeTries = new Map<string, number>();
     let lastSeq = -1, quietSince = 0, unchangedCycles = 0, outcome: AutopilotStatus = 'timeout', detailNote = '';
     while (Date.now() < deadline) {
-      if (leaseLost || !saveState({})) { c.stale = true; process.stderr.write('[hufu] autopilot lease_lost\n'); return 1; }
+      if (leaseLost || !saveState({})) { leaseLost = true; break; }
       await syncInflight(c, 'autopilot');
       await syncEscalationArbitrations(c.store, c.adapter, ticketIds);
-      if (leaseLost) { c.stale = true; process.stderr.write('[hufu] autopilot lease_lost\n'); return 1; }
+      if (leaseLost) break;
       if (Date.now() >= deadline) { outcome = 'timeout'; break; }
       let cls = classifyPlanScope(c, ticketIds, { deadlineMs: deadline, mergeTries });
       if (cls.dead.size && await applyRunbookRules(c, cls, readRunbookRules())) cls = classifyPlanScope(c, ticketIds, { deadlineMs: deadline, mergeTries });
       c.autopilotParked = new Set(cls.dead.keys());
       const maxSeq = ((c.store.db.prepare(`SELECT COALESCE(MAX(seq), 0) AS s FROM audit_log`).get() as { s: number } | undefined)?.s ?? 0);
       const quietNeedMs = Math.max(intervalMs * 2, admissionFor(c, 'impl', c.targetHost || 'local').paceMs || 0);
-      if (!saveState({ merged_count: cls.merged, parked_count: cls.dead.size, chain_waiting: cls.chainWaiting })) { c.stale = true; process.stderr.write('[hufu] autopilot lease_lost\n'); return 1; }
+      if (!saveState({ merged_count: cls.merged, parked_count: cls.dead.size, chain_waiting: cls.chainWaiting })) { leaseLost = true; break; }
 
       if (cls.active === 0 && cls.runnable === 0 && cls.pendingGc === 0 && cls.maxNotBefore <= Date.now()) {
         if (maxSeq === lastSeq) {
@@ -359,12 +378,12 @@ export async function runAutopilot(argv: string[]): Promise<number> {
           }
         }
         else {
-          if (leaseLost || !saveState({ status: 'verifying', merged_count: finalCls.merged, parked_count: finalCls.dead.size, chain_waiting: 0 })) { c.stale = true; process.stderr.write('[hufu] autopilot lease_lost\n'); return 1; }
-          for (const argv of cmds) {
+          if (leaseLost || !saveState({ status: 'verifying', merged_count: finalCls.merged, parked_count: finalCls.dead.size, chain_waiting: 0 })) leaseLost = true;
+          if (!leaseLost) for (const argv of cmds) {
             const rem = deadline - Date.now();
             if (rem <= 0) { outcome = 'timeout'; detailNote = 'deadline_during_verify'; break; }
             const r = await runVerifyCommand(verifyDir, argv, Math.min(300_000, rem));
-            if (leaseLost) { c.stale = true; process.stderr.write('[hufu] autopilot lease_lost\n'); return 1; }
+            if (leaseLost) break;
             if (!r.ok) {
               outcome = Date.now() >= deadline && /timed out/i.test(r.output) ? 'timeout' : 'verify_failed';
               detailNote = maskVerifyFail(argv, r.output);
@@ -375,12 +394,16 @@ export async function runAutopilot(argv: string[]): Promise<number> {
       }
     }
 
-    if (leaseLost) { c.stale = true; process.stderr.write('[hufu] autopilot lease_lost\n'); return 1; }
+    if (leaseLost) { c.stale = true; outcome = 'stale'; detailNote = 'lease_lost'; process.stderr.write('[hufu] autopilot lease_lost\n'); }
     const effTotal = Math.max(0, ticketIds.length - finalCls.stopped), parkedEntries = [...finalCls.dead.entries()].map(([id, r]) => `${id}(${r})`);
-    const sumLine = cleanNote(`${outcome.toUpperCase()} · 已合 ${finalCls.merged}/${effTotal}${parkedEntries.length ? ` · 泊车 ${parkedEntries.slice(0, 6).join(', ')}` : ''}${detailNote ? ` · ${detailNote}` : ''}`, 220);
+    const summary = () => cleanNote(`${outcome.toUpperCase()} · 已合 ${finalCls.merged}/${effTotal}${parkedEntries.length ? ` · 泊车 ${parkedEntries.slice(0, 6).join(', ')}` : ''}${detailNote ? ` · ${detailNote}` : ''}`, 220);
+    let sumLine = summary();
     const dispStats = c.store.db.prepare(`SELECT COUNT(*) AS runs, COALESCE(SUM(input_tokens),0) AS in_tok, COALESCE(SUM(output_tokens),0) AS out_tok FROM dispatches WHERE ticket_id IN (${ticketIds.map(() => '?').join(',')})`).get(...ticketIds) as { runs: number; in_tok: number; out_tok: number };
     const runbookEvents = c.store.recentAudit(1000).filter((e) => ticketIds.includes(e.ticket_id) && e.created_at >= startedAt && (e.event_type === 'runbook_auto' || e.event_type === 'escalation_arbitrate' || e.event_type === 'escalation_arbitrate_result'));
     const candidates = runbookCandidateRecords(c, ticketIds, startedAt);
+    if (!leaseLost && !saveState({ status: outcome, merged_count: finalCls.merged, parked_count: finalCls.dead.size, chain_waiting: 0, summary: sumLine })) {
+      leaseLost = true; c.stale = true; outcome = 'stale'; detailNote = 'lease_lost'; sumLine = summary(); process.stderr.write('[hufu] autopilot lease_lost\n');
+    }
     const reportMd = redactSecrets(redactInlineDiff([
       `# 虎符${terms.autopilot}${terms.report} (${path.basename(c.cwd)})`, `- 结论: **${outcome.toUpperCase()}**`, `- 起止: ${startedAt} → ${new Date().toISOString()}`,
       `- 推进: 已合入 ${finalCls.merged}/${effTotal}（本轮新合 ${mergedNow.length}） · 泊车/受阻 ${finalCls.dead.size} · 已停止 ${finalCls.stopped}`,
@@ -389,7 +412,6 @@ export async function runAutopilot(argv: string[]): Promise<number> {
       ...runbookEvents.map((e) => `- ${e.event_type === 'runbook_auto' ? `${terms.runbook}自动处置` : '只读会审仲裁'}: ${e.ticket_id} · ${e.summary}`),
       formatRunbookCandidateSection(candidates, terms.runbook),
     ].filter(Boolean).join('\n') + '\n')).text;
-    if (!saveState({ status: outcome, merged_count: finalCls.merged, parked_count: finalCls.dead.size, chain_waiting: 0, summary: sumLine })) { process.stderr.write('[hufu] autopilot lease_lost\n'); return 1; }
     const tmp = `${reportPath}.tmp.${process.pid}`;
     fs.writeFileSync(tmp, reportMd, { mode: 0o600 }); fs.renameSync(tmp, reportPath);
     const payload = notifyMode === 'verbose'

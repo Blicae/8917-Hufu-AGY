@@ -9,6 +9,8 @@ import test from 'node:test';
 import { configSignature, DEFAULT_ALLOWED_IGNORED_DIRS, loadConfig, loadConfigWithSig, normalizeFamilyName, normalizeTimeoutSeconds, type CardRecord, type DispatchObservation, type DispatchRecord, type HufuConfig, type RunnerAdapter, type TicketRecord, type WorkflowConfig, type WorktreeInspection } from '../src/types.ts';
 import { HufuEngine, executorFreezeKey, familyOf, reviewExecutors } from '../src/engine.ts';
 import { HufuStore, resolveDbPath } from '../src/store.ts';
+import { implDispatchArmed, workerConfirmedGone } from '../src/mcp-reconcile.ts';
+import { decideCardAction } from '../src/mcp-cards.ts';
 import { buildWorkerEnv, codexReviewArgs, commandMarksFor, dispatchCommandMark, judgeMarkedLiveness, LocalRunnerAdapter, toObs, withDefaultCodexReview, CODEX_REVIEW_ARGS_POSIX, CODEX_REVIEW_ARGS_WINDOWS, type RunnerExec } from '../src/adapter.ts';
 import { isSelfPluginDir } from '../src/workspace.ts';
 
@@ -148,6 +150,138 @@ test('two connections decide one card exactly once', async () => {
   assert.equal(a.why('t1').filter((e) => e.event_type === 'decide_card').length, 1);
   a.db.close();
   b.db.close();
+});
+
+test('nested card rejection rolls back its decision to a savepoint', () => {
+  const { store } = boot();
+  try {
+    store.putTicket(ticket());
+    store.putCard({ id: 'nested-card', ticket_id: 't1', expected_revision: 1, kind: 'ask', title: 'q', body: 'b', options_json: null, decision: null, decided_at: null });
+    store.tx(() => {
+      assert.equal(store.decideCard('nested-card', 'reject', () => false), false);
+      assert.equal((store.db.prepare(`SELECT decision FROM cards WHERE id='nested-card'`).get() as { decision: string | null }).decision, null);
+    });
+    assert.equal((store.db.prepare(`SELECT decision FROM cards WHERE id='nested-card'`).get() as { decision: string | null }).decision, null);
+    assert.equal(store.why('t1').some((e) => e.event_type === 'decide_card'), false);
+  } finally { store.db.close(); }
+});
+
+test('stale ask after append_input finishes the old dispatch and requeues launching work', async () => {
+  const { store, engine } = boot();
+  try {
+    store.putTicket(ticket());
+    const d = engine.blank(store.getTicket('t1')!, 'impl', 'coder-a', 'minimax');
+    assert.equal(store.claimWorktreeDispatch('t1', d), true);
+    await engine.appendInput('t1', 'first-round clarification');
+    await engine.ingest({ schema_version: 1, dispatch_id: d.dispatch_id, remote: 'dead', kind: 'ask', exit_code: 0, ask: { title: 'stale question', text: 'old revision', about: 'impl' } });
+    assert.equal(store.dispatch(d.dispatch_id)?.state, 'ask');
+    assert.equal(store.getTicket('t1')?.state, 'queued');
+    assert.equal(store.listOpenCards().length, 0);
+  } finally { store.db.close(); }
+});
+
+test('append_input during kick preparation cancels the stale dispatch without stranding launching', async () => {
+  let entered = () => {}, release = () => {};
+  const inspecting = new Promise<void>((resolve) => { entered = resolve; }), proceed = new Promise<void>((resolve) => { release = resolve; });
+  const ad = adapter({ async inspectWorktree() { entered(); await proceed; return insp(); } });
+  const { store, engine } = boot(tmp(), ad);
+  try {
+    store.putTicket(ticket());
+    const kicking = engine.kick('t1');
+    await inspecting;
+    await engine.appendInput('t1', 'changed while preparing');
+    release();
+    assert.equal((await kicking).reason, 'stopping');
+    assert.equal(store.getTicket('t1')?.state, 'queued');
+    assert.equal(store.inflight().length, 0);
+  } finally { store.db.close(); }
+});
+
+test('a queued first-round ticket with pending input is armed even at hops zero', () => {
+  const { store, engine } = boot();
+  try {
+    const row = ticket({ pending_input_json: JSON.stringify(['first-round clarification']) });
+    store.putTicket(row);
+    assert.equal(row.hops, 0);
+    assert.equal(implDispatchArmed({ store, engine } as never, store.getTicket('t1')!), true);
+  } finally { store.db.close(); }
+});
+
+test('card preflight rejects invalid states and inflight clean/gate retries before deciding', (t) => {
+  const { store, engine } = boot();
+  try {
+    t.mock.method(store, 'decideCard', () => { throw new Error('decideCard must not be entered'); });
+    for (const [i, kind] of ['review_cap', 'review_stuck', 'clean_commit', 'merge_conflict', 'gate_cap'].entries()) {
+      const id = `T-preflight-state-${i}`;
+      store.putTicket(ticket({ id, state: 'queued', worktree: `/wt/${id}` }));
+      const cardId = `card:${id}:${kind}:1`;
+      store.putCard({ id: cardId, ticket_id: id, expected_revision: 1, kind: 'ask', title: 'q', body: 'b', options_json: null, decision: null, decided_at: null });
+      assert.equal(decideCardAction(store, cardId, kind === 'review_stuck' ? 'retry_review' : 'retry_impl').ok, false, kind);
+    }
+    for (const kind of ['clean_commit', 'gate_cap']) {
+      const id = `T-preflight-fly-${kind}`, row = ticket({ id, state: 'waiting_human', worktree: `/wt/${id}` });
+      store.putTicket(row);
+      const cardId = `card:${id}:${kind}:1`;
+      store.putCard({ id: cardId, ticket_id: id, expected_revision: 1, kind: 'ask', title: 'q', body: 'b', options_json: null, decision: null, decided_at: null });
+      const d = engine.blank(row, 'impl', 'codex', 'openai'); d.dispatch_id = `D-${kind}`; store.insertDispatch(d);
+      assert.equal(decideCardAction(store, cardId, 'retry_impl').ok, false, kind);
+    }
+  } finally { store.db.close(); }
+});
+
+test('reconcileOnBoot preserves a fresh live branch merge lock and recovers dead or stale locks', async () => {
+  const { store, engine } = boot();
+  try {
+    store.putTicket(ticket({ state: 'ready_to_merge', reviewed_sha: HEAD, head_sha: HEAD }));
+    assert.equal(store.claimBranchMerge('t1', 1, HEAD), true);
+    const key = 'merge_lock:main';
+    const lock = store.getMetaJson<{ pid: number; ticket_id: string; ts: number }>(key);
+    assert.equal(lock?.pid, process.pid);
+    assert.equal(lock?.ticket_id, 't1');
+    assert.equal(typeof lock?.ts, 'number');
+    await engine.reconcileOnBoot();
+    assert.equal(store.getTicket('t1')?.state, 'merging');
+
+    store.setMetaJson(key, { ...lock, pid: 99999999, ts: Date.now() });
+    await engine.reconcileOnBoot();
+    assert.equal(store.getTicket('t1')?.state, 'ready_to_merge');
+    assert.equal(store.getMetaJson(key), null);
+
+    const cur = store.getTicket('t1')!; cur.state = 'merging'; store.saveTicket(cur);
+    store.setMetaJson(key, { pid: process.pid, ticket_id: 't1', ts: Date.now() - 11 * 60_000 });
+    await engine.reconcileOnBoot();
+    assert.equal(store.getTicket('t1')?.state, 'ready_to_merge');
+    assert.equal(store.getMetaJson(key), null);
+  } finally { store.db.close(); }
+});
+
+test('reconcileOnBoot does not overwrite or release a merge lock reacquired during its probe', async () => {
+  const { store, engine } = boot();
+  try {
+    store.putTicket(ticket({ state: 'merging', reviewed_sha: HEAD, head_sha: HEAD }));
+    const key = 'merge_lock:main';
+    store.setMetaJson(key, { pid: 99999999, ticket_id: 't1', ts: Date.now() });
+    engine.adapter.probeTracker = async () => {
+      const current = store.getTicket('t1')!;
+      current.state = 'ready_to_merge'; store.saveTicket(current);
+      assert.equal(store.claimBranchMerge('t1', 1, HEAD), true);
+      return { schema_version: 1, project: 'p', iid: 7, url: 'u', state: 'opened', source_sha: HEAD, result_sha: null, target_tip: null, ci_state: 'unknown', ci_head_sha: null };
+    };
+    await engine.reconcileOnBoot();
+    assert.equal(store.getTicket('t1')?.state, 'merging');
+    assert.equal(store.getMetaJson<{ pid: number }>(key)?.pid, process.pid);
+  } finally { store.db.close(); }
+});
+
+test('worker terminal receipts accept zombie and command-mark liveness evidence', () => {
+  const dir = tmp(), receipt = path.join(dir, 'receipt.json');
+  try {
+    fs.writeFileSync(path.join(dir, 'worker.pid'), '41');
+    fs.writeFileSync(path.join(dir, 'child.pid'), '42');
+    assert.equal(workerConfirmedGone(receipt, 'd-reused', (pid) => pid === 41, () => 'notepad.exe'), true);
+    assert.equal(workerConfirmedGone(receipt, 'd-live', () => true, () => `node ${path.join(dir, 'state.json')}`), false);
+    assert.equal(workerConfirmedGone(receipt, 'd-zombie', () => false, () => null), true);
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });
 
 test('dirty review is void, quota skips start budget, append voids merge', async () => {
@@ -321,6 +455,7 @@ test('approveMerge rechecks sha, ci, merge_base, source; gc runs eight gates', a
   const good = mk();
   assert.equal((await good.engine.approveMerge('t1')).ok, true);
   assert.equal(good.store.getTicket('t1')!.state, 'merged');
+  assert.equal(good.store.getMetaJson('merge_lock:main'), null, 'completed merges release their branch lock');
 
   const early = boot();
   early.store.putTicket(ticket({ state: 'queued' }));

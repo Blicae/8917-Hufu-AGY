@@ -11,12 +11,17 @@ import {
   buildArbitrationPrompt,
   buildEscalationChart,
   extractRunbookCandidates,
+  hasExplicitNonBlockerEvidence,
   isHardRedlineBlocked,
   matchRunbookRule,
+  pendingEscalationArbitrations,
   resolveDisplayTerms,
+  runbookTriggerForCard,
+  startEscalationArbitration,
   syncEscalationArbitrations,
 } from '../src/runbook.ts';
 import { HufuStore } from '../src/store.ts';
+import { decideCardAction } from '../src/mcp-cards.ts';
 import type { DispatchObservation, DispatchRequest, RunnerAdapter, RunbookRule, TicketRecord, WorkflowConfig } from '../src/types.ts';
 import type { Ctx } from '../src/mcp-snapshot.ts';
 
@@ -40,7 +45,7 @@ function seedCap(store: HufuStore, id: string, priorEscalation = false): TicketR
   store.insertDispatch({ ...base, dispatch_id: `${id}-impl`, role: 'impl', executor: 'codex', family: 'openai', state: 'done', remote_handle: null, receipt_path: path.join(store.dbDir, 'impl.json'), created_at: store.now(), finished_at: store.now(), head_sha: HEAD });
   store.insertDispatch({ ...base, dispatch_id: `${id}-review`, role: 'review', executor: 'gemini', family: 'gemini', state: 'inflight', remote_handle: HEAD, receipt_path: path.join(store.dbDir, 'review.json'), created_at: store.now(), finished_at: null });
   store.audit(id, 'review_bound', 'enter', `${id}-review`, { head_sha: HEAD, round_handle: HEAD, executors: ['gemini'] });
-  store.audit(id, 'review_verdict', 'gemini:fail', null, { full_summary: '缺少空值保护', head: BASE, has_blocker: false, max_severity: 'none' });
+  store.audit(id, 'review_verdict', 'gemini:fail', null, { full_summary: '缺少空值保护', head: BASE, has_blocker: false, max_severity: 'SUGGEST' });
   if (priorEscalation) store.audit(id, 'escalation_dispatch', 'kimi-escalation', null, { executor: 'kimi-escalation', family: 'kimi' });
   return ticket;
 }
@@ -148,6 +153,18 @@ test('extractRunbookCandidates only suggests reusable non-high-risk human decisi
   assert.equal(candidates[0]!.max_auto, 1);
 });
 
+test('runbook evidence fails closed without P2/SUGGEST and gate triggers require gate_cap cards', () => {
+  const failure = (max_severity?: string) => ({ event_type: 'review_verdict', summary: 'gemini:fail', payload_json: JSON.stringify({ has_blocker: false, ...(max_severity ? { max_severity } : {}) }) });
+  assert.equal(hasExplicitNonBlockerEvidence([failure()]), false);
+  assert.equal(hasExplicitNonBlockerEvidence([failure('none')]), false);
+  assert.equal(hasExplicitNonBlockerEvidence([failure('P2')]), true);
+  assert.equal(hasExplicitNonBlockerEvidence([failure('SUGGEST')]), true);
+  assert.equal(runbookTriggerForCard('card:T-1:ask:1', 'verification timed out'), null);
+  assert.equal(runbookTriggerForCard('card:T-1:ask:1', 'scope_violation: src/a.ts'), null);
+  assert.equal(runbookTriggerForCard('card:T-1:gate_cap:1', 'verification timed out'), 'verify_timeout');
+  assert.equal(runbookTriggerForCard('card:T-1:gate_cap:1', 'scope_violation: src/a.ts'), 'scope_violation');
+});
+
 test('escalation_rounds=0 keeps the original human review_cap card', async () => {
   const { dir, store, engine, requests } = escalationFixture(0);
   try {
@@ -210,6 +227,120 @@ test('autopilot keeps asynchronous arbitration active until its opinion reaches 
   } finally { store.db.close(); fs.rmSync(dir, { recursive: true, force: true }); }
 });
 
+test('arbitration keys include revision so a later human round can start a fresh arbitration', async () => {
+  const { dir, store, engine, requests } = escalationFixture(2, true, true);
+  try {
+    await engine.submitReview('T-escalation', 'gemini', 'fail', HEAD, 'T-escalation-review', '[SUGGEST] 第一轮争议');
+    assert.equal(requests.length, 1);
+    const cur = store.getTicket('T-escalation')!;
+    cur.revision = 2; cur.state = 'waiting_human'; store.saveTicket(cur);
+    store.putCard({ id: 'card:T-escalation:review_cap:2', ticket_id: cur.id, expected_revision: 2, kind: 'ask', title: '第二轮', body: '新的争议', options_json: null, decision: null, decided_at: null });
+    store.audit(cur.id, 'escalation_arbitrate', 'gemini→claude', null, { arbiter: 'claude', prompt: '第二轮只读仲裁', read_only: true });
+    await startEscalationArbitration(store, engine.adapter, cur.id);
+    assert.equal(requests.length, 2);
+    assert.equal(requests[1]?.revision, 2);
+    assert.notEqual(requests[0]?.dispatch_id, requests[1]?.dispatch_id);
+  } finally { store.db.close(); fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('card decisions mark arbitration stopping and reconciliation cancels it outside the transaction', async () => {
+  const { dir, store, engine } = escalationFixture(2, true, true);
+  try {
+    await engine.submitReview('T-escalation', 'gemini', 'fail', HEAD, 'T-escalation-review', '[SUGGEST] 待人工裁决');
+    let cancelled = 0;
+    const cancel = engine.adapter.cancel.bind(engine.adapter);
+    engine.adapter.cancel = async (...args) => { cancelled += 1; return cancel(...args); };
+    assert.deepEqual(decideCardAction(store, 'card:T-escalation:review_cap:1', 'retry_review'), { ok: true });
+    const pendingKey = store.db.prepare(`SELECT key FROM meta WHERE key LIKE 'escalation_arbitration:%'`).get() as { key: string };
+    assert.equal(store.getMetaJson<{ status: string }>(pendingKey.key)?.status, 'stopping');
+    assert.equal(pendingEscalationArbitrations(store, ['T-escalation']), 0);
+    assert.equal(await syncEscalationArbitrations(store, engine.adapter, ['T-escalation']), true);
+    assert.equal(cancelled, 1);
+    assert.equal(store.getMetaJson<{ status: string }>(pendingKey.key)?.status, 'error');
+  } finally { store.db.close(); fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('legacy arbitration keys remain pending, settle in place, and prevent duplicate dispatch after upgrade', async () => {
+  const { dir, store, engine, requests, finishArbitration } = escalationFixture(2, true, true);
+  try {
+    await engine.submitReview('T-escalation', 'gemini', 'fail', HEAD, 'T-escalation-review', '[SUGGEST] 旧版仲裁仍在运行');
+    const currentKey = 'escalation_arbitration:T-escalation:1', legacyKey = 'escalation_arbitration:T-escalation';
+    store.db.prepare('UPDATE meta SET key=? WHERE key=?').run(legacyKey, currentKey);
+    assert.equal(pendingEscalationArbitrations(store, ['T-escalation']), 1);
+    await startEscalationArbitration(store, engine.adapter, 'T-escalation');
+    assert.equal(requests.length, 1, 'an active legacy arbitration must not be dispatched again');
+    finishArbitration('旧版仲裁意见已返回');
+    assert.equal(await syncEscalationArbitrations(store, engine.adapter, ['T-escalation']), true);
+    assert.equal(store.getMetaJson<{ status: string }>(legacyKey)?.status, 'done');
+    assert.equal(store.getMetaJson(currentKey), null, 'completion must not create a parallel revisioned record');
+    assert.match(store.listOpenCards()[0]!.body, /旧版仲裁意见已返回/);
+  } finally { store.db.close(); fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('late probes cannot revive stopping arbitration and unknown cancellation keeps the worktree protected', async () => {
+  const { dir, store, engine } = escalationFixture(2, true, true);
+  try {
+    await engine.submitReview('T-escalation', 'gemini', 'fail', HEAD, 'T-escalation-review', '[SUGGEST] 等待人工返修裁决');
+    let resolveStatus!: () => void;
+    engine.adapter.status = async (id) => new Promise<DispatchObservation>((resolve) => {
+      resolveStatus = () => resolve({ schema_version: 1, dispatch_id: id, remote: 'unknown' });
+    });
+    const probing = syncEscalationArbitrations(store, engine.adapter, ['T-escalation']);
+    assert.deepEqual(decideCardAction(store, 'card:T-escalation:review_cap:1', 'retry_impl'), { ok: true });
+    resolveStatus();
+    await probing;
+    const key = 'escalation_arbitration:T-escalation:1';
+    assert.equal(store.getMetaJson<{ status: string }>(key)?.status, 'stopping');
+    engine.adapter.cancel = async () => ({ remote: 'unknown' });
+    await syncEscalationArbitrations(store, engine.adapter, ['T-escalation']);
+    assert.equal(store.getMetaJson<{ status: string }>(key)?.status, 'stopping', 'unknown cancellation is not terminal');
+    const current = store.getTicket('T-escalation')!;
+    const next = engine.blank(current, 'impl', 'codex', 'openai');
+    assert.equal(store.claimWorktreeDispatch(current.id, next), false, 'an unconfirmed remote cancellation must block worktree reuse');
+    assert.equal(store.dispatch(next.dispatch_id), undefined);
+  } finally { store.db.close(); fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('consecutive unknown arbitration observations converge instead of keeping autopilot active forever', async () => {
+  const { dir, store, engine } = escalationFixture(2, true, true);
+  try {
+    await engine.submitReview('T-escalation', 'gemini', 'fail', HEAD, 'T-escalation-review', '[SUGGEST] 等待仲裁');
+    let cancelled = 0;
+    engine.adapter.status = async (id) => ({ schema_version: 1, dispatch_id: id, remote: 'unknown' });
+    engine.adapter.cancel = async () => { cancelled += 1; return { remote: 'dead' }; };
+    for (let i = 0; i < 3; i++) await syncEscalationArbitrations(store, engine.adapter, ['T-escalation']);
+    const row = store.db.prepare(`SELECT value FROM meta WHERE key LIKE 'escalation_arbitration:%'`).get() as { value: string };
+    assert.equal((JSON.parse(row.value) as { status: string }).status, 'error');
+    assert.equal(cancelled, 1);
+    assert.equal(pendingEscalationArbitrations(store, ['T-escalation']), 0);
+  } finally { store.db.close(); fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('stopTicket immediately marks its in-flight arbitration for termination', async () => {
+  const { dir, store, engine } = escalationFixture(2, true, true);
+  try {
+    await engine.submitReview('T-escalation', 'gemini', 'fail', HEAD, 'T-escalation-review', '[SUGGEST] 等待仲裁');
+    await engine.stopTicket('T-escalation');
+    const row = store.db.prepare(`SELECT value FROM meta WHERE key LIKE 'escalation_arbitration:%'`).get() as { value: string };
+    assert.equal((JSON.parse(row.value) as { status: string }).status, 'stopping');
+    assert.equal(store.getTicket('T-escalation')?.state, 'stopped');
+  } finally { store.db.close(); fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('coding_tiers.escalation can select a built-in executor omitted from runner.executors', async () => {
+  const { dir, store, engine, requests } = escalationFixture(1);
+  try {
+    const tierEngine = new HufuEngine(store, engine.adapter, {
+      codingExecutors: ['codex', 'kimi'], reviewExecutors: ['gemini', 'claude'], families: FAMILIES,
+      executors: { codex: { command: 'codex', coding_tier: 1 }, gemini: { command: 'gemini', roles: ['review'] }, claude: { command: 'claude', roles: ['review'] } },
+      codingTiers: { escalation: ['kimi'] }, workflow: workflow(1),
+    });
+    await tierEngine.submitReview('T-escalation', 'gemini', 'fail', HEAD, 'T-escalation-review', '普通空值争议');
+    assert.equal(requests.length, 1);
+    assert.equal(requests[0]?.executor, 'kimi');
+  } finally { store.db.close(); fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
 test('hard redlines prevent escalation even when a Tier 3 expert is available', async () => {
   const { dir, store, engine, requests } = escalationFixture(2);
   try {
@@ -232,6 +363,9 @@ test('config accepts short display labels and normalizes escalation_rounds', () 
     assert.equal(cfg.display?.terms?.autopilot, '守夜人');
     assert.equal(cfg.display?.terms?.report, undefined);
     assert.equal(cfg.workflow?.escalation_rounds, 2);
+    fs.writeFileSync(file, JSON.stringify({ schema_version: 1, runner: { coding_tiers: { escalation: ['kimi'] } } }));
+    cfg = loadConfig(dir);
+    assert.equal(cfg.runner.executors?.kimi?.coding_tier, 'escalation', 'normalized config must arm a built-in escalation executor');
     fs.writeFileSync(file, JSON.stringify({ schema_version: 1, workflow: { escalation_rounds: 0 } }));
     cfg = loadConfig(dir); assert.equal(cfg.workflow?.escalation_rounds, 0);
     fs.writeFileSync(file, JSON.stringify({ schema_version: 1, workflow: { escalation_rounds: 'invalid' } }));

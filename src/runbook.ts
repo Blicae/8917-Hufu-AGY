@@ -61,8 +61,9 @@ export function matchRunbookRule(rules: readonly RunbookRule[], ctx: RunbookMatc
 export interface CardAuditLike { event_type: string; summary: string; payload_json: string | Record<string, unknown>; created_at?: string; }
 export function runbookTriggerForCard(cardId: string, text = ''): RunbookRule['trigger'] | null {
   if (/review_cap/i.test(cardId)) return 'review_cap_non_blocker';
-  if (/scope_violation/i.test(`${cardId}\n${text}`)) return 'scope_violation';
-  if (/verify_timeout|verification timed out|timed out|校验超时/i.test(`${cardId}\n${text}`)) return 'verify_timeout';
+  const gateCap = /^card:.+:gate_cap:\d+$/.test(cardId);
+  if (gateCap && /scope_violation/i.test(text)) return 'scope_violation';
+  if (gateCap && /verify_timeout|verification timed out|timed out|校验超时/i.test(`${cardId}\n${text}`)) return 'verify_timeout';
   if (/review_stuck|review_error/i.test(cardId)) return 'review_error';
   return null;
 }
@@ -98,8 +99,8 @@ export function extractIncidentPaths(records: readonly AuditRecord[], trigger: R
 export function hasExplicitNonBlockerEvidence(records: readonly CardAuditLike[]): boolean {
   const failures = records.filter((record) => record.event_type === 'review_verdict' && record.summary.endsWith(':fail'));
   return failures.length > 0 && failures.every((record) => {
-    const payload = payloadOf(record), severity = String(payload.max_severity ?? 'none');
-    return payload.has_blocker === false && ['none', 'P2', 'SUGGEST'].includes(severity);
+    const payload = payloadOf(record), severity = String(payload.max_severity ?? '');
+    return payload.has_blocker === false && ['P2', 'SUGGEST'].includes(severity);
   });
 }
 
@@ -172,11 +173,31 @@ export function formatRunbookCandidateSection(candidates: readonly RunbookRule[]
 
 interface ArbitrationState {
   ticket_id: string; dispatch_id: string; arbiter: string; host: string; worktree: string; branch: string;
-  revision: number; receipt_path: string; prompt_path: string; status: 'pending' | 'done' | 'error'; result?: string;
+  revision: number; receipt_path: string; prompt_path: string; status: 'pending' | 'stopping' | 'done' | 'error'; result?: string;
+  started_at?: string; unknown_count?: number;
 }
-const arbitrationKey = (ticketId: string): string => `escalation_arbitration:${ticketId}`;
+const ARBITRATION_TTL_MS = 10 * 60_000, ARBITRATION_UNKNOWN_LIMIT = 3;
+const arbitrationKey = (ticketId: string, revision: number): string => `escalation_arbitration:${ticketId}:${revision}`;
+const arbitrationExpired = (state: ArbitrationState): boolean => {
+  const started = Date.parse(state.started_at ?? '');
+  return Number.isFinite(started) && Date.now() - started >= ARBITRATION_TTL_MS;
+};
+interface ArbitrationEntry { key: string; state: ArbitrationState }
+function arbitrationStates(store: HufuStore, ticketIds: readonly string[]): ArbitrationEntry[] {
+  const ids = new Set(ticketIds), out: ArbitrationEntry[] = [];
+  for (const row of store.db.prepare(`SELECT key,value FROM meta WHERE key LIKE 'escalation_arbitration:%'`).all() as Array<{ key: string; value: string }>) {
+    try { const state = JSON.parse(row.value) as ArbitrationState; if (ids.has(state.ticket_id)) out.push({ key: row.key, state }); } catch {}
+  }
+  return out;
+}
 export function pendingEscalationArbitrations(store: HufuStore, ticketIds: readonly string[]): number {
-  return ticketIds.reduce((count, id) => count + (store.getMetaJson<ArbitrationState>(arbitrationKey(id))?.status === 'pending' ? 1 : 0), 0);
+  let count = 0;
+  for (const id of ticketIds) {
+    const t = store.getTicket(id);
+    if (t?.state !== 'waiting_human') continue;
+    if (arbitrationStates(store, [id]).some(({ state }) => state.revision === t.revision && (state.status === 'pending' || state.status === 'stopping') && !arbitrationExpired(state))) count += 1;
+  }
+  return count;
 }
 const arbitrationPayload = (record: AuditRecord): Record<string, unknown> => {
   try { return JSON.parse(record.payload_json) as Record<string, unknown>; } catch { return {}; }
@@ -194,30 +215,51 @@ function arbitrationObservationText(obs: DispatchObservation, state: Arbitration
   } catch {}
   return redactAuditText(file || obs.summary || obs.error_code || '仲裁器未返回意见').trim().slice(0, 6000);
 }
-function settleArbitration(store: HufuStore, state: ArbitrationState, obs: DispatchObservation): void {
-  if (store.getMetaJson<ArbitrationState>(arbitrationKey(state.ticket_id))?.status !== 'pending') return;
+function settleArbitration(store: HufuStore, key: string, state: ArbitrationState, obs: DispatchObservation, cancelled = false): void {
   const result = arbitrationObservationText(obs, state), status = obs.kind === 'error' ? 'error' : 'done';
   store.tx(() => {
-    const next = { ...state, status, result };
-    store.setMetaJson(arbitrationKey(state.ticket_id), next);
-    appendArbitrationCard(store, state, `会审仲裁结果（${state.arbiter}，只读）：\n${result}`);
-    store.audit(state.ticket_id, 'escalation_arbitrate_result', `${state.arbiter}: ${result.slice(0, 200)}`, null, { arbiter: state.arbiter, dispatch_id: state.dispatch_id, status, result, read_only: true });
+    const latest = store.getMetaJson<ArbitrationState>(key);
+    if (!latest || latest.dispatch_id !== state.dispatch_id || latest.status !== (cancelled ? 'stopping' : 'pending')) return;
+    store.setMetaJson(key, { ...latest, status, result });
+    appendArbitrationCard(store, latest, `会审仲裁结果（${latest.arbiter}，只读）：\n${result}`);
+    store.audit(latest.ticket_id, 'escalation_arbitrate_result', `${latest.arbiter}: ${result.slice(0, 200)}`, null, { arbiter: latest.arbiter, dispatch_id: latest.dispatch_id, status, result, read_only: true });
   });
+}
+export function stopEscalationArbitration(store: HufuStore, ticketId: string, reason: string): void {
+  store.tx(() => {
+    for (const { key, state } of arbitrationStates(store, [ticketId])) {
+      if (state.status !== 'pending') continue;
+      store.setMetaJson(key, { ...state, status: 'stopping', result: reason, unknown_count: 0 });
+      store.audit(ticketId, 'escalation_arbitrate_stop', reason, null, { dispatch_id: state.dispatch_id, revision: state.revision });
+    }
+  });
+}
+async function cancelArbitration(store: HufuStore, adapter: RunnerAdapter, entry: ArbitrationEntry, reason: string): Promise<void> {
+  const stopping = store.tx(() => {
+    const latest = store.getMetaJson<ArbitrationState>(entry.key);
+    if (!latest || (latest.status !== 'pending' && latest.status !== 'stopping')) return null;
+    const next = { ...latest, status: 'stopping' as const, result: reason, unknown_count: 0 };
+    store.setMetaJson(entry.key, next); return next;
+  });
+  if (!stopping) return;
+  const obs = await adapter.cancel(stopping.dispatch_id, stopping.host, stopping.receipt_path).catch(() => ({ remote: 'unknown' as const }));
+  if (obs.remote === 'dead') settleArbitration(store, entry.key, stopping, { schema_version: 1, dispatch_id: stopping.dispatch_id, remote: 'dead', kind: 'error', error_code: 'CANCEL_UNKNOWN', summary: reason }, true);
 }
 
 export async function startEscalationArbitration(store: HufuStore, adapter: RunnerAdapter, ticketId: string): Promise<void> {
-  if (store.getMetaJson<ArbitrationState>(arbitrationKey(ticketId))) return;
-  const t = store.getTicket(ticketId), event = store.why(ticketId).findLast((e) => e.event_type === 'escalation_arbitrate');
-  if (!t || t.state !== 'waiting_human' || !event) return;
+  const t = store.getTicket(ticketId);
+  if (!t || arbitrationStates(store, [ticketId]).some(({ state }) => state.revision === t.revision)) return;
+  const event = store.why(ticketId).findLast((e) => e.event_type === 'escalation_arbitrate');
+  if (t.state !== 'waiting_human' || !event) return;
   const payload = arbitrationPayload(event), arbiter = typeof payload.arbiter === 'string' ? payload.arbiter : '', prompt = typeof payload.prompt === 'string' ? payload.prompt : '';
   if (!arbiter || !prompt) return;
   const safeId = ticketId.replace(/[^A-Za-z0-9._-]/g, '_').slice(0, 64), runDir = path.join(store.dbDir, 'escalations', `${safeId}-${event.seq}`);
   fs.mkdirSync(runDir, { recursive: true });
   const promptPath = path.join(runDir, 'arbitration-prompt.md'), receiptPath = path.join(runDir, 'receipt.json');
   fs.writeFileSync(promptPath, prompt, { encoding: 'utf8', mode: 0o600 });
-  const state: ArbitrationState = { ticket_id: ticketId, dispatch_id: `arbitration-${event.seq}`, arbiter, host: t.host, worktree: t.worktree, branch: t.branch, revision: t.revision, receipt_path: receiptPath, prompt_path: promptPath, status: 'pending' };
+  const state: ArbitrationState = { ticket_id: ticketId, dispatch_id: `arbitration-${event.seq}`, arbiter, host: t.host, worktree: t.worktree, branch: t.branch, revision: t.revision, receipt_path: receiptPath, prompt_path: promptPath, status: 'pending', started_at: store.now(), unknown_count: 0 };
   store.tx(() => {
-    store.setMetaJson(arbitrationKey(ticketId), state);
+    store.setMetaJson(arbitrationKey(ticketId, t.revision), state);
     appendArbitrationCard(store, state, `会审仲裁交接：${arbiter} 已收到只读仲裁请求。Prompt：${promptPath}；回执：${receiptPath}。`);
   });
   let obs: DispatchObservation;
@@ -226,17 +268,36 @@ export async function startEscalationArbitration(store: HufuStore, adapter: Runn
   } catch (error) {
     obs = { schema_version: 1, dispatch_id: state.dispatch_id, remote: 'dead', kind: 'error', summary: error instanceof Error ? error.message : String(error) };
   }
-  if (obs.remote === 'dead') settleArbitration(store, state, obs);
+  if (obs.remote === 'dead') settleArbitration(store, arbitrationKey(ticketId, t.revision), state, obs);
 }
 
 export async function syncEscalationArbitrations(store: HufuStore, adapter: RunnerAdapter, ticketIds: readonly string[]): Promise<boolean> {
   let changed = false;
-  for (const ticketId of ticketIds) {
-    const state = store.getMetaJson<ArbitrationState>(arbitrationKey(ticketId));
-    if (!state || state.status !== 'pending') continue;
+  for (const entry of arbitrationStates(store, ticketIds)) {
+    const { key, state } = entry;
+    if (state.status !== 'pending' && state.status !== 'stopping') continue;
+    if (state.status === 'stopping') { await cancelArbitration(store, adapter, entry, state.result || 'ticket state changed'); changed = true; continue; }
+    const t = store.getTicket(state.ticket_id);
+    if (!t || t.state !== 'waiting_human' || t.revision !== state.revision || arbitrationExpired(state)) {
+      await cancelArbitration(store, adapter, entry, 'arbitration expired or ticket left waiting_human'); changed = true; continue;
+    }
     const obs = await adapter.status(state.dispatch_id, state.host, state.receipt_path).catch(() => null);
+    if (obs?.remote === 'unknown') {
+      const unknownCount = store.tx(() => {
+        const latest = store.getMetaJson<ArbitrationState>(key);
+        if (latest?.status !== 'pending') return 0;
+        const count = (latest.unknown_count ?? 0) + 1;
+        store.setMetaJson(key, { ...latest, unknown_count: count }); return count;
+      });
+      if (unknownCount >= ARBITRATION_UNKNOWN_LIMIT) { await cancelArbitration(store, adapter, entry, 'arbitration status remained unknown'); changed = true; }
+      continue;
+    }
+    store.tx(() => {
+      const latest = store.getMetaJson<ArbitrationState>(key);
+      if (latest?.status === 'pending' && latest.unknown_count) store.setMetaJson(key, { ...latest, unknown_count: 0 });
+    });
     if (obs?.remote !== 'dead') continue;
-    settleArbitration(store, state, obs); changed = true;
+    settleArbitration(store, key, state, obs); changed = true;
   }
   return changed;
 }
