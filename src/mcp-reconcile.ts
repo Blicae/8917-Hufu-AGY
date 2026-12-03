@@ -66,9 +66,12 @@ export function quotaFreezeUntilMs(c: Ctx, p: TicketRecord): number {
   }
   return max;
 }
+const rawLastEvent = (c: Ctx, id: string): string | null => (c.store.db.prepare(`SELECT event_type FROM audit_log WHERE ticket_id=? ORDER BY seq DESC LIMIT 1`).get(id) as { event_type: string } | undefined)?.event_type ?? null;
 /** 与 syncInflight 的实现派发条件对齐：只把即将或正在编码的同组票当成阻塞。仅 upsert、未 kick 或已冻结的排队票不阻塞同组。 */
 export function implDispatchArmed(c: Ctx, p: TicketRecord): boolean {
   if (p.hops >= c.engine.maxHops || p.start_fails >= c.engine.maxStart) return false;
+  // 观察模式的审前决策不是返修信号：审查槽位腾出后进审，不能因此再派一轮编码。
+  if (rawLastEvent(c, p.id) === 'guardrail_decision' && pendingOf(p).length === 0 && c.store.lastPayload(p.id, 'guardrail_decision')?.action !== 'block') return false;
   const kp = getKickPending(c, p.id);
   if (kp) {
     if (kp.executor) return !executorFreezeActive(c, kp.executor, p.host);
@@ -95,7 +98,14 @@ export function implDispatchArmed(c: Ctx, p: TicketRecord): boolean {
 export function reviewTriggerReady(c: Ctx, t: TicketRecord): boolean {
   const pend = pendingOf(t);
   if (t.hops <= 0 || pend.length > 0) return false;
-  const ev = c.store.lastEvent(t.id);
+  // `lastEvent` 的白名单不含 guardrail_decision。观察决策落在 impl_done 之后时，必须仍能在审查槽位腾出后进审。
+  const ev = rawLastEvent(c, t.id) === 'guardrail_decision' ? 'guardrail_decision' : c.store.lastEvent(t.id);
+  if (ev === 'guardrail_decision') {
+    const p = c.store.lastPayload(t.id, 'guardrail_decision');
+    const open = c.store.db.prepare(`SELECT 1 AS x FROM cards WHERE ticket_id=? AND decision IS NULL LIMIT 1`).get(t.id);
+    const impl = c.store.db.prepare(`SELECT 1 AS x FROM dispatches WHERE ticket_id=? AND revision=? AND role='impl' AND state='done' LIMIT 1`).get(t.id, t.revision);
+    if (p && p.action !== 'block' && p.revision === t.revision && !open && impl) return true;
+  }
   if (ev === 'impl_done') return true;
   if (ev === 'decide_card' && /^card:.+:review_stuck:\d+$/.test(String(c.store.lastPayload(t.id, 'decide_card')?.id ?? ''))) return true;
   if (ev === 'quota_freeze') {
@@ -432,6 +442,7 @@ export async function syncInflight(c: Ctx, driver: 'mcp' | 'autopilot' = 'mcp'):
     const inScope = (tid: string) => !c.autopilotScope || c.autopilotScope.has(tid);
     const expired = () => c.stale || Boolean(c.autopilotDeadlineMs && Date.now() >= c.autopilotDeadlineMs) || (driver === 'mcp' && isExternalAutopilotLive(c.store));
     let changed = maybeReloadConfig(c);
+    c.engine.settleGuardrailOutcomes(scopedTickets(c).map((t) => t.id));
     const lastProbe = c.lastProbe ?? (c.lastProbe = new Map());
     for (const d of c.store.inflight()) {
       if (expired()) break;

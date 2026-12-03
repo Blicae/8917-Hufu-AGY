@@ -10,7 +10,8 @@ import { HufuStore } from './store.ts';
 import { DEFAULT_ALLOWED_IGNORED_DIRS, isSha40, normalizeFamilyName, type CodingTierMap, type DispatchObservation, type DispatchRecord, type ExecutorSpec, type GcRecord, type ReviewSeverity, type ReviewSeverityInfo, type ReviewTierMap, type RoutingConfig, type RunnerAdapter, type Sha40, type SshHostSpec, type TelemetrySnapshot, type TicketRecord, type TrackerKind, type WorkflowConfig } from './types.ts';
 import { DEF_CODE_POOL, DEF_REV_POOL, DEF_ROUTING, EngineRouting, executorFreezeKey, FULL_SUMMARY_MAX, extractReviewBlockers, isReviewSandboxInitFailure, reviewErrorCode, trustedSummaryPath, writeRunFile, type ReviewSiblingHint } from './routing.ts';
 import { EngineGates, clipNote, pay, redactAuditText } from './verify-gate.ts';
-import { appendInput, answerCard, approveMerge, gcWorktree, reconcileOnBoot, retryInPlace, stopTicket, type MergeHost } from './engine-merge.ts';
+import { appendInput, answerCard, approveMerge, gcWorktree, GuardrailRuntime, reconcileGuardrailOutcomes, reconcileOnBoot, retryInPlace, stopTicket, type GuardrailRuntimeOptions, type MergeHost } from './engine-merge.ts';
+import { errorFingerprint } from './guardrails.ts';
 
 export { executorFreezeKey, familyOf, reviewExecutors, type ReviewSiblingHint } from './routing.ts';
 
@@ -53,7 +54,7 @@ export interface EngineOpts {
   executors?: Record<string, ExecutorSpec>; sshHosts?: Record<string, SshHostSpec>; routing?: RoutingConfig; codingTiers?: CodingTierMap; reviewTiers?: ReviewTierMap;
   getTelemetry?: () => TelemetrySnapshot | null; telemetryMode?: 'off' | 'display' | 'gate';
   trackerKind?: TrackerKind; workflow?: WorkflowConfig; starting?: Set<string>; unstarted?: Set<string>; sessionId?: string;
-  onQuota429?: (executor: string, host?: string) => void;
+  onQuota429?: (executor: string, host?: string) => void; guardrails?: GuardrailRuntimeOptions;
 }
 
 export class HufuEngine {
@@ -62,18 +63,21 @@ export class HufuEngine {
   executors?: Record<string, ExecutorSpec>; sshHosts?: Record<string, SshHostSpec>; routing: RoutingConfig; codingTiers?: CodingTierMap; reviewTiers?: ReviewTierMap;
   getTelemetry?: () => TelemetrySnapshot | null; telemetryMode: 'off' | 'display' | 'gate';
   trackerKind: TrackerKind; workflow: WorkflowConfig;
-  store: HufuStore; private runnerAdapter!: RunnerAdapter; private readonly portAdapters = new WeakSet<RunnerAdapter>(); readonly starting: Set<string>; readonly unstarted: Set<string>; policyKey: string; deadlineMs?: number; onQuota429?: (executor: string, host?: string) => void; private seq = 0; private readonly gates: EngineGates; private readonly routes: EngineRouting;
+  store: HufuStore; private runnerAdapter!: RunnerAdapter; private readonly portAdapters = new WeakSet<RunnerAdapter>(); readonly starting: Set<string>; readonly unstarted: Set<string>; policyKey: string; deadlineMs?: number; onQuota429?: (executor: string, host?: string) => void; private seq = 0; private readonly gates: EngineGates; private readonly routes: EngineRouting; readonly guardrails: GuardrailRuntime;
   get adapter(): RunnerAdapter { return this.runnerAdapter; }
   set adapter(adapter: RunnerAdapter) {
     if (!this.portAdapters.has(adapter)) {
       const start = adapter.start.bind(adapter);
       adapter.start = (req) => start({ ...req, ...slotPortReq(this.store, req.ticket_id) });
+      this.guardrails.wrapVerifyPatch(adapter, this.store);
       this.portAdapters.add(adapter);
     }
     this.runnerAdapter = adapter;
   }
   constructor(store: HufuStore, adapter: RunnerAdapter, opts: EngineOpts = {}) {
-    this.store = store; this.adapter = adapter; this.project = opts.project ?? '';
+    this.store = store; this.project = opts.project ?? '';
+    this.guardrails = new GuardrailRuntime(this.project, opts.guardrails);
+    this.adapter = adapter;
     this.maxStart = Math.max(1, Math.min(opts.maxStartFails ?? 3, 3));
     this.maxReview = Math.max(1, Math.min(opts.maxReviewFails ?? 2, 2));
     this.maxHops = Math.max(1, Math.min(opts.maxHops ?? 8, 8));
@@ -250,7 +254,7 @@ export class HufuEngine {
       failsBefore = cur.review_fails;
       const fullRevNote = verdict === 'fail' ? redactAuditText(feedback).replace(/\s+/g, ' ').trim().slice(0, FULL_SUMMARY_MAX) : '';
       const sev = extractReviewSeverity(verdict === 'fail' ? feedback : note);
-      this.audit(id, 'review_verdict', `${executor}:${verdict}`, row.dispatch_id, pay({ head, family: this.routes.fam(executor, cur.host), verdict_invalid: verdictInvalid === true, max_severity: sev.max_severity, has_blocker: sev.has_blocker, ...(fullRevNote ? { full_summary: fullRevNote } : {}) }, note));
+      this.audit(id, 'review_verdict', `${executor}:${verdict}`, row.dispatch_id, pay({ head, family: this.routes.fam(executor, cur.host), verdict_invalid: verdictInvalid === true, max_severity: sev.max_severity, has_blocker: sev.has_blocker, ...(fullRevNote ? { full_summary: fullRevNote } : {}), ...(verdict === 'fail' ? { error_fingerprint: errorFingerprint(feedback) } : {}) }, note));
       if (verdict === 'fail') {
         const arr = JSON.parse(cur.pending_input_json || '[]') as string[];
         arr.push(`review_fail:${executor}:${feedback}`);
@@ -282,7 +286,7 @@ export class HufuEngine {
     const need = bound?.round_handle === roundHandle && Array.isArray(bound.executors) ? (bound.executors as string[]) : this.selectReviewers(t.author_family, false, t.host, this.routes.ticketTags(t));
     if (!need.length) return;
     const authorFam = this.routes.normAuthorFam(t.author_family, t.host);
-    const rows = this.store.db.prepare(`SELECT executor, family, state FROM dispatches WHERE ticket_id=? AND role='review' AND revision=? AND remote_handle=?`).all(id, rev, roundHandle) as unknown as { executor: string; family: string; state: string }[];
+    const rows = this.store.db.prepare(`SELECT dispatch_id, executor, family, state FROM dispatches WHERE ticket_id=? AND role='review' AND revision=? AND remote_handle=?`).all(id, rev, roundHandle) as unknown as { dispatch_id: string; executor: string; family: string; state: string }[];
     const passedFams = new Set<string>();
     const allPass = need.every((e) => {
       const hit = rows.find((r) => {
@@ -296,12 +300,17 @@ export class HufuEngine {
     });
     if (!allPass || passedFams.size < need.length) return;
     const insp = await this.adapter.inspectWorktree(t.host, t.worktree);
+    let passed: Array<{ dispatch_id: string }> = [];
     this.store.tx(() => {
       const cur = this.store.getTicket(id);
       if (!cur || cur.revision !== rev || cur.state !== 'reviewing' || cur.head_sha !== head) return;
       if (!insp.clean || insp.head_sha !== head) { cur.state = 'queued'; this.store.saveTicket(cur); this.audit(id, 'review_void', 'post_pass_dirty'); return; }
       cur.state = 'ready_to_merge'; cur.reviewed_sha = head; cur.head_sha = head; this.store.saveTicket(cur); this.audit(id, 'ready', head);
+      passed = rows.filter((r) => r.state === 'pass');
     });
+    // 事务外回写护栏结局：整票过审这一次定账——过审提交上的 advise 记误报，本 revision 内被 FAIL 证实并已返修的旧提交记止损。
+    for (const r of passed) this.guardrails.recordReview(this.store, id, r.dispatch_id, 'pass');
+    if (passed.length) for (const f of this.store.db.prepare(`SELECT dispatch_id FROM dispatches WHERE ticket_id=? AND role='review' AND revision=? AND state='fail'`).all(id, rev) as Array<{ dispatch_id: string }>) this.guardrails.recordReview(this.store, id, f.dispatch_id, 'fail', head);
   }
   private audit(ticketId: string, event: string, summary: string, dispatchId: string | null = null, payload: unknown = {}): void {
     const safeSummary = redactAuditText(String(summary ?? ''));
@@ -534,6 +543,7 @@ export class HufuEngine {
     });
   }
   async reconcileOnBoot(scope?: ReadonlySet<string>): Promise<void> { await reconcileOnBoot(this.mergeHost(), scope); }
+  settleGuardrailOutcomes(ticketIds?: readonly string[]): void { reconcileGuardrailOutcomes(this.store, this.guardrails, ticketIds); }
   /** status 观测到 unknown 时只留痕，不结束在飞 dispatch，等下一次观测。 */
   noteLivenessUnknown(d: DispatchRecord, obs?: DispatchObservation): void {
     this.store.tx(() => {

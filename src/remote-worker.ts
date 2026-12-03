@@ -509,10 +509,11 @@ const clipFailure = (output: string): string => {
   return (hit && !tail.includes(hit) ? `${hit} || ${tail}` : tail).slice(0, 850);
 };
 /** 顺序执行校验命令：任一命令非零退出或触发断言计数不变量即判失败；每条命令的时限取 120s 与剩余预算的较小者，预算耗尽即止。 */
-export async function runVerifyCommands(verifier: string, commands: string[][], deadline: number | null, hostCfg: Json = {}, cmdTimeoutMs = VERIFY_CMD_TIMEOUT_MS): Promise<Json> {
+export async function runVerifyCommands(verifier: string, commands: string[][], deadline: number | null, hostCfg: Json = {}, cmdTimeoutMs = VERIFY_CMD_TIMEOUT_MS, collectFacts = false): Promise<Json> {
   const env: NodeJS.ProcessEnv = { ...buildWorkerEnv(process.env, undefined, strEnv(hostCfg.env)), NO_COLOR: '1' };
   for (const k of ['HUFU_WORKER', 'HUFU_DISABLE_HOOKS', 'FORCE_COLOR', 'CLICOLOR_FORCE']) delete env[k];
   let run = 0, skipped = 0, counted = false;
+  const outputs: string[] = [];
   for (const argv of commands) {
     const window = deadline === null ? cmdTimeoutMs : Math.min(cmdTimeoutMs, deadline - Date.now());
     if (window <= 0) return budgetExhausted();
@@ -523,11 +524,12 @@ export async function runVerifyCommands(verifier: string, commands: string[][], 
     if (hit.spawnError !== null) throw new Error(hit.spawnError);
     const output = [hit.stdout, hit.stderr].filter(Boolean).join('\n');
     if (hit.code !== 0) return { ok: false, exit_code: hit.code, summary: red(clipFailure(output)), command: argv };
+    if (collectFacts) outputs.push(output);
     const inv = parseTestAssertionInvariant(argv, output);
     if (inv?.fail) return { ok: false, exit_code: 0, summary: inv.fail, assertions_run: inv.run, assertions_skipped: inv.skipped, command: argv };
     if (inv) { run += inv.run; skipped += inv.skipped; counted = true; }
   }
-  return { ok: true, exit_code: 0, summary: 'verify_patch: ok', ...(counted ? { assertions_run: run, assertions_skipped: skipped } : {}) };
+  return { ok: true, exit_code: 0, summary: 'verify_patch: ok', ...(counted ? { assertions_run: run, assertions_skipped: skipped } : {}), ...(collectFacts ? { verify_output: outputs.join('\n').slice(0, VERIFY_OUTPUT_MAX) } : {}) };
 }
 /** 收尾裁判工作树：先摘共享依赖链接，再移除登记，最后兜底清目录；目录与登记双双消失才算清理干净。 */
 export function dropVerifier(verifier: string, holder: string, wt: string, created: boolean, addSent = false, gitFn: GitFn = git): boolean {
@@ -578,14 +580,17 @@ async function handleVerifyPatch(payload: Json): Promise<Json> {
     const outside = names.stdout.split('\0').filter((f) => f && allowed.length > 0 && !fileMatchesAllowed(f, allowed)).sort();
     if (outside.length) return fail(`scope_violation: ${outside.slice(0, 20).join(', ')}`, { code: 'scope_violation', outside: outside.slice(0, 100), allowed_files: allowed });
     // 未配置校验命令 = 只判范围：不建裁判工作树，自然无残留。
-    if (!commands.length) return { ok: true, exit_code: 0, summary: 'verify_patch: ok', verifier_cleaned: true };
+    if (!commands.length) {
+      const diff = req.guardrail_facts === true ? vgit(['diff', '--no-renames', '--unified=0', `${base}..${head}`, '--']).stdout.slice(0, VERIFY_OUTPUT_MAX) : '';
+      return { ok: true, exit_code: 0, summary: 'verify_patch: ok', verifier_cleaned: true, ...(req.guardrail_facts === true ? { files: names.stdout.split('\0').filter(Boolean), diff } : {}) };
+    }
     common = vgit(['rev-parse', '--path-format=absolute', '--git-common-dir']);
   } catch (e) { return e === TIMEOUT ? fail('verify_patch: verify command timed out') : budgetExhausted(); }
   const commonDir = common.stdout.trim(), mainRes = parseWorktrees(commonDir).find((e) => e.main)?.dir ?? path.dirname(commonDir);
   if (common.code !== 0 || !path.isAbsolute(commonDir)) return fail('verify_patch: git_common_dir_failed');
   const root = allowedRoot(hostCfg), holder = path.join(root, `hufu-verify-${process.pid}-${Date.now()}`), verifier = path.join(holder, 'wt'), patch = path.join(holder, 'patch.diff');
   if (!strictlyInside(verifier, root)) return fail('verify_patch: worktree escapes allowed root');
-  let result = fail('verify_patch: worktree_add_failed'), created = false, addSent = false;
+  let result = fail('verify_patch: worktree_add_failed'), created = false, addSent = false, guardrailDiff = '';
   try {
     // 登记由 git 在检出完成前写入：add 一经发出，即使被预算掐断（created 仍为 false）也可能残留登记。
     fs.mkdirSync(holder, { recursive: true });
@@ -598,14 +603,19 @@ async function handleVerifyPatch(payload: Json): Promise<Json> {
       const applied = diff.code === 0 && exists(patch) && fs.statSync(patch).size > 0 ? vgit(['apply', '--index', '--whitespace=nowarn', patch], verifier) : null;
       const err = applied ? applied.stderr || applied.stdout : diff.stderr || diff.stdout;
       if (diff.code !== 0 || (applied !== null && applied.code !== 0)) result = fail(`verify_patch: patch_replay_failed: ${clip(err, 300)}`);
-      else { linkSharedDeps(mainRes, verifier); result = await runVerifyCommands(verifier, commands, deadline, hostCfg); }
+      else {
+        if (req.guardrail_facts === true) guardrailDiff = readText(patch).slice(0, VERIFY_OUTPUT_MAX);
+        linkSharedDeps(mainRes, verifier); result = await runVerifyCommands(verifier, commands, deadline, hostCfg, VERIFY_CMD_TIMEOUT_MS, req.guardrail_facts === true);
+      }
     }
   } catch (e) {
     result = e === BUDGET ? budgetExhausted() : e === TIMEOUT ? fail('verify_patch: verify command timed out') : fail(`verify_patch: ${clip((e as Error).message, 300)}`);
   } finally {
     result.verifier_cleaned = dropVerifier(verifier, holder, wt, created, addSent);
   }
-  return result;
+  return req.guardrail_facts === true && result.ok
+    ? { ...result, files: names.stdout.split('\0').filter(Boolean), diff: guardrailDiff }
+    : result;
 }
 const HANDLERS: Record<string, (payload: Json) => Json | Promise<Json>> = {
   start: (p) => (p.phase === 'diff' ? handleDiff(p) : handleStart(p)), status: handleStatus, cancel: handleCancel, 'commit-receipt': handleCommit,
