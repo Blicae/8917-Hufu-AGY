@@ -11,7 +11,7 @@ import { type CardAnnotation, verifyApproveOverride, verifyCancelDead, decideCar
 import { bindMr, isExternalAutopilotLive, runCloseTicket, runGcPrune, runReconcile, runSubmitTicket, runSubmitWave, syncInflight } from './mcp-reconcile.ts';
 import { armSubmitUnfreeze, disarmSubmitUnfreeze, guardRepoDispatch, isDispatchFrozen, liftRepoDispatch, REPO_FREEZE_KEY, runAutopilot } from './autopilot.ts';
 import { type Ctx, FLYING, SERVER_VERSION, admissionCfgFor, admissionFor, boardSummary, clearKickPending, depsOf, detectCapabilities, docPreviewRel, ensureFreshHostHealth, enter, errRes, formatWhy, leave, maybeReloadConfig, okRes, oneLine, openCtx, presentTicket, readDocPreview, readPanelHtml, redactEvents, setCampaign, snapshot, ticketDetail, unboundBoardSummary, unboundSnapshot, writeStateMd } from './mcp-snapshot.ts';
-import { detectMcpDrift, mcpDriftGate, mcpDriftReloadText, type McpDriftInfo } from './mcp-drift.ts';
+import { detectMcpDrift, mcpDriftGate, type McpDriftInfo } from './mcp-drift.ts';
 
 export { detectCapabilities };
 
@@ -84,18 +84,22 @@ function loadOrCreateUiToken(): string {
 type StopAllResult = { frozen: true; lease_revoked: boolean; stopped_ids: string[]; uncertain_ids: string[] };
 
 /** 第一步只写冻结标记并废止租约；第二步在事务外逐票调用 stopTicket。取消结束前 phase 保持 cancelling，拒绝解冻。 */
-async function stopAll(c: Ctx, reason?: string): Promise<StopAllResult> {
+async function stopAll(c: Ctx, reason?: string): Promise<StopAllResult | null> {
   const note = oneLine(redactSecrets(redactInlineDiff(reason ?? '')).text, 200);
   const epoch = crypto.randomBytes(8).toString('hex');
   const plan = c.store.tx(() => {
+    const freeze = c.store.getMetaJson<{ phase?: string }>(REPO_FREEZE_KEY);
+    if (freeze?.phase === 'cancelling' && !liftRepoDispatch(c.store)) return null;
     c.store.setMetaJson(REPO_FREEZE_KEY, { reason: note, frozen_at: c.store.now(), pid: process.pid, phase: 'cancelling', epoch });
     const cur = c.store.getMetaJson<AutopilotState>('autopilot_state');
     const leaseRevoked = cur?.status === 'running' || cur?.status === 'verifying';
     if (cur && leaseRevoked) c.store.setMetaJson('autopilot_state', { ...cur, owner: `revoked:${cur.owner}`, pid: 0, expires_at: 0, status: 'stale' });
-    const targets = c.store.listTickets().filter((t) => !['merged', 'failed', 'stopped', 'cancel_uncertain', 'merging'].includes(t.state)).map((t) => t.id);
-    const uncertain = c.store.listTickets().filter((t) => t.state === 'cancel_uncertain' || t.state === 'merging').map((t) => t.id);
+    const tickets = c.store.listTickets();
+    const targets = tickets.filter((t) => !['merged', 'failed', 'stopped', 'cancel_uncertain', 'merging'].includes(t.state)).map((t) => t.id);
+    const uncertain = tickets.filter((t) => t.state === 'cancel_uncertain' || t.state === 'merging').map((t) => t.id);
     return { leaseRevoked, targets, uncertain };
   });
+  if (!plan) return null;
   const stoppedIds: string[] = [], uncertainIds = plan.uncertain;
   try {
     for (const id of plan.targets) {
@@ -109,7 +113,7 @@ async function stopAll(c: Ctx, reason?: string): Promise<StopAllResult> {
       if (cur?.phase === 'cancelling' && cur.epoch === epoch) c.store.setMetaJson(REPO_FREEZE_KEY, { ...cur, phase: 'settled' });
     });
   }
-  return { frozen: true, lease_revoked: plan.leaseRevoked, stopped_ids: stoppedIds, uncertain_ids: uncertainIds };
+  return { frozen: true, lease_revoked: plan.leaseRevoked, stopped_ids: stoppedIds, uncertain_ids: uncertainIds.filter((id) => c.store.getTicket(id)?.state !== 'merged') };
 }
 
 async function main(): Promise<void> {
@@ -263,7 +267,7 @@ async function main(): Promise<void> {
     }
     // 三方漂移自检：变更类工具在漂移期间刹车，只读工具继续放行。
     const drift = detectMcpDrift();
-    const driftBlock = mcpDriftGate(name, drift) || (name === 'hufu_stop_all' && drift.stale && process.env.HUFU_ALLOW_STALE_MCP !== '1' ? mcpDriftReloadText(drift) : null);
+    const driftBlock = mcpDriftGate(name, drift);
     if (driftBlock) return { isError: true, content: [{ type: 'text', text: driftBlock }], structuredContent: { error: 'reload_required', mcp_drift: drift } };
     let bound: Ctx | undefined;
     try {
@@ -420,9 +424,10 @@ async function main(): Promise<void> {
           flag.mutated = true;
           return okRes({ frozen: false, stopped_ids: [], uncertain_ids: [] }, '【虎符 · 解冻】仓级派发已恢复');
         }
-        flag.mutated = true;
         const reason = typeof args.reason === 'string' ? args.reason : undefined;
         const res = await stopAll(c, reason);
+        if (!res) return errRes('stop_all_in_progress');
+        flag.mutated = true;
         for (const id of [...res.stopped_ids, ...res.uncertain_ids]) clearKickPending(c, id);
         return okRes(res, `【虎符 · 全量停止】已冻结派发 · 已停 ${res.stopped_ids.length} · 结果未知 ${res.uncertain_ids.length}${res.lease_revoked ? ' · 已废止自动推进租约' : ''}`);
       }

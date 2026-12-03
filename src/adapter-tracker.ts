@@ -2,6 +2,7 @@ import { execFileSync, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
+import { stripVTControlCharacters } from 'node:util';
 import { isSha40, isValidTrackerProject, SHA40_RE, type HufuConfig, type MergeBaseResult, type MrDetail, type PublishMrCode, type PublishMrResult, type Sha40, type TrackerSnapshot, type WorktreeInspection, type RunnerAdapter, type SshHostSpec, type TicketRecord } from './types.ts';
 import { redactRunnerText } from './runner-shared.ts';
 import { redactInlineDiff } from './env.ts';
@@ -16,8 +17,9 @@ export type TrackerProbe = TrackerSnapshot & { source_project?: string | null; f
 const shaOf = (v: unknown): Sha40 | null => (isSha40(v) ? v : null);
 function parseJson(t: string): any {
   try { return JSON.parse(t); } catch { /* glab may prepend warnings */ }
-  const last = t.trimEnd().split(/\r?\n/).at(-1);
-  if (last && /^\s*[{\[]/.test(last)) { try { return JSON.parse(last); } catch { /* invalid response */ } }
+  for (const { index } of t.matchAll(/^[\t ]*[{\[]/gm)) {
+    try { return JSON.parse(t.slice(index)); } catch { /* skip warning prefixes */ }
+  }
   return undefined;
 }
 export function parseGlabMrOutput(jsonText: string, targetTip?: string): TrackerSnapshot {
@@ -94,11 +96,11 @@ export abstract class TrackerOps {
   protected abstract gitReadEnv(): NodeJS.ProcessEnv;
   protected abstract runner(op: string, payload: Record<string, unknown>, cwd?: string): Promise<RunResult>;
   abstract inspectWorktree(host: string, worktree: string, allowedIgnored?: string[]): Promise<WorktreeInspection>;
-  private readonly originHosts = new Map<string, string>();
-  private originHost(cwd: string): string {
-    const cached = this.originHosts.get(cwd);
-    if (cached !== undefined) return cached;
-    let host = '';
+  private readonly originRoutes = new Map<string, { host: string; protocol: string }>();
+  private originRoute(cwd: string): { host: string; protocol: string } {
+    const cached = this.originRoutes.get(cwd);
+    if (cached) return cached;
+    let host = '', protocol = 'https:';
     try {
       const url = execFileSync('git', ['-C', cwd, 'remote', 'get-url', 'origin'], { encoding: 'utf8', shell: false, windowsHide: true, timeout: 4000, stdio: ['ignore', 'pipe', 'pipe'] });
       host = parseOriginTracker(url).host;
@@ -107,19 +109,26 @@ export abstract class TrackerOps {
           const parsed = new URL(url.trim());
           const web = parsed.protocol === 'http:' || parsed.protocol === 'https:';
           host = (web ? parsed.host : parsed.hostname).toLowerCase() || host;
+          if (web) protocol = parsed.protocol;
         } catch {}
       }
       host = host.replace(/^(?:www\.|ssh\.)(github\.com)$|^www\.(gitlab\.com)$/i, '$1$2');
     } catch { /* 无 origin 时保持 CLI 默认路由。 */ }
-    this.originHosts.set(cwd, host);
-    return host;
+    const route = { host, protocol };
+    this.originRoutes.set(cwd, route);
+    return route;
   }
   private tRun(args: string[], cli = this.cfg.tracker.cli, timeoutMs?: number, cwd = this.repoDir, routeHost = true) {
-    const host = routeHost ? this.originHost(cwd) : '', routed = host && host !== 'github.com' && host !== 'gitlab.com';
-    const fullArgs = routed ? args.map((arg, i) => i > 0 && args[i - 1] === '-R' ? `${host}/${arg}` : arg) : [...args];
+    const route = routeHost ? this.originRoute(cwd) : undefined;
+    const host = route?.host, routed = host && host !== 'github.com' && host !== 'gitlab.com';
+    const repoHost = args[0] === 'mr' && args[1] === 'create' ? `${route?.protocol}//${host}` : host;
+    const fullArgs = routed ? args.map((arg, i) => i > 0 && args[i - 1] === '-R' ? `${repoHost}/${arg}` : arg) : [...args];
     if (routed && args[0] === 'api') fullArgs.push('--hostname', host);
     const [bin, full] = cliOf(cli, fullArgs);
-    return this.exec(bin, full, { cwd, env: { ...process.env, ...this.baseEnv }, timeoutMs: timeoutMs ?? this.timeoutMs ?? 20000 });
+    const env: NodeJS.ProcessEnv = { ...process.env, ...this.baseEnv, NO_COLOR: '1' };
+    delete env.FORCE_COLOR;
+    delete env.CLICOLOR_FORCE;
+    return this.exec(bin, full, { cwd, env, timeoutMs: timeoutMs ?? this.timeoutMs ?? 20000 });
   }
   private trackerCli(kind: 'gitlab' | 'github') { const cli = this.cfg.tracker.cli, custom = cli && cli !== 'auto' && cli !== 'git'; return kind === 'github' ? (custom ? cli : 'gh') : (custom ? cli : 'glab'); }
   private encProject(project: string): string {
@@ -184,13 +193,13 @@ export abstract class TrackerOps {
     const kind = await this.detectTracker(this.repoDir);
     if (kind === 'local' || !isValidTrackerProject(project) || !sourceBranch) return null;
     const gh = kind === 'github', cli = this.trackerCli(gh ? 'github' : 'gitlab');
-    const pick = (stdout: string) => {
+    const pick = (stdout: string, state: 'opened' | 'merged') => {
       const arr = parseJson(stdout);
       if (!Array.isArray(arr) || arr.length !== 1) return null;
       const x = arr[0];
       return gh
-        ? { iid: Number(x.number), url: String(x.url ?? ''), source_sha: shaOf(x.headRefOid), target_branch: String(x.baseRefName ?? '') || null }
-        : { iid: Number(x.iid), url: String(x.web_url ?? ''), source_sha: shaOf(x.diff_refs?.head_sha) ?? shaOf(x.sha), target_branch: String(x.target_branch ?? '') || null };
+        ? { state, iid: Number(x.number), url: String(x.url ?? ''), source_sha: shaOf(x.headRefOid), target_branch: String(x.baseRefName ?? '') || null }
+        : { state, iid: Number(x.iid), url: String(x.web_url ?? ''), source_sha: shaOf(x.diff_refs?.head_sha) ?? shaOf(x.sha), target_branch: String(x.target_branch ?? '') || null };
     };
     const argSets = gh
       ? [
@@ -201,9 +210,9 @@ export abstract class TrackerOps {
           ['mr', 'list', '-R', project, '--source-branch', sourceBranch, '--target-branch', targetBranch, '-F', 'json'],
           ['mr', 'list', '--merged', '-R', project, '--source-branch', sourceBranch, '--target-branch', targetBranch, '-F', 'json'],
         ];
-    for (const args of argSets) {
+    for (const [index, args] of argSets.entries()) {
       const r = await this.tRun(args, cli, 8000, this.repoDir);
-      const hit = r.code === 0 ? pick(r.stdout) : null;
+      const hit = r.code === 0 ? pick(r.stdout, index === 0 ? 'opened' : 'merged') : null;
       if (hit) return hit;
     }
     return null;
@@ -308,6 +317,7 @@ export abstract class TrackerOps {
     const mrHeadMismatch = { ok: false, code: 'head_mismatch', error: 'parse_response: merge request source differs from reviewed SHA' } as const;
     const find = async () => {
       const hit = await this.findMrByBranch(project, branch, targetBranch);
+      if (hit?.state === 'merged' && hit.source_sha !== expectedSha) return null;
       if (hit?.source_sha && hit.source_sha !== expectedSha) return mrHeadMismatch;
       return hit && Number.isInteger(hit.iid) && hit.iid > 0 && hit.url ? { ok: true, iid: hit.iid, url: hit.url } : null;
     };
@@ -319,14 +329,18 @@ export abstract class TrackerOps {
     const args = gh ? ['-f', `title=${title}`, '-f', `head=${branch}`, '-f', `base=${targetBranch}`, '-f', `body=${body}`]
       : ['-f', `source_branch=${branch}`, '-f', `target_branch=${targetBranch}`, '-f', `title=${title}`, '-f', `description=${body}`];
     const cli = this.trackerCli(kind), api = ['api', '-X', 'POST', endpoint, ...args];
-    const create = ['mr', 'create', '--source-branch', branch, '--target-branch', targetBranch, '--title', title, '--description', body, '--yes'];
-    const origin = this.originHost(this.repoDir);
-    const attempts = gh ? [api] : origin && origin !== 'gitlab.com' ? [api, api, create] : [api, create];
+    const create = ['mr', 'create', '-R', project, '--source-branch', branch, '--target-branch', targetBranch, '--title', title, '--description', body, '--yes'];
+    const { host: origin } = this.originRoute(this.repoDir);
+    const attempts: Array<[string[], boolean]> = [[api, true]];
+    if (!gh) {
+      if (origin && origin !== 'gitlab.com') attempts.push([api, false], [create, true]);
+      attempts.push([create, false]);
+    }
     let duplicateChecked = false, failed: PublishMrResult = revoked;
-    for (const [index, argv] of attempts.entries()) {
+    for (const [index, [argv, routeHost]] of attempts.entries()) {
       if (guard && !guard()) return { ...revoked, error: 'api_create: authorization revoked' };
-      const res = await this.tRun(argv, cli, undefined, this.repoDir, index === 0);
-      const failure = [res.stderr, res.stdout].filter(Boolean).join('\n').trim();
+      const res = await this.tRun(argv, cli, undefined, this.repoDir, routeHost);
+      const failure = stripVTControlCharacters([res.stderr, res.stdout].filter(Boolean).join('\n')).trim();
       if (res.code === 0 && !res.timedOut) {
         const data = parseJson(res.stdout);
         const link = argv === create ? failure.match(/(https?:\/\/[^\s<>]+\/merge_requests\/(\d+))(?=\s|$)/) : null;
@@ -340,9 +354,10 @@ export abstract class TrackerOps {
       const error = `${res.timedOut ? 'timeout: api_create:' : 'api_create:'} ${diagnostic}`;
       if (TRACKER_AUTH.test(failure)) return { ok: false, code: 'tracker_auth', exit_code: res.code, error, guidance: `在控制面执行 ${cli} auth login 后重试。` };
       const duplicate = MR_EXISTS.test(failure);
-      if ((!gh && argv === api) || (duplicate && !duplicateChecked)) {
+      const transient = res.timedOut || /\b5\d\d\b/.test(failure);
+      if ((!gh && index < attempts.length - 1) || transient || (duplicate && !duplicateChecked)) {
         duplicateChecked ||= duplicate;
-        if (duplicate || res.timedOut || /\b5\d\d\b/.test(failure)) await delay(150);
+        if (duplicate || transient) await delay(150);
         const hit = await find();
         if (hit) return hit;
       }
@@ -451,26 +466,40 @@ export abstract class TrackerOps {
   async checkMergeBase(host: string, worktree: string, headSha: Sha40, targetTip: Sha40, mrIid?: number, targetBranch = this.cfg.tracker?.target_branch ?? 'main'): Promise<MergeBaseResult> {
     const unavailable: MergeBaseResult = { merge_base: null, is_ancestor: false, error: 'merge_base_unavailable' };
     if (!isSha40(headSha) || !isSha40(targetTip)) return unavailable;
+    const rawTarget = targetBranch.replace(/^(?:refs\/heads\/|origin\/)/, '');
     if (host !== 'local') {
-      const r = await this.runner('merge-base', { host, worktree, head_sha: headSha, target_tip: targetTip, target_branch: targetBranch, ...(mrIid != null ? { mr_iid: mrIid } : {}) });
+      const r = await this.runner('merge-base', { host, worktree, head_sha: headSha, target_tip: targetTip, target_branch: rawTarget, ...(mrIid != null ? { mr_iid: mrIid } : {}) });
       const d = !r.timedOut && r.code === 0 ? parseJson(r.stdout) : undefined;
       if (d?.error === 'merge_base_fetch_failed') return { ...unavailable, error: d.error };
       if (d?.error === 'merge_base_unavailable' || typeof d?.is_ancestor !== 'boolean') return unavailable;
       return { merge_base: shaOf(d.merge_base), is_ancestor: d.is_ancestor, ...(typeof d.mr_head_contains === 'boolean' ? { mr_head_contains: d.mr_head_contains } : {}) };
     }
     const git = (args: string[], fetch = false) => this.exec('git', ['-C', worktree, ...args], { env: fetch ? this.gitReadEnv() : this.wEnv(), timeoutMs: this.timeoutMs ?? (fetch ? 8_000 : 4_000) });
+    const fetchRef = (ref: string, flags: string[] = []) => git(['-c', 'gc.auto=0', 'fetch', '--no-tags', ...flags, 'origin', ref], true);
     const hasTip = async () => (await git(['cat-file', '-e', `${targetTip}^{commit}`])).code === 0;
     if (!await hasTip()) {
       // An empty refmap keeps remote-tracking refs intact while fetching the target object.
-      const fetch = BAD_BRANCH.test(targetBranch) ? null : await git(['fetch', '--no-tags', '--refmap=', '--no-write-fetch-head', 'origin', `refs/heads/${targetBranch}`], true);
-      if (fetch?.code !== 0 || fetch.timedOut || !await hasTip()) return { ...unavailable, error: 'merge_base_fetch_failed' };
+      if (BAD_BRANCH.test(rawTarget)) return { ...unavailable, error: 'merge_base_fetch_failed' };
+      const ref = `refs/heads/${rawTarget}`;
+      let fetch = await fetchRef(ref, ['--refmap=', '--no-write-fetch-head']);
+      if (fetch.code !== 0 && !fetch.timedOut && /unknown option.*write-fetch-head/i.test(fetch.stderr)) fetch = await fetchRef(ref, ['--refmap=']);
+      if (fetch.code !== 0 || fetch.timedOut || !await hasTip()) return { ...unavailable, error: 'merge_base_fetch_failed' };
     }
     const mb = await git(['merge-base', headSha, targetTip]);
     if (mb.timedOut || (mb.code !== 0 && mb.code !== 1)) return unavailable;
     const anc = await git(['merge-base', '--is-ancestor', targetTip, headSha]);
     if (anc.timedOut || (anc.code !== 0 && anc.code !== 1)) return unavailable;
     let mrContains: boolean | undefined;
-    if (mrIid != null && (await git(['fetch', '--no-tags', 'origin', `refs/merge-requests/${mrIid}/head`], true)).code === 0) mrContains = (await git(['merge-base', '--is-ancestor', headSha, 'FETCH_HEAD'])).code === 0;
+    if (mrIid != null) {
+      const kind = await this.detectTracker(worktree);
+      const namespaces = kind === 'github' ? ['pull'] : kind === 'gitlab' ? ['merge-requests'] : ['merge-requests', 'pull'];
+      for (const ns of namespaces) {
+        const fetch = await fetchRef(`refs/${ns}/${mrIid}/head`);
+        if (fetch.code !== 0 || fetch.timedOut) continue;
+        mrContains = (await git(['merge-base', '--is-ancestor', headSha, 'FETCH_HEAD'])).code === 0;
+        break;
+      }
+    }
     const mSha = mb.code === 0 ? mb.stdout.trim() : '';
     return { merge_base: isSha40(mSha) ? mSha : null, is_ancestor: anc.code === 0, mr_head_contains: mrContains };
   }
@@ -517,8 +546,8 @@ export async function mergeBaseBlocker(adapter: RunnerAdapter, t: TicketRecord, 
   return overlap === false ? null : overlap === true ? 'merge_base' : 'merge_base_unavailable';
 }
 
-export function isDecommissionedHost(host: string, hosts?: Record<string, SshHostSpec>): boolean {
-  return host !== 'local' && !Object.hasOwn(hosts ?? {}, host);
+export function isDecommissionedHost(host: string, hosts?: Record<string, SshHostSpec>, runner?: { command?: string; hosts?: readonly string[] }): boolean {
+  return host !== 'local' && !(runner?.command && runner.command !== 'builtin') && !runner?.hosts?.includes(host) && !Object.hasOwn(hosts ?? {}, host);
 }
 
 export function recordedMerge(store: HufuStore, t: TicketRecord): boolean {

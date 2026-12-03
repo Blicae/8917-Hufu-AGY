@@ -12,15 +12,22 @@ type ExecSync = (file: string, args: string[], options: {
 }) => string | Buffer;
 const runOptions: Omit<Parameters<ExecSync>[2], 'timeout'> = { encoding: 'utf8', shell: false, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] };
 const cliReadiness = new WeakMap<ExecSync, Map<string, boolean>>();
-const origins = new WeakMap<DetectedTracker, { cwd: string; host?: string }>();
+type TrackerOrigin = { host: string; project: string; protocol?: 'http:' | 'https:' };
+const origins = new WeakMap<DetectedTracker, { cwd: string; origin?: TrackerOrigin }>();
 
-export function readOrigin(cwd: string, run: ExecSync): { host: string; project: string } {
+export function readOrigin(cwd: string, run: ExecSync): TrackerOrigin {
   try {
     const origin = run('git', ['-C', cwd, 'remote', 'get-url', 'origin'], { ...runOptions, timeout: 4000 }).toString().trim();
     if (/^(?:https?|ssh|git):\/\/|^(?:[^@/\s]+@)?[\w.-]+:/i.test(origin) && !/^[a-z]:[\\/]/i.test(origin)) {
       const [host = '', ...parts] = remoteHost(origin).split('/');
       const project = parts.join('/');
-      if (isValidTrackerProject(project)) return { host, project };
+      if (isValidTrackerProject(project)) {
+        if (/^https?:\/\//i.test(origin)) {
+          const web = new URL(origin);
+          return { host: web.host.toLowerCase(), project, protocol: web.protocol === 'http:' ? 'http:' : 'https:' };
+        }
+        return { host, project };
+      }
     }
   } catch { /* 无 origin 时仍可本地立项。 */ }
   return { host: '', project: '' };
@@ -29,13 +36,14 @@ export function readOrigin(cwd: string, run: ExecSync): { host: string; project:
 const kindOfHost = (host: string) => /(?:^|\.)github\./i.test(host) ? 'github' : /(?:^|\.)gitlab\./i.test(host) ? 'gitlab' : null;
 
 function trackerCommands(detected: DetectedTracker, exec: ExecSync) {
-  const origin = origins.get(detected);
-  const rawHost = origin ? origin.host ?? readOrigin(origin.cwd, exec).host : '';
+  const source = origins.get(detected);
+  const origin = source && (source.origin ?? readOrigin(source.cwd, exec));
+  const rawHost = origin?.host ?? '';
   const kind = kindOfHost(rawHost);
   const host = kind && kind !== detected.kind ? '' : rawHost.replace(/^(?:www\.|ssh\.)(github\.com)$|^www\.(gitlab\.com)$/i, '$1$2');
-  const run = (args: string[]) => exec(detected.cli, args, { ...runOptions, timeout: 15000, cwd: origin?.cwd }).toString();
+  const run = (args: string[]) => exec(detected.cli, args, { ...runOptions, timeout: 15000, cwd: source?.cwd }).toString();
   const api = (args: string[]) => run(['api', ...args, ...(host ? ['--hostname', host] : [])]);
-  return { host, run, api };
+  return { host, protocol: origin?.protocol ?? 'https:', run, api };
 }
 
 export function detectRepoTracker(cwd: string, cfg: HufuConfig, execSyncFn: ExecSync = execFileSync): DetectedTracker {
@@ -57,7 +65,7 @@ export function detectRepoTracker(cwd: string, cfg: HufuConfig, execSyncFn: Exec
     cached.set(cli, ready);
   }
   const detected: DetectedTracker = { kind, project, cli, cli_ready: ready };
-  origins.set(detected, { cwd, host: origin?.host });
+  origins.set(detected, { cwd, origin });
   return detected;
 }
 
@@ -149,7 +157,7 @@ function syncTicketRows(detected: DetectedTracker, binding: TrackerBinding, tick
   if ((binding.mode !== 'bound_plan' && binding.mode !== 'bound_mr') || !cli_ready || !milestone || !tickets.length) return { created, closed };
   if (!isValidTrackerProject(project) || (binding.kind !== undefined && binding.kind !== kind) || (binding.project !== undefined && binding.project !== project)) throw new Error('tracker_binding_target_mismatch');
   const github = kind === 'github', endpoint = github ? `repos/${project}/issues` : `projects/${encodeURIComponent(project)}/issues`;
-  const { host, run, api } = trackerCommands(detected, exec);
+  const { host, protocol, run, api } = trackerCommands(detected, exec);
   const list = `${endpoint}?milestone=${encodeURIComponent(milestone)}&state=all&per_page=100`;
   const pages = JSON.parse(api([list, '--paginate', ...(github ? ['--slurp'] : [])])) as Array<RemoteIssue | RemoteIssue[]>;
   const issues = pages.flat().filter((issue) => typeof issue?.title === 'string' && (!github || !('pull_request' in issue)));
@@ -166,7 +174,7 @@ function syncTicketRows(detected: DetectedTracker, binding: TrackerBinding, tick
         const result = api(['-X', 'POST', endpoint, '-f', `title=${title}`, '-f', `body=${body}`, '-F', `milestone=${milestone}`, ...(syncedLabel ? ['-f', `labels[]=${syncedLabel}`] : [])]);
         iid = (JSON.parse(result) as RemoteIssue).number;
       } else {
-        const repo = host ? `https://${host}/${project}` : project;
+        const repo = host ? `${protocol}//${host}/${project}` : project;
         const result = run(['issue', 'create', '-R', repo, '-t', title, '-d', body, '-m', milestone, '-y', ...(syncedLabel ? ['-l', syncedLabel] : [])]);
         iid = Number(result.match(/\/-\/issues\/(\d+)\b/)?.[1]);
       }
@@ -237,12 +245,12 @@ export type CatchUpTarget = { url?: string | null; forked?: boolean | null; sour
 const siteHost = (host: string) => host.toLowerCase().replace(/^(?:www|ssh)\./, '');
 /** 落后 MR 补推的目标核对：推送固定写入工作树的 `origin`，绑定 MR 必须确实以该仓库（同主机、同项目）为家，且不来自 fork。
  *  任何一项未知都不推——`forked` 未回报、MR 地址不可解析、origin 不是远端仓库时一律拒绝，宁可留待人工处理。 */
-export function catchUpTargetError(tr: CatchUpTarget, origin: { host: string; project: string }, project: string): string {
+export function catchUpTargetError(tr: CatchUpTarget, origin: TrackerOrigin, project: string): string {
   if (tr.forked !== false) return tr.forked === true ? 'fork_source' : 'fork_source_unknown';
   if (!origin.host || !origin.project || origin.project.toLowerCase() !== project.toLowerCase()) return `origin_project_mismatch: ${origin.project || 'unknown'}`;
   let url: URL;
   try { url = new URL(String(tr.url ?? '')); } catch { return 'mr_url_unknown'; }
-  if (!/^https?:$/.test(url.protocol) || siteHost(url.hostname) !== siteHost(origin.host)) return `mr_host_mismatch: ${url.hostname || 'unknown'}`;
+  if (!/^https?:$/.test(url.protocol) || (origin.protocol && url.protocol !== origin.protocol) || siteHost(url.host) !== siteHost(origin.host)) return `mr_host_mismatch: ${url.host || 'unknown'}`;
   const mrProject = url.pathname.replace(/^\/+/, '').split('/').slice(0, -2).join('/').replace(/\/-$|\.git$/i, '');
   return mrProject.toLowerCase() === project.toLowerCase() ? '' : `mr_project_mismatch: ${mrProject || 'unknown'}`;
 }

@@ -15,6 +15,13 @@ import type { VerifyPatchCall } from '../src/verify-gate.ts';
 const HEAD = 'b'.repeat(40);
 const BASE = '1'.repeat(40);
 
+test('defaultExec supplies EOF when no input is requested and forwards explicit input', async () => {
+  const args = ['-e', "process.stdin.pipe(process.stdout)"];
+  assert.deepEqual(await defaultExec(process.execPath, args, { timeoutMs: 2_000 }), { code: 0, stdout: '', stderr: '' });
+  const opts = { timeoutMs: 2_000, stdinText: 'fixture stdin' };
+  assert.deepEqual(await defaultExec(process.execPath, args, opts), { code: 0, stdout: 'fixture stdin', stderr: '' });
+});
+
 function cfg(over: Partial<HufuConfig> = {}): HufuConfig {
   return {
     schema_version: 1,

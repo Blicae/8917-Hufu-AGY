@@ -179,7 +179,7 @@ export interface TrackerSnapshot {
   source_sha: Sha40 | null; result_sha: Sha40 | null; target_tip: Sha40 | null; target_branch?: string | null; source_branch?: string | null;
   ci_state: 'pending' | 'running' | 'success' | 'failed' | 'unknown'; ci_head_sha: Sha40 | null; merge_status?: string | null;
 }
-export interface WorktreeInspection { clean: boolean; head_sha: Sha40 | null; stash_count: number; extra_ignored: string[]; status_text: string; missing?: boolean; }
+export interface WorktreeInspection { clean: boolean; head_sha: Sha40 | null; stash_count: number; extra_ignored: string[]; status_text: string; missing?: boolean; link_shell?: string[]; }
 export interface RemoveWorktreeResult { removed: boolean; deferred?: boolean; error?: string; pending_drop?: { common: string; branch: string; head: Sha40 }; }
 export interface MergeBaseResult { merge_base: Sha40 | null; is_ancestor: boolean; mr_head_contains?: boolean; error?: 'merge_base_fetch_failed' | 'merge_base_unavailable' }
 export type PublishMrCode = 'hook_failed' | 'push_auth' | 'tracker_auth' | 'head_mismatch' | 'dirty' | 'unsupported' | 'auth_revoked' | 'failed';
@@ -190,6 +190,7 @@ export interface RunnerAdapter {
   cancel(dispatchId: string, host: string, receiptPath?: string): Promise<{ remote: 'dead' | 'unknown' }>;
   probeTracker(project: string, iid: number): Promise<TrackerSnapshot>;
   inspectWorktree(host: string, worktree: string, allowedIgnored?: string[]): Promise<WorktreeInspection>;
+  clearLinkShell?(host: string, worktree: string, names: string[]): Promise<'cleared' | 'kept'>;
   removeWorktreeSafe(host: string, worktree: string, branch: string, expectedSha?: Sha40, allowedIgnored?: string[], guard?: () => boolean | string[], onPendingDrop?: (drop: { common: string; branch: string; head: Sha40 }) => void, forceDirty?: boolean, keepBranch?: boolean): Promise<RemoveWorktreeResult>;
   hasPendingDrop?(worktree: string, branch: string, expectedSha?: Sha40): boolean;
   restorePendingDrop?(worktree: string, drop: { common: string; branch: string; head: Sha40 }): void;
@@ -203,7 +204,7 @@ export interface RunnerAdapter {
   checkMergeBase?(host: string, worktree: string, headSha: Sha40, targetTip: Sha40, mrIid?: number, targetBranch?: string): Promise<MergeBaseResult>;
   changedFilesOverlap?(host: string, worktree: string, baseSha: Sha40, headA: Sha40, headB: Sha40): Promise<boolean | null>;
   reviewDiffBytes?(host: string, worktree: string, base: Sha40, head: Sha40): Promise<number | null>;
-  findMrByBranch?(project: string, sourceBranch: string, targetBranch: string): Promise<{ iid: number; url: string; source_sha?: Sha40 | null; target_branch?: string | null } | null>;
+  findMrByBranch?(project: string, sourceBranch: string, targetBranch: string): Promise<{ iid: number; url: string; state?: 'opened' | 'merged'; source_sha?: Sha40 | null; target_branch?: string | null } | null>;
   publishMr?(host: string, worktree: string, project: string, branch: string, targetBranch: string, expectedSha: Sha40, title: string, body: string, guard?: () => boolean): Promise<PublishMrResult>;
   fetchMrDetail?(project: string, iid: number): Promise<MrDetail | null>;
   verifyPatch?(host: string, worktree: string, baseSha: Sha40, headSha: Sha40, allowedFiles: string[], verifyCommands: string[][]): Promise<VerifyPatchResult | null>;
@@ -412,7 +413,9 @@ export function normalizeRepoPath(raw: unknown): string | null {
 }
 export function hasUnsupportedAllowedGlob(raw: string): boolean {
   const pattern = normalizeRepoPath(raw) ?? raw.trim();
-  return /[?\[\]{}]/.test(pattern) || pattern.startsWith('!') || pattern.startsWith('*');
+  return /[?\[\]{}]/.test(pattern) || pattern.startsWith('!') || pattern.startsWith('*') ||
+    pattern.split('/').some((seg) => seg.includes('**') && seg !== '**') ||
+    (pattern.includes('*') && /[/\\]$/.test(raw.trim()));
 }
 
 const isAllowedGlob = (pattern: string): boolean => pattern.includes('*') && !hasUnsupportedAllowedGlob(pattern);

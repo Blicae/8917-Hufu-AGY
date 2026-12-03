@@ -327,6 +327,20 @@ test('an explicit GitHub project and backend still pin the API and labels to the
   done();
 });
 
+test('self-hosted GitLab Issue sync preserves the web origin protocol and port', () => {
+  const host = 'gitlab.example.test:8080', project = 'group/sub/repo', root = `http://${host}/${project}`;
+  const { exec, done } = cliFixture([
+    [['git', ['-C', '/enterprise', 'remote', 'get-url', 'origin']], `${root}.git\n`],
+    [['glab', ['--version']], 'glab 1.85.0\n'],
+    [['glab', ['api', `projects/${encodeURIComponent(project)}/issues?milestone=First%20release&state=all&per_page=100`, '--paginate', '--hostname', host]], '[]'],
+    [['glab', ['issue', 'create', '-R', root, '-t', '[T-1] Ship change', '-d', 'Hufu ticket `T-1` · stream `core`', '-m', 'First release', '-y']], `${root}/-/issues/34\n`],
+  ]);
+  const detected = detectRepoTracker('/enterprise', config(), exec);
+  const binding = { mode: 'bound_plan', milestone: 'First release' } as const;
+  assert.deepEqual(trackerSync.syncTrackerTickets(detected, binding, [ticket('T-1', 'queued', { stream_id: 'core' })], exec), { created: ['T-1'], closed: [] });
+  done();
+});
+
 test('GitHub reuses an existing milestone from later pages and synchronizes its stream labels', () => {
   const url = 'https://github.com/example/Hufu/milestone/7';
   const { exec, done } = cliFixture([

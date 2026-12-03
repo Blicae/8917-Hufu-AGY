@@ -6,7 +6,7 @@ import path from 'node:path';
 import test, { type TestContext } from 'node:test';
 import { createAdapter } from '../src/adapter.ts';
 import { HufuEngine } from '../src/engine.ts';
-import { syncInflight } from '../src/mcp-reconcile.ts';
+import { runGcPrune, syncInflight } from '../src/mcp-reconcile.ts';
 import { openCtx } from '../src/mcp-snapshot.ts';
 import { HufuStore } from '../src/store.ts';
 import type { HufuConfig, TicketRecord } from '../src/types.ts';
@@ -77,6 +77,29 @@ function scenario(t: TestContext) {
   };
   return { root, repo, deps, sentinel, store, adapter, engine, sha, unmerged, seed };
 }
+
+test('confirmed prune preserves a branch without merge SHA and detaches a missing worktree link shell', async (t) => {
+  const { root, repo, deps, sentinel, store, sha, unmerged, seed } = scenario(t);
+  const worktree = path.join(root, 'unmerged-worktree'), shell = path.join(root, 'leftover-links');
+  git(repo, ['worktree', 'add', worktree, 'feat/unmerged']);
+  fs.mkdirSync(shell);
+  fs.symlinkSync(path.join(deps, 'node_modules'), path.join(shell, 'node_modules'), 'junction');
+  seed('unknown-sha', worktree, unmerged, 'not_ancestor', 'feat/unmerged');
+  const row = store.getTicket('unknown-sha')!;
+  store.saveTicket({ ...row, head_sha: null, reviewed_sha: null });
+  seed('links', shell, sha, 'missing_worktree');
+  git(repo, ['branch', '-d', 'feat/t']);
+  const c = openCtx(repo, '');
+  try { await runGcPrune(c, { dry_run: false, confirm: true, prune_missing: true }, { mutated: false }); }
+  finally { c.stale = true; c.store.db.close(); }
+  assert.equal(fs.existsSync(worktree), true);
+  assert.equal(git(repo, ['rev-parse', 'feat/unmerged']), unmerged);
+  assert.equal(fs.existsSync(shell), false);
+  assert.equal(fs.readFileSync(sentinel, 'utf8'), 'keep-me\n');
+  assert.equal(store.listGc().find((g) => g.ticket_id === 'unknown-sha')?.state, 'blocked');
+  assert.deepEqual({ ...store.db.prepare('SELECT state, reason FROM gc_queue WHERE ticket_id=?').get('links') }, { state: 'done', reason: 'pruned_missing' });
+  for (const id of ['unknown-sha', 'links']) assert.equal(store.getMetaJson(`gc_lock:${id}`), null);
+});
 
 test('monorepo ignored cache files and dirs under sub-directories pass the allow list', async (t) => {
   const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'hufu-gc-mono-')));

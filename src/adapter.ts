@@ -18,7 +18,7 @@ const SHARED_DEP_LINKS = new Set(['node_modules', '.venv']);
 const LOCK_RE = /EPERM|EBUSY|EACCES|being used|Permission denied|resource busy|cannot access/i;
 const KINDS = new Set(['started', 'ask', 'done', 'error']), CODES = new Set(['QUOTA_FREEZE', 'SPAWN_FAIL', 'UNSUPPORTED', 'CANCEL_UNKNOWN', 'INFRA_TIMEOUT', 'INFRA_SLOTS_FULL', 'INFRA_MAX_TURNS']);
 export type RunResult = { code: number | null; stdout: string; stderr: string; timedOut?: boolean };
-export type RunnerExec = (bin: string, args: string[], opts: { cwd?: string; env?: NodeJS.ProcessEnv; timeoutMs?: number }) => Promise<RunResult>;
+export type RunnerExec = (bin: string, args: string[], opts: { cwd?: string; env?: NodeJS.ProcessEnv; timeoutMs?: number; stdinText?: string }) => Promise<RunResult>;
 export interface AdapterDeps {
   exec?: RunnerExec; timeoutMs?: number; baseEnv?: NodeJS.ProcessEnv; repoDir?: string;
   platform?: NodeJS.Platform;
@@ -64,15 +64,16 @@ export function defaultProbePid(pid: number, platform: NodeJS.Platform = process
   try { process.kill(pid, 0); return true; } catch (e) { return (e as NodeJS.ErrnoException).code === 'ESRCH' ? false : 'unknown'; }
 }
 const shaOf = (v: unknown): Sha40 | null => (isSha40(v) ? v : null), parseJson = (t: string): any => { try { return JSON.parse(t); } catch { return undefined; } };
-export function defaultExec(bin: string, args: string[], opts: { cwd?: string; env?: NodeJS.ProcessEnv; timeoutMs?: number }): Promise<RunResult> {
+export function defaultExec(bin: string, args: string[], opts: Parameters<RunnerExec>[2]): Promise<RunResult> {
   return new Promise((resolve) => {
     let stdout = '', stderr = '', done = false; const finish = (r: RunResult) => { if (!done) { done = true; resolve(r); } };
-    const child = spawn(bin, args, { shell: false, windowsHide: true, cwd: opts.cwd, env: opts.env });
+    const child = spawn(bin, args, { shell: false, windowsHide: true, cwd: opts.cwd, env: opts.env, stdio: [opts.stdinText === undefined ? 'ignore' : 'pipe', 'pipe', 'pipe'] });
     const timer = opts.timeoutMs ? setTimeout(() => { try { child.kill(); } catch {} finish({ code: null, stdout, stderr, timedOut: true }); }, opts.timeoutMs) : undefined;
     child.stdout?.setEncoding('utf8').on('data', (c) => { stdout += c; });
     child.stderr?.setEncoding('utf8').on('data', (c) => { stderr += c; });
     child.on('error', (err) => { if (timer) clearTimeout(timer); finish({ code: null, stdout, stderr: stderr + String((err as Error).message) }); });
     child.on('close', (code) => { if (timer) clearTimeout(timer); finish({ code, stdout, stderr }); });
+    child.stdin?.on('error', () => {}).end(opts.stdinText);
   });
 }
 function detachLinks(root: string, tracked: Set<string>): string | null {
@@ -377,13 +378,19 @@ export class LocalRunnerAdapter extends TrackerOps implements RunnerAdapter {
   repoDirFor(host: string, worktree: string): string {
     return host === 'local' ? worktree : this.cfg.runner.ssh_hosts?.[host]?.repo_dir?.trim() || worktree;
   }
-  async inspectWorktree(host: string, worktree: string, allowedIgnored?: string[]): Promise<WorktreeInspection & { link_shell?: string[] }> {
+  async inspectWorktree(host: string, worktree: string, allowedIgnored?: string[]): Promise<WorktreeInspection> {
     const allowed = allowedIgnored ?? this.cfg.gc.allowed_ignored_dirs;
     if (host !== 'local') {
       const r = await this.runner('inspect', { host, worktree, allowed_ignored_dirs: allowed, extra_allowed_ignored_dirs: this.cfg.gc.extra_allowed_ignored_dirs });
       const d = !r.timedOut && r.code === 0 ? parseJson(r.stdout) : undefined;
       if (!d || typeof d !== 'object') return { clean: false, head_sha: null, stash_count: -1, extra_ignored: [], status_text: (r.stderr || (r.timedOut ? 'inspect timeout' : 'inspect failed')).trim() };
-      return { clean: d.clean === true, head_sha: shaOf(d.head_sha), stash_count: typeof d.stash_count === 'number' ? d.stash_count : -1, extra_ignored: Array.isArray(d.extra_ignored) ? d.extra_ignored.map(String) : [], status_text: typeof d.status_text === 'string' ? d.status_text : '', ...(d.missing === true ? { missing: true } : {}) };
+      return {
+        clean: d.clean === true, head_sha: shaOf(d.head_sha), stash_count: typeof d.stash_count === 'number' ? d.stash_count : -1,
+        extra_ignored: Array.isArray(d.extra_ignored) ? d.extra_ignored.map(String) : [],
+        status_text: typeof d.status_text === 'string' ? d.status_text : '',
+        ...(d.missing === true ? { missing: true } : {}),
+        ...(Array.isArray(d.link_shell) && d.link_shell.every((name: unknown) => typeof name === 'string') ? { link_shell: d.link_shell } : {}),
+      };
     }
     if (!fs.existsSync(worktree)) {
       return { clean: false, missing: true, head_sha: null, stash_count: -1, extra_ignored: [], status_text: 'missing worktree' };

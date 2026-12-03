@@ -44,6 +44,8 @@ async function reconcileTicketMerge(c: Ctx, row: TicketRecord, opts: { mode: 'sy
   const tr = row.mr_iid == null ? null : opts.mode === 'sync_tracker' ? opts.tracker ?? null
     : opts.mode === 'manual' && c.project && c.cfg.tracker.kind !== 'local' ? await c.adapter.probeTracker(c.project, row.mr_iid).catch(() => null) : null;
   const viaTracker = trackerMergedTicket(tr, row), viaDirect = viaTracker && tr?.source_sha === sha0;
+  const needsReview = opts.mode === 'sync_tracker' && !viaDirect;
+  if (needsReview && (row.state !== 'ready_to_merge' || !isSha40(row.reviewed_sha))) return 'no';
   if (!viaTracker && (opts.mode === 'sync_tracker' || !row.worktree || !await c.adapter.isAncestor?.(row.host, row.worktree, sha0, row.target_branch).catch(() => false))) return 'no';
   if (probeIdentityOf(c) !== ident) return 'state_changed';
   const applied = c.store.tx(() => {
@@ -55,6 +57,7 @@ async function reconcileTicketMerge(c: Ctx, row: TicketRecord, opts: { mode: 'sy
       if (cur.revision !== row.revision || cur.mr_iid !== row.mr_iid || cur.target_branch !== row.target_branch || curSha !== sha0) return false;
     } else {
       if (DONE.has(cur.state) || RECONCILE_FLYING.has(cur.state)) return false;
+      if (needsReview && (cur.state !== 'ready_to_merge' || cur.reviewed_sha !== row.reviewed_sha)) return false;
       if (cur.revision !== row.revision || cur.target_branch !== row.target_branch || curSha !== sha0) return false;
       if (opts.mode === 'sync_tracker' && cur.mr_iid !== row.mr_iid) return false;
     }
@@ -283,7 +286,7 @@ export async function syncInflight(c: Ctx, driver: 'mcp' | 'autopilot' = 'mcp'):
       if (expired()) break;
       if (!inScope(g.ticket_id)) continue;
       const healAt = c.gcHealAt ?? (c.gcHealAt = new Map());
-      const retired = isDecommissionedHost(g.host, c.cfg.runner.ssh_hosts);
+      const retired = isDecommissionedHost(g.host, c.cfg.runner.ssh_hosts, c.cfg.runner);
       if ((g.state === 'blocked' || g.state === 'deferred' && retired) && Date.now() - (healAt.get(g.ticket_id) ?? 0) >= 60000) {
         healAt.set(g.ticket_id, Date.now());
         try {
@@ -384,7 +387,7 @@ export async function runReconcile(c: Ctx, args: Record<string, any>, flag: { mu
     if (g.state !== 'blocked' && g.state !== 'deferred' && g.state !== 'ready') continue;
     if (wantIds && !wantIds.includes(g.ticket_id)) continue;
     try {
-      if (isDecommissionedHost(g.host, c.cfg.runner.ssh_hosts) || (await c.adapter.inspectWorktree(g.host, g.worktree)).missing === true) {
+      if (isDecommissionedHost(g.host, c.cfg.runner.ssh_hosts, c.cfg.runner) || (await c.adapter.inspectWorktree(g.host, g.worktree)).missing === true) {
         const res = await c.engine.gcWorktree(g.ticket_id, { worktree: g.worktree, healMissingOnly: true });
         if (res.state === 'done') { gc_healed.push(g.ticket_id); flag.mutated = true; }
         else skipped.push({ id: g.ticket_id, reason: res.reason ?? 'gc_heal_skipped' });
@@ -412,7 +415,7 @@ export async function runGcPrune(c: Ctx, args: Record<string, any>, flag: { muta
     if (c.store.hasInflight(g.ticket_id) || c.store.worktreeBusy(preT.worktree, preT.host)) { skipped.push({ id: g.ticket_id, reason: 'in_flight' }); continue; }
     if (dryRun || !confirmed) {
       try {
-        const retired = isDecommissionedHost(preT.host, c.cfg.runner.ssh_hosts);
+        const retired = isDecommissionedHost(preT.host, c.cfg.runner.ssh_hosts, c.cfg.runner);
         const insp = retired ? null : await c.adapter.inspectWorktree(preT.host, preT.worktree, c.cfg.gc.allowed_ignored_dirs);
         preview.push({
           ticket_id: g.ticket_id, host: preT.host, worktree: preT.worktree, branch: preT.branch,
@@ -438,13 +441,24 @@ export async function runGcPrune(c: Ctx, args: Record<string, any>, flag: { muta
     });
     if ('skip' in claim && claim.skip) { skipped.push({ id: g.ticket_id, reason: claim.skip }); continue; }
     const { cur, prevState, prevReason } = claim;
+    const current = () => {
+      const live = c.store.getTicket(g.ticket_id);
+      return c.store.getMetaJson(lockKey) === owner && live?.state === 'merged' && live.revision === cur.revision &&
+        live.host === cur.host && live.worktree === cur.worktree && live.branch === cur.branch &&
+        live.head_sha === cur.head_sha && live.reviewed_sha === cur.reviewed_sha;
+    };
     const restoreLock = () => {
       c.store.tx(() => {
-        if (c.store.getMetaJson(lockKey) === owner) c.store.patchGc(g.ticket_id, prevState, prevReason);
+        if (c.store.getMetaJson(lockKey) !== owner) return;
+        if (c.store.getTicket(g.ticket_id)) c.store.patchGc(g.ticket_id, prevState, prevReason);
+        else c.store.db.prepare('DELETE FROM meta WHERE key=?').run(lockKey);
       });
     };
     try {
-      const missing = isDecommissionedHost(cur.host, c.cfg.runner.ssh_hosts) || (await c.adapter.inspectWorktree(cur.host, cur.worktree, c.cfg.gc.allowed_ignored_dirs)).missing === true;
+      const retired = isDecommissionedHost(cur.host, c.cfg.runner.ssh_hosts, c.cfg.runner);
+      const insp = retired ? null : await c.adapter.inspectWorktree(cur.host, cur.worktree, c.cfg.gc.allowed_ignored_dirs);
+      const missing = retired || insp?.missing === true;
+      if (!current()) { restoreLock(); skipped.push({ id: g.ticket_id, reason: 'state_changed' }); continue; }
       if (missing && !pruneMissing) {
         restoreLock();
         const res = await c.engine.gcWorktree(g.ticket_id, { worktree: cur.worktree, healMissingOnly: true });
@@ -453,11 +467,18 @@ export async function runGcPrune(c: Ctx, args: Record<string, any>, flag: { muta
         continue;
       }
       const expSha = cur.reviewed_sha ?? cur.head_sha ?? undefined;
-      const rm = missing ? { removed: true, error: undefined } : await c.adapter.removeWorktreeSafe(cur.host, cur.worktree, cur.branch, expSha, c.cfg.gc.allowed_ignored_dirs, undefined, (pd) => { c.store.setMetaJson(`gc_drop:${g.ticket_id}`, pd); }, forceDirty);
+      if (!missing && !forceDirty && !isSha40(expSha)) { restoreLock(); skipped.push({ id: g.ticket_id, reason: 'missing_sha' }); continue; }
+      if (missing && insp?.link_shell?.length && await c.adapter.clearLinkShell?.(cur.host, cur.worktree, insp.link_shell) !== 'cleared') {
+        restoreLock();
+        skipped.push({ id: g.ticket_id, reason: 'link_shell' });
+        continue;
+      }
+      const rm = missing ? { removed: true, error: undefined } : await c.adapter.removeWorktreeSafe(cur.host, cur.worktree, cur.branch, expSha, c.cfg.gc.allowed_ignored_dirs, current, (pd) => {
+        c.store.tx(() => { if (current()) c.store.setMetaJson(`gc_drop:${g.ticket_id}`, pd); });
+      }, forceDirty);
       if (rm.removed) {
         const committed = c.store.tx(() => {
-          const live = c.store.getTicket(g.ticket_id);
-          if (c.store.getMetaJson(lockKey) !== owner || !live || live.state !== 'merged' || live.revision !== cur.revision || live.host !== cur.host || live.worktree !== cur.worktree || live.branch !== cur.branch) return false;
+          if (!current()) return false;
           closeGcBlocked(c.store, g.ticket_id, 'pruned');
           const reason = missing ? 'pruned_missing' : forceDirty ? 'pruned_force_dirty' : 'pruned';
           c.store.patchGc(g.ticket_id, 'done', reason);
