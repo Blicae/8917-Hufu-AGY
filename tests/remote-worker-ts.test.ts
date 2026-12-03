@@ -223,11 +223,6 @@ test('verify-patch enforces scope and assertion invariants in a clean detached r
     const strays = () => fs.existsSync(wtRoot) ? fs.readdirSync(wtRoot).filter((name) => name.startsWith('hufu-verify-')) : [];
     const exitWith = (code: number) => [process.execPath, '-e', `process.exit(${code})`];
     assert.deepEqual(await verify({ allowed_files: ['src/ok.ts'], verify_commands: [exitWith(0)] }), { ok: true, exit_code: 0, summary: 'verify_patch: ok', verifier_cleaned: true });
-    const facts = await verify({ allowed_files: ['src/ok.ts'], verify_commands: [[process.execPath, '-e', "console.log('guardrail output')"]], guardrail_facts: true });
-    assert.equal(facts.ok, true);
-    assert.deepEqual(facts.files, ['src/ok.ts']);
-    assert.match(facts.diff, /\+export const ok = 2;/);
-    assert.match(facts.verify_output, /guardrail output/);
     assert.equal(worktrees(), 1);
     assert.deepEqual(strays(), []);
     const envProbe = [process.execPath, '-e', "if(process.env.HUFU_VERIFY_HOST!=='from-host'||process.env.NO_COLOR!=='1'||process.env.FORCE_COLOR||process.env.GITLAB_TOKEN||process.env.HUFU_WORKER||process.env.HUFU_DISABLE_HOOKS)process.exit(9)"];

@@ -69,12 +69,15 @@ export class HufuEngine {
     if (!this.portAdapters.has(adapter)) {
       const start = adapter.start.bind(adapter);
       adapter.start = (req) => start({ ...req, ...slotPortReq(this.store, req.ticket_id) });
+      this.guardrails.wrapVerifyPatch(adapter, this.store);
       this.portAdapters.add(adapter);
     }
     this.runnerAdapter = adapter;
   }
   constructor(store: HufuStore, adapter: RunnerAdapter, opts: EngineOpts = {}) {
-    this.store = store; this.adapter = adapter; this.project = opts.project ?? '';
+    this.store = store; this.project = opts.project ?? '';
+    this.guardrails = new GuardrailRuntime(this.project, opts.guardrails);
+    this.adapter = adapter;
     this.maxStart = Math.max(1, Math.min(opts.maxStartFails ?? 3, 3));
     this.maxReview = Math.max(1, Math.min(opts.maxReviewFails ?? 2, 2));
     this.maxHops = Math.max(1, Math.min(opts.maxHops ?? 8, 8));
@@ -94,7 +97,6 @@ export class HufuEngine {
     this.unstarted = opts.unstarted ?? new Set<string>();
     this.policyKey = opts.sessionId ? `session_policy:${opts.sessionId}` : 'session_policy';
     this.onQuota429 = opts.onQuota429;
-    this.guardrails = new GuardrailRuntime(this.project, opts.guardrails);
     const audit = this.audit.bind(this);
     this.gates = new EngineGates(this, audit);
     this.routes = new EngineRouting(this, this.gates, audit, this.cancelDispatch.bind(this), () => ++this.seq);

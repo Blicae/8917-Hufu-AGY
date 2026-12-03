@@ -48,7 +48,18 @@ function armEnforce(root: string, cap: Capsule, opts: { authorize?: boolean } = 
   return { file, digest };
 }
 
-function workspace(t: { after(fn: () => void): void }) {
+/** 真实远端 Worker 产物就绪后再测：缺构建就先构建一次。 */
+function ensureRemoteWorker(): void {
+  if (!fs.existsSync(path.join(process.cwd(), 'dist', 'remote-worker.mjs'))) execFileSync(process.execPath, ['scripts/build.ts'], { stdio: 'ignore', shell: false, windowsHide: true });
+}
+/** 把 ssh 命令行里的 Node 引导器交给本机 node 执行、stdin 原样转发，模拟一台远端执行机。 */
+const localNodeExec: SshExecFn = async (_bin, args, opts) => {
+  const match = (args.at(-1) ?? '').match(/^node --input-type=module -e "([\s\S]+)"$/);
+  assert.ok(match?.[1], `unexpected Node bootstrap: ${args.at(-1)}`);
+  return defaultSshExec(process.execPath, ['--input-type=module', '-e', match[1]], opts);
+};
+
+function workspace(t: { after(fn: () => void): void }, tuneAdapter?: (adapter: RunnerAdapter, dir: string) => void) {
   const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'hufu-guardrail-loop-')));
   const repo = path.join(dir, 'repo'), root = path.join(dir, 'capsules');
   fs.mkdirSync(repo); fs.mkdirSync(root);
@@ -72,6 +83,7 @@ function workspace(t: { after(fn: () => void): void }) {
     },
     async removeWorktreeSafe() { return { removed: true }; },
   };
+  tuneAdapter?.(adapter, dir);
   const workflow: WorkflowConfig = { review_mode: 'single', review_executors: ['gemini'], auto_detect_skills: false, enabled_skills: [], extra_instructions: [], escalation_rounds: 0 };
   const engine = new HufuEngine(store, adapter, {
     project: REPO, codingExecutors: ['codex', 'claude', 'kimi-escalation'], reviewExecutors: ['gemini'], families: FAMILIES, workflow, guardrails: { root },
@@ -99,7 +111,7 @@ function workspace(t: { after(fn: () => void): void }) {
   const openReview = (id: string) => (store.db.prepare(`SELECT dispatch_id FROM dispatches WHERE ticket_id=? AND role='review' AND finished_at IS NULL`).get(id) as { dispatch_id: string } | undefined)?.dispatch_id;
   const events = (id: string, type: string) => store.why(id).filter((e) => e.event_type === type).map((e) => ({ ...e, payload: JSON.parse(e.payload_json) as Record<string, unknown> }));
   const cards = (id: string) => store.db.prepare(`SELECT id, decision FROM cards WHERE ticket_id=? ORDER BY rowid`).all(id) as Array<{ id: string; decision: string | null }>;
-  return { dir, repo, root, base, store, engine, starts, ticket, commit, head, implRound, openReview, events, cards };
+  return { dir, repo, root, base, store, engine, adapter, starts, ticket, commit, head, implRound, openReview, events, cards };
 }
 
 test('observation mode lets the ticket through to review and only records the advisory decision', async (t) => {
@@ -180,15 +192,19 @@ test('authorized enforce consumes successful verify output and SSH diff facts', 
   assert.equal((await w.engine.beginReviews('T-VERIFY-OUTPUT')).reason, 'guardrail:gate:verify-output');
   assert.match(String(w.events('T-VERIFY-OUTPUT', 'guardrail_decision')[0]!.payload.reason), /forbidden diagnostic/);
 
-  const v = workspace(t);
+  // SSH：底层 runner 把 verify-patch 交给真实远端 Worker（本机 Node 引导器执行），变更文件与 diff 随同一份回执带回。
+  ensureRemoteWorker();
+  const v = workspace(t, (adapter, dir) => {
+    const remote = { sshHosts: { box: { ssh_host: 'compute.example.test', runs_dir: path.join(dir, 'remote-runs'), worktrees_root: path.join(dir, 'remote-wt'), repo_dir: path.join(dir, 'repo') } } };
+    Object.assign(adapter, {
+      runner: async (op: string, payload: Record<string, unknown>) => { const run = await runSshOp(op, payload, remote, localNodeExec); return { code: run.code, stdout: JSON.stringify(run.out), stderr: '' }; },
+      verifyPatch: async () => null,
+    });
+  });
   armEnforce(v.root, capsule('cap_sshdiff00001', diffRule('enforce')));
-  v.ticket('T-SSH-DIFF', { host: 'box', verify_commands: [['node', '--version']] });
+  v.ticket('T-SSH-DIFF', { host: 'box', verify_commands: [[process.execPath, '--version']] });
   v.commit('bad.ts', 'export const bad = dangerous_call(1);\n');
   await v.implRound('T-SSH-DIFF');
-  v.engine.adapter.verifyPatch = async () => ({
-    ok: true, exit_code: 0, summary: 'verify_patch: ok', verifier_cleaned: true,
-    files: ['src/bad.ts'], diff: 'diff --git a/src/bad.ts b/src/bad.ts\n@@ -0,0 +1 @@\n+export const bad = dangerous_call(1);',
-  });
   assert.equal((await v.engine.beginReviews('T-SSH-DIFF')).reason, 'guardrail:gate:no-dangerous-call');
   assert.match(String(v.events('T-SSH-DIFF', 'guardrail_decision')[0]!.payload.reason), /dangerous_call/);
 });
@@ -340,18 +356,12 @@ test('the same 12-char error fingerprint across revisions switches the coding fa
 });
 
 test('HUFU_SLOT_PORT travels from SQLite meta through the engine and ssh-runner into the remote worker env', async (t) => {
-  if (!fs.existsSync(path.join(process.cwd(), 'dist', 'remote-worker.mjs'))) execFileSync(process.execPath, ['scripts/build.ts'], { stdio: 'ignore', shell: false, windowsHide: true });
+  ensureRemoteWorker();
   const w = workspace(t);
   const runs = path.join(w.dir, 'remote-runs'), prompt = path.join(w.dir, 'prompt.md');
   fs.writeFileSync(prompt, 'hello');
   const program = "process.stdout.write(JSON.stringify({slot:process.env.HUFU_SLOT_PORT??'unset'})+String.fromCharCode(10));setTimeout(()=>process.exit(0),150)";
   const env = { executors: { node: { command: process.execPath, args: ['-e', program], prompt_mode: 'stdin' as const, env: {} } }, sshHosts: { box: { ssh_host: 'compute.example.test', runs_dir: runs, repo_dir: w.repo } } };
-  /** 把 ssh 命令行里的 Node 引导器交给本机 node 执行、stdin 原样转发，模拟一台远端执行机。 */
-  const localNodeExec: SshExecFn = async (_bin, args, opts) => {
-    const match = (args.at(-1) ?? '').match(/^node --input-type=module -e "([\s\S]+)"$/);
-    assert.ok(match?.[1], `unexpected Node bootstrap: ${args.at(-1)}`);
-    return defaultSshExec(process.execPath, ['--input-type=module', '-e', match[1]], opts);
-  };
   const seen: Array<DispatchRequest & { slot_port?: unknown }> = [];
   const adapter: RunnerAdapter = {
     async start(req) {

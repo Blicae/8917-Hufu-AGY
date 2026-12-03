@@ -2,14 +2,14 @@ import crypto from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
-import { defaultProbePid } from './adapter.ts';
+import { defaultProbePid, type RunResult } from './adapter.ts';
 import { detectDepMajor, readCapsule, selectCapsules, type Capsule } from './capsules.ts';
 import { capsuleContentDigest, capsulesRoot } from './capsules-crypto.ts';
 import { errorFingerprint, evaluateGuardrail, recordGuardrailOutcome, type GuardrailAuthorization, type GuardrailCheck, type GuardrailContext, type GuardrailDecision, type GuardrailEvidenceRecord, type GuardrailErrorRevision, type GuardrailOutcome, type GuardrailOutcomeEvidence, type GuardrailRule } from './guardrails.ts';
 import type { HufuStore } from './store.ts';
-import { isSha40, normalizeFamilyName, type CardRecord, type DispatchRecord, type DispatchObservation, type GcRecord, type RunnerAdapter, type TicketRecord, type WorkflowConfig } from './types.ts';
+import { isSha40, normalizeFamilyName, type CardRecord, type DispatchRecord, type DispatchObservation, type GcRecord, type RunnerAdapter, type Sha40, type TicketRecord, type VerifyPatchResult, type WorkflowConfig } from './types.ts';
 import { normWtKey } from './workspace.ts';
-import { BOOT_ID, pendingLines, redactAuditText, type EngineGates } from './verify-gate.ts';
+import { BOOT_ID, pendingLines, redactAuditText, runVerifyCommand, VERIFY_PATCH_OP_TIMEOUT_MS, verifyPatchBudgetMs, verifyPatchResponse, type EngineGates } from './verify-gate.ts';
 import { buildArbitrationPrompt, buildEscalationChart, isHardRedlineBlocked, stopEscalationArbitration } from './runbook.ts';
 
 /** 合入审批与终态收尾所需的引擎切面：只暴露这些职责真正用到的成员，`engine.ts` 以绑定闭包的方式提供。 */
@@ -279,10 +279,15 @@ const guardrailGit = (worktree: string, args: string[]): string => execFileSync(
 });
 const unknownDecision = (rule: GuardrailRule, reason: string): GuardrailDecision => ({ gate_id: rule.gate_id, mode: rule.mode, effective_mode: 'advisory', action: 'unknown', reason });
 
+type UnderlyingRunner = (op: string, payload: Record<string, unknown>, cwd?: string, budgetMs?: number) => Promise<RunResult>;
+type VerifyCall = (host: string, worktree: string, baseSha: Sha40, headSha: Sha40, allowedFiles: string[], verifyCommands: string[][], opts?: { timeoutMs?: number }) => Promise<VerifyPatchResult | null>;
+
 export class GuardrailRuntime {
   readonly root: string;
   private readonly repo: string;
   private readonly configured: readonly GuardrailAuthorization[];
+  /** 远端校验回执里带出的审前事实，按 `host|worktree|head` 暂存，取走即删。 */
+  private readonly remoteFacts = new Map<string, Omit<PreReviewFacts, 'head_sha' | 'verified'>>();
   constructor(repo: string, opts: GuardrailRuntimeOptions = {}) {
     this.repo = repo; this.root = opts.root ?? capsulesRoot(); this.configured = opts.authorizations ?? [];
   }
@@ -344,6 +349,53 @@ export class GuardrailRuntime {
     const prev = store.db.prepare(`SELECT family FROM dispatches WHERE ticket_id=? AND role='impl' AND state='done' ORDER BY rowid DESC LIMIT 1`).get(t.id) as { family: string } | undefined;
     const exclude_family = norm(prev?.family) || norm(t.author_family);
     return exclude_family ? { fingerprint: last.fingerprint, revisions, exclude_family } : null;
+  }
+
+  /** 审前事实的远端入口：适配器带底层 runner 时带 `guardrail_facts` 直取真实回执（变更文件、diff、校验输出）并暂存；没有 runner 的桩适配器原样调用，不带事实。 */
+  wrapVerifyPatch(adapter: RunnerAdapter, store: HufuStore): void {
+    const original = (adapter.verifyPatch as VerifyCall | undefined)?.bind(adapter);
+    const runner = (adapter as unknown as { runner?: UnderlyingRunner }).runner?.bind(adapter);
+    if (!original || !runner) return;
+    const wrapped: VerifyCall = async (host, worktree, baseSha, headSha, allowedFiles, verifyCommands, opts = {}) => {
+      if (host === 'local') return original(host, worktree, baseSha, headSha, allowedFiles, verifyCommands, opts);
+      const timeoutMs = opts.timeoutMs && opts.timeoutMs > 0 ? Math.min(VERIFY_PATCH_OP_TIMEOUT_MS, Math.floor(opts.timeoutMs)) : undefined;
+      const run = await runner('verify-patch', { host, worktree, base_sha: baseSha, head_sha: headSha, allowed_files: allowedFiles, verify_commands: verifyCommands, ...(timeoutMs ? { timeout_ms: timeoutMs } : {}), guardrail_facts: true }, undefined, timeoutMs);
+      const detail = verifyPatchResponse(run), doc = payloadOf(run.stdout);
+      if (detail.ok && this.wantsFacts(store, host, worktree, headSha)) this.remoteFacts.set(`${host}|${normWtKey(worktree)}|${headSha}`, {
+        verify_output: typeof doc.verify_output === 'string' ? doc.verify_output : undefined,
+        files: Array.isArray(doc.files) ? doc.files.map(String) : undefined, diff: typeof doc.diff === 'string' ? doc.diff : undefined,
+      });
+      return detail;
+    };
+    adapter.verifyPatch = wrapped;
+  }
+
+  /** 该工作树的票据是否注入过带审前规则的残页（归因按产出当前 HEAD 的派发；审前时票面 head_sha 尚未落，只按工作树找票）：没有就不必为护栏多取一分事实。 */
+  wantsFacts(store: HufuStore, host: string, worktree: string, headSha: string): boolean {
+    const rows = store.db.prepare(`SELECT id FROM tickets WHERE host=? AND RTRIM(LOWER(REPLACE(worktree,'\\','/')),'/')=?`).all(host, normWtKey(worktree)) as Array<{ id: string }>;
+    return rows.some(({ id }) => this.injectedCapsules(store, store.getTicket(id)!, headSha).some((c) => c.guardrail?.phase === 'pre_review'));
+  }
+
+  /** 审前评估用的真实事实。远端取校验门暂存的回执；本地的变更文件与 diff 由 context 现读 Git，校验输出只在本次注入含 `verify_output_regex_forbid` 规则时于实现工作树复跑取得（复跑不改变净室结论，失败只是拿不到输出）。 */
+  async preReviewFacts(store: HufuStore, t: TicketRecord, headSha: string, deadlineMs?: number): Promise<PreReviewFacts> {
+    const verified = Boolean(t.verify_commands?.length);
+    if (t.host !== 'local') {
+      const cached = this.remoteFacts.get(`${t.host}|${normWtKey(t.worktree)}|${headSha}`);
+      this.remoteFacts.delete(`${t.host}|${normWtKey(t.worktree)}|${headSha}`);
+      return { head_sha: headSha, verified, ...cached };
+    }
+    const facts: PreReviewFacts = { head_sha: headSha, verified };
+    if (!verified || !this.injectedCapsules(store, t, headSha).some((c) => c.guardrail?.predicate === 'verify_output_regex_forbid')) return facts;
+    const outputs: string[] = [];
+    for (const argv of t.verify_commands!) {
+      const budget = verifyPatchBudgetMs(deadlineMs);
+      if (budget <= 0) return facts;
+      const hit = await runVerifyCommand(t.worktree, argv, Math.min(120_000, budget));
+      if (!hit.ok) return facts;
+      outputs.push(hit.output);
+    }
+    facts.verify_output = outputs.join('\n').slice(0, MAX_DIFF_CHARS);
+    return facts;
   }
 
   preReview(t: TicketRecord, store: HufuStore, audit: GuardrailAudit, facts: PreReviewFacts): { blocked?: GuardrailDecision } {

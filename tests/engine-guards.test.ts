@@ -269,7 +269,7 @@ test('in-scope diff, missing worktree, and non-git dir do not block review; remo
     remoteTicket('far-scope', farCmd);
     assert.deepEqual(await engine.beginReviews('far-scope'), { ok: false, reason: 'scope_violation' });
     assert.deepEqual(seen.at(-1)!.slice(0, 6), ['remote-far-scope', repo.wt, repo.base, repo.head, ['src/ok.ts'], farCmd]);
-    assert.deepEqual(seen.at(-1)![6], { timeoutMs: 1_100_000, guardrailFacts: true }, 'without an engine deadline the adapter gets the full op budget and pre-review facts request');
+    assert.deepEqual(seen.at(-1)![6], { timeoutMs: 1_100_000 }, 'without an engine deadline the adapter gets the full op budget');
     assert.equal(store.getTicket('far-scope')!.state, 'queued');
     assert.deepEqual((JSON.parse(gateEvents('far-scope', 'scope_violation')[0]!.payload_json) as { outside: string[] }).outside, ['src/other.ts']);
     assert.equal(JSON.parse(store.getTicket('far-scope')!.pending_input_json).filter((x: string) => x.startsWith('scope_violation:')).length, 1);

@@ -7,7 +7,7 @@ import { SANDBOX_INIT, bayesHistory, scorecardHistory } from './scorecard.ts';
 import { effectiveExecutors, isSha40, normalizeFamilyName, resolveExecutorFamily, type DispatchRecord, type DispatchObservation, type RoutingConfig, type SessionPolicy, type Sha40, type TicketRecord } from './types.ts';
 import { pendingLines, redactAuditText, type EngineAudit, type EngineGates } from './verify-gate.ts';
 import { startEscalationArbitration } from './runbook.ts';
-import { reviewCap as runReviewCap, reviewCapDiffStat as readReviewCapDiffStat, type PreReviewFacts } from './engine-merge.ts';
+import { reviewCap as runReviewCap, reviewCapDiffStat as readReviewCapDiffStat } from './engine-merge.ts';
 export { DEF_REV_POOL, familyOf, reviewExecutors } from './types.ts';
 export { FULL_SUMMARY_MAX, extractReviewBlockers, trustedSummaryPath } from './review-prompt.ts';
 export type { ReviewSiblingHint } from './review-prompt.ts';
@@ -70,7 +70,7 @@ type RoutingHost = Pick<HufuEngine,
   'store' | 'adapter' | 'project' | 'workflow' | 'maxReview' | 'maxStart' | 'maxHops' | 'trackerKind' |
   'executors' | 'sshHosts' | 'families' | 'routing' | 'telemetryMode' | 'getTelemetry' | 'policyKey' |
   'codingPool' | 'reviewPool' | 'starting' | 'unstarted' | 'codingTiers' | 'reviewTiers' |
-  'fail' | 'blank' | 'ticketPromptPath' | 'isStopIntentLive' | 'ingest' | 'maybeReady' | 'guardrails'>;
+  'fail' | 'blank' | 'ticketPromptPath' | 'isStopIntentLive' | 'ingest' | 'maybeReady' | 'guardrails' | 'deadlineMs'>;
 
 export class EngineRouting {
   private readonly engine: RoutingHost;
@@ -376,11 +376,12 @@ export class EngineRouting {
     }
     const scopeReason = this.gates.blockOnScope(t, rev, insp.head_sha);
     if (scopeReason) return { ok: false, reason: scopeReason };
-    const facts: PreReviewFacts = { head_sha: insp.head_sha!, verified: false };
-    const verifyReason = await this.gates.blockOnVerify(t, rev, insp.head_sha, facts);
-    if (verifyReason) return { ok: false, reason: verifyReason };
-    facts.verified = Boolean(t.verify_commands?.length);
-    // 审前护栏：空与非空 verify_commands 都过这里；本地/SSH 都使用本次真实校验输出与变更事实。
+    if (t.verify_commands?.length) {
+      const reason = await this.gates.blockOnVerify(t, rev, insp.head_sha);
+      if (reason) return { ok: false, reason };
+    }
+    // 审前护栏：空与非空 verify_commands 都过这里，评估用的是本次真实校验输出与变更事实。
+    const facts = await this.engine.guardrails.preReviewFacts(this.store, t, insp.head_sha!, this.engine.deadlineMs);
     const guard = this.engine.guardrails.preReview(t, this.store, this.audit, facts);
     if (guard.blocked) return { ok: false, reason: this.engine.guardrails.blockPreReview(t, guard.blocked, insp.head_sha!, this.store, this.audit) };
     const prevFail = lastFailedReview(this.prompts, id);

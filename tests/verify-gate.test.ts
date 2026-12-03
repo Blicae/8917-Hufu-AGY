@@ -265,7 +265,7 @@ test('replayVerifyPatch replays only the allowed patch into a detached clean roo
   const { repo, base, head } = makeRepo(t);
   fs.writeFileSync(path.join(repo, 'helper.js'), 'module.exports = 1;\n');
   const adapter = createAdapter(cfg(), { repoDir: repo });
-  const verify = (headSha: string, allowedFiles: string[], commands: string[][], opts: { guardrailFacts?: boolean } = {}) => (adapter.verifyPatch as VerifyPatchCall)('local', repo, base, headSha, allowedFiles, commands, opts) as Promise<VerifyPatchDetail | null>;
+  const verify = (headSha: string, allowedFiles: string[], commands: string[][]) => adapter.verifyPatch!('local', repo, base, headSha, allowedFiles, commands) as Promise<VerifyPatchDetail | null>;
 
   // 净室：实现工作树里的未跟踪 helper.js 不会泄漏进裁判工作树，重放后的内容是 head 版本。
   const clean = await verify(head, ['src'], [guard([
@@ -275,8 +275,6 @@ test('replayVerifyPatch replays only the allowed patch into a detached clean roo
     [`!${exists('helper.js')}`, 'untracked impl-worktree junk must not leak into the clean room'],
   ])]);
   assert.deepEqual(clean, { ok: true, exit_code: 0, summary: 'verify_patch: ok', verifier_cleaned: true });
-  const facts = await verify(head, ['src'], [[process.execPath, '-e', "console.log('clean room output')"]], { guardrailFacts: true });
-  assert.match(facts?.verify_output ?? '', /clean room output/);
   assert.equal(worktreeCount(repo), 1, 'temporary verifier worktree must be unregistered');
 
   // 越界：先查全量变更（helper.js 被 add -A 一并提交，同样越界），不建裁判工作树、不跑命令。

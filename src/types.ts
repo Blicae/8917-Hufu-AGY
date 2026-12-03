@@ -74,7 +74,6 @@ export interface VerifyPatchResult {
   ok: boolean; exit_code: number; summary: string;
   assertions_run?: number | null; assertions_skipped?: number | null;
   verifier_cleaned?: boolean;
-  verify_output?: string; files?: string[]; diff?: string;
 }
 export interface WaveSlotSpec { label?: string; summary?: string; rules?: string[]; slot_id?: string; }
 export interface StreamSpec { id: string; label: string; summary?: string; }
