@@ -125,6 +125,10 @@ test('missing_worktree verifies ancestry from the git common dir of the store an
   const parked = await engine.gcWorktree('gone-unmerged', { worktree: gone });
   assert.equal(parked.state, 'blocked');
   assert.equal(parked.reason, 'missing_worktree');
+  git(repo, ['branch', '-D', 'feat/unmerged']);
+  const deletedUnmerged = await engine.gcWorktree('gone-unmerged', { worktree: gone });
+  assert.equal(deletedUnmerged.state, 'blocked');
+  assert.equal(deletedUnmerged.reason, 'missing_worktree');
 });
 
 test('a leftover dependency-link shell is unlinked and cleaned once the merged branch and registration are gone', async (t) => {
@@ -159,16 +163,22 @@ test('a dependency-link shell parks safely on revoked auth, unknown files, a lin
   fs.symlinkSync(path.join(deps, 'node_modules'), path.join(wt, 'node_modules'), linkType);
   for (const ent of fs.readdirSync(wt)) if (ent !== 'node_modules') fs.rmSync(path.join(wt, ent), { recursive: true, force: true });
   git(repo, ['worktree', 'prune']);
-  git(repo, ['branch', '-d', 'feat/t']);
   seed('shell', wt, sha, 'dirty_or_stash');
 
-  // 1. 授权撤销：不动盘，回到 ready 等授权恢复。
+  // 1. 分支仍存在：即使已合入也不动残壳。
+  const branchPresent = await engine.gcWorktree('shell', { worktree: wt }, () => true);
+  assert.equal(branchPresent.state, 'blocked');
+  assert.equal(branchPresent.reason, 'missing_worktree');
+  assert.equal(fs.existsSync(wt), true);
+  git(repo, ['branch', '-d', 'feat/t']);
+
+  // 2. 授权撤销：不动盘，回到 ready 等授权恢复。
   const revoked = await engine.gcWorktree('shell', { worktree: wt }, () => false);
   assert.equal(revoked.state, 'ready');
   assert.equal(revoked.reason, 'auth_revoked');
   assert.equal(fs.existsSync(path.join(wt, 'node_modules', 'sentinel.txt')), true);
 
-  // 2. 目录里混进真实未知文件：不是残壳，照旧按脏工作树停车。
+  // 3. 目录里混进真实未知文件：不是残壳，照旧按脏工作树停车。
   const unknown = path.join(wt, 'notes.txt');
   fs.writeFileSync(unknown, 'mine\n');
   const dirty = await engine.gcWorktree('shell', { worktree: wt }, () => true);
@@ -177,7 +187,7 @@ test('a dependency-link shell parks safely on revoked auth, unknown files, a lin
   assert.equal(fs.readFileSync(unknown, 'utf8'), 'mine\n');
   fs.unlinkSync(unknown);
 
-  // 3. 根目录本身是链接：拒绝视为残壳，链接目标原样保留。
+  // 4. 根目录本身是链接：拒绝视为残壳，链接目标原样保留。
   const target = path.join(root, 'linked-target');
   fs.mkdirSync(target);
   fs.symlinkSync(path.join(deps, 'node_modules'), path.join(target, 'node_modules'), linkType);
@@ -191,11 +201,15 @@ test('a dependency-link shell parks safely on revoked auth, unknown files, a lin
   assert.equal(linked.reason, 'dirty_or_stash');
   assert.equal(fs.existsSync(path.join(target, 'node_modules', 'sentinel.txt')), true);
 
-  // 4. 没有可核实的合入证据：残壳留在原地。
+  // 5. 没有可核实的合入证据：无论分支是否被删，残壳都留在原地。
   seed('unproven', wt, unmerged, 'dirty_or_stash', 'feat/unmerged');
   const unproven = await engine.gcWorktree('unproven', { worktree: wt }, () => true);
   assert.equal(unproven.state, 'blocked');
   assert.equal(unproven.reason, 'missing_worktree');
+  git(repo, ['branch', '-D', 'feat/unmerged']);
+  const deletedUnproven = await engine.gcWorktree('unproven', { worktree: wt }, () => true);
+  assert.equal(deletedUnproven.state, 'blocked');
+  assert.equal(deletedUnproven.reason, 'missing_worktree');
   assert.equal(fs.existsSync(wt), true);
   assert.equal(fs.readFileSync(sentinel, 'utf8'), 'keep-me\n');
 });

@@ -234,6 +234,7 @@ export async function replayVerifyPatch(port: VerifyGitPort, worktree: string, b
 }
 
 type GateHost = Pick<HufuEngine, 'store' | 'adapter' | 'project' | 'trackerKind' | 'allowedIgnored' | 'deadlineMs'>;
+type LinkShellAdapter = { clearLinkShell?(host: string, worktree: string, names: string[]): Promise<'cleared' | 'kept'> };
 
 export class EngineGates {
   private readonly activeGc = new Set<string>();
@@ -574,7 +575,7 @@ export class EngineGates {
           const home = this.localRepoHome(t.worktree);
           if (!home || this.worktreeRegistered(home, t.worktree)) return releaseLockPatch('blocked', 'missing_worktree');
         }
-        if (await this.adapter.clearLinkShell?.(t.host, t.worktree, shell).catch(() => 'kept') !== 'cleared') return releaseLockPatch('blocked', 'link_shell');
+        if (await (this.adapter as LinkShellAdapter).clearLinkShell?.(t.host, t.worktree, shell).catch(() => 'kept') !== 'cleared') return releaseLockPatch('blocked', 'link_shell');
       }
       return releaseLockPatch('done', 'self_healed_missing_worktree', () => {
         this.store.db.prepare('DELETE FROM meta WHERE key=?').run(`gc_drop:${id}`);
@@ -614,14 +615,15 @@ export class EngineGates {
             manualMerged = revOk && shaOk && p.merged !== false && evOk;
           } catch { manualMerged = false; }
         }
-        const shell = insp.link_shell;
-        if (manualMerged) return await healMissing(shell);
+        const shell = (insp as WorktreeInspection & { link_shell?: string[] }).link_shell;
         // `t.worktree` 目录已不存在（或只剩残壳）：本机票改到仍然有效的仓库目录去解析分支与验祖先。
         const gitDir = local && t.host === 'local' ? (this.localRepoHome(t.worktree) ?? t.worktree) : t.worktree;
+        const brSha = local && (!manualMerged || shell) ? await this.adapter.resolveRef?.(t.host, gitDir, `refs/heads/${t.branch}`).catch(() => null) : null;
+        if (shell && (!this.adapter.resolveRef || brSha)) return releaseLockPatch('blocked', 'missing_worktree');
+        if (manualMerged) return await healMissing(shell);
         if (local) {
-          const brSha = await this.adapter.resolveRef?.(t.host, gitDir, `refs/heads/${t.branch}`).catch(() => null);
           const ancSha = brSha ?? t.reviewed_sha ?? t.head_sha;
-          if (!brSha || (isSha40(ancSha) && await this.adapter.isAncestor?.(t.host, gitDir, ancSha, t.target_branch))) {
+          if (isSha40(ancSha) && await this.adapter.isAncestor?.(t.host, gitDir, ancSha, t.target_branch)) {
             return await healMissing(shell);
           }
         } else {

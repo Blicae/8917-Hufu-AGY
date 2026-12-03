@@ -115,7 +115,7 @@ function linkShell(root: string): string[] | null {
   if (!st.isDirectory() || st.isSymbolicLink()) return null;
   let ents: fs.Dirent[]; try { ents = fs.readdirSync(root, { withFileTypes: true }); } catch { return null; }
   const names = ents.filter((ent) => SHARED_DEP_LINKS.has(ent.name)).map((ent) => ent.name).sort();
-  if (names.length !== ents.length) return null;
+  if (!names.length || names.length !== ents.length) return null;
   for (const name of names) {
     try { if (!fs.lstatSync(path.join(root, name)).isSymbolicLink()) return null; } catch { return null; }
   }
@@ -384,7 +384,7 @@ export class LocalRunnerAdapter extends TrackerOps implements RunnerAdapter {
     if (add.code === 0) { await this.linkSharedDeps(resolved); return { ok: true, worktree: resolved, created: true, branch_created: !branchExists }; }
     return { ok: false, worktree, error: (add.stderr || add.stdout || 'worktree add failed').trim().slice(0, 400) || 'worktree add failed' };
   }
-  async inspectWorktree(host: string, worktree: string, allowedIgnored?: string[]): Promise<WorktreeInspection> {
+  async inspectWorktree(host: string, worktree: string, allowedIgnored?: string[]): Promise<WorktreeInspection & { link_shell?: string[] }> {
     const allowed = allowedIgnored ?? this.cfg.gc.allowed_ignored_dirs;
     if (host !== 'local') {
       const r = await this.runner('inspect', { host, worktree, allowed_ignored_dirs: allowed });

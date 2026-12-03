@@ -170,7 +170,7 @@ export interface TrackerSnapshot {
   source_sha: Sha40 | null; result_sha: Sha40 | null; target_tip: Sha40 | null; target_branch?: string | null; source_branch?: string | null;
   ci_state: 'pending' | 'running' | 'success' | 'failed' | 'unknown'; ci_head_sha: Sha40 | null;
 }
-export interface WorktreeInspection { clean: boolean; head_sha: Sha40 | null; stash_count: number; extra_ignored: string[]; status_text: string; missing?: boolean; link_shell?: string[]; }
+export interface WorktreeInspection { clean: boolean; head_sha: Sha40 | null; stash_count: number; extra_ignored: string[]; status_text: string; missing?: boolean; }
 export interface RemoveWorktreeResult { removed: boolean; deferred?: boolean; error?: string; pending_drop?: { common: string; branch: string; head: Sha40 }; }
 export type PublishMrCode = 'hook_failed' | 'push_auth' | 'tracker_auth' | 'head_mismatch' | 'dirty' | 'unsupported' | 'failed';
 export interface PublishMrResult { ok: boolean; iid?: number; url?: string; code?: PublishMrCode; error?: string; guidance?: string }
@@ -183,7 +183,6 @@ export interface RunnerAdapter {
   removeWorktreeSafe(host: string, worktree: string, branch: string, expectedSha?: Sha40, allowedIgnored?: string[], guard?: () => boolean | string[], onPendingDrop?: (drop: { common: string; branch: string; head: Sha40 }) => void, forceDirty?: boolean, keepBranch?: boolean): Promise<RemoveWorktreeResult>;
   hasPendingDrop?(worktree: string, branch: string, expectedSha?: Sha40): boolean;
   restorePendingDrop?(worktree: string, drop: { common: string; branch: string; head: Sha40 }): void;
-  clearLinkShell?(host: string, worktree: string, names: string[]): Promise<'cleared' | 'kept'>;
   detectTracker?(cwd: string): Promise<'gitlab' | 'github' | 'local'>;
   resolveRef?(host: string, worktree: string, ref: string): Promise<Sha40 | null>;
   hostProbe?(host: string): Promise<HostHealthSnapshot | null>;
