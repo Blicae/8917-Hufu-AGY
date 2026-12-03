@@ -13,6 +13,7 @@ import { autoMergeReadyTickets, bindMr, markClosed, markMerged, reconcileReadyTi
 import { scopedTickets, syncBoundTrackerIssuesBestEffort } from './tracker-sync.ts';
 import { isSha40, type AutopilotState, type DispatchObservation, type DispatchRecord, type SessionPolicy, type TicketRecord, type TrackerSnapshot } from './types.ts';
 import { resolveRefDirFor, sameWorktree } from './mcp-submit.ts';
+import { isDispatchFrozen } from './engine-merge.ts';
 import { decideCardAction } from './mcp-cards.ts';
 import { syncEscalationArbitrations } from './runbook.ts';
 import { type Ctx, DONE, admissionCfgFor, admissionFor, autoMergeEvidenceOk, clearKickPending, depsOf, enter, errRes, getKickPending, isExternalAutopilotLive, leave, liveAuthorizedConfig, maybeReloadConfig, okRes, oneLine, presentTicket, probeCached, probeIdentityOf, refreshHostHealth, repoOriginHost, sameTarget, setKickPending, strArr, writeStateMd } from './mcp-snapshot.ts';
@@ -430,7 +431,7 @@ export async function syncInflight(c: Ctx, driver: 'mcp' | 'autopilot' = 'mcp'):
   const run = (async () => {
     try {
     const inScope = (tid: string) => !c.autopilotScope || c.autopilotScope.has(tid);
-    const expired = () => c.stale || Boolean(c.autopilotDeadlineMs && Date.now() >= c.autopilotDeadlineMs) || (driver === 'mcp' && isExternalAutopilotLive(c.store));
+    const expired = () => c.stale || Boolean(c.autopilotDeadlineMs && Date.now() >= c.autopilotDeadlineMs) || (driver === 'mcp' && isExternalAutopilotLive(c.store)) || isDispatchFrozen(c.store);
     let changed = maybeReloadConfig(c);
     const lastProbe = c.lastProbe ?? (c.lastProbe = new Map());
     for (const d of c.store.inflight()) {

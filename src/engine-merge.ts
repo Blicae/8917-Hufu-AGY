@@ -1,7 +1,8 @@
 import crypto from 'node:crypto';
 import { defaultProbePid } from './adapter.ts';
+import { redactInlineDiff, redactSecrets } from './env.ts';
 import type { HufuStore } from './store.ts';
-import { isSha40, type CardRecord, type DispatchRecord, type DispatchObservation, type GcRecord, type RunnerAdapter, type TicketRecord } from './types.ts';
+import { isSha40, type CardRecord, type AutopilotState, type DispatchRecord, type DispatchObservation, type GcRecord, type RunnerAdapter, type TicketRecord } from './types.ts';
 import { normWtKey } from './workspace.ts';
 import { BOOT_ID, type EngineGates } from './verify-gate.ts';
 import { stopEscalationArbitration } from './runbook.ts';
@@ -242,4 +243,46 @@ export async function stopTicket(h: MergeHost, id: string): Promise<TicketRecord
   } finally {
     h.releaseStopIntent(id, owner);
   }
+}
+
+/** 仓级派发冻结标记（`meta['repo_dispatch_frozen']`）：存在即拒绝一切新派发，直到新提交或手动恢复解冻。 */
+export const REPO_FREEZE_KEY = 'repo_dispatch_frozen';
+export function isDispatchFrozen(store: HufuStore): boolean { return store.getMetaJson(REPO_FREEZE_KEY) !== null; }
+
+/** 解除仓级冻结；幂等，返回本次是否真的解了冻。 */
+export function liftRepoDispatch(store: HufuStore): boolean {
+  return store.tx(() => {
+    if (!isDispatchFrozen(store)) return false;
+    store.db.prepare('DELETE FROM meta WHERE key=?').run(REPO_FREEZE_KEY);
+    return true;
+  });
+}
+
+/**
+ * 仓库级全量停止，严格两步：① 短事务内落冻结标记并废止 autopilot 租约（改写 owner 使其下次续租即失败、自行退出，
+ * 不碰进程）；② 事务外逐票走 `stopTicket` → `adapter.cancel()` 安全取消。取消结果未知的票如实进 `uncertain_ids`。
+ */
+export async function stopAllTickets(h: MergeHost, reason?: string): Promise<{ frozen: boolean; lease_revoked: boolean; stopped_ids: string[]; uncertain_ids: string[]; skipped: Record<string, string> }> {
+  const frozenNote = redactSecrets(redactInlineDiff(String(reason ?? ''))).text.replace(/\s+/g, ' ').trim().slice(0, 200);
+  const plan = h.store.tx(() => {
+    h.store.setMetaJson(REPO_FREEZE_KEY, { reason: frozenNote, frozen_at: h.store.now(), pid: process.pid });
+    const cur = h.store.getMetaJson<AutopilotState>('autopilot_state');
+    const lease_revoked = Boolean(cur && (cur.status === 'running' || cur.status === 'verifying'));
+    if (cur && lease_revoked) h.store.setMetaJson('autopilot_state', { ...cur, owner: `revoked:${cur.owner}`, pid: 0, expires_at: 0, status: 'stale' });
+    const skipped: Record<string, string> = {};
+    const targets: string[] = [];
+    for (const t of h.store.listTickets()) {
+      if (t.state === 'stopped' || t.state === 'cancel_uncertain' || t.state === 'merging') skipped[t.id] = t.state;
+      else if (t.state !== 'merged' && t.state !== 'failed') targets.push(t.id);
+    }
+    return { lease_revoked, skipped, targets };
+  });
+  const stopped_ids: string[] = [], uncertain_ids: string[] = [];
+  for (const id of plan.targets) {
+    const t = await stopTicket(h, id).catch(() => null);
+    if (!t || t.state === 'cancel_uncertain') uncertain_ids.push(id);
+    else if (t.state === 'stopped') stopped_ids.push(id);
+    else plan.skipped[id] = t.state;
+  }
+  return { frozen: true, lease_revoked: plan.lease_revoked, stopped_ids, uncertain_ids, skipped: plan.skipped };
 }

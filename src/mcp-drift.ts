@@ -30,6 +30,7 @@ export type McpDriftOptions = {
 /** 变更类工具：一旦检测到漂移必须刹车，避免旧版进程写入新版语义的数据。 */
 export const MCP_WRITE_TOOLS = new Set([
   'hufu_submit_ticket', 'hufu_submit_wave', 'hufu_answer_card', 'hufu_stop_ticket',
+  'hufu_stop_all',
   'hufu_reconcile', 'hufu_close_ticket', 'hufu_gc_prune', 'hufu_set_campaign',
   'hufu_append_input', 'hufu_bind_mr',
 ]);

@@ -6,6 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { listUserWorkspaceHints, loadConfig, type WorkspaceSummary } from './types.ts';
 import { isSelfPluginDir, normFsPath, pathHash, readRecentWorkspaces, resolveWorkspace } from './workspace.ts';
 import { resolveDbPath } from './store.ts';
+import { isDispatchFrozen, liftRepoDispatch } from './engine-merge.ts';
 import { type CardAnnotation, verifyApproveOverride, verifyCancelDead, decideCardAction } from './mcp-cards.ts';
 import { bindMr, isExternalAutopilotLive, runCloseTicket, runGcPrune, runReconcile, runSubmitTicket, runSubmitWave, syncInflight } from './mcp-reconcile.ts';
 import { runAutopilot } from './autopilot.ts';
@@ -26,6 +27,13 @@ const TOOLS = [
   { name: 'hufu_append_input', description: '向指定票据软追加需求并递增 revision（传入 retry: true 可将 failed 票据原地重置失败计数并重新入队）', inputSchema: { type: 'object', required: ['ticket_id'], properties: { cwd: S_OPT, ticket_id: S_OPT, text: S_OPT, retry: B_OPT } } },
   { name: 'hufu_answer_card', description: '参谋回答阻塞卡片（单写幂等；note / append_text 与裁决同一事务写入票据，不再需要先 append_input）', inputSchema: { type: 'object', required: ['card_id', 'decision'], properties: { cwd: S_OPT, card_id: S_OPT, decision: S_OPT, note: S_OPT, append_text: S_OPT } } },
   { name: 'hufu_stop_ticket', description: '停止票据后续派发并取消在飞任务', inputSchema: { type: 'object', required: ['ticket_id'], properties: { cwd: S_OPT, ticket_id: S_OPT } } },
+  /**
+   * 仓库级安全全停（不暴力删锁）：① 短事务内持久化仓级冻结标记 `meta['repo_dispatch_frozen']` 并废止当前 autopilot 租约，
+   * MCP 与 autopilot 双驱动自此停止一切新派发；② 事务外逐票走 stopTicket → adapter.cancel() 取消在飞/排队票。
+   * 返回 `{ frozen, stopped_ids, uncertain_ids, skipped }`：取消结果未知的票如实进 `uncertain_ids`，不报假成功。
+   * 解冻：传入 `resume: true` 仅解除冻结并返回；或直接提交新票/新波次（视为人工恢复）。冻结期间看板只读轮询不受影响。
+   */
+  { name: 'hufu_stop_all', description: '仓库级安全全停：冻结全仓派发并废止自动推进租约，再逐票安全取消在飞/排队票；取消结果未知的票如实列入 uncertain_ids（resume: true 仅解冻）', inputSchema: { type: 'object', properties: { cwd: S_OPT, reason: S_OPT, resume: B_OPT } } },
   { name: 'hufu_reconcile', description: '对账核销已通过整合分支间接合入的票据，并清理失联工作树残留记录', inputSchema: { type: 'object', properties: { cwd: S_OPT, ticket_ids: S_ARR, force_close: B_OPT, resolution: S_OPT, reason: S_OPT, include_terminal_non_merged: B_OPT } } },
   { name: 'hufu_close_ticket', description: '手动核销或收口单张非在飞票据（indirect_merged 或 stopped）', inputSchema: { type: 'object', required: ['ticket_id', 'resolution'], properties: { cwd: S_OPT, ticket_id: S_OPT, resolution: S_OPT, reason: S_OPT } } },
   { name: 'hufu_gc_prune', description: '按确认预览并清理已合入票据的工作树残留（默认 dry_run=true 只预览，显式 dry_run=false 且 confirm=true 才执行）', inputSchema: { type: 'object', properties: { cwd: S_OPT, ticket_ids: S_ARR, dry_run: B_OPT, confirm: B_OPT, force_dirty: B_OPT } } },
@@ -369,6 +377,20 @@ async function main(): Promise<void> {
         return res.ok ? okRes({ decided: true, ...(res.annotated ? { annotated: true } : {}) }) : errRes(res.err!);
       }
       if (name === 'hufu_stop_ticket') { const tid = String(args.ticket_id ?? ''); clearKickPending(c, tid); flag.mutated = true; return okRes({ ticket: presentTicket(await c.engine.stopTicket(tid)) }); }
+      if (name === 'hufu_stop_all') {
+        if (args.reason !== undefined && args.reason !== null && typeof args.reason !== 'string') return errRes('invalid_reason: expected string');
+        if (args.resume === true) {
+          flag.mutated = true;
+          const frozen = isDispatchFrozen(c.store);
+          liftRepoDispatch(c.store);
+          return okRes({ frozen, stopped_ids: [], uncertain_ids: [] }, '【虎符 · 解冻】仓级派发已恢复');
+        }
+        flag.mutated = true;
+        const reason = typeof args.reason === 'string' ? args.reason : undefined;
+        const res = await c.engine.stopAll(reason);
+        for (const id of [...res.stopped_ids, ...res.uncertain_ids]) clearKickPending(c, id);
+        return okRes(res, `【虎符 · 全量停止】已冻结派发 · 已停 ${res.stopped_ids.length} · 结果未知 ${res.uncertain_ids.length}${res.lease_revoked ? ' · 已废止自动推进租约' : ''}`);
+      }
       if (name === 'hufu_close_ticket') return runCloseTicket(c, args, flag);
       if (name === 'hufu_reconcile') return await runReconcile(c, args, flag);
       if (name === 'hufu_gc_prune') return await runGcPrune(c, args, flag);

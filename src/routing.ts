@@ -71,7 +71,7 @@ type RoutingHost = Pick<HufuEngine,
   'store' | 'adapter' | 'project' | 'workflow' | 'maxReview' | 'maxStart' | 'maxHops' | 'trackerKind' |
   'executors' | 'sshHosts' | 'families' | 'routing' | 'telemetryMode' | 'getTelemetry' | 'policyKey' |
   'codingPool' | 'reviewPool' | 'starting' | 'unstarted' | 'codingTiers' | 'reviewTiers' |
-  'fail' | 'blank' | 'ticketPromptPath' | 'isStopIntentLive' | 'ingest' | 'maybeReady'>;
+  'fail' | 'blank' | 'ticketPromptPath' | 'isStopIntentLive' | 'isDispatchFrozen' | 'ingest' | 'maybeReady'>;
 
 export class EngineRouting {
   private readonly engine: RoutingHost;
@@ -171,7 +171,7 @@ export class EngineRouting {
   async kick(id: string, executor?: string, maxHostInFlight?: number | null): Promise<{ ok: boolean; reason?: string; dispatch_id?: string }> {
     const t = this.store.getTicket(id);
     if (!t) return { ok: false, reason: 'missing' };
-    if (this.engine.isStopIntentLive(id)) return { ok: false, reason: 'stopping' };
+    if (this.engine.isStopIntentLive(id) || this.engine.isDispatchFrozen()) return { ok: false, reason: this.engine.isDispatchFrozen() ? 'repo_frozen' : 'stopping' };
     if (t.hops >= this.engine.maxHops) return this.engine.fail(t, 'hops');
     if (t.start_fails >= this.engine.maxStart) return this.engine.fail(t, 'start_fails');
     if (t.review_fails >= this.engine.maxReview) return this.engine.fail(t, 'review_fails');
@@ -222,7 +222,7 @@ export class EngineRouting {
       : this.store.claimWorktreeDispatch(id, d, fam || chosen, maxHostInFlight, maxExecInFlight));
     if (claim === 'verifying') return { ok: false, reason: 'worktree_busy' };
     if (!claim) {
-      if (this.engine.isStopIntentLive(id)) return { ok: false, reason: 'stopping' };
+      if (this.engine.isStopIntentLive(id) || this.engine.isDispatchFrozen()) return { ok: false, reason: this.engine.isDispatchFrozen() ? 'repo_frozen' : 'stopping' };
       if (!this.store.isWorktreeProtected(t.worktree, t.host) && ((maxHostInFlight != null && this.store.hostActiveCount(t.host) >= maxHostInFlight) || (maxExecInFlight != null && this.store.executorActiveCount(chosen, t.host) >= maxExecInFlight))) {
         return { ok: false, reason: 'max_concurrency_reached' };
       }
@@ -351,7 +351,7 @@ export class EngineRouting {
   async beginReviews(id: string, maxParallel?: number, maxHostInFlight?: number | null, siblings?: readonly ReviewSiblingHint[]): Promise<{ ok: boolean; reason?: string; executors?: string[] }> {
     const first = this.store.getTicket(id);
     if (!first || first.state !== 'queued') return { ok: false, reason: first ? 'invalid_state' : 'missing' };
-    if (this.engine.isStopIntentLive(id)) return { ok: false, reason: 'stopping' };
+    if (this.engine.isStopIntentLive(id) || this.engine.isDispatchFrozen()) return { ok: false, reason: this.engine.isDispatchFrozen() ? 'repo_frozen' : 'stopping' };
     if (this.store.isWorktreeProtected(first.worktree, first.host)) return { ok: false, reason: 'worktree_busy' };
     const rev = first.revision, firstHops = first.hops, insp = await this.adapter.inspectWorktree(first.host, first.worktree);
     const t = this.gates.claimQueued(id, rev);
@@ -532,7 +532,7 @@ export class EngineRouting {
   async continueReviewRound(id: string, maxParallel = 1, maxHostInFlight?: number | null, siblings?: readonly ReviewSiblingHint[]): Promise<{ ok: boolean; reason?: string; executors?: string[]; startedCount: number }> {
     const t = this.store.getTicket(id);
     if (!t || t.state !== 'reviewing' || !t.head_sha || this.store.isWorktreeProtected(t.worktree, t.host, id)) return { ok: false, reason: 'stale_or_busy', startedCount: 0 };
-    if (this.engine.isStopIntentLive(id)) return { ok: false, reason: 'stopping', startedCount: 0 };
+    if (this.engine.isStopIntentLive(id) || this.engine.isDispatchFrozen()) return { ok: false, reason: this.engine.isDispatchFrozen() ? 'repo_frozen' : 'stopping', startedCount: 0 };
     const bound = this.store.lastPayload(id, 'review_bound');
     const roundHandle = typeof bound?.round_handle === 'string' ? bound.round_handle : '';
     const need = Array.isArray(bound?.executors) ? (bound!.executors as string[]) : [];

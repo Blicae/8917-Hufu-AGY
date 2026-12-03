@@ -176,7 +176,7 @@ if (args[0] === 'mr' && args[1] === 'view') {
     const tools = listed.result.tools as Array<{ name: string; _meta?: any }>;
     const modelVisible = tools.filter((t) => !t._meta?.ui?.visibility?.includes('app')).map((t) => t.name);
     const appOnly = tools.filter((t) => t._meta?.ui?.visibility?.includes('app')).map((t) => t.name);
-    assert.deepEqual(modelVisible.sort(), ['hufu_answer_card', 'hufu_append_input', 'hufu_bind_mr', 'hufu_board_summary', 'hufu_close_ticket', 'hufu_gc_prune', 'hufu_reconcile', 'hufu_set_campaign', 'hufu_stop_ticket', 'hufu_submit_ticket', 'hufu_submit_wave', 'hufu_why']);
+    assert.deepEqual(modelVisible.sort(), ['hufu_answer_card', 'hufu_append_input', 'hufu_bind_mr', 'hufu_board_summary', 'hufu_close_ticket', 'hufu_gc_prune', 'hufu_reconcile', 'hufu_set_campaign', 'hufu_stop_all', 'hufu_stop_ticket', 'hufu_submit_ticket', 'hufu_submit_wave', 'hufu_why']);
     assert.deepEqual(appOnly.sort(), ['hufu_ui_doc_preview', 'hufu_ui_poll', 'hufu_ui_ticket_detail']);
     const boardTool = tools.find((t) => t.name === 'hufu_board_summary')!;
     assert.equal(boardTool._meta?.ui?.resourceUri, 'ui://hufu/panel');
@@ -236,6 +236,7 @@ if (args[0] === 'mr' && args[1] === 'view') {
     assert.equal(stp.result.structuredContent.ticket.state, 'stopped');
     const why = await client.request('tools/call', { name: 'hufu_why', arguments: { ticket_id: 'T-FLOW' } });
     assert.ok(why.result.structuredContent.events.length >= 3);
+
 
     const tPoll0 = performance.now();
     const polled = await client.request('tools/call', { name: 'hufu_ui_poll', arguments: { _ui_token: uiToken } });
@@ -381,6 +382,26 @@ if (args[0] === 'mr' && args[1] === 'view') {
     assert.match(lspOut, /"id":99/);
     lspProc.stdin!.end();
     await new Promise((r) => lspProc.on('close', r));
+    // 仓库级全停：冻结 + 逐票安全停；冻结期间新提交即视为人工恢复解冻；resume 仅解冻。
+    const subAll = await client.request('tools/call', { name: 'hufu_submit_ticket', arguments: { id: 'T-ALL', title: 'stop all target', worktree: path.join(root, 'wt-all'), branch: 'feat/all', base_sha: baseSha } });
+    assert.equal(subAll.result.isError ?? false, false);
+    const stopAll = await client.request('tools/call', { name: 'hufu_stop_all', arguments: { reason: 'e2e halt' } });
+    assert.equal(stopAll.result.isError ?? false, false, JSON.stringify(stopAll.result.content));
+    const stopBody = stopAll.result.structuredContent as { frozen: boolean; stopped_ids: string[]; uncertain_ids: string[] };
+    assert.equal(stopBody.frozen, true);
+    assert.ok(stopBody.stopped_ids.includes('T-ALL'), JSON.stringify(stopBody));
+    // T-BADREC 的在飞派发回执错配：取消结果未知，必须如实进 uncertain_ids 而不是谎报已停。
+    assert.ok(stopBody.uncertain_ids.includes('T-BADREC'), JSON.stringify(stopBody));
+    assert.equal(stopBody.stopped_ids.some((id) => stopBody.uncertain_ids.includes(id)), false);
+    const allState = await client.request('tools/call', { name: 'hufu_why', arguments: { ticket_id: 'T-ALL' } });
+    assert.match(allState.result.structuredContent.summary, /stopped/);
+    const badReason = await client.request('tools/call', { name: 'hufu_stop_all', arguments: { reason: 42 } });
+    assert.ok(badReason.result.isError, 'non-string reason must be rejected');
+    const subThaw = await client.request('tools/call', { name: 'hufu_submit_ticket', arguments: { id: 'T-THAW', title: 'manual resume', worktree: path.join(root, 'wt-thaw'), branch: 'feat/thaw', base_sha: baseSha } });
+    assert.equal(subThaw.result.isError ?? false, false);
+    const resume = await client.request('tools/call', { name: 'hufu_stop_all', arguments: { resume: true } });
+    assert.deepEqual([resume.result.isError ?? false, resume.result.structuredContent.frozen], [false, false], 'a fresh submission must have lifted the repo freeze');
+
   } finally {
     await client.close();
     await new Promise((r) => setTimeout(r, 150));

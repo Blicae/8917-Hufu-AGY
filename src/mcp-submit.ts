@@ -9,6 +9,7 @@ import type { HufuStore } from './store.ts';
 import { isTrackerBinding, syncBoundTrackerIssuesBestEffort, syncPlanTracker } from './tracker-sync.ts';
 import { assertSha40, fileMatchesAllowed, isSha40, isStreamId, normalizeRepoPath, normalizeReviewGroup, normalizeTicketSpec, normalizeTimeoutSeconds, streamIdFromTags, type CampaignPlan, type SessionPolicy, type TicketRecord, type TicketSpec, type TrackerSnapshot } from './types.ts';
 import { isInsideReal, isSelfPluginDir, normFsPath, readRecentWorkspaces, resolveWorkspace } from './workspace.ts';
+import { liftRepoDispatch } from './engine-merge.ts';
 import { type Ctx, DONE, admissionCfgFor, admissionFor, asObj, clearKickPending, isAutoMergeActive, depsOf, ensureFreshHostHealth, errRes, getKickPending, isExternalAutopilotLive, maybeReloadConfig, okRes, presentTicket, redactWorkflowForView, setKickPending, setKickPendingDirect, strArr } from './mcp-snapshot.ts';
 
 const submitRes = (data: unknown) => okRes(data, `【虎符 · 派单】\n${JSON.stringify(data)}`);
@@ -387,6 +388,8 @@ async function persistSubmission(c: Ctx, items: PreparedTicket[], kind: SubmitKi
       if (validation) return validation;
       const finalBudget = exceptionBudgetReached(c);
       if (finalBudget) return finalBudget;
+      // 新提交（新票 / 新波次 / 手动重建）即视为人工恢复：解冻仓级派发。
+      liftRepoDispatch(c.store);
       for (const { record, prompt } of items) {
         if (prompt == null) continue;
         const saved = c.engine.savePromptExclusive(record.id, prompt, lockAtMs);

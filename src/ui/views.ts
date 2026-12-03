@@ -571,8 +571,11 @@ export function overviewHTML(s: Snap, rows: Row[], opts: OverviewOptions): strin
       : ap.status === 'verify_failed' ? '无人值守 · 终验未过'
       : ap.status === 'stale' ? '无人值守 · 进程已失联' : `无人值守 · ${ap.status}`;
     const hbSec = ap.heartbeat_at ? Math.max(0, Math.floor((Date.now() - Date.parse(ap.heartbeat_at)) / 1000)) : null;
-    const right = `已合 ${num0(ap.merged_count)}/${total}${ap.chain_waiting ? ` · 同域串审 ${num0(ap.chain_waiting)}` : ''}${ap.parked_count ? ` · 泊车 ${num0(ap.parked_count)}` : ''}${apLive && hbSec != null ? ` · 心跳 ${fmtAgo(hbSec)}` : ''}`;
-    return `<div class="ap-strip tone-${tone}"><span class="ap-l"><span class="dot ${tone}"></span><b>${esc(label)}</b></span><span class="ap-r">${esc(right)}</span></div>`;
+    const right = `已合 ${num0(ap.merged_count)}/${total}${ap.stopped_count ? ` · 已停 ${num0(ap.stopped_count)}` : ''}${ap.chain_waiting ? ` · 同域串审 ${num0(ap.chain_waiting)}` : ''}${ap.parked_count ? ` · 泊车 ${num0(ap.parked_count)}` : ''}${apLive && hbSec != null ? ` · 心跳 ${fmtAgo(hbSec)}` : ''}`;
+    // 泊车明细可展开：票号 + 脱敏原因，来自 autopilot_state.parked_tickets（只读，最多展示 50 条）。
+    const parkedRows = Array.isArray(ap.parked_tickets) ? ap.parked_tickets.filter((p) => p && typeof p.id === 'string' && typeof p.reason === 'string').slice(0, 50) : [];
+    const parkedHTML = parkedRows.length ? `<details class="ap-parked"><summary>泊车明细 ${parkedRows.length}</summary><ul>${parkedRows.map((p) => `<li><code>${esc(p.id)}</code><span>${esc(clean(p.reason))}</span></li>`).join('')}</ul></details>` : '';
+    return `<div class="ap-strip tone-${tone}"><span class="ap-l"><span class="dot ${tone}></span><b>${esc(label)}</b></span><span class="ap-r">${esc(right)}</span></div>${parkedHTML}`;
   })() : '';
 
   const head = `<div class="ov-id"><b>${esc(s.repo || t('repoFallback'))}</b>${s.target_branch ? `<span class="ov-branch">${esc(s.target_branch)}</span>` : ''}${convShort ? `<span class="ov-branch" title="当前绑定的主会话短 ID">会话 ${esc(convShort)}</span>` : ''}${trackerBindingHTML(s, lang, opts.canLink)}</div>

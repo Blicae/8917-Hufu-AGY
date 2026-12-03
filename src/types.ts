@@ -52,6 +52,9 @@ export interface AutopilotState {
   owner: string; pid: number; status: AutopilotStatus; started_at: string; heartbeat_at: string;
   expires_at: number; deadline_at: string; ticket_ids: string[]; merged_count: number;
   parked_count: number; chain_waiting: number; summary?: string; report_path?: string;
+  /** 计划内已被人工停止的票数：单独计数，不缩小 merged/total 的分母。 */
+  stopped_count?: number;
+  /** 脱敏后的泊车明细（票号 + 原因），看板总览可展开查看。 */
   parked_tickets?: Array<{ id: string; reason: string }>;
 }
 export interface AutopilotView extends Omit<AutopilotState, 'owner' | 'expires_at'> {

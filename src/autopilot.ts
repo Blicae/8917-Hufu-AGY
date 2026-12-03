@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { redactCommandArgv, redactInlineDiff, redactSecrets } from './env.ts';
+import { isDispatchFrozen } from './engine-merge.ts';
 import { implDispatchArmed, isExternalAutopilotLive, quotaFreezeUntilMs, reviewTriggerReady, syncInflight } from './mcp-reconcile.ts';
 import { type Ctx, DONE, admissionFor, autoMergeEvidenceOk, depsOf, getKickPending, liveAuthorizedConfig, oneLine, openCtx, probeCached } from './mcp-snapshot.ts';
 import { effectiveExecutors, isSha40, normalizeVerifyCommands, resolveExecutorFamily, type AutopilotState, type AutopilotStatus, type CampaignPlan, type SessionPolicy, type TicketRecord } from './types.ts';
@@ -19,6 +20,10 @@ export function renewAutopilotLeaseHeartbeat(saveState: () => boolean, failures:
     if (!saveState()) return false;
     failures.count = 0; return true;
   } catch { failures.count += 1; return failures.count < 3; }
+}
+/** 落进 autopilot_state 的泊车明细：票号 + 脱敏原因，供看板总览展开查看。 */
+function parkedList(dead: ReadonlyMap<string, string>): Array<{ id: string; reason: string }> {
+  return [...dead].map(([id, reason]) => ({ id, reason: cleanNote(reason, 120) }));
 }
 const PERM_MERGE_SKIPS = new Set(['review_evidence', 'merge_base', 'head', 'source_sha', 'target_branch', 'mr_state', 'not_ready', 'auth_revoked', 'mergeLocal_unsupported', 'mergeMr_unsupported', 'missing']);
 const URI_CRED_RE = /:\/\/[^/\s:@]+:[^/\s@]+@/g;
@@ -279,6 +284,7 @@ export async function runAutopilot(argv: string[]): Promise<number> {
   const hbFailures = { count: 0 };
   try {
     if (isExternalAutopilotLive(c.store)) { process.stderr.write('[hufu] autopilot already_running\n'); return 1; }
+    if (isDispatchFrozen(c.store)) { process.stderr.write('[hufu] autopilot repo_frozen\n'); return 1; }
     const plan = c.store.getMetaJson<CampaignPlan>('campaign_plan');
     if (!rawTickets && !plan) { process.stderr.write('[hufu] missing_autopilot_plan\n'); return 1; }
     const streamSet = plan?.streams?.length ? new Set(plan.streams.map((s) => s.id)) : null;
@@ -301,7 +307,7 @@ export async function runAutopilot(argv: string[]): Promise<number> {
     const preMerged = new Set(ticketIds.filter((id) => c.store.getTicket(id)?.state === 'merged'));
 
     const owner = `ap:${process.pid}:${crypto.randomBytes(4).toString('hex')}`, reportPath = path.join(c.store.dbDir, 'autopilot-report.md');
-    let state: AutopilotState = { owner, pid: process.pid, status: 'running', started_at: startedAt, heartbeat_at: startedAt, expires_at: startedMs + LEASE_TTL_MS, deadline_at: deadlineAt, ticket_ids: ticketIds, merged_count: preMerged.size, parked_count: 0, chain_waiting: 0, report_path: reportPath };
+    let state: AutopilotState = { owner, pid: process.pid, status: 'running', started_at: startedAt, heartbeat_at: startedAt, expires_at: startedMs + LEASE_TTL_MS, deadline_at: deadlineAt, ticket_ids: ticketIds, merged_count: preMerged.size, parked_count: 0, chain_waiting: 0, stopped_count: 0, report_path: reportPath };
     const saveState = (patch: Partial<AutopilotState>, claim = false): boolean => c.store.tx(() => {
       const cur = c.store.getMetaJson<AutopilotState>('autopilot_state');
       if (claim ? (cur && cur.owner !== owner && c.store.isProcessLockLive({ pid: cur.pid, expires_at: cur.expires_at })) : cur?.owner !== owner) return false;
@@ -329,13 +335,14 @@ export async function runAutopilot(argv: string[]): Promise<number> {
       c.autopilotParked = new Set(cls.dead.keys());
       const maxSeq = ((c.store.db.prepare(`SELECT COALESCE(MAX(seq), 0) AS s FROM audit_log`).get() as { s: number } | undefined)?.s ?? 0);
       const quietNeedMs = Math.max(intervalMs * 2, admissionFor(c, 'impl', c.targetHost || 'local').paceMs || 0);
-      if (!saveState({ merged_count: cls.merged, parked_count: cls.dead.size, chain_waiting: cls.chainWaiting })) { leaseLost = true; break; }
+      if (!saveState({ merged_count: cls.merged, parked_count: cls.dead.size, parked_tickets: parkedList(cls.dead), chain_waiting: cls.chainWaiting })) { leaseLost = true; break; }
 
       if (cls.active === 0 && cls.runnable === 0 && cls.pendingGc === 0 && cls.maxNotBefore <= Date.now()) {
         if (maxSeq === lastSeq) {
           if (!quietSince) quietSince = Date.now();
           if (Date.now() - quietSince >= quietNeedMs) {
-            outcome = cls.dead.size === 0 && cls.gcIssues.length === 0 ? 'completed' : 'partial_parked';
+            // 全停不算通关：分母恒为计划总票数，停止票单独计数，不缩小完成分母。
+            outcome = cls.dead.size === 0 && cls.gcIssues.length === 0 && cls.stopped < ticketIds.length ? 'completed' : 'partial_parked';
             if (cls.gcIssues.length) detailNote = `gc_attention(${cls.gcIssues.slice(0, 4).join(',')})`;
             break;
           }
@@ -396,18 +403,18 @@ export async function runAutopilot(argv: string[]): Promise<number> {
     }
 
     if (leaseLost) { c.stale = true; outcome = 'stale'; detailNote = 'lease_lost'; process.stderr.write('[hufu] autopilot lease_lost\n'); }
-    const effTotal = Math.max(0, ticketIds.length - finalCls.stopped), parkedEntries = [...finalCls.dead.entries()].map(([id, r]) => `${id}(${r})`);
-    const summary = () => cleanNote(`${outcome.toUpperCase()} · 已合 ${finalCls.merged}/${effTotal}${parkedEntries.length ? ` · 泊车 ${parkedEntries.slice(0, 6).join(', ')}` : ''}${detailNote ? ` · ${detailNote}` : ''}`, 220);
+    const total = ticketIds.length, parkedEntries = [...finalCls.dead.entries()].map(([id, r]) => `${id}(${r})`);
+    const summary = () => cleanNote(`${outcome.toUpperCase()} · 已合 ${finalCls.merged}/${total}${finalCls.stopped ? ` · 已停 ${finalCls.stopped}` : ''}${parkedEntries.length ? ` · 泊车 ${parkedEntries.slice(0, 6).join(', ')}` : ''}${detailNote ? ` · ${detailNote}` : ''}`, 220);
     let sumLine = summary();
     const dispStats = c.store.db.prepare(`SELECT COUNT(*) AS runs, COALESCE(SUM(input_tokens),0) AS in_tok, COALESCE(SUM(output_tokens),0) AS out_tok FROM dispatches WHERE ticket_id IN (${ticketIds.map(() => '?').join(',')})`).get(...ticketIds) as { runs: number; in_tok: number; out_tok: number };
     const runbookEvents = c.store.recentAudit(1000).filter((e) => ticketIds.includes(e.ticket_id) && e.created_at >= startedAt && (e.event_type === 'runbook_auto' || e.event_type === 'escalation_arbitrate' || e.event_type === 'escalation_arbitrate_result'));
     const candidates = runbookCandidateRecords(c, ticketIds, startedAt);
-    if (!leaseLost && !saveState({ status: outcome, merged_count: finalCls.merged, parked_count: finalCls.dead.size, chain_waiting: 0, summary: sumLine })) {
+    if (!leaseLost && !saveState({ status: outcome, merged_count: finalCls.merged, parked_count: finalCls.dead.size, parked_tickets: parkedList(finalCls.dead), stopped_count: finalCls.stopped, chain_waiting: 0, summary: sumLine })) {
       leaseLost = true; c.stale = true; outcome = 'stale'; detailNote = 'lease_lost'; sumLine = summary(); process.stderr.write('[hufu] autopilot lease_lost\n');
     }
     const reportMd = redactSecrets(redactInlineDiff([
       `# 虎符${terms.autopilot}${terms.report} (${path.basename(c.cwd)})`, `- 结论: **${outcome.toUpperCase()}**`, `- 起止: ${startedAt} → ${new Date().toISOString()}`,
-      `- 推进: 已合入 ${finalCls.merged}/${effTotal}（本轮新合 ${mergedNow.length}） · 泊车/受阻 ${finalCls.dead.size} · 已停止 ${finalCls.stopped}`,
+      `- 推进: 已合入 ${finalCls.merged}/${total}（本轮新合 ${mergedNow.length}） · 泊车/受阻 ${finalCls.dead.size} · 已停止 ${finalCls.stopped}`,
       `- 调用账本: 共 ${dispStats.runs} 次派发 · Token 入 ${dispStats.in_tok} / 出 ${dispStats.out_tok}`,
       parkedEntries.length ? `- 泊车明细: ${parkedEntries.join('；')}` : '- 泊车明细: 无', detailNote ? `- 附注: ${detailNote}` : '',
       ...runbookEvents.map((e) => `- ${e.event_type === 'runbook_auto' ? `${terms.runbook}自动处置` : '只读会审仲裁'}: ${e.ticket_id} · ${e.summary}`),
@@ -418,9 +425,9 @@ export async function runAutopilot(argv: string[]): Promise<number> {
       fs.writeFileSync(tmp, reportMd, { mode: 0o600 }); fs.renameSync(tmp, reportPath);
     }
     const payload = notifyMode === 'verbose'
-      ? { event: 'autopilot_done', outcome, merged: finalCls.merged, merged_in_run: mergedNow.length, total: effTotal, parked: Object.fromEntries(finalCls.dead), report_path: reportPath, summary: sumLine }
-      : { event: 'autopilot_done', outcome, merged: finalCls.merged, merged_in_run: mergedNow.length, total: effTotal, parked_count: finalCls.dead.size, report_path: reportPath, summary: sumLine };
-    if (notifyMode !== 'quiet' && !jsonOnly) process.stdout.write(`【虎符 · 无人值守战报】${sumLine}\n`);
+      ? { event: 'autopilot_done', outcome, merged: finalCls.merged, merged_in_run: mergedNow.length, total, stopped: finalCls.stopped, parked: Object.fromEntries(finalCls.dead), report_path: reportPath, summary: sumLine }
+      : { event: 'autopilot_done', outcome, merged: finalCls.merged, merged_in_run: mergedNow.length, total, stopped: finalCls.stopped, parked_count: finalCls.dead.size, report_path: reportPath, summary: sumLine };
+    if (notifyMode !== 'quiet' && !jsonOnly) process.stdout.write(`【虎符 · ${terms.autopilot}${terms.report}】${sumLine}\n`);
     process.stdout.write(`${JSON.stringify(payload)}\n`);
     return outcome === 'completed' ? 0 : outcome === 'timeout' ? 2 : 1;
   } finally {
