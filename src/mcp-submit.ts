@@ -185,7 +185,7 @@ function allowedFilesCollisionError(store: HufuStore, items: Array<{ record: Tic
   }
   return parts.length ? `allowed_files_collision: ${parts.join('; ')}` : '';
 }
-type PreparedTicket = { record: TicketRecord; deps: string[]; autoWorktree: boolean; executor?: string; prompt: string | null };
+export type PreparedTicket = { record: TicketRecord; deps: string[]; autoWorktree: boolean; executor?: string; prompt: string | null };
 async function prepareTicketInput(c: Ctx, item: Record<string, any>, fallback: { wave?: number; host?: string; targetBranch?: string; explicitTarget?: boolean; waveBaseSha?: string; waveBaseFromHead?: boolean; idx?: number }): Promise<{ err: string } | PreparedTicket> {
   if (item.id !== undefined && (typeof item.id !== 'string' || !item.id.trim() || /[\r\n]/.test(item.id))) return { err: 'invalid_id' } as const;
   const id = String(item.id ? item.id.trim() : `T-${Date.now()}${fallback.idx != null ? `-${fallback.idx + 1}` : ''}`);
@@ -323,12 +323,37 @@ function schedulePacedKick(c: Ctx, ids: string[], paceMs: number): void {
 
 type SubmitKind = 'ticket' | 'wave';
 
+function readTopLevelTests(cwd: string): Array<{ file: string; text: string }> {
+  const out: Array<{ file: string; text: string }> = [], deadline = Date.now() + 25;
+  try {
+    for (const ent of fs.readdirSync(path.join(cwd, 'tests'), { withFileTypes: true })) {
+      if (out.length >= 40 || Date.now() >= deadline) break;
+      if (!ent.isFile()) continue;
+      const file = path.join(cwd, 'tests', ent.name);
+      if (fs.statSync(file).size > 131072) continue;
+      out.push({ file: `tests/${ent.name}`, text: fs.readFileSync(file, 'utf8') });
+    }
+  } catch { /* 软提示扫描失败不影响派票 */ }
+  return out;
+}
 /** 软提示：绝不拦截，只在成功回执里提醒主会话。 */
-function submitWarnings(c: Ctx, prepped: readonly PreparedTicket[], readyCount?: number): string[] | undefined {
+export function submitWarnings(c: Ctx, prepped: readonly PreparedTicket[], readyCount?: number): string[] | undefined {
   const out: string[] = [];
-  for (const { record } of prepped) {
+  const impacted = prepped.filter(({ record }) => record.allowed_files?.some((file) => file === 'src' || file.startsWith('src/')));
+  const tests = impacted.length ? readTopLevelTests(c.cwd) : [];
+  for (const { record, prompt } of prepped) {
     if ((record.allowed_files?.length ?? 0) > 10) out.push(`${record.id}: allowed_files ${record.allowed_files!.length} 项，建议拆票`);
     if ((record.verify_commands ?? []).some((cmd) => cmd.includes('test') && cmd.filter((a) => /(?:^|\/)tests?\//.test(a)).length > 3) || (record.verify_commands ?? []).some((cmd) => /^npm(?:\.cmd)?$/.test(cmd[0] ?? '') && cmd[1] === 'test')) out.push(`${record.id}: verify_commands 打包过多或全量 npm test，建议只跑定向单测`);
+    const intent = `${record.title}\n${prompt ?? ''}`;
+    if (!/删除|移除|更名|重命名|\b(?:delete|remove|rename)\b/i.test(intent)) continue;
+    for (const source of (record.allowed_files ?? []).filter((file) => file.startsWith('src/'))) {
+      if (!intent.includes(source)) continue;
+      const withoutExt = source.replace(/\.[^./]+$/, '');
+      for (const testFile of tests) {
+        if (fileMatchesAllowed(testFile.file, record.allowed_files ?? []) || (!testFile.text.includes(source) && !testFile.text.includes(withoutExt))) continue;
+        out.push(`${record.id}: ${testFile.file} 引用了 ${source} 但未在 allowed_files 中`);
+      }
+    }
   }
   if (readyCount != null && readyCount >= 3 && os.freemem() < 6 * 1024 ** 3) out.push(`本机空闲内存 ${(os.freemem() / 1024 ** 3).toFixed(1)}GB < 6GB，本波 ${readyCount} 票同时起跑可能吃紧`);
   return out.length ? [...new Set(out)] : undefined;

@@ -361,10 +361,13 @@ if (op === 'start') {
     assert.equal(payload.event, 'autopilot_done');
     assert.deepEqual([payload.outcome, payload.merged, payload.merged_in_run, payload.total, payload.parked_count], ['completed', 3, 3, 3, 0]);
     assert.equal('parked' in payload, false);
+    assert.deepEqual(payload.runbook_candidates, []);
+    assert.equal(payload.runbook_auto_hits, 0);
+    assert.match(res.stderr, /\[hufu-autopilot\] merged=3\/3 active=0 ready=0 parked=0/);
     assert.equal(payload.summary, summaryLine!.replace('【虎符 · 无人值守战报】', ''));
     assert.equal(fs.existsSync(verifyMarker), true, 'trusted final_verify_commands must execute');
     const report = fs.readFileSync(path.join(repo, '.git', 'hufu', 'autopilot-report.md'), 'utf8');
-    assert.match(report, /^# 虎符自动推进战报 \(repo\)/);
+    assert.match(report, /^# 虎符无人值守战报 \(repo\)/);
     assert.doesNotMatch(report, /无人值守晨报/);
     assert.equal(git(repo, ['status', '--porcelain']), '', 'main worktree must remain clean after report');
     assert.equal(fs.existsSync(path.join(repo, 't-api-1.txt')), true);

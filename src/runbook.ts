@@ -1,11 +1,12 @@
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import type { HufuStore } from './store.ts';
 import { isSha40, type AuditRecord, type DispatchObservation, type DisplayTerms, type RunbookRule, type RunnerAdapter } from './types.ts';
 import { trustedSummaryPath } from './review-prompt.ts';
 import { redactAuditText } from './verify-gate.ts';
 
-export const DEFAULT_DISPLAY_TERMS: DisplayTerms = { autopilot: '自动推进', report: '战报', capsules: '兵书残页', sparks: '灵感匣', counsel: '虎符参谋', runbook: '值守手册' };
+export const DEFAULT_DISPLAY_TERMS: DisplayTerms = { autopilot: '无人值守', report: '战报', capsules: '经验规则', sparks: '灵感匣', counsel: '虎符参谋', runbook: '值守手册' };
 const EN_TERMS: DisplayTerms = { autopilot: 'Autopilot', report: 'Report', capsules: 'Capsules', sparks: 'Sparks', counsel: 'Counsel', runbook: 'Runbook' };
 const TERM_KEYS = Object.keys(DEFAULT_DISPLAY_TERMS) as Array<keyof DisplayTerms>;
 const cleanLabel = (value: unknown): string | undefined => {
@@ -60,6 +61,7 @@ export function matchRunbookRule(rules: readonly RunbookRule[], ctx: RunbookMatc
 
 export interface CardAuditLike { event_type: string; summary: string; payload_json: string | Record<string, unknown>; created_at?: string; }
 export function runbookTriggerForCard(cardId: string, text = ''): RunbookRule['trigger'] | null {
+  if (/^card:.+:same_head:\d+$/.test(cardId) && /(?:^|[\s/'"(（])tests?\//i.test(text)) return 'test_scope_expand';
   if (/review_cap/i.test(cardId)) return 'review_cap_non_blocker';
   const gateCap = /^card:.+:gate_cap:\d+$/.test(cardId);
   if (gateCap && /scope_violation/i.test(text)) return 'scope_violation';
@@ -67,7 +69,8 @@ export function runbookTriggerForCard(cardId: string, text = ''): RunbookRule['t
   if (/review_stuck|review_error/i.test(cardId)) return 'review_error';
   return null;
 }
-const ACTIONS = new Set<RunbookRule['action']>(['retry_review', 'retry_impl', 'escalate', 'approve_override']);
+const ACTIONS = new Set<RunbookRule['action']>(['retry_review', 'retry_impl', 'escalate', 'approve_override', 'expand_test_scope']);
+const onlyTestPaths = (paths: readonly string[]): boolean => paths.length > 0 && paths.every((p) => /^tests?\//.test(normPath(p)));
 function payloadOf(record: CardAuditLike): Record<string, unknown> {
   if (typeof record.payload_json !== 'string') return record.payload_json;
   try { const value = JSON.parse(record.payload_json) as unknown; return value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {}; }
@@ -111,13 +114,15 @@ export function extractRunbookCandidates(records: readonly CardAuditLike[]): Run
     const payload = payloadOf(record), id = typeof payload.id === 'string' ? payload.id : typeof payload.card_id === 'string' ? payload.card_id : '';
     const body = [payload.title, payload.body, payload.text].filter((x): x is string => typeof x === 'string').join('\n');
     const evidence = [body, payload.evidence_text].filter((x): x is string => typeof x === 'string').join('\n');
-    const trigger = runbookTriggerForCard(id, evidence);
+    const baseTrigger = runbookTriggerForCard(id, evidence), path_prefixes = nonEmptyStrings(payload.path_prefixes ?? payload.paths), tags = nonEmptyStrings(payload.tags);
+    const testExpand = record.summary === 'retry_impl' && (baseTrigger === 'test_scope_expand' || baseTrigger === 'scope_violation') && onlyTestPaths(path_prefixes);
+    const trigger = testExpand ? 'test_scope_expand' as const : baseTrigger;
     if (!trigger || isHardRedlineBlocked(evidence).blocked || (trigger === 'review_cap_non_blocker' && payload.non_blocker !== true)) continue;
-    const action = record.summary as RunbookRule['action'], path_prefixes = nonEmptyStrings(payload.path_prefixes ?? payload.paths), tags = nonEmptyStrings(payload.tags);
+    const action = testExpand ? 'expand_test_scope' as const : record.summary as RunbookRule['action'];
     const key = JSON.stringify([trigger, action, path_prefixes, tags]);
     if (seen.has(key)) continue;
     seen.add(key);
-    out.push({ id: `candidate:${(id || record.created_at || String(out.length + 1)).replace(/[^A-Za-z0-9._:-]/g, '_').slice(0, 96)}`, trigger, action, max_auto: 1, ...(path_prefixes.length ? { path_prefixes } : {}), ...(tags.length ? { tags } : {}), ...(record.created_at ? { created_at: record.created_at } : {}) });
+    out.push({ id: `candidate:${(id || record.created_at || String(out.length + 1)).replace(/[^A-Za-z0-9._:-]/g, '_').slice(0, 96)}`, trigger, action, max_auto: 1, ...(typeof payload.note === 'string' && payload.note.trim() ? { note: payload.note.trim().slice(0, 2000) } : {}), ...(path_prefixes.length ? { path_prefixes } : {}), ...(tags.length ? { tags } : {}), ...(record.created_at ? { created_at: record.created_at } : {}) });
   }
   return out;
 }
@@ -128,11 +133,19 @@ export function parseRunbookRules(value: unknown): RunbookRule[] {
   for (const item of raw) {
     if (!item || typeof item !== 'object') continue;
     const rule = item as Record<string, unknown>, id = cleanLabel(rule.id), trigger = String(rule.trigger) as RunbookRule['trigger'], action = String(rule.action) as RunbookRule['action'];
-    if (!id || !['review_error', 'scope_violation', 'verify_timeout', 'review_cap_non_blocker'].includes(trigger) || !ACTIONS.has(action)) continue;
+    if (!id || !['review_error', 'scope_violation', 'verify_timeout', 'review_cap_non_blocker', 'test_scope_expand'].includes(trigger) || !ACTIONS.has(action)) continue;
     const maxAuto = typeof rule.max_auto === 'number' && Number.isInteger(rule.max_auto) && rule.max_auto >= 0 ? Math.min(rule.max_auto, 1000) : undefined;
-    out.push({ id, trigger, action, ...(maxAuto !== undefined ? { max_auto: maxAuto } : {}), ...(nonEmptyStrings(rule.path_prefixes).length ? { path_prefixes: nonEmptyStrings(rule.path_prefixes).slice(0, 32) } : {}), ...(nonEmptyStrings(rule.tags).length ? { tags: nonEmptyStrings(rule.tags).slice(0, 32) } : {}), ...(rule.enabled === false ? { enabled: false } : {}), ...(typeof rule.created_at === 'string' ? { created_at: rule.created_at } : {}) });
+    out.push({ id, trigger, action, ...(maxAuto !== undefined ? { max_auto: maxAuto } : {}), ...(typeof rule.note === 'string' && rule.note.trim() ? { note: rule.note.trim().slice(0, 2000) } : {}), ...(nonEmptyStrings(rule.path_prefixes).length ? { path_prefixes: nonEmptyStrings(rule.path_prefixes).slice(0, 32) } : {}), ...(nonEmptyStrings(rule.tags).length ? { tags: nonEmptyStrings(rule.tags).slice(0, 32) } : {}), ...(rule.enabled === false ? { enabled: false } : {}), ...(typeof rule.created_at === 'string' ? { created_at: rule.created_at } : {}) });
   }
   return out;
+}
+
+export function readRunbookRules(): RunbookRule[] {
+  const file = process.env.HUFU_RUNBOOK_PATH || path.join(os.homedir(), '.hufu', 'runbook.json');
+  try {
+    if (!fs.lstatSync(file).isFile() || fs.statSync(file).size > 262144) return [];
+    return parseRunbookRules(JSON.parse(fs.readFileSync(file, 'utf8')) as unknown);
+  } catch { return []; }
 }
 
 export function runbookAutoCounts(records: readonly CardAuditLike[]): Record<string, number> {

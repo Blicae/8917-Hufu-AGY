@@ -30,6 +30,7 @@ export type Snap = {
   plan_scope?: { scoped?: boolean; basis?: string; member_ids?: string[]; history?: { done_total?: number; done_outside?: number; live_outside?: number } } | null;
   plan_progress?: { total?: number; merged?: number; pct?: number; by_stream?: Array<{ id: string; merged?: number; total?: number; pct?: number }> } | null;
   terms?: Partial<{ autopilot: string; report: string; capsules: string; sparks: string; counsel: string; runbook: string }>;
+  runbook_stats?: { rules_count: number; auto_hits: number; pending_candidates: number };
   state_doc?: { text: string; lines: string[]; bytes: number; truncated: boolean; version: number | null } | null;
 };
 export type Row = {

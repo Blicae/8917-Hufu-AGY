@@ -38,8 +38,9 @@ export type ReviewMode = 'standard' | 'matt' | 'single' | 'dual' | 'none';
 export interface DisplayTerms { autopilot: string; report: string; capsules: string; sparks: string; counsel: string; runbook: string; }
 export interface RunbookRule {
   id: string;
-  trigger: 'review_error' | 'scope_violation' | 'verify_timeout' | 'review_cap_non_blocker';
-  action: 'retry_review' | 'retry_impl' | 'escalate' | 'approve_override';
+  trigger: 'review_error' | 'scope_violation' | 'verify_timeout' | 'review_cap_non_blocker' | 'test_scope_expand';
+  action: 'retry_review' | 'retry_impl' | 'escalate' | 'approve_override' | 'expand_test_scope';
+  note?: string;
   max_auto?: number; path_prefixes?: string[]; tags?: string[]; enabled?: boolean; created_at?: string;
 }
 export interface WorkflowConfig {
@@ -53,6 +54,7 @@ export interface AutopilotState {
   expires_at: number; deadline_at: string; ticket_ids: string[]; merged_count: number;
   parked_count: number; chain_waiting: number; summary?: string; report_path?: string;
   parked_tickets?: Array<{ id: string; reason: string }>;
+  runbook_candidates?: RunbookRule[]; runbook_auto_hits?: number;
 }
 export interface AutopilotView extends Omit<AutopilotState, 'owner' | 'expires_at'> {
   active: boolean; parked_tickets?: Array<{ id: string; reason: string }>;
