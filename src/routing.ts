@@ -7,6 +7,7 @@ import { parseTicketThinkingTag, rankCandidates, type RankContext } from './rout
 import { SANDBOX_INIT, bayesHistory, scorecardHistory } from './scorecard.ts';
 import { effectiveExecutors, isSha40, normalizeFamilyName, resolveExecutorFamily, type DispatchRecord, type DispatchObservation, type RoutingConfig, type SessionPolicy, type Sha40, type TicketRecord } from './types.ts';
 import { detectDepMajor, safeMatchCapsules } from './capsules.ts';
+import { slotPortReq } from './slots.ts';
 import { pendingLines, redactAuditText, type EngineAudit, type EngineGates } from './verify-gate.ts';
 import { buildArbitrationPrompt, buildEscalationChart, isHardRedlineBlocked, startEscalationArbitration } from './runbook.ts';
 export { DEF_REV_POOL, familyOf, reviewExecutors } from './types.ts';
@@ -258,7 +259,7 @@ export class EngineRouting {
         });
         this.engine.unstarted.delete(d.dispatch_id);
         if (!canStart) return { ok: false, reason: 'stopping', dispatch_id: d.dispatch_id };
-        try { obs = await this.adapter.start({ schema_version: 1, ticket_id: id, dispatch_id: d.dispatch_id, revision: t.revision, host: t.host, worktree: t.worktree, branch: t.branch, prompt_path, receipt_path: d.receipt_path, ...(hasCtx ? { context_path: ctxPath } : {}), ...(thinkingOverride ? { thinking: thinkingOverride } : {}), ...ticketTimeoutReq(t), executor: chosen, role: 'impl', author_family: fam }); }
+        try { obs = await this.adapter.start({ schema_version: 1, ticket_id: id, dispatch_id: d.dispatch_id, revision: t.revision, host: t.host, worktree: t.worktree, branch: t.branch, prompt_path, receipt_path: d.receipt_path, ...(hasCtx ? { context_path: ctxPath } : {}), ...(thinkingOverride ? { thinking: thinkingOverride } : {}), ...ticketTimeoutReq(t), ...slotPortReq(this.store, id), executor: chosen, role: 'impl', author_family: fam }); }
         catch (e) { obs = this.spawnFailObs(d.dispatch_id, e); }
         if (obs.remote === 'alive' && (this.engine.isStopIntentLive(id) || ['stopped', 'cancel_uncertain'].includes(this.store.getTicket(id)?.state ?? ''))) {
           await this.cancelDispatch(d);

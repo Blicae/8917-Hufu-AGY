@@ -5,7 +5,8 @@ import path from 'node:path';
 import { performance } from 'node:perf_hooks';
 import { StringDecoder } from 'node:string_decoder';
 import { fileURLToPath } from 'node:url';
-import { buildWorkerEnv, redactInlineDiff, redactSecrets } from './env.ts';
+import { buildWorkerEnv, redactInlineDiff, redactSecrets, slotPortEnv } from './env.ts';
+import { resolveWinShim } from './win-shim.ts';
 import { addModelFlag, compactRunnerSignatures, diffCap, dispatchCommandMark, envJson, executorPreset, formatInlinePrompt, hasDispatchMark, launchedModel, parseVerdict, quotaFromStderrTail, readJson, readPidFile, readProcessCommand, redactRunnerText, resolvedThinking, runnerResultSummary, textField, thinkingFromArgs, writeJsonAtomic } from './runner-shared.ts';
 import { extractCliUsage } from './token-ledger.ts';
 import { isSha40, normalizeFamilyName, type DispatchObservation, type DispatchRequest, type ExecutorSpec } from './types.ts';
@@ -81,13 +82,8 @@ function resolveBin(cmd: string, args: string[]): { bin: string; args: string[] 
     if (cmd.toLowerCase() === 'claude') { const localExe = path.join(os.homedir(), '.local', 'bin', 'claude.exe'); if (direct(localExe)) return { bin: localExe, args }; }
   }
   const cmdFile = path.isAbsolute(cmd) ? (/\.(?:cmd|bat)$/i.test(cmd) && direct(cmd) ? cmd : '') : dirs.flatMap((d) => [path.join(d, `${cmd}.cmd`), path.join(d, `${cmd}.bat`)]).find(direct);
-  if (cmdFile) {
-    try {
-      const txt = fs.readFileSync(cmdFile, 'utf8');
-      const m = txt.match(/"%dp0%\\([^"\r\n]+\.(?:cjs|mjs|js))"/i) ?? txt.match(/"%~dp0([^"\r\n]+\.(?:cjs|mjs|js))"/i);
-      if (m?.[1]) { const entry = path.resolve(path.dirname(cmdFile), m[1].replace(/\\/g, path.sep)); if (direct(entry)) return { bin: process.execPath, args: [entry, ...args] }; }
-    } catch {}
-  }
+  const shim = cmdFile ? resolveWinShim(cmdFile, args) : null;
+  if (shim) return shim;
   return { bin: cmd, args };
 }
 
@@ -193,6 +189,7 @@ function handleStart(reqFile: string): number {
   writeJsonAtomic(req.receipt_path, started);
   const workerEnv: NodeJS.ProcessEnv = { ...process.env };
   if (spec.env && Object.keys(spec.env).length) workerEnv.HUFU_SPEC_ENV_JSON = JSON.stringify(spec.env);
+  Object.assign(workerEnv, slotPortEnv(req.slot_port));
   const worker = spawn(process.execPath, [fileURLToPath(import.meta.url), 'worker', '--state', statePath, '--mark', dispatchCommandMark(req.dispatch_id)], { detached: true, stdio: 'ignore', windowsHide: true, shell: false, env: workerEnv });
   if (worker.pid) fs.writeFileSync(path.join(runDir, 'worker.pid'), String(worker.pid), 'utf8');
   worker.unref();
@@ -312,7 +309,9 @@ async function handleWorker(statePath: string): Promise<number> {
   const res = await new Promise<{ code: number | null; stdout: string; stderr: string; stdoutJsonLog: string; stderrJsonLog: string; logWrittenBytes: number; errCode?: string; timedOut?: boolean; cancelled?: boolean; settled?: boolean; reaped?: boolean; sawProtocolError?: boolean; stdinErr?: string }>((resolve) => {
     let stdout = '', stderr = '', stdoutJsonLog = '', stderrJsonLog = '', done = false, stdinErr = '', killReason: 'timeout' | 'cancel' | 'settle' | null = null;
     let lastAct = '', lastOutputAt = 0, lastFsAt = 0, lastLiveWriteAt = 0, sawOutput = false, liveWritten = false, stalled = false, markerArmed = false, sawProtocolError = false, logBytes = 0, liveQueued = false, prevStamp = 0;
-    const recentSteps: string[] = [], env = buildWorkerEnv(process.env, spec.env_passthrough, spec.env);
+    const slotEnv = slotPortEnv(req.slot_port);
+    const recentSteps: string[] = [], env = { ...buildWorkerEnv(process.env, spec.env_passthrough, spec.env), ...slotEnv };
+    if (!slotEnv.HUFU_SLOT_PORT) delete env.HUFU_SLOT_PORT;
     let lastOutputIso = new Date().toISOString();
     let timer: ReturnType<typeof setInterval> | undefined, hardTimer: ReturnType<typeof setTimeout> | undefined, giveUpTimer: ReturnType<typeof setTimeout> | undefined, settleTimer: ReturnType<typeof setTimeout> | undefined;
     const clearAllTimers = () => { if (timer) clearInterval(timer); if (hardTimer) clearTimeout(hardTimer); if (giveUpTimer) clearTimeout(giveUpTimer); if (settleTimer) clearTimeout(settleTimer); try { watcher?.close(); } catch {} watcher = null; };

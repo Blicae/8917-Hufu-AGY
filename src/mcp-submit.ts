@@ -3,7 +3,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { compileSlotWave, getGoldenSlot } from './slots.ts';
+import { applySlot, saveSlotPort } from './slots.ts';
+import { exceptionBudgetReached } from './exception-budget.ts';
 import type { HufuStore } from './store.ts';
 import { isTrackerBinding, syncBoundTrackerIssuesBestEffort, syncPlanTracker } from './tracker-sync.ts';
 import { assertSha40, fileMatchesAllowed, isSha40, isStreamId, normalizeRepoPath, normalizeReviewGroup, normalizeTicketSpec, normalizeTimeoutSeconds, streamIdFromTags, type CampaignPlan, type SessionPolicy, type TicketRecord, type TicketSpec, type TrackerSnapshot } from './types.ts';
@@ -279,22 +280,6 @@ function schedulePacedKick(c: Ctx, ids: string[], paceMs: number): void {
 
 type SubmitKind = 'ticket' | 'wave';
 
-/** 声明式黄金插槽：校验同波写集物理不相交，把插槽规则与错峰端口合并进各票锦囊，并给回执一份编排视图。不改写声明的 host / wave。 */
-function applySlot(c: Ctx, prepped: readonly PreparedTicket[], slotId: unknown): { err?: string; view?: Record<string, unknown> } {
-  if (slotId === undefined || slotId === null || slotId === '') return {};
-  const id = typeof slotId === 'string' ? slotId.trim() : '';
-  const slot = id ? getGoldenSlot(id) : null;
-  if (!slot) return { err: `unknown_slot: ${typeof slotId === 'string' ? slotId : typeof slotId}` };
-  const plan = compileSlotWave(slot.id, prepped.map((p) => ({ id: p.record.id, allowed_files: p.record.allowed_files ?? [], depends_on: p.deps })), { sshHosts: Object.keys(c.cfg.runner.ssh_hosts ?? {}) });
-  if (!plan.ok) return { err: `${plan.error}: ${plan.detail}` };
-  const ports: Record<string, number> = {};
-  for (const p of prepped) {
-    const port = plan.tasks.find((x) => x.id === p.record.id)!.port;
-    ports[p.record.id] = port;
-    p.record.tips = [p.record.tips, ...(slot.rules ?? []), `slot_port: ${port}（插槽 ${slot.id} 错峰端口，需要监听端口的验证只用它）`].filter(Boolean).join('；');
-  }
-  return { view: { id: slot.id, label: slot.label, review_mode: slot.review_mode, max_parallel: plan.parallel, waves: plan.waves, ports, rules: slot.rules ?? [], ...(plan.overflow_to.length ? { overflow_to: plan.overflow_to } : {}) } };
-}
 /** 软提示：绝不拦截，只在成功回执里提醒主会话。 */
 function submitWarnings(c: Ctx, prepped: readonly PreparedTicket[], readyCount?: number): string[] | undefined {
   const out: string[] = [];
@@ -344,6 +329,9 @@ async function ensureSubmissionWorktrees(c: Ctx, items: PreparedTicket[], kind: 
 async function persistSubmission(c: Ctx, items: PreparedTicket[], kind: SubmitKind, owner: string, lockAtMs: number, save: () => void): Promise<string> {
   const preCheck = c.store.tx(() => validateSubmission(c.store, items, kind));
   if (preCheck) return preCheck;
+  // 注意力例外预算：本仓 + 近期工作区的未决裁决卡达到 budgets.max_open_cards 就拒绝新派发；未配置上限时是空操作。
+  const budget = exceptionBudgetReached(c.store, c.cfg.budgets.max_open_cards);
+  if (budget) return budget;
   const created: CreatedWorktree[] = [];
   const prompts: string[] = [];
   let committed = false;
@@ -386,6 +374,7 @@ export async function runSubmitTicket(c: Ctx, args: Record<string, any>, flag: {
     const subErr = await persistSubmission(c, [prep], 'ticket', lockOwner, lockAtMs, () => {
       c.store.saveTicket(record);
       c.store.audit(record.id, 'upsert', record.state);
+      for (const [id, port] of Object.entries(slot.ports ?? {})) saveSlotPort(c.store, id, port);
     });
     if (subErr) return errRes(subErr);
     syncBoundTrackerIssuesBestEffort(c.store, c.cwd, c.cfg, 'upsert', [record]);
@@ -487,6 +476,7 @@ export async function runSubmitWave(c: Ctx, args: Record<string, any>, flag: { m
       const leaseUntil = Date.now() + Math.max(90_000, prepped.length * 60_000);
       for (const p of prepped) {
         c.store.putTicket(p.record);
+        saveSlotPort(c.store, p.record.id, slot.ports?.[p.record.id] ?? 0);
         c.store.audit(p.record.id, 'upsert', p.record.title);
         const blocked = p.deps.some((dep) => c.store.getTicket(dep)?.state !== 'merged');
         if (doKick && !blocked) setKickPendingDirect(c.store, p.record.id, p.executor, leaseUntil);

@@ -1,4 +1,5 @@
-import { normalizeRepoPath, type HostHealthSnapshot, type OrchestrationSlotSpec } from './types.ts';
+import { normalizeRepoPath, type HostHealthSnapshot, type OrchestrationSlotSpec, type TicketRecord } from './types.ts';
+import type { HufuStore } from './store.ts';
 
 /** 官方纯声明式黄金插槽：只描述并行度、审查模式、端口错峰与溢出策略，不含任何命令或脚本。 */
 export const GOLDEN_SLOTS: readonly OrchestrationSlotSpec[] = [
@@ -107,4 +108,34 @@ export function compileSlotWave(slotId: string, tasks: readonly SlotTask[], opts
     waves: [...mates.entries()].sort((a, b) => a[0] - b[0]).map(([index, task_ids]) => ({ index, task_ids })),
     parallel, local_zone: zone, overflow_to: [...new Set(out.map((t) => t.suggest_host).filter((h) => h !== 'local'))], tasks: out,
   };
+}
+
+export const slotPortKey = (ticketId: string): string => `slot_port:${ticketId}`;
+const validPort = (v: unknown): v is number => typeof v === 'number' && Number.isInteger(v) && v > 0 && v <= 65535;
+
+/** 派发请求里的端口字段：只有持久化过合法端口的票据才带，无端口票据不污染请求。 */
+export function slotPortReq(store: Pick<HufuStore, 'getMetaJson'>, ticketId: string): { slot_port?: number } {
+  const port = store.getMetaJson<number>(slotPortKey(ticketId));
+  return validPort(port) ? { slot_port: port } : {};
+}
+/** 端口只写 `meta` 键，不动 `schema_version`；与票据落在同一事务，提交失败随之回滚。 */
+export function saveSlotPort(store: Pick<HufuStore, 'setMetaJson'>, ticketId: string, port: number): void {
+  if (validPort(port)) store.setMetaJson(slotPortKey(ticketId), port);
+}
+
+/** 声明式黄金插槽：校验同波写集物理不相交，把插槽规则与错峰端口合并进各票锦囊，并给回执一份编排视图。不改写声明的 host / wave。 */
+export function applySlot(c: { cfg: { runner: { ssh_hosts?: Record<string, unknown> } } }, prepped: readonly { record: TicketRecord; deps: string[] }[], slotId: unknown): { err?: string; view?: Record<string, unknown>; ports?: Record<string, number> } {
+  if (slotId === undefined || slotId === null || slotId === '') return {};
+  const id = typeof slotId === 'string' ? slotId.trim() : '';
+  const slot = id ? getGoldenSlot(id) : null;
+  if (!slot) return { err: `unknown_slot: ${typeof slotId === 'string' ? slotId : slotId}` };
+  const plan = compileSlotWave(slot.id, prepped.map((p) => ({ id: p.record.id, allowed_files: p.record.allowed_files ?? [], depends_on: p.deps })), { sshHosts: Object.keys(c.cfg.runner.ssh_hosts ?? {}) });
+  if (!plan.ok) return { err: `${plan.error}: ${plan.detail}` };
+  const ports: Record<string, number> = {};
+  for (const p of prepped) {
+    const port = plan.tasks.find((x) => x.id === p.record.id)!.port;
+    ports[p.record.id] = port;
+    p.record.tips = [p.record.tips, ...(slot.rules ?? []), `slot_port: ${port}（插槽 ${slot.id} 错峰端口，需要监听端口的验证只用它）`].filter(Boolean).join('；');
+  }
+  return { ports, view: { id: slot.id, label: slot.label, review_mode: slot.review_mode, max_parallel: plan.parallel, waves: plan.waves, ports, rules: slot.rules ?? [], ...(plan.overflow_to.length ? { overflow_to: plan.overflow_to } : {}) } };
 }
