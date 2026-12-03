@@ -25,6 +25,9 @@ function cfg(over: Partial<HufuConfig> = {}): HufuConfig {
   };
 }
 
+/** 净室会自带 `GIT_SSH_COMMAND=false`；远端 runner 环境原样继承宿主变量，置空以免宿主环境左右「远端不带 SSH 封锁」的断言。 */
+const HERMETIC_ENV = { GIT_SSH_COMMAND: undefined };
+
 function git(cwd: string, args: string[]) {
   const run = spawnSync('git', args, { cwd, encoding: 'utf8', shell: false, windowsHide: true });
   assert.equal(run.status, 0, `${args.join(' ')}\n${run.stderr}`);
@@ -346,7 +349,7 @@ test('non-local host routing preserves roEnv, omits start cwd, and handles inspe
     return { code: 1, stdout: '', stderr: `unexpected ${op}` };
   };
 
-  const ad = createAdapter(cfg(), { exec, baseEnv: { SSH_AUTH_SOCK: '/tmp/agent.sock', GITLAB_TOKEN: 'sec' } });
+  const ad = createAdapter(cfg(), { exec, baseEnv: { SSH_AUTH_SOCK: '/tmp/agent.sock', GITLAB_TOKEN: 'sec', ...HERMETIC_ENV } });
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'hufu remote '));
   const localWt = path.join(root, 'wt');
   fs.mkdirSync(localWt, { recursive: true });
@@ -610,7 +613,7 @@ test('mergeLocal fast-fails dirty main, wrong branch, and head mismatch before a
     return defaultExec(bin, args, opts);
   };
   const ad = createAdapter(cfg({ tracker: { kind: 'local', cli: 'auto', project: 'grp/proj', target_branch: 'main' } }), {
-    exec, baseEnv: { GITLAB_TOKEN: 'strip-me' },
+    exec, baseEnv: { GITLAB_TOKEN: 'strip-me', ...HERMETIC_ENV },
   });
   assert.deepEqual(await ad.mergeLocal!('local', ok.wt, 'feat/merge', 'main', ok.head), { merged: true });
   assert.equal(fs.readFileSync(path.join(ok.main, 'a.txt'), 'utf8').replace(/\r\n/g, '\n'), 'feature\n');
@@ -696,7 +699,7 @@ test('mergeLocal fast-fails dirty main, wrong branch, and head mismatch before a
     if (seen.length === 1) return { code: 0, stdout: JSON.stringify({ merged: true }), stderr: '' };
     return { code: 2, stdout: JSON.stringify({ merged: true, error: 'rejected' }), stderr: 'nope' };
   };
-  const remote = createAdapter(cfg(), { exec: remoteExec, baseEnv: { SSH_AUTH_SOCK: '/tmp/agent.sock', GITLAB_TOKEN: 'sec' } });
+  const remote = createAdapter(cfg(), { exec: remoteExec, baseEnv: { SSH_AUTH_SOCK: '/tmp/agent.sock', GITLAB_TOKEN: 'sec', ...HERMETIC_ENV } });
   assert.deepEqual(await remote.mergeLocal!('remote-box', '/srv/wt', 'feat/merge', 'main', SRC), { merged: true });
   assert.equal(seen[0]?.op, 'merge-local');
   assert.deepEqual(seen[0]?.payload, { host: 'remote-box', worktree: '/srv/wt', branch: 'feat/merge', target_branch: 'main', expected_sha: SRC });
@@ -726,7 +729,7 @@ test('isAncestor checks local history and a non-local runner flag', async () => 
     assert.equal(opts.env?.GIT_SSH_COMMAND, 'false');
     return defaultExec(bin, args, opts);
   };
-  const ad = createAdapter(cfg(), { exec, baseEnv: { GITLAB_TOKEN: 'strip-me' } });
+  const ad = createAdapter(cfg(), { exec, baseEnv: { GITLAB_TOKEN: 'strip-me', ...HERMETIC_ENV } });
   assert.equal(await ad.isAncestor!('local', root, first, 'HEAD'), true);
   assert.equal(await ad.isAncestor!('local', root, first, second), true);
   assert.equal(await ad.isAncestor!('local', root, second, first), false);
@@ -743,7 +746,7 @@ test('isAncestor checks local history and a non-local runner flag', async () => 
       seen.push({ op, payload: JSON.parse(fs.readFileSync(reqPath, 'utf8')), ssh: opts.env?.GIT_SSH_COMMAND, sock: opts.env?.SSH_AUTH_SOCK });
       return { code, stdout: JSON.stringify(body), stderr: '' };
     },
-    baseEnv: { SSH_AUTH_SOCK: '/tmp/agent.sock', GITLAB_TOKEN: 'sec' },
+    baseEnv: { SSH_AUTH_SOCK: '/tmp/agent.sock', GITLAB_TOKEN: 'sec', ...HERMETIC_ENV },
   });
   assert.equal(await remote.isAncestor!('remote-box', '/srv/wt', SRC, 'refs/heads/main'), true);
   assert.equal(seen[0]?.op, 'is-ancestor');
