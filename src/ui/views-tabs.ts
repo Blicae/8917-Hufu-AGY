@@ -162,7 +162,8 @@ const tierLine = (label: string, ids?: string[]) => `<div class="spec-row"><span
 const ruleStatus = (capsule: NonNullable<Snap['capsules']>[number]) => capsule.status === 'tripped' ? '已拦截' : capsule.status === 'stale' ? '已过期' : capsule.mode === 'enforce' ? '已生效' : '观察中';
 const ruleMode = (capsule: NonNullable<Snap['capsules']>[number]) => capsule.status === 'tripped' ? 'tripped' : capsule.status === 'stale' ? 'stale' : capsule.mode === 'enforce' ? 'enforce' : 'advisory';
 const ruleModeLabel = (capsule: NonNullable<Snap['capsules']>[number]) => capsule.status === 'tripped' ? 'tripped' : capsule.mode === 'enforce' ? 'enforce' : 'advisory';
-export function policyHTML(s: Snap, rawCfgOpen: boolean, t: Translate, showDrafts = false): string {
+type PolicySnap = Snap & { runbook_stats?: { rules_count: number; auto_hits: number; pending_candidates: number } };
+export function policyHTML(s: PolicySnap, rawCfgOpen: boolean, t: Translate, showDrafts = false): string {
   const capPct = num0(s.routing?.soft_cap_pct, 80), coding = s.executors?.coding ?? [], review = s.executors?.review ?? [];
   const weight = typeof s.routing?.urgent_weight_exp === 'number' ? s.routing.urgent_weight_exp : 1;
   const codingTiers = `<div class="spec-list">${tierLine('梯队一', s.executors?.coding_tiers?.tier1)}${tierLine('梯队二', s.executors?.coding_tiers?.tier2)}${tierLine('压轴', s.executors?.coding_tiers?.escalation)}<div class="spec-row"><span class="spec-k">权重</span><span class="spec-v">紧急指数 ${esc(String(weight))} · 软顶 ${capPct}%</span></div></div>`;
