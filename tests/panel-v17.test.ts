@@ -1,0 +1,430 @@
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { stripTypeScriptTypes } from 'node:module';
+import { test } from 'node:test';
+import { runInNewContext } from 'node:vm';
+import { overviewControls, panoramaHTML, streamsOf } from '../src/ui/panorama.ts';
+import {
+  boardHTML, bulletinTodayOf, canvasRows, historyTicketCount, overviewHTML, progressRows, rowsOf, scopeRows, translate, uiTerms, visibleBulletinsOf, type Snap,
+} from '../src/ui/views.ts';
+import { guardDockHTML, planHTML, policyHTML, routeStagesHTML, runtimeHTML, scoreHTML } from '../src/ui/views-tabs.ts';
+
+const t = (key: string) => translate('zh', key);
+const runtimeOpts = { lang: 'zh' as const, openTasks: new Set<string>(), taskDetailHTML: () => '', streamId: null };
+const ui = (name: string) => readFileSync(new URL(`../src/ui/${name}`, import.meta.url), 'utf8');
+class ClickTarget {
+  readonly classList = { contains: () => false };
+  attached = true;
+  readonly dataset: { act?: string; id?: string };
+  parent?: ClickTarget;
+
+  constructor(dataset: ClickTarget['dataset'] = {}, parent?: ClickTarget) {
+    this.dataset = dataset;
+    this.parent = parent;
+  }
+
+  closest(selector: string): ClickTarget | null {
+    const act = this.dataset.act;
+    if (act && (selector.includes('[data-act]') || selector.includes(`[data-act="${act}"]`))) return this;
+    return this.parent?.closest(selector) ?? null;
+  }
+}
+
+function delegatedClick(state: Record<string, unknown>): (target: ClickTarget) => void {
+  const registration = ui('panel.ts').match(/^board\.addEventListener\('click', [\s\S]*?^\}\);/m)?.[0];
+  assert.ok(registration);
+  let handler: ((ev: { target: ClickTarget }) => void) | undefined;
+  Object.assign(state, {
+    Element: ClickTarget, HTMLElement: ClickTarget, rowsOf, last: {},
+    board: {
+      addEventListener: (_event: string, listener: typeof handler) => { handler = listener; },
+      contains: (target: ClickTarget) => target.attached,
+    },
+  });
+  runInNewContext(stripTypeScriptTypes(registration), state);
+  const click = handler;
+  assert.ok(click);
+  return (target) => click({ target });
+}
+const overview = (snap: Snap, extra: Record<string, unknown> = {}) => {
+  const rows = rowsOf(snap);
+  const scoped = scopeRows(snap, false);
+  return overviewHTML(snap, rows, {
+    lang: 'zh', t, showDone: false, guardPinned: false, debtOpen: false, briefOpen: false, showRel: false,
+    openTasks: new Set(), docButtons: '', todayLabel: '今日推进', controls: '', panorama: null, streamId: null,
+    taskDetailHTML: () => '',
+    runtime: runtimeHTML(snap, scoped, runtimeOpts),
+    routes: routeStagesHTML(scoped, null),
+    ...extra,
+  });
+};
+
+test('panorama and route chips default to the active plan and can reveal older tickets', () => {
+  const snap = {
+    plan: { goal: '收复测试目标', ticket_ids: ['T-A'], streams: [{ id: 'alpha', label: '甲线' }] },
+    flying: [
+      { id: 'T-A', title: '当前票', state: 'running', stream_id: 'alpha', wave: 2 },
+      { id: 'T-OLD', title: '历史票', state: 'queued', stream_id: 'beta', wave: 1 },
+    ],
+    history_done: [{ id: 'T-HIST', title: '更早票', state: 'merged', stream_id: 'beta', wave: 1 }],
+  } as Snap;
+  const all = rowsOf(snap, true);
+  assert.deepEqual(canvasRows(snap, false).map((row) => row.id), ['T-A']);
+  assert.deepEqual(canvasRows(snap, true).map((row) => row.id), ['T-A', 'T-OLD', 'T-HIST']);
+  const hidden = panoramaHTML(snap, all, streamsOf(snap, all), null, undefined, 'zh');
+  assert.match(hidden, /data-id="T-A"/);
+  assert.match(hidden, /class="pan-wave-tag">W2/);
+  assert.doesNotMatch(hidden, /T-OLD|T-HIST|pan-chassis|class="pan-wave"/);
+  const shown = panoramaHTML(snap, all, streamsOf(snap, all), null, undefined, 'zh', false, true);
+  assert.match(shown, /T-OLD/);
+  assert.match(shown, /T-HIST/);
+  const controls = overviewControls('list', streamsOf(snap, scopeRows(snap, false)), null, 'zh', false, false, historyTicketCount(snap));
+  assert.match(controls, /显示历史 2 票/);
+  assert.match(controls, /甲线/);
+  assert.doesNotMatch(controls, /beta/);
+  snap.plan_scope = { scoped: true, member_ids: ['T-A'], history: { done_total: 242, done_outside: 240, live_outside: 3 } };
+  assert.equal(historyTicketCount(snap), 243);
+  const src = ui('panel.ts');
+  assert.match(src, /act === 'pan-ticket'[^]*?canvasRows\(last, showHistory\)\.find/);
+  assert.match(src, /act === 'ov-stream'[^]*?routeTicket\(canvasRows\(last, showHistory\)/);
+  assert.match(src, /act === 'pan-focus-active'[^]*?canvasRows\(last, showHistory\)/);
+});
+
+test('crystal cells drop the merged glyph and fold finished history', () => {
+  const snap = {
+    flying: [{ id: 'T-RUN', title: '在飞', state: 'running', host: 'local' }],
+    done: [{ id: 'T-OK', title: '已合', state: 'merged', host: 'local' }],
+  } as Snap;
+  const rows = rowsOf(snap);
+  const folded = runtimeHTML(snap, rows, runtimeOpts);
+  assert.match(folded, /任务进度/);
+  assert.match(folded, /展开全部历史 \(已合 1 \/ 共 2\)/);
+  assert.match(folded, /data-id="T-RUN"/);
+  assert.doesNotMatch(folded, /data-id="T-OK"|dc-core[^>]*>合<|>合</);
+  const open = runtimeHTML(snap, rows, { ...runtimeOpts, showHistory: true });
+  assert.match(open, /data-id="T-OK"/);
+  assert.match(open, /收起历史/);
+  assert.doesNotMatch(open, /dc-core[^>]*>合</);
+  assert.doesNotMatch(folded, /COMBO|战果消除/);
+});
+
+test('crystal cells keep current merges and older unfinished tickets visible, and open historical details', () => {
+  const snap = {
+    plan: { goal: '新计划', ticket_ids: ['T-CURRENT'] },
+    done: [{ id: 'T-CURRENT', title: '本计划已合', state: 'merged', host: 'local' }],
+    flying: [
+      { id: 'T-OLD-RUN', title: '旧计划仍在执行', state: 'running', host: 'builder' },
+      { id: 'T-OLD-READY', title: '旧计划仍待合', state: 'ready_to_merge', host: 'builder' },
+    ],
+    history_done: [{ id: 'T-OLD-DONE', title: '旧计划历史', state: 'merged', host: 'local' }],
+  } as Snap;
+  const rows = progressRows(snap, false);
+  assert.deepEqual(rows.map((row) => row.id), ['T-OLD-RUN', 'T-OLD-READY', 'T-CURRENT']);
+  const html = runtimeHTML(snap, rows, runtimeOpts);
+  assert.match(html, /data-id="T-OLD-RUN"/);
+  assert.match(html, /data-id="T-OLD-READY"/);
+  assert.match(html, /data-id="T-CURRENT"[^>]*><span class="dc-core core-merged"><\/span>/);
+  assert.doesNotMatch(html, /data-id="T-OLD-DONE"/);
+  const historical = progressRows(snap, true);
+  assert.match(runtimeHTML(snap, historical, { ...runtimeOpts, showHistory: true }), /data-act="progress-ticket" data-id="T-OLD-DONE" aria-expanded="false"/);
+  const requests: string[] = [];
+  const state = {
+    hostPopOpen: false, wsPopOpen: false, showHistory: true, progressTicket: null, detailCache: new Map(),
+    loadDetail: (id: string) => requests.push(id), render() {},
+  };
+  const click = delegatedClick(state);
+  const cell = new ClickTarget({ act: 'progress-ticket', id: 'T-OLD-DONE' });
+  click(new ClickTarget({}, cell));
+  assert.deepEqual(requests, ['T-OLD-DONE']);
+  const selected = {
+    ...runtimeOpts, showHistory: true, progressTicket: state.progressTicket,
+    taskDetailHTML: (row: (typeof historical)[number]) => `<p>详情 · ${row.id}</p>`,
+  };
+  const expanded = runtimeHTML(snap, historical, selected);
+  const matrix = expanded.match(/<section class="matrix-panel">[^]*?<\/section>/)?.[0] ?? '';
+  assert.match(matrix, /data-id="T-OLD-DONE" aria-expanded="true"/);
+  assert.match(matrix, /<p>详情 · T-OLD-DONE<\/p>/);
+  assert.doesNotMatch(runtimeHTML(snap, rows, { ...selected, showHistory: false }), /详情 · T-OLD-DONE/);
+  click(cell);
+  assert.equal(state.progressTicket, null);
+});
+
+test('overview leads with the campaign goal and folds workload plus parked tickets', () => {
+  const snap = {
+    plan: { goal: '收复测试目标' },
+    flying: [{ id: 'T-A', title: '当前票', state: 'running', host: 'local' }],
+    today_workload: { merged_tickets: 3, dispatches: 7, input_tokens: 120, output_tokens: 40 },
+    autopilot: {
+      active: false, status: 'partial_parked', pid: 7, started_at: new Date().toISOString(), heartbeat_at: new Date().toISOString(),
+      deadline_at: new Date().toISOString(), ticket_ids: ['T-A'], merged_count: 0, parked_count: 1, chain_waiting: 0,
+      parked_tickets: [{ id: 'T-PARK', reason: '卡因：等主会话裁' }],
+    },
+  } as Snap;
+  const html = overview(snap);
+  assert.ok(html.indexOf('当前战役目标') < html.indexOf('收复测试目标'));
+  assert.match(html, /<h2>收复测试目标<\/h2>/);
+  assert.doesNotMatch(html, /class="ov-id"/);
+  assert.match(html, /data-act="workload"[^>]*aria-expanded="false"/);
+  assert.match(html, /今日工作量摘要/);
+  assert.match(html, /模型调用 7/);
+  assert.doesNotMatch(html, /外模派发/);
+  const parked = overview(snap, { parkedOpen: true });
+  assert.match(parked, /部分暂停待确认/);
+  assert.match(parked, /T-PARK/);
+  assert.match(parked, /卡因：等主会话裁/);
+  assert.doesNotMatch(html, /T-PARK/);
+});
+
+test('compute cluster shows live hosts and keeps golden templates out of the runtime', () => {
+  const snap = {
+    flying: [{ id: 'T-RUN', title: '在飞', state: 'running', host: 'lab' }],
+    host_health: {
+      host: 'lab', sampled_at: '2026-12-03T00:00:00Z', mem_total_gib: 32, mem_avail_gib: 20, mem_used_pct: 37, cpu_cores: 8,
+      load1: 1.5, load_ratio: 0.2, disk_avail_gib: 100, disk_used_pct: 40, in_flight: 1, recent_429_count_60s: 0, zone: 'green',
+    },
+    slots: [
+      { id: 'a', label: '三路竞速分诊', summary: '', review_mode: 'dual', max_parallel: 3 },
+      { id: 'b', label: '并行补测', summary: '', review_mode: 'dual', max_parallel: 2 },
+      { id: 'c', label: '安全重构守卫', summary: '', review_mode: 'single', max_parallel: 1 },
+      { id: 'd', label: '标准特性双审', summary: '', review_mode: 'dual', max_parallel: 4 },
+    ],
+  } as Snap;
+  const html = runtimeHTML(snap, rowsOf(snap), runtimeOpts);
+  assert.match(html, /执行主机与并发/);
+  assert.match(html, /负载 1.5/);
+  assert.match(html, /并发槽 1/);
+  assert.equal((html.match(/class="capacity-slot/g) ?? []).length, 1);
+  assert.doesNotMatch(html, /三路竞速分诊|并行补测|安全重构守卫|标准特性双审|GOLDEN_SLOTS/);
+});
+
+test('compute capacity keeps remote load from outside the selected plan', () => {
+  const snap = {
+    plan: { goal: '新计划', ticket_ids: ['T-NEW'] },
+    flying: [
+      { id: 'T-NEW', title: '新计划排队', state: 'queued', host: 'local' },
+      { id: 'T-OLD-RUN', title: '旧计划远端在飞', state: 'running', host: 'lab' },
+    ],
+    host_health: {
+      host: 'lab', sampled_at: '2026-12-03T00:00:00Z', mem_total_gib: 32, mem_avail_gib: 20, mem_used_pct: 37, cpu_cores: 8,
+      load1: 2.5, load_ratio: 0.3, disk_avail_gib: 100, disk_used_pct: 40, in_flight: 1, recent_429_count_60s: 0, zone: 'green',
+    },
+  } as Snap;
+  const html = runtimeHTML(snap, progressRows(snap, false), runtimeOpts);
+  const lab = html.match(/<article class="capacity-slot host-slot"><div><b>lab<\/b>[^]*?<\/article>/)?.[0] ?? '';
+  assert.match(lab, /负载 2.5/);
+  assert.match(lab, /在飞 1/);
+  assert.match(lab, /title="T-OLD-RUN"/);
+});
+
+test('critical context is not reported as calm and auto-opens the session guard', () => {
+  const snap = { guard: { context_level: 'critical' as const, context_tokens: 490000, observed_compact_tokens: 512000, compactions: 0, prior_debt: 0 } } as Snap;
+  const html = guardDockHTML(snap, '', false);
+  assert.match(html, /临界 · 重锚 0 · 待收口 0/);
+  assert.doesNotMatch(html, /平稳/);
+  assert.match(ui('panel.ts'), /guardPinned \?\? \(num0\(guard\.prior_debt\) > 0 \|\| band\.level === 'critical'\)/);
+});
+
+test('quota title reads the telemetry label and stays neutral when it is missing', () => {
+  const pools = { local: { pool: 'local', decision: 'ok', used_pct: 10, cap_pct: 80, hours_to_reset: 1 } };
+  const base = { source: 'builtin-orca', stale: false, checked_at: '2026-12-03T00:00:00Z', pools };
+  assert.match(runtimeHTML({ telemetry: base } as Snap, [], runtimeOpts), /外部额度池/);
+  assert.doesNotMatch(runtimeHTML({ telemetry: base } as Snap, [], runtimeOpts), /Orca/);
+  assert.match(runtimeHTML({ telemetry: { ...base, pools: {}, source_label: '' } } as Snap, [], runtimeOpts), /未接入额度计量/);
+  assert.match(runtimeHTML({ telemetry: { ...base, source_label: 'Custom' } } as Snap, [], runtimeOpts), /Custom/);
+  assert.match(runtimeHTML({ telemetry: { ...base, source_label: 'Orca' } } as Snap, [], runtimeOpts), /Orca/);
+  assert.doesNotMatch(ui('views-tabs.ts'), /['"`]Orca['"`]/);
+});
+
+test('active tasks sit above route progress and the merged seal stays off the timestamp', () => {
+  const snap = {
+    plan: { goal: '收复测试目标', ticket_ids: ['T-A'], streams: [{ id: 'alpha', label: '甲线' }] },
+    flying: [{ id: 'T-A', title: '当前票', state: 'running', stream_id: 'alpha' }],
+  } as Snap;
+  const html = overview(snap);
+  const tasks = html.indexOf('活跃与今日任务');
+  const routes = html.indexOf('路线推进');
+  assert.ok(tasks > html.indexOf('当前战役目标') && tasks < routes);
+  const css = ui('panel.css');
+  assert.match(css, /\.seal-he, \.stage-mini-seal \{[^}]*left:\s*8px/);
+  assert.match(css, /\.task-main, \.fly-top \{[^}]*padding-left:\s*34px/);
+  assert.doesNotMatch(css, /\.seal-he, \.stage-mini-seal \{[^}]*right:\s*8px/);
+});
+
+test('overlays close from the backdrop and from Escape', () => {
+  const src = ui('panel.ts');
+  assert.match(src, /ev\.key !== 'Escape'/);
+  assert.match(src, /function closeTopLayer\(\)/);
+  assert.match(src, /t\.classList\.contains\('modal-veil'\)/);
+  assert.match(src, /doc-veil/);
+  assert.match(src, /wizard-veil/);
+  assert.match(src, /panoramaTicket && t\.closest\('#canvas-pane, \.panorama'\) && !t\.closest\('\.canvas-detail'\)/);
+  assert.match(src, /hostPopOpen && !t\.closest\('#host-pop, \[data-act="host-health"\]'\)/);
+  assert.match(src, /wsPopOpen && !t\.closest\('#ws-pop, \[data-act="ws-toggle"\]'\)/);
+  assert.match(ui('wizard.ts'), /modal-veil wizard-veil/);
+  assert.match(ui('wizard.ts'), /class="modal-veil"/);
+});
+
+test('the host details and workspace menu switch with one click in both directions', () => {
+  const host = new ClickTarget({ act: 'host-health' });
+  let hostChild = new ClickTarget({}, host);
+  let workspace = new ClickTarget({ act: 'ws-toggle' });
+  const state = {
+    hostPopOpen: true, wsPopOpen: false, panoramaTicket: null,
+    syncChrome() {
+      // Rebuilding the header replaces the workspace button and the host button's children.
+      hostChild.parent = undefined;
+      workspace.attached = false;
+      hostChild = new ClickTarget({}, host);
+      workspace = new ClickTarget({ act: 'ws-toggle' });
+    },
+  };
+  const click = delegatedClick(state);
+  click(workspace);
+  assert.equal(state.hostPopOpen, false);
+  assert.equal(state.wsPopOpen, true);
+  click(hostChild);
+  assert.equal(state.hostPopOpen, true);
+  assert.equal(state.wsPopOpen, false);
+  click(host);
+  assert.equal(state.hostPopOpen, false);
+  click(workspace);
+  click(new ClickTarget());
+  assert.equal(state.wsPopOpen, false);
+});
+
+test('rules and templates use separate words, with drafts folded', () => {
+  const snap = {
+    executors: { coding: ['writer'], review: ['reader'], coding_tiers: { tier1: ['writer'] }, review_tiers: { tier1: ['reader'] } },
+    capsules: [
+      { capsule_id: 'CAP-KEEP', title: '先划分写集', summary: '隐藏编号', stack_bucket: null, status: 'active', mode: 'advisory', verified_saves: 2 },
+      { capsule_id: 'CAP-LOCK', title: '同族不得自审', summary: '隐藏编号', stack_bucket: null, status: 'active', mode: 'enforce', verified_saves: 1 },
+      { capsule_id: 'CAP-HIT', title: '越界即停', summary: '隐藏编号', stack_bucket: null, status: 'tripped', mode: 'enforce', verified_saves: 1 },
+      { capsule_id: 'CAP-STALE', title: '过期强制规则', summary: '隐藏编号', stack_bucket: null, status: 'stale', mode: 'enforce', verified_saves: 1 },
+      { capsule_id: 'CAP-DRAFT', title: '零样本草稿标题', summary: '不应默认出现', stack_bucket: null, status: 'draft', mode: 'advisory', verified_saves: 0 },
+    ],
+    slots: [{ id: 'std-feature-dual', label: '标准特性双审', summary: '双审', review_mode: 'dual', max_parallel: 4 }],
+  } as Snap;
+  const html = policyHTML(snap, false, t);
+  assert.match(html, /先划分写集/);
+  assert.match(html, /data-mode="advisory"/);
+  assert.match(html, /观察中/);
+  assert.match(html, /data-mode="enforce"/);
+  assert.match(html, /已生效/);
+  assert.match(html, /data-mode="tripped"/);
+  assert.match(html, /已拦截/);
+  const stale = html.match(/<article class="capsule-card" data-mode="stale">[^]*?<\/article>/)?.[0] ?? '';
+  assert.match(stale, /过期强制规则/);
+  assert.match(stale, /已过期 · enforce/);
+  assert.doesNotMatch(stale, /已生效/);
+  assert.match(html, /展开零样本草稿 \(1\)/);
+  assert.doesNotMatch(html, /零样本草稿标题|CAP-KEEP|兵书残页|锦囊/);
+  assert.match(policyHTML(snap, false, t, true), /零样本草稿标题/);
+  assert.match(html, /title="编排模板">编排模板 · 标准特性双审/);
+  assert.doesNotMatch([ui('views.ts'), ui('views-tabs.ts'), ui('panorama.ts'), ui('panel.ts'), ui('wizard.ts')].join('\n'), /锦囊/);
+  const plan = planHTML({ capsules: snap.capsules, plan: { goal: '目标', streams: [] } } as Snap);
+  assert.match(plan, /经验规则 4 条/);
+  assert.match(plan, /零样本草稿 1 条已折叠/);
+  assert.doesNotMatch(plan, /先划分写集|CAP-KEEP/);
+});
+
+test('each plan stream has a progress bar and the feed opens on a timeline', () => {
+  const plan = planHTML({
+    plan: { goal: '目标', streams: [{ id: 'alpha', label: '甲线' }] },
+    streams: [{ id: 'alpha', label: '甲线', merged: 1, total: 4 }],
+  } as Snap);
+  assert.match(plan, /路线进度/);
+  assert.match(plan, /class="stage-energy-bar stream-bar"/);
+  assert.match(plan, /width:25%/);
+  const snap = { bulletin: [{ seq: 1, ts: new Date().toISOString(), ticket_id: 'T-1', host: 'local', executor: 'codex', level: 'info', text: '推进了一步', role: 'impl' }] } as Snap;
+  const rows = rowsOf(snap);
+  const feed = boardHTML(snap, rows, {
+    lang: 'zh', t, boardTicket: null, boardView: 'stream', boardFilter: 'all', boardLimit: 40, showDone: true,
+    openMs: new Set(), openStream: new Set(), feed: visibleBulletinsOf(snap, rows, true), emptyDigestMsg: '',
+  });
+  assert.match(feed, /class="diary-list timeline"/);
+  assert.match(feed, /时间轴/);
+  assert.match(ui('panel.ts'), /let boardView: 'stream' \| 'digest' = 'stream'/);
+  assert.match(ui('panel.css'), /\.diary-list\.timeline \{[^}]*border-left:/);
+});
+
+test('a zero-sample host does not fall back to the whole-repo scorecard', () => {
+  const model = {
+    id: 'UNIQUE-ALL', executor: 'shared', role: '编码', score: 80, delta: 0, rel: 20, low_rev: 20, quality: 20, eff: 20,
+    runs: 3, rework: 0, avg_dur_s: 10, first_pass_rate: 100,
+  };
+  const day = { key: 'live', label: '今日', live: true, avg: 80, runs: 3, first_pass: 100, models: [model] };
+  const snap = { scorecard_by_host: { all: [day] }, scorecard: [day] } as Snap;
+  const html = scoreHTML(snap, [], { lang: 'zh', t, scoreMode: 'version', showLegacy: false, scoreKey: null, scoreHost: 'builder', openDims: new Set() });
+  assert.match(html, /按执行主机/);
+  assert.match(html, /该执行主机暂无样本/);
+  assert.doesNotMatch(html, /UNIQUE-ALL/);
+});
+
+test('policy order, drift banner, and the autopilot term follow the snapshot', () => {
+  const html = policyHTML({
+    executors: {
+      coding: ['writer'], review: ['reader'],
+      coding_tiers: { tier1: ['writer'], tier2: ['standby'], escalation: ['last'] },
+      review_tiers: { tier1: ['reader'] },
+    },
+    routing: { strategy: 'static', soft_cap_pct: 70, urgent_weight_exp: 1.4, on_all_capped: 'freeze', stale_policy: 'ignore' },
+  } as Snap, false, t);
+  const codes = html.indexOf('谁来写代码');
+  const reviews = html.indexOf('谁来独立把关');
+  assert.ok(codes >= 0 && codes < html.indexOf('梯队一') && html.indexOf('梯队一') < reviews);
+  assert.ok(reviews < html.indexOf('把关一'));
+  assert.match(html, /紧急指数 1.4 · 软顶 70%/);
+  const src = ui('panel.ts');
+  assert.match(src, /connEl\.className = 'conn-banner drift-banner'/);
+  assert.match(src, /mcp_drift\?\.stale/);
+  assert.match(src, /重新开启 hufu-agy 重载/);
+  assert.equal(uiTerms({} as Snap).autopilot, '自动推进');
+  assert.equal(uiTerms({ terms: { autopilot: '守夜人' } } as Snap).autopilot, '守夜人');
+  const autopilot = { active: true, status: 'running' as const, pid: 1, started_at: new Date().toISOString(), heartbeat_at: new Date().toISOString(), deadline_at: new Date().toISOString(), ticket_ids: [] as string[], merged_count: 0, parked_count: 0, chain_waiting: 0 };
+  const live = overview({ autopilot, flying: [{ id: 'T-A', title: '当前', state: 'running' }] });
+  assert.match(live, /自动推进/);
+  assert.doesNotMatch(live, /夜巡|无人值守/);
+  const renamed = overview({
+    terms: { autopilot: '守夜人' },
+    autopilot,
+    flying: [{ id: 'T-A', title: '当前', state: 'running' }],
+  });
+  assert.match(renamed, /守夜人/);
+  assert.doesNotMatch(renamed, /无人值守|夜巡/);
+  assert.doesNotMatch([ui('panel.ts'), ui('views.ts'), ui('views-tabs.ts'), ui('wizard.ts'), ui('panorama.ts')].join('\n'), /夜巡/);
+});
+
+test('the narrow header stays on one row and the session drawer starts slim', () => {
+  const css = ui('panel.css');
+  assert.match(css, /\.hdr, \.brand, \.hdr-right \{ flex-wrap: nowrap; \}/);
+  assert.match(css, /\.brand \{ flex: 1; min-width: 0; width: auto; \}/);
+  const narrow = css.match(/@media \(max-width: 520px\) \{[^]*?\n\}/)?.[0] ?? '';
+  assert.match(narrow, /\.hdr \.launch-btn, \.surface-btn, \.lang-btn, \.sync-clock-bar, \.hdr-meta \{ display: none; \}/);
+  assert.doesNotMatch(narrow, /(?<!\.hdr )\.launch-btn, \.surface-btn/);
+  assert.doesNotMatch(narrow, /\.brand \{[^}]*width:\s*100%|\.hdr-right \{[^}]*width:\s*100%/);
+  const closed = guardDockHTML({ guard: { reanchors: 2, prior_debt: 1 } } as Snap, '<button type="button" data-act="doc" data-doc="state">STATE</button><button type="button" data-act="doc" data-doc="handoff">交接</button>', false);
+  assert.match(closed, /会话状态/);
+  assert.match(closed, /待收口 · 重锚 2 · 待收口 1/);
+  assert.match(closed, />STATE</);
+  assert.match(closed, />交接</);
+  assert.doesNotMatch(closed, /state-doc-glance|100%|ho-prog/);
+  assert.match(guardDockHTML({ state_doc: { text: '会话正文', lines: ['会话正文'], bytes: 8, truncated: false, version: 1 } } as Snap, '', true), /会话正文/);
+});
+
+test('the today badge uses today’s count and the stylesheet stays inside the line cap', () => {
+  const snap = {
+    today_events_count: 2, events_total: 40, bulletin_total: 40,
+    bulletin: Array.from({ length: 9 }, (_, i) => ({ seq: i, ts: new Date().toISOString(), ticket_id: 'T-1', host: 'local', executor: 'codex', level: 'info' as const, text: 'x', role: 'impl' as const })),
+  } as Snap;
+  assert.equal(bulletinTodayOf(snap), 2);
+  const html = runtimeHTML(snap, [], runtimeOpts);
+  assert.match(html, /title="累计 40 条"/);
+  assert.match(html, /<b>2<\/b><span>今日战报<\/span>/);
+  const css = ui('panel.css');
+  assert.ok(css.split(/\r?\n/).length <= 950, `panel.css lines ${css.split(/\r?\n/).length}`);
+  for (const file of ['panel.ts', 'views.ts', 'views-tabs.ts', 'panorama.ts', 'wizard.ts']) {
+    const lines = ui(file).split(/\r?\n/).length;
+    assert.ok(lines <= 800, `${file} lines ${lines}`);
+  }
+  for (const color of ['#131210', '#F4F1EA', '#62A8CE', '#E58E3C', '#A280E0']) assert.match(css, new RegExp(color, 'i'));
+});

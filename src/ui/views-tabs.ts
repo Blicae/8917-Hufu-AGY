@@ -1,19 +1,24 @@
 import type { ModelScoreDay as Day, ModelScoreItem as Model } from '../types.ts';
 import {
   ACTIVE, HOLD, HOT, MODE, TRACK, bulletinTodayOf, clamp, clean, contextBand, dur, elapsedHtml, esc, execPill,
-  hostTxt, mark, num, num0, poolFor, rawTitle, resetTxt, stLabel, taskEffectsHTML, taskVisualClass, todayWorkloadHTML,
+  hostTxt, mark, num, num0, planMemberIds, poolFor, rawTitle, resetTxt, stLabel, taskEffectsHTML, taskVisualClass, todayWorkloadHTML,
   type Lang, type Row, type Snap, type Stream, type Translate,
 } from './views.ts';
 
-export type RuntimeOptions = { lang: Lang; openTasks: ReadonlySet<string>; taskDetailHTML: (row: Row) => string; streamId: string | null };
-const sectionHead = (kicker: string, title: string, aside = '') => `<div class="rt-box-hd"><span><small>${esc(kicker)}</small><b>${esc(title)}</b></span>${aside}</div>`;
+export type RuntimeOptions = { lang: Lang; openTasks: ReadonlySet<string>; taskDetailHTML: (row: Row) => string; streamId: string | null; showHistory?: boolean; progressTicket?: string | null };
+const sectionHead = (kicker: string, title: string, aside = '') => `<div class="rt-box-hd"><span>${kicker ? `<small>${esc(kicker)}</small>` : ''}<b>${esc(title)}</b></span>${aside}</div>`;
 const coreState = (state: string) => state === 'merged' ? 'core-merged' : state === 'reviewing' ? 'core-reviewing' : HOT.has(state) ? 'core-running' : state === 'failed' ? 'core-err' : 'core-queued';
+const unfinished = (row: Row) => row.state !== 'merged' && row.state !== 'stopped';
 
-function eliminationHTML(rows: Row[], lang: Lang): string {
+function eliminationHTML(s: Snap, rows: Row[], { lang, showHistory, progressTicket, taskDetailHTML }: RuntimeOptions): string {
   const merged = rows.filter((row) => row.state === 'merged').length;
-  const combo = Math.max(0, merged);
-  const lane = (host: 'local' | 'remote', list: Row[]) => `<div class="elimination-lane"><span>${host === 'local' ? '本机战线' : 'SSH 战线'}</span><div class="dual-grid host-${host}">${list.map((row) => `<button type="button" class="dual-cell host-${host} ${taskVisualClass(row)}" data-act="focus-task" data-id="${esc(row.id)}" title="${esc(`${row.id} · ${rawTitle(row.title)}`)}"><span class="dc-core ${coreState(row.state)}">${row.state === 'merged' ? '合' : ''}</span></button>`).join('') || '<i class="slot-empty">待命</i>'}</div></div>`;
-  return `<section class="matrix-panel">${sectionHead('02 · CRYSTAL MATRIX', '战果消除 · 双层晶格', `<span class="combo-pill">COMBO ×${combo}</span>`)}<div class="elim-progress"><span style="width:${rows.length ? Math.round(merged * 100 / rows.length) : 0}%"></span></div>${lane('local', rows.filter((row) => row.host === 'local'))}${lane('remote', rows.filter((row) => row.host !== 'local'))}<div class="mp-legend"><span>已合 ${merged} / 共 ${rows.length}</span><span>${esc(lang === 'zh' ? '蓝：本机 · 橙：远端 · 紫：审校' : 'Blue local · Amber SSH · Violet review')}</span></div></section>`;
+  const members = planMemberIds(s);
+  const shown = showHistory ? rows : rows.filter((row) => members?.has(row.id) || unfinished(row));
+  const selected = shown.find((row) => row.id === progressTicket);
+  const detail = selected ? `<div><b>${clean(rawTitle(selected.title))}</b>${taskDetailHTML(selected)}</div>` : '';
+  const lane = (host: 'local' | 'remote', list: Row[]) => `<div class="elimination-lane"><span>${host === 'local' ? '本机' : '远端'}</span><div class="dual-grid host-${host}">${list.map((row) => `<button type="button" class="dual-cell host-${host} ${taskVisualClass(row)}" data-act="progress-ticket" data-id="${esc(row.id)}" aria-expanded="${row === selected}" title="${esc(`${row.id} · ${rawTitle(row.title)} · ${stLabel(row.state, lang)}`)}"><span class="dc-core ${coreState(row.state)}"></span></button>`).join('') || '<i class="slot-empty">待命</i>'}</div></div>`;
+  const toggle = `<button type="button" class="text-link" data-act="pan-history" aria-pressed="${showHistory ? 'true' : 'false'}">${showHistory ? '收起历史' : `展开全部历史 (已合 ${merged} / 共 ${rows.length})`}</button>`;
+  return `<section class="matrix-panel">${sectionHead('', '任务进度', toggle)}<div class="elim-progress"><span style="width:${rows.length ? Math.round(merged * 100 / rows.length) : 0}%"></span></div>${lane('local', shown.filter((row) => row.host === 'local'))}${lane('remote', shown.filter((row) => row.host !== 'local'))}<div class="mp-legend"><span>已合 ${merged} / 共 ${rows.length}</span><span>${esc(lang === 'zh' ? '颜色表示状态，已合格不再写字' : 'Color marks state')}</span></div>${detail}</section>`;
 }
 
 function liveMonitorHTML(opts: RuntimeOptions, rows: Row[]): string {
@@ -22,31 +27,45 @@ function liveMonitorHTML(opts: RuntimeOptions, rows: Row[]): string {
     const open = opts.openTasks.has(row.id);
     return `<article class="fly-item ${taskVisualClass(row)}"><button type="button" data-act="detail" data-id="${esc(row.id)}" aria-expanded="${open}">${taskEffectsHTML(row)}<span class="fly-top"><code>${esc(row.id)}</code><b>${clean(rawTitle(row.title))}</b><i>${esc(stLabel(row.state, opts.lang))}</i></span><span class="fly-meta">${mark(row.executor)}${esc(execPill(row.executor, row.mv, row.th))} · ${esc(hostTxt(row.host))}</span></button>${open ? opts.taskDetailHTML(row) : ''}</article>`;
   }).join('');
-  return `<section class="rt-box">${sectionHead('03 · LIVE MONITOR', '实时在飞监视器', `<span class="live-count">${live.length} 在飞</span>`)}<div class="fly-list">${list || '<p class="empty">当前无在飞任务，算力池待命。</p>'}</div></section>`;
+  return `<section class="rt-box">${sectionHead('', '运行中任务', `<span class="live-count">${live.length} 执行中</span>`)}<div class="fly-list">${list || '<p class="empty">当前没有执行中的任务。</p>'}</div></section>`;
 }
 
+function quotaLabel(s: Snap): string {
+  const configured = Boolean(s.telemetry && Object.keys(s.telemetry.pools ?? {}).length);
+  const named = (s.telemetry?.source_label || s.telemetry_source_label || '').trim();
+  if (!configured) return named || '未接入额度计量';
+  return named || '外部额度池';
+}
 function quotaHTML(s: Snap): string {
   const pools = Object.values(s.telemetry?.pools ?? {});
-  if (!pools.length) return '<p class="quota-empty">Orca 额度水位：未配置遥测，展示健康准入与配置槽位。</p>';
-  return `<div class="orca-quotas"><div class="quota-title">内置本机 / SSH Orca 额度水位 <small>${esc(s.telemetry?.source ?? '')}${s.telemetry?.stale ? ' · 缓存' : ''}</small></div>${pools.map((pool) => {
+  const title = quotaLabel(s);
+  if (!pools.length) return `<p class="quota-empty">${esc(title)}</p>`;
+  return `<div class="orca-quotas"><div class="quota-title">${esc(title)} <small>${s.telemetry?.stale ? '缓存' : '实时'}</small></div>${pools.map((pool) => {
     const used = pool.used_pct;
     return `<div class="orca-row"><span>${esc(pool.pool)}</span><div class="quota-track"><i class="${used != null && used >= num0(pool.cap_pct, 80) ? 'hot' : ''}" style="width:${clamp(used ?? 0)}%"></i></div><b>${used == null ? '—' : `${num(used)}%`}</b><small>${esc(resetTxt(pool.hours_to_reset))}</small></div>`;
   }).join('')}</div>`;
 }
 
 function capacityHTML(s: Snap, rows: Row[]): string {
-  const slots = s.slots ?? [];
   const active = rows.filter((row) => HOT.has(row.state));
-  const live = active.slice(0, 32).map((row) => `<i class="s-pip ${row.host === 'local' ? 'busy-loc' : 'busy-rem'}" title="${esc(row.id)}"></i>`).join('');
-  const cards = slots.map((slot) => {
-    const total = Math.min(32, Math.max(1, num0(slot.max_parallel, 1)));
-    const pips = Array.from({ length: total }, () => '<i class="s-pip"></i>').join('');
-    return `<article class="capacity-slot"><div><b>${esc(slot.label)}</b><small>${esc(slot.id)} · ${esc(slot.review_mode || 'standard')}</small></div><div class="slot-pips">${pips}</div><span>并行上限 ${total}</span></article>`;
+  const ids = new Set<string>();
+  if (s.host_health?.host) ids.add(s.host_health.host);
+  for (const row of rows) if (row.host) ids.add(row.host);
+  for (const live of Object.values(s.busy_executors ?? {})) if (live.host) ids.add(live.host);
+  if (!ids.size) ids.add('local');
+  const cards = [...ids].map((id) => {
+    const health = s.host_health?.host === id ? s.host_health : null;
+    const flying = rows.filter((row) => row.host === id && HOT.has(row.state));
+    const pips = flying.slice(0, 32).map((row) => `<i class="s-pip ${id === 'local' ? 'busy-loc' : 'busy-rem'}" title="${esc(row.id)}"></i>`).join('') || '<i class="s-pip"></i>';
+    const load = health?.load1 != null ? `负载 ${num(health.load1)}` : '负载 —';
+    const mem = health ? `内存 ${num(health.mem_used_pct)}%` : '内存 —';
+    const inflight = health && typeof health.in_flight === 'number' ? health.in_flight : flying.length;
+    return `<article class="capacity-slot host-slot"><div><b>${esc(hostTxt(id))}</b><small>并发槽 ${esc(String(inflight))} · ${esc(load)} · ${esc(mem)}</small></div><div class="slot-pips">${pips}</div><span>在飞 ${flying.length}</span></article>`;
   }).join('');
-  return `<section class="rt-box">${sectionHead('04 · COMPUTE CLUSTER', '算力集群槽位晶格', `<span>${active.length} 在飞</span>`)}<div class="capacity-live"><div class="slot-pips">${live}</div><small>实际在飞仅全集群计数一次；插槽展示声明容量。</small></div><div class="capacity-list">${cards || '<p class="empty">暂无黄金插槽资料。</p>'}</div>${quotaHTML(s)}</section>`;
+  return `<section class="rt-box">${sectionHead('', '执行主机与并发', `<span>${active.length} 执行中</span>`)}<div class="capacity-list">${cards}</div>${quotaHTML(s)}</section>`;
 }
 
-function routeStagesHTML(rows: Row[], selected: string | null): string {
+export function routeStagesHTML(rows: Row[], selected: string | null): string {
   const ids = [...new Set(rows.map((row) => row.streamId))];
   const streams: Stream[] = ids.length ? ids.map((id) => ({ id, label: id === 'default' ? '主干路线' : id })) : [{ id: 'default', label: '主干路线' }];
   const cards = streams.map((stream) => {
@@ -56,31 +75,45 @@ function routeStagesHTML(rows: Row[], selected: string | null): string {
       const group = list.filter((row) => row.wave === wave), complete = group.every((row) => row.state === 'merged');
       return `<span class="sw-node-pill ${complete ? 'wn-done' : group.some((row) => HOT.has(row.state)) ? 'wn-act' : ''}">W${wave} · ${group.filter((row) => row.state === 'merged').length}/${group.length}</span>`;
     }).join('<i class="sw-connector"></i>');
-    return `<button type="button" class="camp-stage-card ${done === list.length && list.length ? 'st-completed' : list.some((row) => HOT.has(row.state)) ? 'st-executing' : 'st-planning'} ${selected === stream.id ? 'on' : ''}" data-act="ov-stream" data-stream="${esc(stream.id)}" data-pan-focus="${esc(stream.id)}"><span class="csc-top"><i class="stage-crest">${esc(stream.id)}</i><b>${esc(stream.label)}</b><em>${done}/${list.length}</em></span><span class="stage-wave-nodes">${nodes || '<span class="sw-node-pill">等待工单</span>'}</span><span class="stage-energy-bar"><i style="width:${list.length ? Math.round(done * 100 / list.length) : 0}%"></i></span>${done === list.length && list.length ? '<span class="stage-mini-seal">合</span>' : ''}</button>`;
+    return `<button type="button" class="camp-stage-card ${done === list.length && list.length ? 'st-completed' : list.some((row) => HOT.has(row.state)) ? 'st-executing' : 'st-planning'} ${selected === stream.id ? 'on' : ''}" data-act="ov-stream" data-stream="${esc(stream.id)}" data-pan-focus="${esc(stream.id)}"><span class="csc-top"><i class="stage-crest">${esc(stream.id)}</i><b>${esc(stream.label)}</b><em>${done}/${list.length}</em></span><span class="stage-wave-nodes">${nodes || '<span class="sw-node-pill">等待工单</span>'}</span><span class="stage-energy-bar"><i style="width:${list.length ? Math.round(done * 100 / list.length) : 0}%"></i></span></button>`;
   }).join('');
-  return `<section class="rt-box route-stages">${sectionHead('05 · ROUTE STAGES', '路线推进关卡卡')}<div class="stage-grid">${cards}</div></section>`;
+  return `<section class="rt-box route-stages">${sectionHead('', '路线推进')}<div class="stage-grid">${cards}</div></section>`;
 }
 
 export function runtimeHTML(s: Snap, rows: Row[], opts: RuntimeOptions): string {
   const active = rows.filter((row) => ACTIVE.has(row.state)).length, ready = rows.filter((row) => row.state === 'ready_to_merge').length;
   const merged = rows.filter((row) => row.state === 'merged').length, today = bulletinTodayOf(s);
-  return `<div class="rt-kpi-grid"><div class="rt-kpi"><b>${active}</b><span>实时在飞</span></div><div class="rt-kpi"><b>${ready}</b><span>待合入</span></div><div class="rt-kpi"><b>${merged}</b><span>已合战果</span></div><div class="rt-kpi"><b>${today}</b><span>今日战报</span></div></div>${eliminationHTML(rows, opts.lang)}${liveMonitorHTML(opts, rows)}${capacityHTML(s, rows)}${routeStagesHTML(rows, opts.streamId)}`;
+  const total = typeof s.events_total === 'number' ? s.events_total : (s.bulletin_total ?? (s.bulletin ?? []).length);
+  return `<div class="rt-kpi-grid"><div class="rt-kpi"><b>${active}</b><span>执行中</span></div><div class="rt-kpi"><b>${ready}</b><span>待合入</span></div><div class="rt-kpi"><b>${merged}</b><span>已合入</span></div><div class="rt-kpi" title="累计 ${num0(total)} 条"><b>${today}</b><span>今日战报</span></div></div>${eliminationHTML(s, rows, opts)}${liveMonitorHTML(opts, rows)}${capacityHTML(s, rows)}`;
 }
 
 export function guardDockHTML(s: Snap, docButtons: string, open: boolean): string {
-  const guard = s.guard ?? {}, comp = num0(guard.compactions), reanchors = num0(guard.reanchors);
-  const tokens = typeof guard.context_tokens === 'number' && guard.context_tokens > 0 ? guard.context_tokens : null;
-  const band = contextBand(guard, comp, tokens);
-  const state = s.state_doc?.lines?.slice(0, 10).join('\n') || 'STATE.md 可通过上方按钮只读查看。';
-  return `<section class="guard-anchor-box ${open ? 'open' : ''}"><button type="button" class="guard-anchor-head" data-act="guard-toggle" aria-expanded="${open}"><span class="green-dot"></span><span><small>全局 STATE 护航抽屉</small><b>主会话防偏移护航</b></span><i>压缩 ${comp} · 重锚 ${reanchors} · ${band.pct}% ${open ? '▴' : '▾'}</i></button><div class="acc ${open ? 'open' : ''}"><div class="acc-in"><div class="guard-drawer-wrap"><div class="merit-strip">压缩重锚功勋条 · 已自动重锚 ${reanchors} 次 · 前轮欠账 ${num0(guard.prior_debt)}</div><div class="guard-doc-actions">${docButtons}</div><pre class="state-doc-glance">${esc(state)}</pre></div></div></div></section>`;
+  const guard = s.guard ?? {}, reanchors = num0(guard.reanchors), debt = num0(guard.prior_debt);
+  const ctxTok = typeof guard.context_tokens === 'number' && guard.context_tokens > 0 ? guard.context_tokens : null;
+  const band = contextBand(guard, num0(guard.compactions), ctxTok);
+  const state = s.state_doc?.lines?.slice(0, 10).join('\n') || '展开后可只读查看会话状态。';
+  const status = debt > 0 ? '待收口' : band.level === 'critical' ? '临界' : band.level === 'warn' ? '注意' : '平稳';
+  return `<section class="guard-anchor-box guard-slim ${open ? 'open' : ''}"><div class="guard-slim-row"><button type="button" class="guard-anchor-head" data-act="guard-toggle" aria-expanded="${open}"><span class="green-dot"></span><span><small>会话状态</small><b>${status} · 重锚 ${reanchors} · 待收口 ${debt}</b></span><i>${open ? '▴' : '▾'}</i></button><span class="guard-doc-actions">${docButtons}</span></div>${open ? `<div class="acc open"><div class="acc-in"><div class="guard-drawer-wrap"><pre class="state-doc-glance">${esc(state)}</pre></div></div></div>` : ''}</section>`;
 }
 
+function streamBar(s: Snap, id: string, label: string): string {
+  const found = (s.streams ?? []).find((stream) => stream.id === id);
+  const total = num0(found?.total), merged = num0(found?.merged);
+  const pct = total ? Math.round(merged * 100 / total) : 0;
+  return `<div class="spec-row stream-progress-row"><span class="spec-k">${esc(id)}</span><span class="spec-v">${esc(label)} · ${merged}/${total}<span class="stage-energy-bar stream-bar"><i style="width:${pct}%"></i></span></span></div>`;
+}
 export function planHTML(s: Snap): string {
   const plan = s.plan, waves = Object.entries(plan?.wave_slots ?? {});
-  return `<div class="plan-page"><div class="plan-hero"><small>独立计划书 · 只读</small><h2>${esc(plan?.goal || '尚未登记当前计划')}</h2><p>${esc(plan?.doc || '由主会话登记计划后，在此查看路线、波次与黄金插槽。')}</p><div class="plan-actions"><button type="button" class="launch-btn" data-act="wizard-open">30 秒发车向导</button><button type="button" class="ov-chip" data-act="plan-preview">计划书只读预览</button></div></div><section class="rt-box">${sectionHead('STREAMS', '业务战线')}<div class="spec-list">${(plan?.streams ?? []).map((stream) => `<div class="spec-row"><span class="spec-k">${esc(stream.id)}</span><span class="spec-v">${esc(stream.label)}${stream.summary ? ` · ${clean(stream.summary)}` : ''}</span></div>`).join('') || '<p class="empty">暂无分路线资料。</p>'}</div></section><section class="rt-box">${sectionHead('WAVE SLOTS', '波次黄金插槽')}<div class="plan-wave-list">${waves.map(([wave, raw]) => { const slot = typeof raw === 'string' ? { label: raw, summary: '' } : raw; return `<article><b>波次 ${esc(wave)} · ${esc(slot.label || slot.slot_id || '未命名')}</b><p>${clean(slot.summary || '')}</p><small>${typeof raw === 'string' ? '' : (raw.rules ?? []).map(esc).join(' · ')}</small></article>`; }).join('') || '<p class="empty">暂无波次插槽。</p>'}</div></section><section class="rt-box">${sectionHead('CAPSULES', '兵书残页摘要')}<div class="capsule-list">${(s.capsules ?? []).map((capsule) => `<article class="capsule-card"><b>${esc(capsule.capsule_id)}</b><p>${clean(capsule.summary)}</p></article>`).join('') || '<p class="empty">当前没有匹配的兵书残页。</p>'}</div></section></div>`;
+  const rules = (s.capsules ?? []).filter((capsule) => capsule.status !== 'draft' || num0(capsule.verified_saves) > 0).length;
+  const drafts = (s.capsules ?? []).length - rules;
+  return `<div class="plan-page"><div class="plan-hero"><small>独立计划书 · 只读</small><h2>${esc(plan?.goal || '尚未登记当前计划')}</h2><p>${esc(plan?.doc || '由主会话登记计划后，在此查看路线与波次。')}</p><div class="plan-actions"><button type="button" class="launch-btn" data-act="wizard-open">30 秒发车向导</button><button type="button" class="ov-chip" data-act="plan-preview">计划书只读预览</button></div></div><section class="rt-box">${sectionHead('', '路线进度')}<div class="spec-list">${(plan?.streams?.length ? plan.streams : (s.streams ?? [])).map((stream) => streamBar(s, stream.id, stream.label || stream.id)).join('') || '<p class="empty">暂无分路线资料。</p>'}</div></section><section class="rt-box">${sectionHead('', '波次安排')}<div class="plan-wave-list">${waves.map(([wave, raw]) => { const slot = typeof raw === 'string' ? { label: raw, summary: '' } : raw; return `<article><b>波次 ${esc(wave)} · ${esc(slot.label || slot.slot_id || '未命名')}</b><p>${clean(slot.summary || '')}</p></article>`; }).join('') || '<p class="empty">暂无波次安排。</p>'}</div></section><p class="empty">经验规则 ${rules} 条${drafts ? ` · 零样本草稿 ${drafts} 条已折叠，见策略页` : ''}</p></div>`;
 }
 
-const daysOf = (s: Snap, host: string): Day[] => host !== 'all' && Array.isArray(s.scorecard_by_host?.[host]) ? s.scorecard_by_host[host]! : s.scorecard_by_host?.all ?? s.scorecard ?? [];
+const daysOf = (s: Snap, host: string): Day[] => {
+  if (host === 'all') return s.scorecard_by_host?.all ?? s.scorecard ?? [];
+  const rows = s.scorecard_by_host?.[host];
+  return Array.isArray(rows) ? rows : [];
+};
 const selectedDay = (s: Snap, state: ScoreState): Day | undefined => { const days = daysOf(s, state.scoreHost); return days.find((day) => day.key === state.scoreKey) ?? days.find((day) => day.live) ?? days[days.length - 1]; };
 const finite = (value: unknown): value is number => typeof value === 'number' && Number.isFinite(value);
 function weighted(models: Model[], key: 'pass_k3' | 'net_intercept_rate' | 'avg_cost_usd'): number | null {
@@ -114,7 +147,8 @@ export function scoreHTML(s: Snap, rows: Row[], state: ScoreState): string {
   if (state.scoreMode === 'version' && raw.some((model) => !model.legacy) && !state.showLegacy) models = raw.filter((model) => !model.legacy);
   const bars = days.map((item) => `<button type="button" class="day-btn ${item.key === day?.key ? 'on' : ''}" data-act="day" data-key="${item.live ? 'live' : esc(item.key)}"><span class="day-val">${item.runs ? num(item.avg) : '—'}</span><span class="day-col"><span class="day-fill ${item.avg >= 90 ? 'tier-ok' : item.avg >= 75 ? 'tier-warn' : 'tier-err'}" style="height:${Math.max(8, clamp(item.avg))}%"></span></span><span class="day-lbl">${item.live ? '今日' : esc(item.label)}</span></button>`).join('');
   const hosts = s.scorecard_by_host ? [{ key: 'all', label: '全部' }, { key: 'local', label: '本机' }, ...Object.keys(s.scorecard_by_host).filter((key) => key !== 'all' && key !== 'local').map((key) => ({ key, label: key }))] : [];
-  return `${todayWorkloadHTML(s, rows, state.lang)}${hardStandardsHTML(day)}<div class="bench-top"><span>${day?.live ? '今日实时' : esc(day?.label || '7 日趋势')} · 样本 ${num0(day?.runs)} 次</span><b class="bench-avg">${day?.runs ? num(day.avg) : '—'}</b></div><div class="day-strip">${bars}</div><div class="filter-bar"><div class="seg-tabs">${hosts.map((host) => `<button type="button" class="seg-tab ${state.scoreHost === host.key ? 'on' : ''}" data-act="shost" data-host="${esc(host.key)}">${esc(host.label)}</button>`).join('')}</div></div><div class="filter-bar"><div class="seg-tabs"><button type="button" class="seg-tab ${state.scoreMode === 'version' ? 'on' : ''}" data-act="smode" data-mode="version">按版本</button><button type="button" class="seg-tab ${state.scoreMode === 'executor' ? 'on' : ''}" data-act="smode" data-mode="executor">按执行器汇总</button></div>${raw.some((model) => model.legacy) ? `<button type="button" class="text-link" data-act="legacy">${state.showLegacy ? '收起历史版本' : '展开历史版本'}</button>` : ''}</div><div class="score-list">${models.map((model) => modelRowHTML(model, state.openDims.has(model.id))).join('') || '<p class="empty">这一天还没有模型样本。</p>'}</div>`;
+  const empty = state.scoreHost !== 'all' && !days.some((item) => item.runs > 0) ? '该执行主机暂无样本' : '这一天还没有模型样本。';
+  return `${todayWorkloadHTML(s, rows, state.lang)}${hardStandardsHTML(day)}<div class="bench-top"><span>${day?.live ? '今日实时' : esc(day?.label || '7 日趋势')} · 样本 ${num0(day?.runs)} 次</span><b class="bench-avg">${day?.runs ? num(day.avg) : '—'}</b></div><div class="day-strip">${bars}</div><div class="filter-bar"><span class="host-filter-label">按执行主机</span><div class="seg-tabs">${hosts.map((host) => `<button type="button" class="seg-tab ${state.scoreHost === host.key ? 'on' : ''}" data-act="shost" data-host="${esc(host.key)}">${esc(host.label)}</button>`).join('')}</div></div><div class="filter-bar"><div class="seg-tabs"><button type="button" class="seg-tab ${state.scoreMode === 'version' ? 'on' : ''}" data-act="smode" data-mode="version">按版本</button><button type="button" class="seg-tab ${state.scoreMode === 'executor' ? 'on' : ''}" data-act="smode" data-mode="executor">按执行器汇总</button></div>${raw.some((model) => model.legacy) ? `<button type="button" class="text-link" data-act="legacy">${state.showLegacy ? '收起历史版本' : '展开历史版本'}</button>` : ''}</div><div class="score-list">${models.length && (state.scoreHost === 'all' || days.some((item) => item.runs > 0)) ? models.map((model) => modelRowHTML(model, state.openDims.has(model.id))).join('') : `<p class="empty">${empty}</p>`}</div>`;
 }
 
 function routePolicyHTML(s: Snap, list: string[], pin: string | null | undefined, busy: Snap['busy_executors'], tel: Snap['telemetry'], capPct: number): string {
@@ -124,9 +158,20 @@ function routePolicyHTML(s: Snap, list: string[], pin: string | null | undefined
     return `<div class="rc-row"><div class="rc-top"><span class="rc-rank ${index === 0 ? 'first' : ''}">${index + 1}</span><div class="rc-mid">${mark(id)}<span class="rc-name">${esc(id)}</span><span class="rc-tag">${id === pin ? '黄金插槽 · 会话置顶' : '动态路由候选'}</span></div><span class="rc-state ${live?.busy ? 'busy' : 'idle'}">${live?.busy ? `忙 · ${esc(live.ticket_id)} · ${elapsedHtml(live.elapsed_s, true)}` : '空闲'}</span></div>${used == null ? '' : `<div class="quota-row"><span>${num(used)}%</span><div class="q-track"><div class="q-fill ${used >= capPct ? 'hot' : ''}" style="width:${clamp(used)}%"></div></div><span>${esc(resetTxt(pool?.hours_to_reset))}</span></div>`}</div>`;
   }).join('') || '<p class="empty">尚未配置执行器。</p>';
 }
-export function policyHTML(s: Snap, rawCfgOpen: boolean, t: Translate): string {
+const tierLine = (label: string, ids?: string[]) => `<div class="spec-row"><span class="spec-k">${label}</span><span class="spec-v">${ids?.length ? ids.map(esc).join('、') : '未配置'}</span></div>`;
+const ruleStatus = (capsule: NonNullable<Snap['capsules']>[number]) => capsule.status === 'tripped' ? '已拦截' : capsule.status === 'stale' ? '已过期' : capsule.mode === 'enforce' ? '已生效' : '观察中';
+const ruleMode = (capsule: NonNullable<Snap['capsules']>[number]) => capsule.status === 'tripped' ? 'tripped' : capsule.status === 'stale' ? 'stale' : capsule.mode === 'enforce' ? 'enforce' : 'advisory';
+const ruleModeLabel = (capsule: NonNullable<Snap['capsules']>[number]) => capsule.status === 'tripped' ? 'tripped' : capsule.mode === 'enforce' ? 'enforce' : 'advisory';
+export function policyHTML(s: Snap, rawCfgOpen: boolean, t: Translate, showDrafts = false): string {
   const capPct = num0(s.routing?.soft_cap_pct, 80), coding = s.executors?.coding ?? [], review = s.executors?.review ?? [];
-  const slots = (s.slots ?? []).map((slot) => `<span class="ov-chip">${esc(slot.label)} · ${num0(slot.max_parallel, 1)} 并行</span>`).join('');
-  const capsules = (s.capsules ?? []).map((capsule) => `<article class="capsule-card"><b>${esc(capsule.capsule_id)}</b><p>${clean(capsule.summary)}</p></article>`).join('');
-  return `<section class="rt-box policy-tiers">${sectionHead('3-TIER ROUTING', '3 梯队路由', '<span>主力注水 → 溢位补位 → 压轴救场</span>')}<div class="route-list">${routePolicyHTML(s, coding, s.policy?.coding_pin, s.busy_executors, s.telemetry, capPct)}</div></section><section class="rt-box">${sectionHead('GOLDEN SLOTS', '黄金插槽清单')}<div class="ov-routes">${slots || '暂无插槽'}</div></section><section class="rt-box">${sectionHead('CAPSULES', '兵书残页摘要')}<div class="capsule-list">${capsules || '<p class="empty">暂无残页</p>'}</div></section><article class="paper-card"><div class="pol-hd"><h3>${esc(t('whoReviews'))}</h3><span class="pol-hint">严禁同族自审</span></div><div class="route-list">${routePolicyHTML(s, review, s.policy?.review_pin, s.busy_executors, s.telemetry, capPct)}</div></article><article class="paper-card"><div class="pol-hd"><h3>${esc(t('policyTitle'))}</h3></div><div class="spec-list"><div class="spec-row"><span class="spec-k">代码仓</span><span class="spec-v">${esc(TRACK[s.tracker_kind ?? 'auto'])}</span></div><div class="spec-row"><span class="spec-k">复核策略</span><span class="spec-v">${esc(MODE[s.workflow?.review_mode ?? 'single'])}</span></div><div class="spec-row"><span class="spec-k">自动合入</span><span class="spec-v">${s.auto_merge ? '全绿自动合入' : '等待人工确认'}</span></div><div class="spec-row"><span class="spec-k">自动清理</span><span class="spec-v">${s.gc_auto_delete ? '安全回收工作树' : '手动确认清理'}</span></div></div><button type="button" class="dim-toggle" data-act="rawcfg">${rawCfgOpen ? '收起原始配置 ▴' : '查看原始配置 ▸'}</button><div class="acc ${rawCfgOpen ? 'open' : ''}"><div class="acc-in"><pre class="raw-cfg">${esc(JSON.stringify({ workflow: s.workflow, routing: s.routing, policy: s.policy }, null, 2))}</pre></div></div></article>`;
+  const weight = typeof s.routing?.urgent_weight_exp === 'number' ? s.routing.urgent_weight_exp : 1;
+  const codingTiers = `<div class="spec-list">${tierLine('梯队一', s.executors?.coding_tiers?.tier1)}${tierLine('梯队二', s.executors?.coding_tiers?.tier2)}${tierLine('压轴', s.executors?.coding_tiers?.escalation)}<div class="spec-row"><span class="spec-k">权重</span><span class="spec-v">紧急指数 ${esc(String(weight))} · 软顶 ${capPct}%</span></div></div>`;
+  const reviewTiers = `<div class="spec-list">${tierLine('把关一', s.executors?.review_tiers?.tier1)}${tierLine('把关二', s.executors?.review_tiers?.tier2)}</div>`;
+  const slots = (s.slots ?? []).map((slot) => `<span class="ov-chip" title="编排模板">编排模板 · ${esc(slot.label)} · ${num0(slot.max_parallel, 1)} 并行</span>`).join('');
+  const capsules = s.capsules ?? [];
+  const draft = (capsule: (typeof capsules)[number]) => capsule.status === 'draft' && num0(capsule.verified_saves) === 0;
+  const visible = capsules.filter((capsule) => showDrafts || !draft(capsule));
+  const hidden = capsules.filter(draft).length;
+  const rules = visible.map((capsule) => `<article class="capsule-card" data-mode="${ruleMode(capsule)}"><b>${esc(capsule.title || capsule.summary || capsule.capsule_id)}</b><p>${esc(ruleStatus(capsule))} · ${ruleModeLabel(capsule)}</p></article>`).join('');
+  return `<article class="paper-card"><div class="pol-hd"><h3>${esc(t('whoCodes'))}</h3></div>${codingTiers}<div class="route-list">${routePolicyHTML(s, coding, s.policy?.coding_pin, s.busy_executors, s.telemetry, capPct)}</div></article><article class="paper-card"><div class="pol-hd"><h3>${esc(t('whoReviews'))}</h3><span class="pol-hint">严禁同族自审</span></div>${reviewTiers}<div class="route-list">${routePolicyHTML(s, review, s.policy?.review_pin, s.busy_executors, s.telemetry, capPct)}</div></article><section class="rt-box">${sectionHead('', '经验规则与护栏')}<div class="capsule-list">${rules || '<p class="empty">暂无经验规则</p>'}</div>${hidden ? `<button type="button" class="text-link" data-act="draft-caps">${showDrafts ? '折叠零样本草稿' : `展开零样本草稿 (${hidden})`}</button>` : ''}</section><article class="paper-card"><div class="pol-hd"><h3>${esc(t('policyTitle'))}</h3></div><div class="spec-list"><div class="spec-row"><span class="spec-k">代码仓</span><span class="spec-v">${esc(TRACK[s.tracker_kind ?? 'auto'])}</span></div><div class="spec-row"><span class="spec-k">复核策略</span><span class="spec-v">${esc(MODE[s.workflow?.review_mode ?? 'single'])}</span></div><div class="spec-row"><span class="spec-k">自动合入</span><span class="spec-v">${s.auto_merge ? '全绿自动合入' : '等待人工确认'}</span></div><div class="spec-row"><span class="spec-k">自动清理</span><span class="spec-v">${s.gc_auto_delete ? '安全回收工作树' : '手动确认清理'}</span></div></div><button type="button" class="dim-toggle" data-act="rawcfg">${rawCfgOpen ? '收起原始配置 ▴' : '查看原始配置 ▸'}</button><div class="acc ${rawCfgOpen ? 'open' : ''}"><div class="acc-in"><pre class="raw-cfg">${esc(JSON.stringify({ workflow: s.workflow, routing: s.routing, policy: s.policy }, null, 2))}</pre></div></div></article><section class="rt-box">${sectionHead('', '编排模板')}<div class="ov-routes">${slots || '暂无编排模板'}</div></section>`;
 }

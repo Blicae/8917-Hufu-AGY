@@ -7,7 +7,7 @@ import { openCtx, snapshot } from '../src/mcp-snapshot.ts';
 import type { DispatchRecord, TicketRecord } from '../src/types.ts';
 import { createPanorama, overviewControls, panoramaHTML } from '../src/ui/panorama.ts';
 import { boardHTML, canonExecBadge, isArchivedRow, overviewHTML, rowsOf, translate, visibleBulletinsOf, type Snap } from '../src/ui/views.ts';
-import { planHTML, policyHTML, runtimeHTML, scoreHTML } from '../src/ui/views-tabs.ts';
+import { planHTML, policyHTML, routeStagesHTML, runtimeHTML, scoreHTML } from '../src/ui/views-tabs.ts';
 import { copyLaunchCommand, createWizardState, launchCommand, wizardHTML } from '../src/ui/wizard.ts';
 
 const t = (key: string) => translate('zh', key);
@@ -82,7 +82,7 @@ test('overview shows workload totals and a safely linkable milestone binding', (
     plan: { goal: '面板修复', tracker_binding: { mode: 'bound_plan', milestone: '0.2.13', milestone_url: 'https://example.com/milestone/13?x=1&y=2' } },
   };
   const html = renderOverview(snap, null, true);
-  assert.match(html, /今日工作量.*已合 3.*外模派发 7.*Token 入 120 \/ 出 40/);
+  assert.match(html, /今日工作量.*已合 3.*模型调用 7.*Token 入 120 \/ 出 40/);
   assert.match(html, /data-act="link" data-url="https:\/\/example.com\/milestone\/13\?x=1&amp;y=2">GitHub · example\/panel · Milestone 0\.2\.13/);
   const binding = snap.plan!.tracker_binding!;
   assert.doesNotMatch(renderOverview(snap), /data-act="link"/);
@@ -107,7 +107,7 @@ test('legacy snapshots count today’s merged rows and deduplicate model dispatc
     bulletin_total: 350,
   };
   const rows = rowsOf(snap);
-  assert.match(renderOverview(snap), /今日工作量.*已合 1.*外模派发 2.*Token 入 70 \/ 出 20/);
+  assert.match(renderOverview(snap), /今日工作量.*已合 1.*模型调用 2.*Token 入 70 \/ 出 20/);
   assert.match(boardHTML(snap, rows, {
     lang: 'zh', t, boardTicket: null, boardView: 'digest', boardFilter: 'all', boardLimit: 40, showDone: false,
     openMs: new Set(), openStream: new Set(), feed: visibleBulletinsOf(snap, rows, false), emptyDigestMsg: '',
@@ -139,19 +139,25 @@ test('wide panorama and 428px sidebar share five read-only tabs and a surface sw
   for (const label of ['总览', '计划书', '战报', '评分', '策略']) assert.match(src, new RegExp(label));
 });
 
-test('runtime overview uses real ticket cells, COMBO, live monitors, slots and route stages', () => {
+test('runtime overview uses real ticket cells, live hosts and a separate route stage', () => {
   const snap: Snap = {
     flying: [{ id: 'T-RUN', title: '本机编码', state: 'running', host: 'local' }, { id: 'T-REV', title: '远端审校', state: 'reviewing', host: 'builder' }],
     done: [{ id: 'T-OK', title: '已合任务', state: 'merged', host: 'local' }],
     slots: [{ id: 'std-feature-dual', label: '标准特性双审', summary: '双审', review_mode: 'dual', max_parallel: 4, overflow_to_ssh: true }],
     telemetry: { source: 'builtin-orca', stale: false, checked_at: '2026-12-02T00:00:00Z', pools: { local: { pool: 'local', decision: 'ok', used_pct: 42, cap_pct: 80, hours_to_reset: 2 } } },
   };
-  const html = runtimeHTML(snap, rowsOf(snap), { lang: 'zh', openTasks: new Set(), taskDetailHTML: () => '', streamId: null });
-  for (const label of ['战果消除', 'COMBO', '实时在飞监视器', '算力集群', 'Orca', '路线推进']) assert.match(html, new RegExp(label));
+  const rows = rowsOf(snap);
+  const html = runtimeHTML(snap, rows, { lang: 'zh', openTasks: new Set(), taskDetailHTML: () => '', streamId: null });
+  const routes = routeStagesHTML(rows, null);
+  for (const label of ['任务进度', '运行中任务', '执行主机与并发', '外部额度池']) assert.match(html, new RegExp(label));
+  assert.doesNotMatch(html, /战果消除|COMBO|实时在飞监视器|算力集群|>Orca</);
   assert.match(html, /class="dual-grid host-local"/);
   assert.match(html, /class="dual-grid host-remote"/);
+  assert.match(html, /data-act="progress-ticket" data-id="T-RUN"/);
   assert.match(html, /data-act="detail" data-id="T-RUN"/);
-  assert.match(html, /data-act="ov-stream"/);
+  assert.doesNotMatch(html, /data-act="ov-stream"/);
+  assert.match(routes, /路线推进/);
+  assert.match(routes, /data-act="ov-stream"/);
 });
 
 test('panorama cards keep absolute wave coordinates and wide details live outside the hideable drawer', () => {
@@ -186,11 +192,11 @@ test('slot cards show configured capacity without copying one busy ticket into e
     ],
   };
   const html = runtimeHTML(snap, rowsOf(snap), { lang: 'zh', openTasks: new Set(), taskDetailHTML: () => '', streamId: null });
-  assert.equal((html.match(/<article class="capacity-slot"/g) ?? []).length, 2);
+  assert.equal((html.match(/class="capacity-slot/g) ?? []).length, 1);
   assert.equal((html.match(/busy-loc/g) ?? []).length, 1);
-  assert.doesNotMatch(html, /1\/4 槽|1\/2 槽/);
-  assert.match(html, /并行上限 4|容量 4 槽/);
-  assert.match(html, /并行上限 2|容量 2 槽/);
+  assert.doesNotMatch(html, /1\/4 槽|1\/2 槽|插槽甲|插槽乙|并行上限 4|容量 4 槽/);
+  assert.match(html, /执行主机与并发/);
+  assert.match(html, /在飞 1/);
 });
 
 test('route policy never infers rescue tiers from list position or a session pin', () => {
@@ -228,8 +234,8 @@ test('30-second wizard is button-only and copies a command derived from slots, c
   state.pool = 'local';
   const html = wizardHTML(snap, state);
   assert.match(html, /30 秒三步发车/);
-  assert.match(html, /① 选业务黄金插槽/);
-  assert.match(html, /② 勾兵书残页/);
+  assert.match(html, /① 选编排模板/);
+  assert.match(html, /② 经验规则摘要/);
   assert.match(html, /③ 选本机或远端算力池/);
   assert.match(html, /<button[^>]+data-act="wizard-copy"[^>]*>一键复制立项口令<\/button>/);
   assert.doesNotMatch(html, /<(?:input|select|textarea)\b/i);
@@ -364,10 +370,12 @@ test('capsule digests use validated active and draft patches without exposing ke
   tripped.fitness.false_alarms = 10;
   fsWrite(path.join(rootDir, 'cap-tripped.json'), tripped);
   const digests = snapshot(c).capsules;
-  assert.deepEqual(digests.map((row) => row.capsule_id).sort(), ['cap-active', 'cap-draft']);
+  assert.deepEqual(digests.map((row) => row.capsule_id).sort(), ['cap-active', 'cap-draft', 'cap-stale', 'cap-tripped']);
   assert.equal(digests.find((row) => row.capsule_id === 'cap-active')?.summary, '有效编码摘要');
   assert.equal(digests.find((row) => row.capsule_id === 'cap-draft')?.summary, '有效草稿摘要');
-  assert.doesNotMatch(JSON.stringify(digests), /attestation-key|must-not-appear|cap-stale|cap-tripped/);
+  assert.equal(digests.find((row) => row.capsule_id === 'cap-stale')?.status, 'stale');
+  assert.equal(digests.find((row) => row.capsule_id === 'cap-tripped')?.status, 'tripped');
+  assert.doesNotMatch(JSON.stringify(digests), /attestation-key|must-not-appear/);
 });
 
 test('a new ticket does not leak a bare author family into the executor field', (t) => {

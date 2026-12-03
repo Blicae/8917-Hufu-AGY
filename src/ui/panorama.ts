@@ -1,4 +1,4 @@
-import { ACTIVE, HOLD, HOT, esc, mark, num0, stLabel, taskEffectsHTML, taskVisualClass, type Lang, type Row, type Snap, type Stream } from './views.ts';
+import { ACTIVE, HOLD, HOT, esc, mark, num0, planMemberIds, stLabel, taskEffectsHTML, taskVisualClass, type Lang, type Row, type Snap, type Stream } from './views.ts';
 
 export function streamsOf(s: Snap, rows: Row[]): Stream[] {
   const streams = new Map<string, Stream>();
@@ -23,14 +23,13 @@ export function streamsOf(s: Snap, rows: Row[]): Stream[] {
   });
 }
 
-export function overviewControls(mode: 'list' | 'panorama', streams: Stream[], selected: string | null, lang: Lang, tall = false): string {
+export function overviewControls(mode: 'list' | 'panorama', streams: Stream[], selected: string | null, lang: Lang, tall = false, showHistory = false, historyN = 0): string {
   const text = (zh: string, en: string) => lang === 'zh' ? zh : en;
   const route = (label: string, id: string | null) => `<button type="button" class="ov-chip route-capsule" data-act="ov-stream"${id === null ? '' : ` data-stream="${esc(id)}" data-pan-focus="${esc(id)}"`} aria-pressed="${selected === id}">${esc(label)}</button>`;
+  const history = `<button type="button" class="ov-chip" data-act="pan-history" aria-pressed="${showHistory}">${showHistory ? text('仅看当前计划', 'Current plan only') : text(`显示历史 ${historyN} 票`, `Show ${historyN} older tickets`)}</button>`;
   const toolbar = mode === 'panorama' ? `<div class="pan-toolbar"><span>${text('拖动画布平移 · 滚轮缩放 · 悬停推镜', 'Drag to pan · Scroll to zoom · Hover to focus')}</span><button type="button" class="ov-chip" data-act="pan-fit">${text('全览适应', 'Fit all')}</button><button type="button" class="ov-chip" data-act="pan-focus-active">${text('聚焦活跃波', 'Focus active wave')}</button><button type="button" class="ov-chip" data-act="pan-zoom-out" aria-label="缩小">－</button><button type="button" class="ov-chip" data-act="pan-zoom-in" aria-label="放大">＋</button><button type="button" class="ov-chip" data-act="pan-tall" aria-pressed="${tall}">${tall ? text('标准高度', 'Standard height') : text('加高画布', 'Taller canvas')}</button></div>` : '';
   return `<div class="ov-controls"><div class="ov-modes" role="group" aria-label="${text('总览视图', 'Overview view')}">${(['list', 'panorama'] as const).map((key) =>
-    `<button type="button" class="ov-chip" data-act="ov-mode" data-mode="${key}" aria-pressed="${mode === key}">${key === 'list' ? text('列表', 'List') : text('全景沙盘', 'Panorama')}</button>`).join('')}</div>${streams.length > 1
-    ? `<div class="ov-routes" role="group" aria-label="${text('筛选路线', 'Filter streams')}">${route(text('全部路线', 'All streams'), null)}${streams.map((s) => route(`${s.label} ${s.merged ?? 0}/${s.total ?? 0}`, s.id)).join('')}</div>`
-    : ''}${toolbar}</div>`;
+    `<button type="button" class="ov-chip" data-act="ov-mode" data-mode="${key}" aria-pressed="${mode === key}">${key === 'list' ? text('列表', 'List') : text('全景沙盘', 'Panorama')}</button>`).join('')}</div>${history}<div class="ov-routes" role="group" aria-label="${text('筛选路线', 'Filter streams')}">${route(text('全部路线', 'All streams'), null)}${streams.map((s) => route(`${s.label} ${s.merged ?? 0}/${s.total ?? 0}`, s.id)).join('')}</div>${toolbar}</div>`;
 }
 
 const byWave = (a: Row, b: Row) => a.wave - b.wave || a.id.localeCompare(b.id);
@@ -94,7 +93,13 @@ function topology(rows: Row[]) {
   return { ordered, rank, next };
 }
 
-export function panoramaHTML(s: Snap, rows: Row[], streams: Stream[], streamId: string | null, selectedId: string | undefined, lang: Lang, tall = false): string {
+export function panoramaHTML(s: Snap, rows: Row[], streams: Stream[], streamId: string | null, selectedId: string | undefined, lang: Lang, tall = false, showHistory = false): string {
+  const ids = planMemberIds(s);
+  if (!showHistory && ids) {
+    rows = rows.filter((row) => ids.has(row.id));
+    const keep = new Set([...rows.map((row) => row.streamId), ...(s.plan?.streams ?? []).map((stream) => stream.id)]);
+    streams = streams.filter((stream) => keep.has(stream.id));
+  }
   const text = (zh: string, en: string) => lang === 'zh' ? zh : en;
   const { ordered, rank, next } = topology(rows);
   const shown = streams.filter((stream) => streamId === null || stream.id === streamId);
@@ -115,7 +120,7 @@ export function panoramaHTML(s: Snap, rows: Row[], streams: Stream[], streamId: 
   }
   const targetX = Math.max(nextX, FIRST_X + STEP_X) + 2;
   let top = 46;
-  const points = new Map<string, Point>(), nodes: string[] = [], chassis: string[] = [];
+  const points = new Map<string, Point>(), nodes: string[] = [];
   const lanes = shown.map((stream) => {
     const heights = new Map<number, number>();
     let stacks = 1;
@@ -126,16 +131,9 @@ export function panoramaHTML(s: Snap, rows: Row[], streams: Stream[], streamId: 
       stacks = Math.max(stacks, i + 1);
       const point = { x, y: top + 36 + i * STEP_Y, w: CARD_W, h: CARD_H };
       points.set(r.id, point);
-      nodes.push(`<button type="button" class="pan-node ${edgeTone(r)} ${taskVisualClass(r)}" style="${box(point)}" data-act="pan-ticket" data-id="${esc(r.id)}" data-stream="${esc(r.streamId)}" aria-expanded="${r.id === selectedId}" title="${esc(r.title)}">${taskEffectsHTML(r)}<span class="pan-node-top"><code class="tk-id">${esc(r.id)}</code><span aria-label="${esc(r.executor)}" role="img" title="${esc(r.executor)}">${mark(r.executor)}</span></span><strong>${esc(r.title)}</strong><span class="pan-status">${esc(stLabel(r.state, lang))}${r.blockedBy.length ? ` · ${text('上游阻塞', 'Blocked')}` : ''}</span></button>`);
+      nodes.push(`<button type="button" class="pan-node ${edgeTone(r)} ${taskVisualClass(r)}" style="${box(point)}" data-act="pan-ticket" data-id="${esc(r.id)}" data-stream="${esc(r.streamId)}" data-wave="${esc(r.wave)}" aria-expanded="${r.id === selectedId}" title="${esc(r.title)}">${taskEffectsHTML(r)}<span class="pan-node-top"><code class="tk-id">${esc(r.id)}</code><span class="pan-wave-tag">W${esc(r.wave)}</span><span aria-label="${esc(r.executor)}" role="img" title="${esc(r.executor)}">${mark(r.executor)}</span></span><strong>${esc(r.title)}</strong><span class="pan-status">${esc(stLabel(r.state, lang))}${r.blockedBy.length ? ` · ${text('上游阻塞', 'Blocked')}` : ''}</span></button>`);
     }
     const lane = { x: FIRST_X - 38, y: top - 14, w: targetX - FIRST_X + 50, h: 70 + stacks * STEP_Y };
-    for (const wave of [...new Set((grouped.get(stream.id) ?? []).map((r) => r.wave))]) {
-      const cards = (grouped.get(stream.id) ?? []).filter((r) => r.wave === wave).map((r) => points.get(r.id)!).filter(Boolean);
-      if (!cards.length) continue;
-      const x = Math.min(...cards.map((card) => card.x)) - 12, y = Math.min(...cards.map((card) => card.y)) - 25;
-      const right = Math.max(...cards.map((card) => card.x + card.w)) + 12, bottom = Math.max(...cards.map((card) => card.y + card.h)) + 12;
-      chassis.push(`<div class="pan-chassis" style="left:${x}px;top:${y}px;width:${right - x}px;height:${bottom - y}px"><span>波次 ${esc(wave)} · ${cards.length} 票</span></div>`);
-    }
     top += lane.h + 18;
     const label = `${stream.merged ?? 0}/${stream.total ?? 0} ${text('已合入', 'merged')}`;
     return `<div class="pan-lane pan-zone" data-stream="${esc(stream.id)}" style="${box(lane)}"><span title="${esc(stream.label)}">${esc(stream.label)}</span><small>${esc(label)}${stream.active ? ` · ${esc(stream.active)} ${text('推进中', 'active')}` : ''}</small></div>`;
@@ -163,13 +161,12 @@ export function panoramaHTML(s: Snap, rows: Row[], streams: Stream[], streamId: 
     }
   }
   if (!points.size) edges.push(edge(source, sink, 'idle'));
-  const waves = [...columns].map(([wave, x]) => `<span class="pan-wave" style="left:${x}px">${text('波次', 'Wave')} ${esc(wave)}</span>`).join('');
-  const goal = s.plan?.goal || s.plan?.campaign_id || s.repo || text('当前计划', 'Current plan');
+  const goal = s.plan?.goal || s.plan?.campaign_id || text('当前计划', 'Current plan');
   const branch = s.target_branch || rows.find((r) => r.target)?.target || 'main';
   const empty = !points.size ? `<p class="pan-empty" style="top:${source.y - 7}px">${text('工单出现后，将沿路线流向合流口。', 'Tickets will flow along their streams as they arrive.')}</p>` : '';
   return `<section class="panorama${tall ? ' tall' : ''}">
 <div class="pan-viewport" role="region" aria-label="${text('多路合流全景沙盘', 'Stream panorama')}"><div class="pan-stage" style="width:${width}px;height:${height}px">
-${lanes.join('')}${chassis.join('')}<svg class="pan-ink" viewBox="0 0 ${width} ${height}" aria-hidden="true">${edges.join('')}</svg>${waves}${nodes.join('')}${empty}
+${lanes.join('')}<svg class="pan-ink" viewBox="0 0 ${width} ${height}" aria-hidden="true">${edges.join('')}</svg>${nodes.join('')}${empty}
 <div class="pan-anchor pan-source" style="${box(source)}" title="${esc(goal)}"><small>${text('计划源头', 'Plan')}</small><strong>${esc(goal)}</strong></div>
 <div class="pan-anchor pan-target" style="${box(sink)}" title="${esc(branch)}"><small>${text('合流', 'Merge into')}</small><code>${esc(branch)}</code></div>
 </div></div></section>`;
