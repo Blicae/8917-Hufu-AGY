@@ -75,6 +75,15 @@
       "type": "array",
       "items": { "type": "string" }
     },
+    "sharedDepPaths": {
+      "type": "array",
+      "description": "仓库内共享依赖目录的相对路径。拒绝绝对路径、.. 与 .git。",
+      "items": {
+        "type": "string",
+        "minLength": 1,
+        "pattern": "^(?:(?!\\.git$)(?!\\.\\.$)(?!\\.$)[^/\\\\]+)(?:/(?:(?!\\.git$)(?!\\.\\.$)(?!\\.$)[^/\\\\]+))*$"
+      }
+    },
     "tracker": {
       "type": "object",
       "additionalProperties": false,
@@ -204,6 +213,7 @@
         },
         "worktrees_root": { "type": "string" },
         "admission": { "$ref": "#/$defs/admission" },
+        "shared_dep_paths": { "$ref": "#/$defs/sharedDepPaths" },
         "orca_command": { "type": "string" },
         "quota_snapshot_path": { "type": "string" }
       }
@@ -237,7 +247,8 @@
         },
         "admission": { "$ref": "#/$defs/admission" },
         "coding_tiers": { "$ref": "#/$defs/codingTiers" },
-        "review_tiers": { "$ref": "#/$defs/reviewTiers" }
+        "review_tiers": { "$ref": "#/$defs/reviewTiers" },
+        "shared_dep_paths": { "$ref": "#/$defs/sharedDepPaths" }
       }
     },
     "workflow": {

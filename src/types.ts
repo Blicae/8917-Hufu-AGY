@@ -274,6 +274,8 @@ export interface SshHostSpec {
   thinking?: string; timeout_ms?: number; env_passthrough?: string[]; env?: Record<string, string>;
   worktrees_root?: string; admission?: AdmissionConfig;
   orca_command?: string; quota_snapshot_path?: string;
+  /** 仓库内共享依赖目录（相对路径）。与自动发现的 `node_modules` / `.venv` 合并。 */
+  shared_dep_paths?: string[];
 }
 export interface RoutingConfig { strategy: 'static' | 'telemetry_aware'; soft_cap_pct: number; urgent_weight_exp: number; on_all_capped: 'freeze' | 'fallback_lowest'; stale_policy: 'ignore' | 'strict'; epsilon?: number }
 export interface ConfigMeta {
@@ -284,7 +286,7 @@ export interface GcConfig { auto_delete: boolean; allowed_ignored_dirs: string[]
 export interface WorkspaceSummary { id: string; name: string; target_branch?: string; active: number; attention: number; ready: number; current: boolean }
 export interface HufuConfig {
   schema_version: 1; tracker: { kind: TrackerKind; cli: string; project: string; target_branch: string };
-  runner: { command: string; args: string[]; target_host: string; hosts?: string[]; local_fallback?: boolean; worktrees_root?: string; coding_executors: string[]; review_executors: string[]; executors?: Record<string, ExecutorSpec>; ssh_hosts?: Record<string, SshHostSpec>; families?: Record<string, string>; admission?: AdmissionConfig; coding_tiers?: CodingTierMap; review_tiers?: ReviewTierMap };
+  runner: { command: string; args: string[]; target_host: string; hosts?: string[]; local_fallback?: boolean; worktrees_root?: string; coding_executors: string[]; review_executors: string[]; executors?: Record<string, ExecutorSpec>; ssh_hosts?: Record<string, SshHostSpec>; families?: Record<string, string>; admission?: AdmissionConfig; coding_tiers?: CodingTierMap; review_tiers?: ReviewTierMap; shared_dep_paths?: string[] };
   workflow?: WorkflowConfig; routing?: RoutingConfig; telemetry?: TelemetryConfig;
   display?: { counsel_active?: boolean; terms?: Partial<DisplayTerms> };
   budgets: { max_start_fails: number; max_review_fails: number; max_hops: number };

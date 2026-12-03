@@ -6,11 +6,12 @@ import { fileURLToPath } from 'node:url';
 import { redactInlineDiff } from './env.ts';
 import { addModelFlag, compactRunnerSignatures, diffCap, envJson, executorPreset, formatInlinePrompt, launchedModel, parseVerdict, quotaFromStderrTail, readJson, redactRunnerText, resolvedThinking, runnerResultSummary, textField, thinkingFromArgs, writeJsonAtomic } from './runner-shared.ts';
 import { extractCliUsage } from './token-ledger.ts';
+import { normalizeSharedDepList } from './shared-deps.ts';
 import { resolveExecutorFamily, type DispatchObservation, type ExecutorSpec, type SshHostSpec } from './types.ts';
 export { quotaFromStderrTail } from './runner-shared.ts';
 
 export type SshExecFn = (bin: string, args: string[], opts: { stdinText?: string; timeoutMs?: number }) => Promise<{ code: number | null; stdout: string; stderr: string; timedOut?: boolean; errCode?: string }>;
-export interface SshRunnerEnv { executors?: Record<string, ExecutorSpec>; families?: Record<string, string>; sshHosts?: Record<string, SshHostSpec> }
+export interface SshRunnerEnv { executors?: Record<string, ExecutorSpec>; families?: Record<string, string>; sshHosts?: Record<string, SshHostSpec>; sharedDepPaths?: string[] }
 export interface RemoteRawResult {
   hufu_raw_result?: boolean; dispatch_id?: string; stdout?: string; stdout_full?: string; stderr?: string; combined?: string; head_sha?: string | null;
   cancelled?: boolean; timed_out?: boolean; still_alive?: boolean; spawn_error?: string | null; exit_code?: number | null;
@@ -173,11 +174,14 @@ export async function runSshOp(op: string, req: Record<string, any>, runnerEnv: 
     const cPath = String(req.context_path ?? '');
     if (cPath) { try { contextText = fs.readFileSync(cPath, 'utf8'); } catch (e) { return failBeforeStart(`failed to read context: ${(e as Error).message}`); } }
   }
+  const depOp = op === 'ensure-worktree' || op === 'verify-patch';
+  const sharedDeps = depOp ? normalizeSharedDepList([...(runnerEnv.sharedDepPaths ?? []), ...(hostCfg.shared_dep_paths ?? [])]) : undefined;
   const minHostCfg: Record<string, unknown> = {
     ...(hostCfg.runs_dir ? { runs_dir: hostCfg.runs_dir } : {}),
     ...(hostCfg.repo_dir ? { repo_dir: hostCfg.repo_dir } : {}),
     ...(typeof hostCfg.timeout_ms === 'number' ? { timeout_ms: hostCfg.timeout_ms } : {}),
-    ...((op === 'ensure-worktree' || op === 'verify-patch') && hostCfg.worktrees_root ? { worktrees_root: hostCfg.worktrees_root } : {}),
+    ...(depOp && hostCfg.worktrees_root ? { worktrees_root: hostCfg.worktrees_root } : {}),
+    ...(sharedDeps ? { shared_dep_paths: sharedDeps } : {}),
     ...(op === 'verify-patch' && hostCfg.env && Object.keys(hostCfg.env).length ? { env: hostCfg.env } : {}),
   };
   const call = (payload: Record<string, unknown>, timeoutMs: number) => execFn('ssh', sshArgsFor(hostCfg, sshTarget), { stdinText: JSON.stringify(payload), timeoutMs });
@@ -252,7 +256,7 @@ if (isMain || process.argv[1]?.endsWith('ssh-runner.mjs') || process.argv[1]?.en
   const req = idx >= 0 && argv[idx + 1] ? readJson<Record<string, any>>(argv[idx + 1]!) : null;
   if (!op || !req) { process.stderr.write('usage: ssh-runner <op> --request <file>\n'); process.exitCode = 1; }
   else {
-    const envCfg: SshRunnerEnv = { executors: envJson('HUFU_RUNNER_EXECUTORS_JSON'), families: envJson('HUFU_RUNNER_FAMILIES_JSON'), sshHosts: envJson('HUFU_SSH_HOSTS_JSON') };
+    const envCfg: SshRunnerEnv = { executors: envJson('HUFU_RUNNER_EXECUTORS_JSON'), families: envJson('HUFU_RUNNER_FAMILIES_JSON'), sshHosts: envJson('HUFU_SSH_HOSTS_JSON'), sharedDepPaths: envJson('HUFU_SHARED_DEP_PATHS_JSON') };
     void runSshOp(op, req, envCfg).then(({ code, out }) => { process.stdout.write(JSON.stringify(out)); process.exitCode = code; });
   }
 }

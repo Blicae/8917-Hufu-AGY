@@ -60,14 +60,16 @@ export function decideCardAction(store: HufuStore, cardId: string, decision: str
   const isMergeConflict = Boolean(meta && /^card:.+:merge_conflict:\d+$/.test(cardId));
   const isGateCap = Boolean(meta && /^card:.+:gate_cap:\d+$/.test(cardId));
   const isCleanCommit = Boolean(meta && /^card:.+:clean_commit:\d+$/.test(cardId));
+  const isVerifyInfra = Boolean(meta && /^card:.+:verify_infra:\d+$/.test(cardId));
   const retryRevCap = decision === 'retry_review' || decision === 'retry_impl';
   if (isRevCap && !retryRevCap && decision !== 'approve_override' && decision !== 'stop') return { ok: false, err: 'review_cap card requires approve_override, retry_impl, retry_review, or stop' };
   if (isRevStuck && decision !== 'retry_review' && decision !== 'stop') return { ok: false, err: 'review_stuck card requires retry_review or stop' };
   if (isCleanOrConflict && decision !== 'retry_impl' && decision !== 'stop') return { ok: false, err: 'card requires retry_impl or stop' };
+  if (isVerifyInfra && decision !== 'retry_verify' && decision !== 'retry_impl' && decision !== 'stop') return { ok: false, err: 'verify_infra card requires retry_verify, retry_impl, or stop' };
   const curTicket = meta ? store.getTicket(meta.ticket_id) : undefined;
   if (curTicket?.state === 'cancel_uncertain' && meta?.kind !== 'cancel_uncertain') return { ok: false, err: 'ticket locked in cancel_uncertain; decide cancel_uncertain card first' };
-  if ((isRevCap || isRevStuck || isCleanOrConflict) && meta?.decision == null && curTicket?.state !== 'waiting_human') return { ok: false, err: 'ticket is not waiting_human' };
-  if ((isGateCap || isCleanCommit) && meta && store.hasInflight(meta.ticket_id)) return { ok: false, err: 'dispatch still inflight; retry shortly' };
+  if ((isRevCap || isRevStuck || isCleanOrConflict || isVerifyInfra) && meta?.decision == null && curTicket?.state !== 'waiting_human') return { ok: false, err: 'ticket is not waiting_human' };
+  if ((isGateCap || isCleanCommit || isVerifyInfra) && meta && store.hasInflight(meta.ticket_id)) return { ok: false, err: 'dispatch still inflight; retry shortly' };
   if (meta?.kind === 'cancel_uncertain') {
     const inFly = (store.db.prepare(`SELECT COUNT(*) c FROM dispatches WHERE ticket_id=? AND finished_at IS NULL`).get(meta.ticket_id) as { c: number | bigint }).c;
     if (Number(inFly) > 0) return { ok: false, err: 'sibling cancel in progress; retry shortly' };
@@ -80,11 +82,11 @@ export function decideCardAction(store: HufuStore, cardId: string, decision: str
     const revFly = (store.db.prepare(`SELECT COUNT(*) c FROM dispatches WHERE ticket_id=? AND role='review' AND finished_at IS NULL`).get(meta.ticket_id) as { c: number | bigint }).c;
     if (Number(revFly) > 0) return { ok: false, err: 'sibling review cancel in progress; retry shortly' };
   }
-  if (isCleanOrConflict && meta && decision === 'retry_impl' && curTicket && curTicket.hops >= Math.max(1, maxHops)) return { ok: false, err: 'max_hops budget exhausted; choose stop' };
+  if ((isCleanOrConflict || isVerifyInfra) && meta && decision === 'retry_impl' && curTicket && curTicket.hops >= Math.max(1, maxHops)) return { ok: false, err: 'max_hops budget exhausted; choose stop' };
   const ok = store.decideCard(cardId, decision, () => {
     const t = meta ? store.getTicket(meta.ticket_id) : undefined;
     if (!t || (meta?.kind !== 'cancel_uncertain' && t.state === 'cancel_uncertain')) return false;
-    if (isRevCap || isRevStuck || isCleanOrConflict) stopEscalationArbitration(store, t.id, `card decided: ${decision}`);
+    if (isRevCap || isRevStuck || isCleanOrConflict || isVerifyInfra) stopEscalationArbitration(store, t.id, `card decided: ${decision}`);
     if (isRevCap) {
       const revFly = (store.db.prepare(`SELECT COUNT(*) c FROM dispatches WHERE ticket_id=? AND role='review' AND finished_at IS NULL`).get(t.id) as { c: number | bigint }).c;
       if (Number(revFly) > 0 || t.state !== 'waiting_human' || (retryRevCap && t.hops >= Math.max(1, maxHops))) return false;
@@ -134,6 +136,21 @@ export function decideCardAction(store: HufuStore, cardId: string, decision: str
       } else if (!isGateCap && !arr.some((x) => typeof x === 'string' && x.startsWith('clean_commit_nudge:'))) {
         arr.push('clean_commit_nudge: 请检查 git status 并执行 git add / git commit 提交当前改动（如未完成请先补齐并验证）。');
       }
+      t.pending_input_json = withNote(t, JSON.stringify(arr)); t.state = 'queued'; store.saveTicket(t); store.audit(t.id, 'retry_impl', cardId);
+      return;
+    }
+    if (isVerifyInfra) {
+      if (t.state !== 'waiting_human' || store.hasInflight(t.id) || (decision === 'retry_impl' && t.hops >= Math.max(1, maxHops))) return false;
+      t.revision += 1;
+      if (decision === 'stop') { t.state = 'stopped'; store.saveTicket(t); store.audit(t.id, 'stop', 'card_stop', null, { card_id: cardId }); return; }
+      const arr = pendingLines(t.pending_input_json).filter((x) => !x.startsWith('verify_failed:'));
+      if (decision === 'retry_verify') {
+        t.pending_input_json = JSON.stringify(arr); t.state = 'queued'; store.saveTicket(t); store.audit(t.id, 'retry_verify', cardId);
+        return;
+      }
+      const body = (store.db.prepare('SELECT body FROM cards WHERE id=?').get(cardId) as { body?: string } | undefined)?.body ?? '';
+      const lead = body.split('\n').map((x) => x.trim()).find(Boolean) ?? '';
+      if (lead) arr.push(`verify_failed: ${lead}`);
       t.pending_input_json = withNote(t, JSON.stringify(arr)); t.state = 'queued'; store.saveTicket(t); store.audit(t.id, 'retry_impl', cardId);
       return;
     }

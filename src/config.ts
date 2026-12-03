@@ -2,6 +2,7 @@ import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { normalizeSharedDepList } from './shared-deps.ts';
 import { DEFAULT_ALLOWED_IGNORED_DIRS, isValidTrackerProject, normalizeFamilyName, normalizeVerifyCommands, type AdmissionConfig, type CodingTierMap, type DisplayTerms, type ExecutorSpec, type HandoffConfig, type HufuConfig, type NotifyMode, type ReviewMode, type ReviewTierMap, type SshHostSpec, type TelemetryConfig, type TrackerKind } from './types.ts';
 import { normFsPath, remoteHost, resolveWorkspace } from './workspace.ts';
 import { PRESETS } from './runner-shared.ts';
@@ -163,7 +164,7 @@ const sshHostsMap = (v: unknown): Record<string, SshHostSpec> | undefined => {
   for (const [k, val] of Object.entries(v)) {
     const key = k.trim();
     if (!key || !isObj(val)) continue;
-    const ex = execMap(val.executors, true), args = strArr(val.ssh_args), pass = strArr(val.env_passthrough), env = strRec(val.env), wtRoot = absDir(val.worktrees_root), admission = parseAdmission(val.admission);
+    const ex = execMap(val.executors, true), args = strArr(val.ssh_args), pass = strArr(val.env_passthrough), env = strRec(val.env), wtRoot = absDir(val.worktrees_root), admission = parseAdmission(val.admission), sharedDeps = normalizeSharedDepList(val.shared_dep_paths);
     const orcaCmd = safeStr(val.orca_command), quotaSnap = safeStr(val.quota_snapshot_path);
     out[key] = {
       ...(typeof val.ssh_host === 'string' && val.ssh_host.trim() ? { ssh_host: val.ssh_host.trim() } : {}), ...(args?.length ? { ssh_args: args } : {}),
@@ -173,7 +174,7 @@ const sshHostsMap = (v: unknown): Record<string, SshHostSpec> | undefined => {
       ...(typeof val.hard_timeout_ms === 'number' && Number.isFinite(val.hard_timeout_ms) && val.hard_timeout_ms >= 200 ? { hard_timeout_ms: Math.min(86_400_000, Math.floor(val.hard_timeout_ms)) } : {}),
       ...(typeof val.silence_ms === 'number' && Number.isFinite(val.silence_ms) && val.silence_ms >= 200 ? { silence_ms: Math.min(86_400_000, Math.floor(val.silence_ms)) } : {}),
       ...(typeof val.tail_grace_ms === 'number' && Number.isFinite(val.tail_grace_ms) && val.tail_grace_ms >= 200 ? { tail_grace_ms: Math.min(120_000, Math.floor(val.tail_grace_ms)) } : {}),
-      ...(pass?.length ? { env_passthrough: pass } : {}), ...(env ? { env } : {}), ...(wtRoot ? { worktrees_root: wtRoot } : {}), ...(admission ? { admission } : {}),
+      ...(pass?.length ? { env_passthrough: pass } : {}), ...(env ? { env } : {}), ...(wtRoot ? { worktrees_root: wtRoot } : {}), ...(admission ? { admission } : {}), ...(sharedDeps ? { shared_dep_paths: sharedDeps } : {}),
       ...(orcaCmd ? { orca_command: orcaCmd } : {}), ...(quotaSnap ? { quota_snapshot_path: quotaSnap } : {}),
     };
   }
@@ -518,7 +519,7 @@ function readConfig(cwd: string) {
     const dropped = userCoding.filter((name) => !have.has(name));
     if (dropped.length) warnings.push(`coding_executors_shadowed:dropped=${dropped.join(',')};effective=${effectiveCoding.join(',')}`);
   }
-  const worktreesRoot = absDir(merged.runner?.worktrees_root);
+  const worktreesRoot = absDir(merged.runner?.worktrees_root), sharedDeps = normalizeSharedDepList(merged.runner?.shared_dep_paths);
   const admission = parseAdmission(merged.runner?.admission);
   const autoFams: Record<string, string> = {};
   if (executors) {
@@ -561,7 +562,7 @@ function readConfig(cwd: string) {
         coding_executors: effectiveCoding, review_executors: revExecs,
         ...(executors ? { executors } : {}), ...(sshHosts ? { ssh_hosts: sshHosts } : {}),
         ...(codingTiers ? { coding_tiers: codingTiers } : {}), ...(reviewTiers ? { review_tiers: reviewTiers } : {}),
-        ...(families ? { families } : {}), ...(admission ? { admission } : {}),
+        ...(families ? { families } : {}), ...(admission ? { admission } : {}), ...(sharedDeps ? { shared_dep_paths: sharedDeps } : {}),
       },
       workflow: {
         review_mode: rMode, review_executors: revPool, auto_detect_skills: merged.workflow?.auto_detect_skills ?? true,
