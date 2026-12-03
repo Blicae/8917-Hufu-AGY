@@ -1,3 +1,4 @@
+// 本模块是 W2 独立纯函数契约层：生产派单/复核/合入接线归下游 T15-W3-WIRE，这里不读取实时授权、不执行 Shell。
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -126,11 +127,19 @@ const globRe = (glob: string): RegExp => new RegExp(`^${escapeRe(glob).replace(/
 const globHit = (globs: readonly string[], files: readonly string[]): boolean => globs.some((g) => files.some((f) => {
   try { return globRe(g).test(f.replace(/\\/g, '/')); } catch { return false; }
 }));
-/** 单次原生正则的输入上限：超长行按带重叠的定长窗口续扫，命中不会被超长行吞掉。 */
-const MAX_REGEX_LINE = 4096, REGEX_WINDOW_OVERLAP = 160;
-const lineHits = (re: RegExp, line: string): boolean => {
-  for (let at = 0; at < line.length; at += MAX_REGEX_LINE - REGEX_WINDOW_OVERLAP) if (re.test(line.slice(at, at + MAX_REGEX_LINE))) return true;
-  return false;
+/**
+ * 单行扫描结果：正常行按整行语义求值（不切片，`^`/`$` 始终对齐真实行首行尾）；
+ * 超过 4096 字符的行不求值、只标记，不短路同批其余行。
+ */
+const MAX_REGEX_LINE = 4096;
+interface LineScan { hit?: string; oversized: boolean }
+const scanLines = (re: RegExp, lines: readonly string[]): LineScan => {
+  let oversized = false;
+  for (const line of lines) {
+    if (line.length > MAX_REGEX_LINE) { oversized = true; continue; }
+    if (re.test(line)) return { hit: line, oversized };
+  }
+  return { oversized };
 };
 /** 只取新增行：`+++ ` 仅在 hunk 外（文件头）才丢弃，hunk 内以 `++ ` 开头的新增代码在 diff 中呈现为 `+++ `，必须保留。 */
 const addedLines = (diff: string): string[] => {
@@ -154,8 +163,9 @@ function matched(rule: GuardrailRule, context: GuardrailContext): Pick<Guardrail
     const re = safeGuardrailRegex(rule.regex);
     if (!re) return { action: 'unknown', reason: 'unsafe_regex' };
     const source = rule.predicate === 'diff_regex_forbid' ? addedLines(context.diff ?? '') : (context.verify_output ?? '').split(/\r?\n/);
-    const line = source.find((l) => lineHits(re, l));
-    return line === undefined ? { action: 'allow' } : { action: 'advise', reason: `forbidden_line:${line.slice(0, 160)}` };
+    const scan = scanLines(re, source);
+    if (scan.hit !== undefined) return { action: 'advise', reason: `forbidden_line:${scan.hit.slice(0, 160)}` };
+    return scan.oversized ? { action: 'unknown', reason: 'oversized_line' } : { action: 'allow' };
   }
   if (rule.predicate !== 'same_error_fingerprint_escalate') return { action: 'unknown', reason: 'unknown_predicate' };
   if (!context.error_text || context.revision === undefined) return { action: 'unknown', reason: 'error_revision_unavailable' };
@@ -203,7 +213,7 @@ export type GuardrailOutcomeEvidence = EvidenceIdentity & (
 /** 宿主记录的只读投影：`recordGuardrailOutcome` 以它核对证据确已落定且属于同一张票、同一 revision、同一 HEAD。 */
 export interface GuardrailEvidenceRecord {
   kind: GuardrailOutcomeEvidence['kind']; id: string; ticket_id: string; revision: number; head_sha: string; decided_at: string;
-  reviewer_family?: string; verdict?: 'pass' | 'fail'; decision?: 'approve';
+  reviewer_family?: string; author_family?: string; verdict?: 'pass' | 'fail'; decision?: 'approve';
 }
 export interface GuardrailOutcome {
   ticket_id: string; revision: number; head_sha: string; capsule_digest: string; gate_id: string;
@@ -225,11 +235,20 @@ const settledEvidence = (e: GuardrailOutcomeEvidence, o: GuardrailOutcome, now: 
     ? !!e.reviewer_family && !!e.author_family && e.reviewer_family !== e.author_family && (e.verdict === 'pass' || e.verdict === 'fail')
     : e.kind === 'approve_override' && !!e.actor && e.decision === 'approve';
 };
-/** 落定核验：宿主记录必须与证据同一派发/裁决卡、同一票、同一 revision、同一 HEAD、同一落定时间与同一结论，缺任一即拒。 */
+/**
+ * 落定核验：宿主记录必须与证据同一派发/裁决卡、同一票、同一 revision、同一 HEAD、同一落定时间与同一结论，缺任一即拒。
+ * 审查者与作者两个家族都以宿主记录为准，调用方申报的 `author_family` 不作为独立性依据。
+ */
 const confirmedEvidence = (e: GuardrailOutcomeEvidence, record: GuardrailEvidenceRecord | null): boolean => !!record
   && record.kind === e.kind && record.id === evidenceId(e) && record.ticket_id === e.ticket_id && record.revision === e.revision
   && record.head_sha === e.head_sha && record.decided_at === e.decided_at
-  && (e.kind === 'independent_review' ? record.verdict === e.verdict && record.reviewer_family === e.reviewer_family : record.decision === 'approve');
+  && (e.kind === 'independent_review'
+    ? record.verdict === e.verdict && record.reviewer_family === e.reviewer_family && record.author_family === e.author_family
+    : record.decision === 'approve');
+/** 归因一致性：`verified_save` 只由 `fail` 审查证实；`false_alarm` 由 `pass` 审查或人工放行证实。 */
+const outcomeSupported = (o: Pick<GuardrailOutcome, 'result' | 'evidence'>): boolean => o.evidence.kind === 'independent_review'
+  ? (o.result === 'verified_save') === (o.evidence.verdict === 'fail')
+  : o.result === 'false_alarm';
 
 function writeJsonAtomic(file: string, value: unknown): void {
   fs.mkdirSync(path.dirname(file), { recursive: true });
@@ -272,6 +291,7 @@ export function recordGuardrailOutcome(
   const now = (opts.now ?? new Date()).getTime();
   if (!settledEvidence(outcome.evidence, outcome, now)) throw new Error('guardrail outcome requires settled identity-bound independent review or human approve_override evidence');
   if (!opts.resolveEvidence || !confirmedEvidence(outcome.evidence, opts.resolveEvidence(outcome.evidence))) throw new Error('guardrail outcome evidence is not confirmed as decided by the host record');
+  if (!outcomeSupported(outcome)) throw new Error('guardrail outcome result is not supported by the settled evidence verdict');
   if (!Number.isInteger(outcome.revision) || outcome.revision < 1 || !/^[0-9a-f]{40}$/.test(outcome.head_sha)) throw new Error('invalid guardrail outcome identity');
   const dir = path.dirname(capsuleFile), ledgerFile = path.join(dir, 'guardrail-outcomes.json'), key = outcomeKey(outcome);
   return withOutcomeLock(path.join(dir, 'guardrail-outcomes.lock'), () => {
@@ -322,29 +342,36 @@ export interface GuardrailReplayRuleStats {
 }
 export interface GuardrailReplayResult { tickets: number; rules: GuardrailReplayRuleStats[]; promotable: boolean }
 
-/** 离线回放只调用同一组纯谓词，不读取实时授权，也不产生任何运行时副作用。
- * 统计口径固定为「单条规则 × 去重 ticket_id」：同一票的多个 revision 与同一票命中多条规则都只算一张票，晋升门槛逐条规则判定。 */
+/**
+ * 离线回放只调用同一组纯谓词，不读取实时授权，也不产生任何运行时副作用。
+ * 统计口径固定为「单条规则 × 单次 (ticket_id, revision, head_sha)」：预测与实际必须在同一次投递配对，
+ * 绝不跨 revision 拼接挽救；真实 TP 产生后再按规则对 ticket_id 去重计挽救与误报，FN 与 unknown 按投递次数计。
+ */
 export function replayGuardrails(records: readonly GuardrailReplayRecord[], rules: readonly GuardrailRule[]): GuardrailReplayResult {
   const stats = rules.map((rule): GuardrailReplayRuleStats => {
-    const tickets = new Map<string, { predicted: boolean; blocked: boolean; unknown: boolean }>();
+    const samples = new Map<string, { ticket_id: string; predicted: boolean; blocked: boolean; unknown: boolean }>();
     if (!validateGuardrailRule(rule)) {
       for (const r of records) {
         if (r.gate_id !== rule.gate_id || r.phase !== rule.phase) continue;
-        const decision = evaluateGuardrail(rule, r);
-        const t = tickets.get(r.ticket_id) ?? { predicted: false, blocked: false, unknown: false };
-        t.predicted ||= decision.action === 'advise' || decision.action === 'block';
-        t.blocked ||= r.actual === 'block';
-        t.unknown ||= decision.action === 'unknown' || r.actual === 'unknown';
-        tickets.set(r.ticket_id, t);
+        const key = JSON.stringify([r.ticket_id, r.revision, r.head_sha]);
+        const s = samples.get(key) ?? { ticket_id: r.ticket_id, predicted: false, blocked: false, unknown: false };
+        const action = evaluateGuardrail(rule, r).action;
+        s.predicted ||= action === 'advise' || action === 'block';
+        s.blocked ||= r.actual === 'block';
+        s.unknown ||= action === 'unknown' || r.actual === 'unknown';
+        samples.set(key, s);
       }
     }
-    const counts = { tp: 0, fp: 0, fn: 0, unknown: 0 };
-    for (const t of tickets.values()) {
-      if (t.unknown) counts.unknown++;
-      else if (t.predicted && t.blocked) counts.tp++;
-      else if (t.predicted) counts.fp++;
-      else if (t.blocked) counts.fn++;
+    const tickets = new Set([...samples.values()].map((s) => s.ticket_id));
+    const saved = new Set<string>(), alarmed = new Set<string>();
+    let fn = 0, unknown = 0;
+    for (const s of samples.values()) {
+      if (s.unknown) unknown++;
+      else if (s.predicted && s.blocked) saved.add(s.ticket_id);
+      else if (s.predicted) alarmed.add(s.ticket_id);
+      else if (s.blocked) fn++;
     }
+    const counts = { tp: saved.size, fp: alarmed.size, fn, unknown };
     const size = tickets.size, per = (n: number): number => size ? n * 100 / size : 0;
     const affinity = Math.round((counts.tp + 1) / (counts.tp + counts.fp + 2) * 1000) / 1000;
     return {

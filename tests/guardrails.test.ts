@@ -8,7 +8,7 @@ import { pathToFileURL } from 'node:url';
 import test from 'node:test';
 import { evaluateCapsuleAffinity, matchCapsules, readCapsule, saveCapsule, selectCapsules, type Capsule } from '../src/capsules.ts';
 import { attestCapsuleFitness, attestationMatches, capsuleContentDigest, generateCapsuleKeyPair, readCapsulePublicKey, verifyCapsulePayload } from '../src/capsules-crypto.ts';
-import { errorFingerprint, evaluateGuardrail, recordGuardrailOutcome, replayGuardrails, validateGuardrailRule, type GuardrailEvidenceRecord, type GuardrailOutcomeEvidence, type GuardrailReplayRecord, type GuardrailRule } from '../src/guardrails.ts';
+import { errorFingerprint, evaluateGuardrail, recordGuardrailOutcome, replayGuardrails, validateGuardrailRule, type GuardrailEvidenceRecord, type GuardrailOutcome, type GuardrailOutcomeEvidence,type GuardrailReplayRecord, type GuardrailRule } from '../src/guardrails.ts';
 
 const NOW = new Date('2026-12-03T00:00:00.000Z');
 const tmp = (): string => fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'hufu-guardrails-')));
@@ -76,12 +76,33 @@ test('unsafe regexes fail closed to advisory/unknown; valid rules scan only adde
   assert.equal(evaluateGuardrail(forbid('advisory'), { phase: 'pre_merge', diff: '-dangerous_call()\n+safe_call()' }).action, 'allow');
   assert.equal(evaluateGuardrail(forbid('advisory'), { phase: 'pre_merge', diff: '+++ b/dangerous_call()' }).action, 'allow');
   assert.equal(evaluateGuardrail(forbid('advisory'), { phase: 'pre_merge', diff: '+++dangerous_call()' }).action, 'advise');
-  // 超长行按重叠窗口续扫：第二个窗口里的明确命中不再被整条 `unknown` 吞掉。
-  assert.equal(evaluateGuardrail(forbid('advisory'), { phase: 'pre_merge', diff: `+${'a'.repeat(5000)}dangerous_call()` }).action, 'advise');
-  assert.equal(evaluateGuardrail(forbid('advisory'), { phase: 'pre_merge', diff: `+${'a'.repeat(5000)}` }).action, 'allow');
-  assert.equal(evaluateGuardrail({ ...forbid('advisory'), predicate: 'verify_output_regex_forbid' }, { phase: 'pre_merge', verify_output: `${'a'.repeat(9000)}\ndangerous_call()\n` }).action, 'advise');
+  // 超长行不求值也不短路：同批其余正常行命中照常拦截，全部正常行未命中且含超长行才记 unknown。
   const output = { ...forbid('advisory'), predicate: 'verify_output_regex_forbid' as const };
+  assert.equal(evaluateGuardrail(forbid('advisory'), { phase: 'pre_merge', diff: `+${'a'.repeat(5000)}dangerous_call()` }).action, 'unknown');
+  assert.equal(evaluateGuardrail(forbid('advisory'), { phase: 'pre_merge', diff: `+${'a'.repeat(5000)}` }).action, 'unknown');
+  assert.equal(evaluateGuardrail(forbid('advisory'), { phase: 'pre_merge', diff: `+${'a'.repeat(4096)}` }).action, 'allow');
+  assert.equal(evaluateGuardrail(output, { phase: 'pre_merge', verify_output: `${'a'.repeat(9000)}\ndangerous_call()\n` }).action, 'advise');
+  assert.equal(evaluateGuardrail(output, { phase: 'pre_merge', verify_output: `${'a'.repeat(9000)}\ndangerous_call()\n` }).reason, 'forbidden_line:dangerous_call()');
   assert.equal(evaluateGuardrail(output, { phase: 'pre_merge', verify_output: 'ok\ndangerous_call()\n' }).action, 'advise');
+});
+
+test('anchored regexes keep whole-line semantics: oversized lines neither fake a line start nor hide a span', () => {
+  const rule = (regex: string): GuardrailRule => ({ ...forbid('advisory'), predicate: 'verify_output_regex_forbid', regex });
+  const at = (regex: string, verify_output: string) => evaluateGuardrail(rule(regex), { phase: 'pre_merge', verify_output });
+  const long = `pad ${'a'.repeat(5000)} ERROR: late`;
+  // `^ERROR:` 只认真实行首：超长行中段的 ERROR 不是行首，不误停。
+  assert.equal(validateGuardrailRule(rule('^ERROR:')), null);
+  assert.equal(at('^ERROR:', long).action, 'unknown');
+  assert.equal(at('^ERROR:', `ERROR: now\n${long}`).action, 'advise');
+  assert.equal(at('^ERROR:', `ok ERROR: inline\nfine`).action, 'allow');
+  assert.equal(at('^ERROR:', `+${'a'.repeat(4000)} ERROR: late`).action, 'allow');
+  // `^BEGIN.*END$` 超长整行无法判定时既不误报也不放行，同批短行照常求值。
+  assert.equal(validateGuardrailRule(rule('^BEGIN.*END$')), null);
+  assert.equal(at('^BEGIN.*END$', `BEGIN ${'a'.repeat(6000)} END`).action, 'unknown');
+  assert.equal(at('^BEGIN.*END$', `BEGIN ${'a'.repeat(6000)} END\nBEGIN ok END`).action, 'advise');
+  assert.equal(at('^BEGIN.*END$', `BEGIN ok END\n${long}`).action, 'advise');
+  assert.equal(at('^BEGIN.*END$', `BEGIN short\n${long}`).action, 'unknown');
+  assert.equal(at('^BEGIN.*END$', `BEGIN ${'a'.repeat(4000)} END`).action, 'advise');
 });
 
 test('explicit repo+digest+mode authorization enables a signed enforce block and revocation unloads it', () => {
@@ -162,7 +183,7 @@ const hostRecord = (input: object): GuardrailEvidenceRecord => {
   return {
     kind: e.kind as GuardrailEvidenceRecord['kind'], id: String(e.review_dispatch_id ?? e.decided_card_id),
     ticket_id: e.ticket_id as string, revision: e.revision as number, head_sha: e.head_sha as string, decided_at: e.decided_at as string,
-    ...(e.kind === 'independent_review' ? { reviewer_family: e.reviewer_family as string, verdict: e.verdict as 'pass' | 'fail' } : { decision: 'approve' as const }),
+    ...(e.kind === 'independent_review' ? { reviewer_family: e.reviewer_family as string, author_family: e.author_family as string, verdict: e.verdict as 'pass' | 'fail' } : { decision: 'approve' as const }),
   };
 };
 const reviewEvidence = (base: { ticket_id: string; revision: number; head_sha: string }, extra: Record<string, unknown> = {}) => ({
@@ -216,6 +237,26 @@ test('outcome attribution accepts only settled evidence confirmed by the host re
   assert.throws(() => recordGuardrailOutcome(file, { ...base, result: 'verified_save', evidence }, { now: NOW } as never), /evidence/);
   assert.equal(readCapsule(file)!.fitness.verified_saves, 4);
 
+  // 作者家族以宿主记录为准：宿主记 reviewer 与作者同属 beta 时，证据自称 alpha 不能冒充异族审查。
+  const forged = reviewEvidence(base, { review_dispatch_id: 'dispatch-2' });
+  const sameFamilyHost = { ...hostRecord(forged), author_family: 'beta' };
+  assert.throws(() => recordGuardrailOutcome(file, { ...base, result: 'verified_save', evidence: forged }, { ...settled, resolveEvidence: () => sameFamilyHost }), /evidence/);
+  assert.throws(() => recordGuardrailOutcome(file, { ...base, result: 'verified_save', evidence: forged }, { ...settled, resolveEvidence: () => ({ ...hostRecord(forged), author_family: undefined }) }), /evidence/);
+  // 已落定的 pass 审查不能记挽救；fail 审查也不能记误报；人工放行只证实误报。
+  const inconsistent: Array<[GuardrailOutcome['result'], GuardrailOutcomeEvidence]> = [
+    ['verified_save', reviewEvidence(base, { review_dispatch_id: 'dispatch-3', verdict: 'pass' })],
+    ['false_alarm', reviewEvidence(base, { review_dispatch_id: 'dispatch-4' })],
+    ['verified_save', overrideEvidence(base)],
+  ];
+  for (const [result, e] of inconsistent) {
+    assert.throws(() => recordGuardrailOutcome(file, { ...base, result, evidence: e }, { ...settled, resolveEvidence: () => hostRecord(e) }), /not supported/);
+  }
+  assert.equal(readCapsule(file)!.fitness.verified_saves, 4);
+  assert.equal(readCapsule(file)!.fitness.false_alarms, 0);
+  const cleared = recordGuardrailOutcome(file, { ...base, revision: 3, head_sha: 'd'.repeat(40), result: 'false_alarm', evidence: reviewEvidence({ ...base, revision: 3, head_sha: 'd'.repeat(40) }, { review_dispatch_id: 'dispatch-5', verdict: 'pass' }) }, settled);
+  assert.equal(cleared.capsule.fitness.false_alarms, 1);
+  assert.equal(cleared.capsule.fitness.verified_saves, 4);
+
   const weakRule = forbid(), weak = capsule(weakRule, { verified_saves: 1, false_alarms: 2 });
   assert.equal(evaluateCapsuleAffinity(weak).tripped, false);
   const weakSigned = signed(weak, key.private_key), weakFile = path.join(root, 'weak.json');
@@ -263,9 +304,22 @@ test('offline replay scores each rule over distinct tickets: revisions and sibli
     hit('T1', { revision: 1, head_sha: 'a'.repeat(40) }), hit('T1', { revision: 2, head_sha: 'b'.repeat(40) }), hit('T1', { revision: 3, head_sha: 'c'.repeat(40) }),
   ]);
   assert.deepEqual([revisions.tickets, revisions.rules[0]!.tickets, revisions.rules[0]!.tp, revisions.rules[0]!.fp, revisions.rules[0]!.promotable], [1, 1, 1, 0, false]);
-  // 一票内任一 revision 命中且实际被拦记 TP；规则全程未命中但实际被拦记 FN。
-  const mixed = replay([rule], [hit('T1', { revision: 1, actual: 'allow' }), hit('T1', { revision: 2, diff: '+safe' })]);
-  assert.deepEqual([mixed.rules[0]!.tp, mixed.rules[0]!.fp, mixed.rules[0]!.fn], [1, 0, 0]);
+  // 跨 revision 错配：rev 1 命中但放行是 FP，rev 2 未命中却被拦是 FN，绝不拼成 TP。
+  const mismatch = replay([rule], [hit('T1', { revision: 1, head_sha: 'a'.repeat(40), actual: 'allow' }), hit('T1', { revision: 2, head_sha: 'b'.repeat(40), diff: '+safe' })]);
+  assert.deepEqual([mismatch.rules[0]!.tp, mismatch.rules[0]!.fp, mismatch.rules[0]!.fn], [0, 1, 1]);
+  assert.equal(mismatch.rules[0]!.promotable, false);
+  // 三张票各出现一次错配：没有任何同次命中与拦截，不能晋升。
+  const stitched = replay([rule], ['X1', 'X2', 'X3'].flatMap((id) => [
+    hit(id, { revision: 1, head_sha: '1'.repeat(40), actual: 'allow' }), hit(id, { revision: 2, head_sha: '2'.repeat(40), diff: '+safe' }),
+  ]));
+  assert.deepEqual([stitched.rules[0]!.tp, stitched.rules[0]!.fp, stitched.rules[0]!.fn, stitched.rules[0]!.promotable, stitched.promotable], [0, 3, 3, false, false]);
+  // 同一 (revision, head_sha) 内命中且实际被拦才是 TP；同次重复投递记录只算一次。
+  const sameDelivery = replay([rule], [hit('T1', { revision: 2, head_sha: 'b'.repeat(40) }), hit('T1', { revision: 2, head_sha: 'b'.repeat(40) })]);
+  assert.deepEqual([sameDelivery.rules[0]!.tp, sameDelivery.rules[0]!.fp, sameDelivery.rules[0]!.fn, sameDelivery.rules[0]!.tickets], [1, 0, 0, 1]);
+  // 同票另有 TP 不抵消错配：挽救与误报并存，仍不可晋升。
+  const both = replay([rule], [hit('T1', { revision: 1, head_sha: 'a'.repeat(40), actual: 'allow' }), hit('T1', { revision: 2, head_sha: 'b'.repeat(40) })]);
+  assert.deepEqual([both.rules[0]!.tp, both.rules[0]!.fp, both.rules[0]!.promotable], [1, 1, false]);
+  // 一票内全程未命中但实际被拦记 FN。
   assert.equal(replay([rule], [hit('T2', { diff: '+safe' })]).rules[0]!.fn, 1);
   // 三条规则各在同一张票上命中一次：每条规则都只有一次挽救，全局不可晋升。
   const rules = (['gate:a', 'gate:b', 'gate:c'] as const).map((gate_id) => ({ ...rule, gate_id }));
