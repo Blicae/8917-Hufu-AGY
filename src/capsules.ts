@@ -1,7 +1,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { attestCapsuleFitness, attestationMatches, capsulesRoot, ensureCapsuleKeyPair, recomputeEpochScore, redactText, scanAndRedactCapsule, type DsseEnvelope } from './capsules-crypto.ts';
+import { attestCapsuleFitness, attestationMatches, capsulesRoot, ensureCapsuleKeyPair, readCapsulePublicKey, recomputeEpochScore, redactText, scanAndRedactCapsule, type DsseEnvelope } from './capsules-crypto.ts';
 import type { GuardrailRule } from './guardrails.ts';
 
 /** 兵书残页：跨项目沉淀的「失败 → 修复」经验页。派单前纯代码确定性匹配注入，未命中零 Token 负担。 */
@@ -95,8 +95,8 @@ export function selectCapsules(q: CapsuleQuery): { capsules: Capsule[]; markdown
         if (isCapsuleStale(c, q.now, q.dep_major) || evaluateCapsuleAffinity(c).tripped || c.match.excludes.map(safeRegex).some((re) => re?.test(text))) continue;
         if (c.attestation) {
           if (!keyRoot) continue;
-          key ??= ensureCapsuleKeyPair(keyRoot).public_key;
-          if (!attestationMatches(c.attestation, key, c).ok) continue;
+          key ??= readCapsulePublicKey(keyRoot);
+          if (!key || !attestationMatches(c.attestation, key, c).ok) continue;
         }
         seen.add(c.capsule_id);
         const err = safeRegex(c.match.error_regex);
