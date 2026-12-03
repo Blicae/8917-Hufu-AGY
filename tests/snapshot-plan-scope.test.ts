@@ -5,7 +5,6 @@ import path from 'node:path';
 import { test } from 'node:test';
 import { openCtx, SERVER_VERSION, snapshot } from '../src/mcp-snapshot.ts';
 import { collectBuiltinOrcaTelemetry } from '../src/orca-telemetry.ts';
-import { isArchivedRow, overviewHTML, rowsOf, translate, type Snap } from '../src/ui/views.ts';
 import type { TicketRecord } from '../src/types.ts';
 
 const BASE = 'a'.repeat(40), SHA = (n: number) => String(n % 10).repeat(40);
@@ -32,11 +31,6 @@ function isolate(t: { after: (fn: () => void) => void }) {
   return c;
 }
 const STREAMS = [{ id: 'core', label: '新核心战线' }];
-const asView = (value: unknown): Snap => value as Snap;
-const renderOverview = (snap: Snap, showDone = false) => overviewHTML(snap, rowsOf(snap), {
-  lang: 'zh', t: (key) => translate('zh', key), showDone, guardPinned: false, debtOpen: false, briefOpen: false, showRel: false,
-  openTasks: new Set(), docButtons: '', todayLabel: '今日推进', controls: '', panorama: null, streamId: null, taskDetailHTML: () => '',
-});
 const CURRENT = ['P-1', 'P-2', 'P-3'];
 const seedCurrent = (c: ReturnType<typeof isolate>) => {
   c.store.putTicket(ticket({ id: 'P-1', state: 'merged', branch: 'feat/p1', stream_id: 'core', wave: 1, updated_at: '2026-12-03T01:00:00.000Z' }));
@@ -58,12 +52,6 @@ test('current plan reusing a stream name from an old campaign keeps its own deno
   assert.deepEqual([core?.total, core?.merged, core?.active, core?.waves], [3, 1, 2, [1, 2]]);
   assert.deepEqual(s.done.map((x) => x.id), ['P-1']);
   assert.deepEqual(s.history_done.map((x) => x.id).sort(), ['OLD-0', 'OLD-1', 'OLD-2', 'OLD-3']);
-  const historyRows = rowsOf(asView(s)).filter((row) => row.historical);
-  assert.deepEqual(historyRows.map((row) => row.id).sort(), ['OLD-0', 'OLD-1', 'OLD-2', 'OLD-3']);
-  assert.ok(historyRows.every((row) => isArchivedRow(row)));
-  assert.match(renderOverview(asView(s)), /显示历史已合入 \/ 已取消 \([^)]*4/);
-  assert.doesNotMatch(renderOverview(asView(s)), /OLD-3/);
-  assert.match(renderOverview(asView(s), true), /OLD-3/);
   assert.deepEqual(s.plan_scope, { scoped: true, basis: 'ticket_ids', member_ids: CURRENT, history: { done_total: 5, done_outside: 4, live_outside: 0 } });
   // 旧战役的终态票不再占据画布波次。
   assert.deepEqual(s.waves.map((w) => w.wave).sort(), [1, 2]);
@@ -85,7 +73,7 @@ test('more than 200 historical done tickets never truncate the current plan deno
   assert.equal(s.plan_scope?.history.done_outside, 205);
 });
 
-test('overview matrix uses the full current-plan summary beyond the 200-row done window', (t) => {
+test('current-plan summary uses all members beyond the 200-row done window', (t) => {
   const c = isolate(t), ids = Array.from({ length: 201 }, (_, i) => `CUR-${i}`);
   for (const id of ids) c.store.putTicket(ticket({ id, state: 'merged', branch: `cur/${id}`, stream_id: 'core', updated_at: '2026-12-03T01:00:00.000Z' }));
   c.store.putTicket(ticket({ id: 'CUR-LIVE', state: 'running', branch: 'cur/live', stream_id: 'core', updated_at: '2026-12-03T02:00:00.000Z' }));
@@ -94,10 +82,8 @@ test('overview matrix uses the full current-plan summary beyond the 200-row done
   assert.equal(s.done.length, 200);
   assert.equal(s.plan_progress?.total, 202);
   assert.equal(s.plan_progress?.merged, 201);
-  const html = renderOverview(asView(s));
-  assert.match(html, /当前计划进度 · 已合 201 \/ 202/);
-  assert.match(html, />已合 201</);
-  assert.doesNotMatch(html, /已合 200 \/ 201/);
+  assert.equal(s.streams.find((stream) => stream.id === 'core')?.total, 202);
+  assert.equal(s.plan_scope?.history.done_outside, 0);
 });
 
 test('plans without a roster degrade: legacy stream roster, then no isolation at all', (t) => {

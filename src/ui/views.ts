@@ -1,8 +1,6 @@
 import type { AutopilotView, BulletinEntry, CampaignPlan as Plan, CapabilityItem as Capability, CardRecord as Card, ConfigMeta, ExecutorLiveStatus as BusyExec, GcRecord as Gc, HandoffCompass, HostHealthSnapshot, MergeGateView, MrDetail, ModelScoreDay as Day, OrchestrationSlotSpec, ReleaseState as Release, ReviewMode, RoutingConfig, SessionGuardSnapshot, SessionPolicy as Policy, TelemetryPool as Pool, TelemetrySnapshot as Telemetry, TrackerKind, TrackSummary, WaveSummary, WorkflowConfig, WorkspaceSummary } from '../types.ts';
 
-type StateCounts = Partial<Record<string, number>>;
-export type Stream = { id: string; label: string; summary?: string; total?: number; merged?: number; active?: number; by_state?: StateCounts };
-type PlanProgress = { total: number; merged: number; by_state?: StateCounts };
+export type Stream = { id: string; label: string; summary?: string; total?: number; merged?: number; active?: number };
 type Bulletin = BulletinEntry & { actor_from?: string | null; actor_to?: string | null };
 type Brand = 'claude' | 'gemini' | 'grok' | 'codex' | 'kimi' | 'glm' | 'minimax';
 type Level = 'info' | 'warn' | 'ok' | 'err';
@@ -18,8 +16,7 @@ export type Snap = {
   unbound?: boolean;
   workspace_id?: string; workspaces?: WorkspaceSummary[]; synced_at?: string; server_version?: string;
   repo?: string; target_branch?: string; tracker_kind?: TrackerKind; workflow?: WorkflowConfig; routing?: RoutingConfig; config_meta?: ConfigMeta; capabilities?: Capability[]; bulletin?: Bulletin[];
-  cards?: Card[]; ready?: Ticket[]; flying?: Ticket[]; gc_queue?: Gc[]; done?: Ticket[]; history_done?: Ticket[]; waves?: WaveSummary[]; tracks?: TrackSummary[]; autopilot?: AutopilotView | null; streams?: Stream[]; release?: Release | null;
-  plan_progress?: PlanProgress | null; plan_scope?: { scoped: boolean; member_ids: string[]; history?: { done_outside: number } } | null;
+  cards?: Card[]; ready?: Ticket[]; flying?: Ticket[]; gc_queue?: Gc[]; done?: Ticket[]; waves?: WaveSummary[]; tracks?: TrackSummary[]; autopilot?: AutopilotView | null; streams?: Stream[]; release?: Release | null;
   plan?: (Plan & { streams?: Stream[]; tracker_binding?: { mode?: string; kind?: string; project?: string; milestone?: string; milestone_url?: string | null } | null }) | null;
   today_workload?: { merged_tickets?: number; dispatches?: number; input_tokens?: number; output_tokens?: number };
   detected_tracker?: { kind?: string; project?: string };
@@ -34,7 +31,7 @@ export type Row = {
   id: string; title: string; state: string; wave: number; host: string; executor: string; mv: string | null; th: string | null; liveActivity: string;
   pct: number; branch: string; target: string; mr: string | null; iid: number | null; elapsed: number | null;
   streamId: string; dependsOn: string[]; blockedBy: string[];
-  events: string; updatedAt: string | null; gate: MergeGateView | null; historical: boolean;
+  events: string; updatedAt: string | null; gate: MergeGateView | null;
 };
 
 export const LOGOS: Record<Brand, string> = {
@@ -130,7 +127,6 @@ export function clock(ts: string): string {
 }
 const localTodayStartMs = (nowMs = Date.now()): number => { const d = new Date(nowMs); return new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime(); };
 export const isArchivedRow = (r: Row, nowMs = Date.now()): boolean => {
-  if (r.historical) return true;
   if (r.state !== 'merged') return r.state === 'stopped';
   if (Date.parse(r.updatedAt ?? '') >= localTodayStartMs(nowMs)) return false;
   return true;
@@ -164,7 +160,7 @@ export const safeHttpUrl = (raw: string | null | undefined): string | null => {
   try { const u = new URL(raw); return u.protocol === 'https:' || u.protocol === 'http:' ? u.href : null; } catch { return null; }
 };
 const evsOf = (list?: Ev[]): string => (!Array.isArray(list) || !list.length ? '' : list.slice(-4).map((e) => `${e.event_type ?? ''} ${e.summary ?? ''}`.trim()).filter(Boolean).join(' · '));
-function rowOf(t: Ticket, fallbackTarget: string, historical = false): Row | null {
+function rowOf(t: Ticket, fallbackTarget: string): Row | null {
   if (typeof t.id !== 'string' || !t.id) return null;
   const state = t.state || 'queued';
   const pctRaw = typeof t.progress_pct === 'number' && Number.isFinite(t.progress_pct) ? t.progress_pct : (PCT[state] ?? 0);
@@ -175,18 +171,17 @@ function rowOf(t: Ticket, fallbackTarget: string, historical = false): Row | nul
     streamId: typeof t.stream_id === 'string' && t.stream_id.trim() ? t.stream_id : 'default',
     dependsOn: Array.isArray(t.depends_on) ? t.depends_on.filter((id) => typeof id === 'string') : [],
     blockedBy: Array.isArray(t.blocked_by) ? t.blocked_by.filter((id) => typeof id === 'string') : [],
-    events: evsOf(t.events), updatedAt: t.updated_at ?? null, gate: t.merge_gate ?? null, historical,
+    events: evsOf(t.events), updatedAt: t.updated_at ?? null, gate: t.merge_gate ?? null,
   };
 }
 export function rowsOf(s: Snap): Row[] {
   const target = s.target_branch ?? '';
   const out: Row[] = [];
   for (const t of [...(s.flying ?? []), ...(s.ready ?? []), ...(s.done ?? [])]) { const r = rowOf(t, target); if (r) out.push(r); }
-  for (const t of s.history_done ?? []) { const r = rowOf(t, target, true); if (r) out.push(r); }
   return out;
 }
 type TrackView = { rep: Row; attempts: number; history: Array<{ id: string; state: string; title: string }> };
-const rowKeyOf = (r: Row): string => r.historical ? `history:${r.id}` : r.iid != null ? `s:${r.streamId}:mr:${r.iid}` : (r.branch.trim() ? `s:${r.streamId}:h:${r.host || 'local'}:w${r.wave}:br:${r.branch.trim()}` : `id:${r.id}`);
+const rowKeyOf = (r: Row): string => r.iid != null ? `s:${r.streamId}:mr:${r.iid}` : (r.branch.trim() ? `s:${r.streamId}:h:${r.host || 'local'}:w${r.wave}:br:${r.branch.trim()}` : `id:${r.id}`);
 function tracksOf(s: Snap, rows: Row[]): TrackView[] {
   const byActive = new Map<string, TrackSummary>();
   for (const t of s.tracks ?? []) if (t?.active_id) byActive.set(t.active_id, t);
@@ -390,12 +385,11 @@ const MATRIX_STATES = [
 ];
 const matrixIndex = new Map(MATRIX_STATES.flatMap((b, i) => b.states.map((state) => [state, i] as const)));
 
-function matrixProgressHTML(scopeRows: Row[], label: string, archivedN: number, showDone: boolean, lang: Lang, progress?: PlanProgress | Stream): string {
-  const total = progress?.total ?? scopeRows.length;
+function matrixProgressHTML(scopeRows: Row[], label: string, archivedN: number, showDone: boolean, lang: Lang): string {
+  const total = scopeRows.length;
   if (!total && archivedN <= 0) return '';
-  const buckets = MATRIX_STATES.map(({ cls, text, states }) => ({ cls, text, states, n: 0 }));
-  if (progress?.by_state) for (const b of buckets) b.n = b.states.reduce((sum, state) => sum + num0(progress.by_state?.[state]), 0);
-  else for (const r of scopeRows) buckets[matrixIndex.get(r.state) ?? 5]!.n += 1;
+  const buckets = MATRIX_STATES.map(({ cls, text }) => ({ cls, text, n: 0 }));
+  for (const r of scopeRows) buckets[matrixIndex.get(r.state) ?? 5]!.n += 1;
   const doneN = buckets[0]!.n, cancelN = buckets[6]!.n;
   const effTotal = total - cancelN;
   const pct = effTotal <= 0 ? (archivedN > 0 ? 100 : 0) : (doneN === effTotal ? 100 : Math.min(99, Math.round((100 * doneN) / effTotal)));
@@ -450,20 +444,18 @@ export function overviewHTML(s: Snap, rows: Row[], opts: OverviewOptions): strin
   const highRisk = priorDebt > 0 || band.level === 'critical';
   const guardOpen = guardPinned === null ? band.level === 'critical' : guardPinned;
 
-  const currentTracks = tracks.filter((x) => !x.rep.historical);
-  const activeTracks = currentTracks.filter((x) => ACTIVE.has(x.rep.state)).length;
-  const readyTracks = currentTracks.filter((x) => x.rep.state === 'ready_to_merge').length;
-  const mergedTracks = s.plan_progress?.merged ?? currentTracks.filter((x) => x.rep.state === 'merged').length;
-  const trackTotal = s.plan_progress?.total ?? currentTracks.length;
+  const activeTracks = tracks.filter((x) => ACTIVE.has(x.rep.state)).length;
+  const readyTracks = tracks.filter((x) => x.rep.state === 'ready_to_merge').length;
+  const mergedTracks = tracks.filter((x) => x.rep.state === 'merged').length;
   const cards = s.cards ?? [];
 
   let lead = s.plan?.goal ? clean(s.plan.goal) : '当前尚无进行中的多路任务，提交工单即可自动调度并托管状态。';
   if (highRisk) {
     lead = `主会话已压缩 ${comp} 次${priorDebt ? `，且检测到前轮尚余 ${priorDebt} 项未收口欠账` : ''}，已自动重锚防偏移；建议适时新开窗口接棒。`;
   } else if (cards.length > 0) {
-    lead = `共 ${trackTotal} 条推进线（进行 ${activeTracks} · 已合 ${mergedTracks}）；目前有 ${cards.length} 项需要你在主对话拍板，其余后台照常推进。`;
+    lead = `共 ${tracks.length} 条推进线（进行 ${activeTracks} · 已合 ${mergedTracks}）；目前有 ${cards.length} 项需要你在主对话拍板，其余后台照常推进。`;
   } else if (activeTracks > 0 || readyTracks > 0) {
-    lead = `后台正并行推进 ${activeTracks} 项、待合入 ${readyTracks} 项（累计已合 ${mergedTracks}/${trackTotal}），主会话可随时无缝换窗接棒。`;
+    lead = `后台正并行推进 ${activeTracks} 项、待合入 ${readyTracks} 项（累计已合 ${mergedTracks}/${tracks.length}），主会话可随时无缝换窗接棒。`;
   }
 
   const debtDetailBody = debtItems.length
@@ -520,10 +512,7 @@ export function overviewHTML(s: Snap, rows: Row[], opts: OverviewOptions): strin
     const showingArchive = showDone || finishedStream;
     const visibleRows = (showingArchive ? scopedRows : currentRows)
       .sort((a, b) => (taskOrder(a.state) - taskOrder(b.state)) || ((Date.parse(b.updatedAt || '') || 0) - (Date.parse(a.updatedAt || '') || 0)) || a.id.localeCompare(b.id));
-    const members = new Set(s.plan_scope?.member_ids ?? []);
-    const planRows = scopedRows.filter((r) => !r.historical && (!s.plan_scope?.scoped || members.has(r.id)));
-    const progress = opts.streamId === null ? s.plan_progress : s.streams?.find((stream) => stream.id === opts.streamId);
-    const matrixHtml = opts.runtime ? '' : matrixProgressHTML(progress ? planRows : visibleRows, progress ? '当前计划进度' : showingArchive ? '全盘进度（含历史）' : '活跃与今日进度', finishedStream ? 0 : archivedN, showingArchive, lang, progress ?? undefined);
+    const matrixHtml = opts.runtime ? '' : matrixProgressHTML(visibleRows, showingArchive ? '全盘进度（含历史）' : '活跃与今日进度', finishedStream ? 0 : archivedN, showingArchive, lang);
 
     const cliCounts = new Map<string, number>();
     for (const r of scopedRows.filter((x) => ACTIVE.has(x.state))) {
