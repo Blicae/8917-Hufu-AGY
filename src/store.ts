@@ -2,15 +2,16 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync, type SQLInputValue } from 'node:sqlite';
-import { isStreamId, normalizeTicketSpec, streamIdFromTags, type AuditRecord, type CardRecord, type DispatchRecord, type ExecutorLiveStatus, type GcRecord, type GcState, type ModelScoreDay, type TicketRecord } from './types.ts';
+import { isStreamId, normalizeTicketSpec, streamIdFromTags, type AuditRecord, type CampaignPlan, type CardRecord, type DispatchRecord, type ExecutorLiveStatus, type GcRecord, type GcState, type ModelScoreDay, type TicketRecord } from './types.ts';
 import { localDayKey, localDayStartMs, scorecardHistory as scorecardDays, tzOff, type TokenPricing } from './scorecard.ts';
 import { isSelfPluginDir, nearestReal, normWtKey, pathHash, resolveWorkspace } from './workspace.ts';
+import { isValidCampaignId } from './campaign-store.ts';
 
 const PROTECTED_STATES = ['launching', 'running', 'reviewing', 'merging', 'waiting_human', 'cancel_uncertain'] as const;
 const PROTECTED_SQL = `(${PROTECTED_STATES.map((s) => `'${s}'`).join(',')})`;
 const asP = (row: object) => row as Record<string, SQLInputValue>;
 /** INSERT 语句声明的列，也是具名参数的白名单（语句与绑定共用同一份列清单）。 */
-const TICKET_COLS = 'id,title,state,revision,host,worktree,branch,target_branch,base_sha,head_sha,reviewed_sha,author_family,mr_iid,mr_url,start_fails,review_fails,hops,pending_input_json,updated_at,wave,depends_on_json,skills_json,tags_json,tips,allowed_files,verify_commands,review_group,stream_id,timeout_seconds';
+const TICKET_COLS = 'id,title,state,revision,host,worktree,branch,target_branch,base_sha,head_sha,reviewed_sha,author_family,mr_iid,mr_url,start_fails,review_fails,hops,pending_input_json,updated_at,wave,depends_on_json,skills_json,tags_json,tips,allowed_files,verify_commands,review_group,stream_id,timeout_seconds,campaign_id';
 const DISPATCH_COLS = 'dispatch_id,ticket_id,revision,role,executor,family,host,state,remote_handle,exit_code,error_code,retry_after_at,receipt_path,created_at,finished_at,model_version,thinking,head_sha,input_tokens,output_tokens,cache_read_tokens,duration_ms,live_activity,run_id,parent_dispatch_id,target_dispatch_id';
 const colList = (cols: string) => cols.split(',');
 /** 只绑定语句声明的列：`SELECT *` 读出的行会带着未来版本新增的列，node:sqlite 对未声明的具名参数抛
@@ -64,13 +65,14 @@ export class HufuStore {
       }
       this.db.exec(`CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 INSERT OR IGNORE INTO meta(key,value) VALUES ('schema_version','5');
-CREATE TABLE IF NOT EXISTS tickets (id TEXT PRIMARY KEY, title TEXT NOT NULL, state TEXT NOT NULL, revision INTEGER NOT NULL, host TEXT NOT NULL, worktree TEXT NOT NULL, branch TEXT NOT NULL, target_branch TEXT NOT NULL, base_sha TEXT NOT NULL, head_sha TEXT, reviewed_sha TEXT, author_family TEXT, mr_iid INTEGER, mr_url TEXT, start_fails INTEGER NOT NULL, review_fails INTEGER NOT NULL, hops INTEGER NOT NULL, pending_input_json TEXT NOT NULL, updated_at TEXT NOT NULL, wave INTEGER NOT NULL DEFAULT 1, depends_on_json TEXT NOT NULL DEFAULT '[]', skills_json TEXT NOT NULL DEFAULT '[]', tags_json TEXT NOT NULL DEFAULT '[]', tips TEXT, allowed_files TEXT, verify_commands TEXT, review_group TEXT, timeout_seconds INTEGER);
+CREATE TABLE IF NOT EXISTS tickets (id TEXT PRIMARY KEY, title TEXT NOT NULL, state TEXT NOT NULL, revision INTEGER NOT NULL, host TEXT NOT NULL, worktree TEXT NOT NULL, branch TEXT NOT NULL, target_branch TEXT NOT NULL, base_sha TEXT NOT NULL, head_sha TEXT, reviewed_sha TEXT, author_family TEXT, mr_iid INTEGER, mr_url TEXT, start_fails INTEGER NOT NULL, review_fails INTEGER NOT NULL, hops INTEGER NOT NULL, pending_input_json TEXT NOT NULL, updated_at TEXT NOT NULL, wave INTEGER NOT NULL DEFAULT 1, depends_on_json TEXT NOT NULL DEFAULT '[]', skills_json TEXT NOT NULL DEFAULT '[]', tags_json TEXT NOT NULL DEFAULT '[]', tips TEXT, allowed_files TEXT, verify_commands TEXT, review_group TEXT, timeout_seconds INTEGER, campaign_id TEXT);
 CREATE TABLE IF NOT EXISTS dispatches (dispatch_id TEXT PRIMARY KEY, ticket_id TEXT NOT NULL, revision INTEGER NOT NULL, role TEXT NOT NULL, executor TEXT NOT NULL, family TEXT NOT NULL, host TEXT NOT NULL, state TEXT NOT NULL, remote_handle TEXT, exit_code INTEGER, error_code TEXT, retry_after_at TEXT, receipt_path TEXT NOT NULL, created_at TEXT NOT NULL, finished_at TEXT, model_version TEXT, thinking TEXT, head_sha TEXT, input_tokens INTEGER, output_tokens INTEGER, cache_read_tokens INTEGER, duration_ms INTEGER, live_activity TEXT, run_id TEXT, parent_dispatch_id TEXT, target_dispatch_id TEXT);
 CREATE TABLE IF NOT EXISTS cards (id TEXT PRIMARY KEY, ticket_id TEXT NOT NULL, expected_revision INTEGER NOT NULL, kind TEXT NOT NULL, title TEXT NOT NULL, body TEXT NOT NULL, options_json TEXT, decision TEXT, decided_at TEXT);
 CREATE TABLE IF NOT EXISTS gc_queue (ticket_id TEXT PRIMARY KEY, host TEXT NOT NULL, worktree TEXT NOT NULL, branch TEXT NOT NULL, state TEXT NOT NULL, reason TEXT, attempts INTEGER NOT NULL, updated_at TEXT NOT NULL);
-CREATE TABLE IF NOT EXISTS audit_log (seq INTEGER PRIMARY KEY AUTOINCREMENT, ticket_id TEXT NOT NULL, dispatch_id TEXT, event_type TEXT NOT NULL, summary TEXT NOT NULL, payload_json TEXT NOT NULL, created_at TEXT NOT NULL);`);
+CREATE TABLE IF NOT EXISTS audit_log (seq INTEGER PRIMARY KEY AUTOINCREMENT, ticket_id TEXT NOT NULL, dispatch_id TEXT, event_type TEXT NOT NULL, summary TEXT NOT NULL, payload_json TEXT NOT NULL, created_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS campaigns (id TEXT PRIMARY KEY, status TEXT NOT NULL DEFAULT 'active', plan_json TEXT NOT NULL, doc_path TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);`);
       const cols = new Set((this.db.prepare(`PRAGMA table_info(tickets)`).all() as Array<{ name: string }>).map((c) => c.name));
-      for (const [n, d] of [['wave', 'INTEGER NOT NULL DEFAULT 1'], ['depends_on_json', `TEXT NOT NULL DEFAULT '[]'`], ['skills_json', `TEXT NOT NULL DEFAULT '[]'`], ['tags_json', `TEXT NOT NULL DEFAULT '[]'`], ['tips', 'TEXT'], ['allowed_files', 'TEXT'], ['verify_commands', 'TEXT'], ['review_group', 'TEXT'], ['timeout_seconds', 'INTEGER']] as const) this.ensureColumn('tickets', cols, n, d);
+      for (const [n, d] of [['wave', 'INTEGER NOT NULL DEFAULT 1'], ['depends_on_json', `TEXT NOT NULL DEFAULT '[]'`], ['skills_json', `TEXT NOT NULL DEFAULT '[]'`], ['tags_json', `TEXT NOT NULL DEFAULT '[]'`], ['tips', 'TEXT'], ['allowed_files', 'TEXT'], ['verify_commands', 'TEXT'], ['review_group', 'TEXT'], ['timeout_seconds', 'INTEGER'], ['campaign_id', 'TEXT']] as const) this.ensureColumn('tickets', cols, n, d);
       const hadStreamId = cols.has('stream_id');
       this.ensureColumn('tickets', cols, 'stream_id', 'TEXT');
       if (!hadStreamId) {
@@ -82,8 +84,30 @@ CREATE TABLE IF NOT EXISTS audit_log (seq INTEGER PRIMARY KEY AUTOINCREMENT, tic
       }
       const dCols = new Set((this.db.prepare(`PRAGMA table_info(dispatches)`).all() as Array<{ name: string }>).map((c) => c.name));
       for (const [n, d] of [['model_version', 'TEXT'], ['thinking', 'TEXT'], ['head_sha', 'TEXT'], ['input_tokens', 'INTEGER'], ['output_tokens', 'INTEGER'], ['cache_read_tokens', 'INTEGER'], ['duration_ms', 'INTEGER'], ['live_activity', 'TEXT'], ['run_id', 'TEXT'], ['parent_dispatch_id', 'TEXT'], ['target_dispatch_id', 'TEXT']] as const) this.ensureColumn('dispatches', dCols, n, d);
+      this.migrateLegacyCampaignPlan();
       this.db.prepare(`UPDATE meta SET value='5' WHERE key='schema_version'`).run();
     });
+  }
+  /**
+   * 幂等无损迁移旧 meta['campaign_plan']：仅当 campaigns 为空且旧槽是合法对象时落一行；
+   * 坏 JSON 原样保留旧槽绝不清槽。只回填显式名单与现存票的交集，其余票保持 NULL，
+   * 绝不把全仓历史票划进活跃战役。schema_version 不动。
+   */
+  private migrateLegacyCampaignPlan(): void {
+    if (Number((this.db.prepare(`SELECT COUNT(*) AS c FROM campaigns`).get() as { c: number | bigint }).c) > 0) return;
+    const slot = this.db.prepare(`SELECT value FROM meta WHERE key='campaign_plan'`).get() as { value: string } | undefined;
+    if (!slot) return;
+    let parsed: unknown;
+    try { parsed = JSON.parse(slot.value); } catch { return; }
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return;
+    const plan = parsed as CampaignPlan;
+    const id = isValidCampaignId(plan.campaign_id) ? plan.campaign_id : 'legacy';
+    const now = this.now();
+    this.db.prepare(`INSERT INTO campaigns(id,status,plan_json,doc_path,created_at,updated_at) VALUES(?,?,?,?,?,?)`)
+      .run(id, 'active', JSON.stringify({ ...plan, campaign_id: id }), null, now, now);
+    const bind = this.db.prepare(`UPDATE tickets SET campaign_id=? WHERE id=?`);
+    for (const tid of Array.isArray(plan.ticket_ids) ? plan.ticket_ids : []) if (typeof tid === 'string' && tid) bind.run(id, tid);
+    this.db.prepare(`INSERT INTO meta(key,value) VALUES('active_campaign_id',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value`).run(id);
   }
   /** 旧库缺列时补列。decl 只来自本文件字面量，不接受外部字符串。不改 schema_version。 */
   private ensureColumn(table: string, cols: Set<string>, name: string, decl: string): void {
@@ -123,6 +147,7 @@ CREATE TABLE IF NOT EXISTS audit_log (seq INTEGER PRIMARY KEY AUTOINCREMENT, tic
     out.review_group = spec.review_group;
     out.timeout_seconds = spec.timeout_seconds ?? null;
     out.stream_id = isStreamId(row.stream_id) ? row.stream_id : null;
+    out.campaign_id = typeof row.campaign_id === 'string' && row.campaign_id ? row.campaign_id : null;
     return out;
   }
   getTicket(id: string): TicketRecord | undefined { return this.hydrateTicket(this.db.prepare(`SELECT * FROM tickets WHERE id=?`).get(id) as Record<string, unknown> | undefined); }
@@ -132,10 +157,14 @@ CREATE TABLE IF NOT EXISTS audit_log (seq INTEGER PRIMARY KEY AUTOINCREMENT, tic
   saveTicket(t: TicketRecord): void {
     const spec = normalizeTicketSpec(t);
     const stream_id = t.stream_id === undefined ? streamIdFromTagsJson(t.tags_json) : isStreamId(t.stream_id) ? t.stream_id : null;
-    const row = { wave: t.wave ?? 1, depends_on_json: t.depends_on_json ?? '[]', skills_json: t.skills_json ?? '[]', tags_json: t.tags_json ?? '[]', tips: t.tips ?? null, ...t, stream_id, allowed_files: spec.allowed_files.length ? JSON.stringify(spec.allowed_files) : null, verify_commands: spec.verify_commands.length ? JSON.stringify(spec.verify_commands) : null, review_group: spec.review_group, timeout_seconds: spec.timeout_seconds ?? null, updated_at: this.now() };
+    /** 缺字段（undefined）保留库内值，显式 null 才清空——saveTicket 绝不冲丢战役归属。 */
+    const campaign_id = t.campaign_id === undefined
+      ? ((this.db.prepare(`SELECT campaign_id FROM tickets WHERE id=?`).get(t.id) as { campaign_id: string | null } | undefined)?.campaign_id ?? null)
+      : (t.campaign_id ?? null);
+    const row = { wave: t.wave ?? 1, depends_on_json: t.depends_on_json ?? '[]', skills_json: t.skills_json ?? '[]', tags_json: t.tags_json ?? '[]', tips: t.tips ?? null, ...t, campaign_id, stream_id, allowed_files: spec.allowed_files.length ? JSON.stringify(spec.allowed_files) : null, verify_commands: spec.verify_commands.length ? JSON.stringify(spec.verify_commands) : null, review_group: spec.review_group, timeout_seconds: spec.timeout_seconds ?? null, updated_at: this.now() };
     this.db.prepare(`INSERT INTO tickets(${TICKET_COLS})
       VALUES(${placeholders(TICKET_COLS)})
-      ON CONFLICT(id) DO UPDATE SET title=excluded.title,state=excluded.state,revision=excluded.revision,host=excluded.host,worktree=excluded.worktree,branch=excluded.branch,target_branch=excluded.target_branch,base_sha=excluded.base_sha,head_sha=excluded.head_sha,reviewed_sha=excluded.reviewed_sha,author_family=excluded.author_family,mr_iid=excluded.mr_iid,mr_url=excluded.mr_url,start_fails=excluded.start_fails,review_fails=excluded.review_fails,hops=excluded.hops,pending_input_json=excluded.pending_input_json,updated_at=excluded.updated_at,wave=excluded.wave,depends_on_json=excluded.depends_on_json,skills_json=excluded.skills_json,tags_json=excluded.tags_json,tips=excluded.tips,allowed_files=excluded.allowed_files,verify_commands=excluded.verify_commands,review_group=excluded.review_group,stream_id=excluded.stream_id,timeout_seconds=excluded.timeout_seconds`).run(bindCols(TICKET_COLS, row));
+      ON CONFLICT(id) DO UPDATE SET title=excluded.title,state=excluded.state,revision=excluded.revision,host=excluded.host,worktree=excluded.worktree,branch=excluded.branch,target_branch=excluded.target_branch,base_sha=excluded.base_sha,head_sha=excluded.head_sha,reviewed_sha=excluded.reviewed_sha,author_family=excluded.author_family,mr_iid=excluded.mr_iid,mr_url=excluded.mr_url,start_fails=excluded.start_fails,review_fails=excluded.review_fails,hops=excluded.hops,pending_input_json=excluded.pending_input_json,updated_at=excluded.updated_at,wave=excluded.wave,depends_on_json=excluded.depends_on_json,skills_json=excluded.skills_json,tags_json=excluded.tags_json,tips=excluded.tips,allowed_files=excluded.allowed_files,verify_commands=excluded.verify_commands,review_group=excluded.review_group,stream_id=excluded.stream_id,timeout_seconds=excluded.timeout_seconds,campaign_id=excluded.campaign_id`).run(bindCols(TICKET_COLS, row));
     if (t.state !== 'merging') {
       const key = `merge_lock:${t.target_branch}`, lock = this.getMetaJson<{ ticket_id?: unknown }>(key);
       if (lock?.ticket_id === t.id) this.db.prepare(`DELETE FROM meta WHERE key=?`).run(key);

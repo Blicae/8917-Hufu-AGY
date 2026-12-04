@@ -3066,3 +3066,47 @@ test('timeout_seconds round-trips through putTicket/saveTicket/getTicket/listTic
     assert.equal(reopened.getMetaJson<number>('schema_version'), 5);
   } finally { reopened.db.close(); }
 });
+
+test('campaigns table and tickets.campaign_id arrive without a schema bump, survive saveTicket, and migrate a legacy plan once', () => {
+  const dbPath = path.join(tmp(), 'hufu.sqlite');
+  const store = new HufuStore(dbPath);
+  try {
+    assert.equal(store.getMetaJson<number>('schema_version'), 5);
+    const tables = new Set((store.db.prepare(`SELECT name FROM sqlite_master WHERE type='table'`).all() as Array<{ name: string }>).map((t) => t.name));
+    assert.equal(tables.has('campaigns'), true);
+    const cols = new Set((store.db.prepare(`PRAGMA table_info(tickets)`).all() as Array<{ name: string }>).map((c) => c.name));
+    assert.equal(cols.has('campaign_id'), true);
+    store.putTicket(ticket({ id: 'T-CAMP', worktree: '/wt/camp', campaign_id: 'camp-x' }));
+    const t = store.getTicket('T-CAMP')!;
+    t.state = 'running'; t.hops += 1;
+    store.saveTicket(t);
+    assert.equal(store.getTicket('T-CAMP')!.campaign_id, 'camp-x');
+    assert.equal((store.db.prepare(`SELECT campaign_id FROM tickets WHERE id='T-CAMP'`).get() as { campaign_id: string }).campaign_id, 'camp-x');
+    store.saveTicket(ticket({ id: 'T-CAMP', worktree: '/wt/camp', state: 'queued' }));
+    assert.equal(store.getTicket('T-CAMP')!.campaign_id, 'camp-x', '缺字段的写回不冲丢战役归属');
+    store.saveTicket({ ...ticket({ id: 'T-CAMP', worktree: '/wt/camp', state: 'queued' }), campaign_id: null });
+    assert.equal(store.getTicket('T-CAMP')!.campaign_id, null, '显式 null 才清空');
+    assert.equal(store.getMetaJson<number>('schema_version'), 5);
+  } finally { store.db.close(); }
+
+  const legacyPath = path.join(tmp(), 'hufu.sqlite');
+  const plan = JSON.stringify({ goal: 'legacy plan', ticket_ids: ['old', 'ghost'] });
+  const raw = new DatabaseSync(legacyPath);
+  raw.exec(`CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+INSERT INTO meta(key,value) VALUES ('schema_version','1');
+CREATE TABLE tickets (id TEXT PRIMARY KEY, title TEXT NOT NULL, state TEXT NOT NULL, revision INTEGER NOT NULL, host TEXT NOT NULL, worktree TEXT NOT NULL, branch TEXT NOT NULL, target_branch TEXT NOT NULL, base_sha TEXT NOT NULL, head_sha TEXT, reviewed_sha TEXT, author_family TEXT, mr_iid INTEGER, mr_url TEXT, start_fails INTEGER NOT NULL, review_fails INTEGER NOT NULL, hops INTEGER NOT NULL, pending_input_json TEXT NOT NULL, updated_at TEXT NOT NULL);
+INSERT INTO tickets(id,title,state,revision,host,worktree,branch,target_branch,base_sha,head_sha,reviewed_sha,author_family,mr_iid,mr_url,start_fails,review_fails,hops,pending_input_json,updated_at)
+VALUES ('old','legacy','queued',1,'local','/wt/old','feat','main','${BASE}',NULL,NULL,'coder-b',NULL,NULL,0,0,0,'[]','2026-01-01T00:00:00.000Z');`);
+  raw.prepare(`INSERT INTO meta(key,value) VALUES('campaign_plan',?)`).run(plan);
+  raw.close();
+  for (let i = 0; i < 2; i += 1) {
+    const migrated = new HufuStore(legacyPath);
+    try {
+      assert.equal(migrated.getMetaJson<number>('schema_version'), 5);
+      const rows = migrated.db.prepare(`SELECT id, campaign_id FROM tickets ORDER BY id`).all() as Array<{ id: string; campaign_id: string | null }>;
+      assert.deepEqual(rows.map((r) => [r.id, r.campaign_id]), [['old', 'legacy']], `open #${i}`);
+      assert.equal(Number((migrated.db.prepare(`SELECT COUNT(*) AS c FROM campaigns`).get() as { c: number }).c), 1);
+      assert.equal((migrated.db.prepare(`SELECT value FROM meta WHERE key='campaign_plan'`).get() as { value: string }).value, plan);
+    } finally { migrated.db.close(); }
+  }
+});

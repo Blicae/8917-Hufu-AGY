@@ -82,6 +82,27 @@ export interface WaveSlotSpec { label?: string; summary?: string; rules?: string
 export interface StreamSpec { id: string; label: string; summary?: string; }
 export interface StreamSummary extends StreamSpec { total: number; merged: number; ready: number; active: number; attention: number; failed: number; stopped?: number; }
 export interface CampaignPlan { campaign_id?: string; goal: string; doc?: string; milestone?: string; policy?: string; tips?: string; ticket_ids?: string[]; wave_slots?: Record<string, string | WaveSlotSpec>; streams?: StreamSpec[]; updated_at?: string; tracker_binding?: TrackerBinding | null; }
+/** 战役生命周期。只有 active 参与「主活跃战役」判定与过渡期镜像回写。 */
+export type CampaignStatus = 'active' | 'completed' | 'archived';
+/** campaigns 表一行。goal 从 plan_json 派生，不另立冗余列。 */
+export interface CampaignRecord {
+  id: string; status: CampaignStatus; plan: CampaignPlan; doc_path: string | null;
+  created_at: string; updated_at: string;
+}
+/** 只读看板用的战役视图：记录 + 按票状态聚合的计数。 */
+export interface CampaignView {
+  id: string; status: CampaignStatus; plan: CampaignPlan; doc_path: string | null;
+  /** 票状态 → 张数。只统计 campaign_id 命中本战役的票。 */
+  ticket_counts: Record<string, number>;
+  /** 在飞态（launching/running/reviewing/merging/waiting_human/cancel_uncertain）张数。 */
+  active: number; merged: number; total: number;
+  created_at: string; updated_at: string;
+}
+/** 版本更新检查结果。latest/published/url 在没查到或被禁用时为 null。 */
+export interface UpdateInfo {
+  available: boolean; current_version: string;
+  latest_version: string | null; published_at: string | null; release_url: string | null; checked_at: string | null;
+}
 export const isStreamId = (value: unknown): value is string => typeof value === 'string' && /^[A-Za-z0-9._-]{1,64}$/.test(value);
 export function streamIdFromTags(tags: unknown): string | null {
   if (!Array.isArray(tags)) return null;
@@ -216,6 +237,8 @@ export interface TicketInput {
   base_sha?: string; host?: string; author_family?: string | null; wave?: number;
   depends_on?: string[]; skills?: string[]; tags?: string[]; tips?: string | null; stream_id?: string | null;
   allowed_files?: string[]; verify_commands?: string[][]; review_group?: string | null; timeout_seconds?: number | null;
+  /** 所属战役 id。省略表示不划入任何战役。 */
+  campaign_id?: string | null;
 }
 export interface TicketRecord {
   id: string; title: string; state: TicketState; revision: number; host: string; worktree: string;
@@ -231,6 +254,8 @@ export interface TicketRecord {
   review_group?: string | null;
   /** 单票超时秒数覆盖（优先于执行器/主机默认超时）。 */
   timeout_seconds?: number | null;
+  /** 所属战役 id。NULL/省略表示未划入任何战役；saveTicket 缺字段时保留库内值，显式 null 才清空。 */
+  campaign_id?: string | null;
 }
 export type ReviewSeverity = 'P0' | 'BLOCK' | 'P1' | 'P2' | 'SUGGEST' | 'none';
 export interface ReviewSeverityInfo { max_severity: ReviewSeverity; has_blocker: boolean; }
@@ -295,9 +320,11 @@ export interface HufuConfig {
   runner: { command: string; args: string[]; target_host: string; hosts?: string[]; local_fallback?: boolean; worktrees_root?: string; coding_executors: string[]; review_executors: string[]; executors?: Record<string, ExecutorSpec>; ssh_hosts?: Record<string, SshHostSpec>; families?: Record<string, string>; admission?: AdmissionConfig; coding_tiers?: CodingTierMap; review_tiers?: ReviewTierMap; shared_dep_paths?: string[] };
   workflow?: WorkflowConfig; routing?: RoutingConfig; telemetry?: TelemetryConfig;
   display?: { counsel_active?: boolean; terms?: Partial<DisplayTerms> };
-  budgets: { max_start_fails: number; max_review_fails: number; max_hops: number };
+  budgets: { max_start_fails: number; max_review_fails: number; max_hops: number; max_open_cards?: number };
   hooks: { state_md_max_bytes: number; transcript_warn_bytes: number; compaction_warn_count?: number; notify_mode?: NotifyMode; handoff?: HandoffConfig };
   gc: GcConfig; config_meta?: ConfigMeta;
+  /** 版本更新检查开关。本波只冻结 DTO，检查实现留后续波次。 */
+  updates?: { check?: boolean };
 }
 
 export const DEFAULT_ALLOWED_IGNORED_DIRS = ['.venv', 'node_modules', '.direnv', '__pycache__', 'dist', 'build', '.pytest_cache', '.hypothesis', '.mypy_cache', '.ruff_cache', '.vitest', 'coverage', '.coverage', 'htmlcov', '.eslintcache', 'test-results', 'playwright-report', '.cache', '.parcel-cache', '.husky', '.next', '.nuxt', '.turbo', 'out'] as const;
