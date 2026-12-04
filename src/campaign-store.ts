@@ -9,7 +9,8 @@ export const CAMPAIGN_ID_RE = /^[A-Za-z0-9._-]{1,48}$/;
 const WIN_RESERVED_RE = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])$/i;
 const CAMPAIGN_STATUSES: readonly CampaignStatus[] = ['active', 'completed', 'archived'];
 const ACTIVE_TICKET_STATES: readonly string[] = ['launching', 'running', 'reviewing', 'merging', 'waiting_human', 'cancel_uncertain'];
-const PLAN_DOC_MAX_BYTES = 1_048_576;
+/** 计划书读写共用的字节上限：写入拒绝超限，读取对已存在的超限文件明确报错，绝不静默截断。 */
+export const PLAN_DOC_MAX_BYTES = 1_048_576;
 
 /**
  * 统一 campaign_id 校验：字符集/长度、路径穿越、Windows 保留设备名（含 CON.md 形态）、
@@ -45,7 +46,6 @@ export interface CampaignUpsertInput {
 export class CampaignStore {
   readonly mainRoot: string;
   private readonly store: HufuStore;
-  private lastStampMs = 0;
   constructor(store: HufuStore, opts: { mainRoot?: string; cwd?: string } = {}) {
     this.store = store;
     if (opts.mainRoot) { this.mainRoot = normFsPath(opts.mainRoot); return; }
@@ -53,13 +53,8 @@ export class CampaignStore {
     this.mainRoot = normFsPath(ws.gitMainRoot ?? ws.worktreeRoot);
   }
 
-  /** 单调时间戳：同一毫秒内的多次写入仍保持先后，主活跃战役判定不靠运气。 */
-  private stamp(): string {
-    const now = Date.parse(this.store.now());
-    const ms = now > this.lastStampMs ? now : this.lastStampMs + 1;
-    this.lastStampMs = ms;
-    return new Date(ms).toISOString();
-  }
+  /** 与过渡期桥共用同一个单调时钟，避免两套时间戳把主活跃战役判反。 */
+  private stamp(): string { return this.store.campaignStamp(); }
   private assertOutsideTx(op: string): void {
     if (this.store.db.isTransaction) throw new Error(`${op} must run outside a transaction`);
   }
@@ -86,8 +81,8 @@ export class CampaignStore {
     return this.toRecord(this.store.db.prepare(`SELECT * FROM campaigns WHERE id=?`).get(id) as Record<string, unknown> | undefined);
   }
   activeCampaigns(): CampaignRecord[] { return this.listCampaigns().filter((c) => c.status === 'active'); }
-  /** 单/主活跃战役：唯一活跃即它，多个活跃取最近写入的那个。 */
-  primaryActiveCampaign(): CampaignRecord | undefined { return this.activeCampaigns()[0]; }
+  /** 单/主活跃战役：唯一活跃即它，多个活跃取最近写入的那个。口径与 store.primaryActiveCampaignRow 同一份 SQL。 */
+  primaryActiveCampaign(): CampaignRecord | undefined { return this.toRecord(this.store.primaryActiveCampaignRow()); }
 
   campaignIdOfTicket(ticketId: string): string | null {
     const row = this.store.db.prepare(`SELECT campaign_id FROM tickets WHERE id=?`).get(ticketId) as { campaign_id: string | null } | undefined;
@@ -109,11 +104,16 @@ export class CampaignStore {
     return row.value;
   }
   /**
-   * 有效计划书：指定战役 → 主活跃战役 → 过渡期 meta['campaign_plan'] 镜像。
-   * 最后一级兜底保证 W3 读路径切换完成前旧读路径不断线。
+   * 有效计划书：显式 id 只认那条记录，查无记录即缺失——绝不回落另一场战役的旧槽镜像；
+   * 不带 id 才走 主活跃战役 → 过渡期 meta['campaign_plan'] 镜像，旧入口确认清空后一律缺失。
    */
   getEffectiveCampaignPlan(id?: string): CampaignPlan | null {
-    const rec = id ? this.getCampaign(id) : this.primaryActiveCampaign();
+    if (id !== undefined) {
+      const rec = this.getCampaign(id);
+      return rec ? { ...rec.plan, campaign_id: rec.id } : null;
+    }
+    if (this.store.legacyPlanCleared()) return null;
+    const rec = this.primaryActiveCampaign();
     if (rec) return { ...rec.plan, campaign_id: rec.id };
     return this.store.getMetaJson<CampaignPlan>('campaign_plan');
   }
@@ -170,13 +170,7 @@ export class CampaignStore {
   }
 
   /** 过渡期单向只读镜像：活动指针 + 主活跃战役 plan 回写 meta['campaign_plan']，旧读路径零断线。 */
-  private refreshActiveMeta(): void {
-    const primary = this.primaryActiveCampaign();
-    if (!primary) { this.store.db.prepare(`DELETE FROM meta WHERE key='active_campaign_id'`).run(); return; }
-    const put = this.store.db.prepare(`INSERT INTO meta(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value`);
-    put.run('active_campaign_id', primary.id);
-    put.run('campaign_plan', JSON.stringify({ ...primary.plan, campaign_id: primary.id }));
-  }
+  private refreshActiveMeta(): void { this.store.refreshCampaignMeta(); }
 
   private plansDir(): string { return path.join(this.mainRoot, '.hufu', 'plans'); }
   /** 大小写不敏感文件系统上，camp-1.md 与 Camp-1.md 是同一个文件，必须当成碰撞拒绝。 */
@@ -189,23 +183,32 @@ export class CampaignStore {
   }
 
   planDocPath(id: unknown): string | null { return campaignDocPath(this.mainRoot, id); }
-  /** 事务外读主工作树计划书。缺文件返回 null；符号链接/越界视为不安全。 */
+  /**
+   * 事务外读主工作树计划书。缺文件返回 null；符号链接/越界视为不安全；
+   * 读路径同样执行大小写碰撞检查（否则 Windows 上 CAMP-1 会直接读出 camp-1.md）；
+   * 已存在的超限文件明确报错，绝不静默返回被截断的正文。
+   */
   readPlanDoc(id: string): string | null {
     this.assertOutsideTx('readPlanDoc');
     const file = this.planDocPath(id);
     if (!file) throw new Error(`invalid campaign_id: ${String(id)}`);
+    const hit = this.findCaseCollision(id);
+    if (hit) throw new Error(`campaign_id collides with an existing campaign or plan doc: ${hit}`);
     const res = inspectSafeFile(this.mainRoot, file, PLAN_DOC_MAX_BYTES);
     if (res.kind === 'missing') return null;
     if (res.kind === 'unsafe') throw new Error(`unsafe plan doc: ${file}`);
+    if (res.size > PLAN_DOC_MAX_BYTES) throw new Error(`plan doc exceeds the ${PLAN_DOC_MAX_BYTES}-byte limit: ${file} (${res.size} bytes)`);
     return res.buf.toString('utf8');
   }
-  /** 事务外原子写：同目录临时文件 + rename，失败不留半截文件。 */
+  /** 事务外原子写：同目录临时文件 + rename，失败不留半截文件。超限文本在落盘前就被拒。 */
   writePlanDoc(id: string, text: string): string {
     this.assertOutsideTx('writePlanDoc');
     const file = this.planDocPath(id);
     if (!file) throw new Error(`invalid campaign_id: ${String(id)}`);
     const hit = this.findCaseCollision(id);
     if (hit) throw new Error(`campaign_id collides with an existing campaign or plan doc: ${hit}`);
+    const size = Buffer.byteLength(text, 'utf8');
+    if (size > PLAN_DOC_MAX_BYTES) throw new Error(`plan doc exceeds the ${PLAN_DOC_MAX_BYTES}-byte limit: ${file} (${size} bytes)`);
     const dir = path.dirname(file);
     fs.mkdirSync(dir, { recursive: true });
     const tmp = path.join(dir, `${path.basename(file)}.${process.pid}.${Date.now()}.tmp`);

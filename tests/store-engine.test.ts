@@ -3110,3 +3110,48 @@ VALUES ('old','legacy','queued',1,'local','/wt/old','feat','main','${BASE}',NULL
     } finally { migrated.db.close(); }
   }
 });
+
+test('legacy campaign_plan writes confirmed during the transition survive reopen at the store layer', () => {
+  const dbPath = path.join(tmp(), 'hufu.sqlite');
+  const raw = new DatabaseSync(dbPath);
+  raw.exec(`CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+INSERT INTO meta(key,value) VALUES ('schema_version','1');
+CREATE TABLE tickets (id TEXT PRIMARY KEY, title TEXT NOT NULL, state TEXT NOT NULL, revision INTEGER NOT NULL, host TEXT NOT NULL, worktree TEXT NOT NULL, branch TEXT NOT NULL, target_branch TEXT NOT NULL, base_sha TEXT NOT NULL, head_sha TEXT, reviewed_sha TEXT, author_family TEXT, mr_iid INTEGER, mr_url TEXT, start_fails INTEGER NOT NULL, review_fails INTEGER NOT NULL, hops INTEGER NOT NULL, pending_input_json TEXT NOT NULL, updated_at TEXT NOT NULL);
+INSERT INTO tickets(id,title,state,revision,host,worktree,branch,target_branch,base_sha,head_sha,reviewed_sha,author_family,mr_iid,mr_url,start_fails,review_fails,hops,pending_input_json,updated_at)
+VALUES ('old','legacy','queued',1,'local','/wt/old','feat','main','${BASE}',NULL,NULL,'coder-b',NULL,NULL,0,0,0,'[]','2026-01-01T00:00:00.000Z');`);
+  raw.prepare(`INSERT INTO meta(key,value) VALUES('campaign_plan',?)`).run(JSON.stringify({ campaign_id: 'camp-a', goal: 'A', ticket_ids: ['old'] }));
+  raw.close();
+  const goalOf = (s: HufuStore, id: string): string | undefined => {
+    const row = s.db.prepare(`SELECT plan_json FROM campaigns WHERE id=?`).get(id) as { plan_json: string } | undefined;
+    return row ? (JSON.parse(row.plan_json) as { goal?: string }).goal : undefined;
+  };
+  const statusOf = (s: HufuStore, id: string): string | undefined => (s.db.prepare(`SELECT status FROM campaigns WHERE id=?`).get(id) as { status: string } | undefined)?.status;
+
+  // 旧入口确认更新：只改旧槽也必须同步进 campaigns，镜像回写不得把迁移值写回
+  const first = new HufuStore(dbPath);
+  try {
+    assert.equal(goalOf(first, 'camp-a'), 'A', '迁移初值');
+    first.setMetaJson('campaign_plan', { campaign_id: 'camp-a', goal: 'B' });
+    assert.equal(goalOf(first, 'camp-a'), 'B');
+    assert.equal(first.getMetaJson<{ goal: string }>('campaign_plan')?.goal, 'B');
+    // 旧入口写下的旧槽必须保持调用方原样：镜像不得往里塞字段（主干读路径按原样读回）
+    first.setMetaJson('campaign_plan', { goal: 'B2' });
+    assert.equal(goalOf(first, 'camp-a'), 'B2', '不带 id 的更新落到被镜像的主活跃战役');
+    assert.equal((first.db.prepare(`SELECT value FROM meta WHERE key='campaign_plan'`).get() as { value: string }).value, JSON.stringify({ goal: 'B2' }), '旧槽保持调用方原样');
+  } finally { first.db.close(); }
+
+  const second = new HufuStore(dbPath);
+  try {
+    assert.equal(goalOf(second, 'camp-a'), 'B2', '重复开库不复活迁移值，保留最后一次确认更新');
+    second.setMetaJson('campaign_plan', null);
+    assert.equal(second.getMetaJson('campaign_plan'), null, '清空后旧槽不留旧值');
+    assert.equal(statusOf(second, 'camp-a'), 'archived', '清空只归档，不销毁历史');
+    assert.equal(second.getMetaJson<number>('schema_version'), 5);
+  } finally { second.db.close(); }
+
+  const third = new HufuStore(dbPath);
+  try {
+    assert.equal(third.getMetaJson('campaign_plan'), null, '清空跨开库保留');
+    assert.equal(statusOf(third, 'camp-a'), 'archived');
+  } finally { third.db.close(); }
+});

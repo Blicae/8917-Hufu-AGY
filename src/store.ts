@@ -52,6 +52,7 @@ export class HufuStore {
   db: DatabaseSync;
   readonly dbDir: string;
   private txDepth = 0;
+  private lastCampaignStampMs = 0;
   constructor(dbPath: string) {
     this.dbDir = path.dirname(dbPath);
     fs.mkdirSync(this.dbDir, { recursive: true });
@@ -94,6 +95,7 @@ CREATE TABLE IF NOT EXISTS campaigns (id TEXT PRIMARY KEY, status TEXT NOT NULL 
    * 绝不把全仓历史票划进活跃战役。schema_version 不动。
    */
   private migrateLegacyCampaignPlan(): void {
+    if (this.legacyPlanCleared()) return;
     if (Number((this.db.prepare(`SELECT COUNT(*) AS c FROM campaigns`).get() as { c: number | bigint }).c) > 0) return;
     const slot = this.db.prepare(`SELECT value FROM meta WHERE key='campaign_plan'`).get() as { value: string } | undefined;
     if (!slot) return;
@@ -108,6 +110,76 @@ CREATE TABLE IF NOT EXISTS campaigns (id TEXT PRIMARY KEY, status TEXT NOT NULL 
     const bind = this.db.prepare(`UPDATE tickets SET campaign_id=? WHERE id=?`);
     for (const tid of Array.isArray(plan.ticket_ids) ? plan.ticket_ids : []) if (typeof tid === 'string' && tid) bind.run(id, tid);
     this.db.prepare(`INSERT INTO meta(key,value) VALUES('active_campaign_id',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value`).run(id);
+  }
+  /** 战役写入共用的单调时间戳：同一毫秒内的多次写入仍保持先后，主活跃战役判定不靠运气。 */
+  campaignStamp(): string {
+    const now = Date.parse(this.now());
+    const ms = now > this.lastCampaignStampMs ? now : this.lastCampaignStampMs + 1;
+    this.lastCampaignStampMs = ms;
+    return new Date(ms).toISOString();
+  }
+  /** 主活跃战役行：活跃集合里最近写入的那个。CampaignStore 与过渡期桥共用同一口径。 */
+  primaryActiveCampaignRow(): Record<string, unknown> | undefined {
+    return this.db.prepare(`SELECT * FROM campaigns WHERE status='active' ORDER BY updated_at DESC, id ASC LIMIT 1`).get() as Record<string, unknown> | undefined;
+  }
+  /** 旧入口确认清空后的墓碑：立起期间镜像回写与有效计划都不得复活旧值，直到有新计划写入。 */
+  legacyPlanCleared(): boolean {
+    return this.db.prepare(`SELECT 1 FROM meta WHERE key='campaign_plan_legacy_cleared'`).get() !== undefined;
+  }
+  /**
+   * 只维护活动指针，不重写旧槽：旧入口刚写下的 meta['campaign_plan'] 必须保持调用方原样，
+   * 否则按原样读回旧槽的主干读路径会被镜像塞进额外字段。
+   */
+  private refreshCampaignPointer(): void {
+    const del = this.db.prepare(`DELETE FROM meta WHERE key=?`);
+    if (this.legacyPlanCleared()) { del.run('campaign_plan'); del.run('active_campaign_id'); return; }
+    const primary = this.primaryActiveCampaignRow();
+    if (!primary) { del.run('active_campaign_id'); return; }
+    this.db.prepare(`INSERT INTO meta(key,value) VALUES('active_campaign_id',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value`).run(String(primary.id));
+  }
+  /**
+   * 过渡期只读镜像：活动指针 + 主活跃战役 plan 回写 meta['campaign_plan']，旧读路径零断线。
+   * 只用裸 SQL，绝不回调 setMetaJson（否则会反过来再触发过渡期桥）。
+   */
+  refreshCampaignMeta(): void {
+    this.refreshCampaignPointer();
+    if (this.legacyPlanCleared()) return;
+    const primary = this.primaryActiveCampaignRow();
+    if (!primary) return;
+    let plan: CampaignPlan = { goal: '' };
+    try {
+      const parsed = JSON.parse(String(primary.plan_json)) as unknown;
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) plan = parsed as CampaignPlan;
+    } catch { /* 坏 plan_json 退化为空计划，镜像不炸 */ }
+    this.db.prepare(`INSERT INTO meta(key,value) VALUES('campaign_plan',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value`)
+      .run(JSON.stringify({ ...plan, campaign_id: String(primary.id) }));
+  }
+  /**
+   * 过渡期桥：旧入口（setCampaign）对 meta['campaign_plan'] 的确认写入必须同步进 campaigns，
+   * 否则读路径与镜像回写会拿回迁移时的旧值。更新落到被镜像的战役并让它成为主活跃战役；
+   * 清空只归档被镜像的战役并立墓碑，历史行与票归属都保留。
+   */
+  private applyLegacyCampaignPlan(value: unknown): void {
+    const plan = value && typeof value === 'object' && !Array.isArray(value) ? value as CampaignPlan : null;
+    const stamp = this.campaignStamp();
+    if (!plan) {
+      const primary = this.primaryActiveCampaignRow();
+      if (primary) this.db.prepare(`UPDATE campaigns SET status='archived', updated_at=? WHERE id=?`).run(stamp, String(primary.id));
+      this.db.prepare(`INSERT INTO meta(key,value) VALUES('campaign_plan_legacy_cleared','1') ON CONFLICT(key) DO UPDATE SET value=excluded.value`).run();
+      this.refreshCampaignPointer();
+      return;
+    }
+    this.db.prepare(`DELETE FROM meta WHERE key='campaign_plan_legacy_cleared'`).run();
+    const id = isValidCampaignId(plan.campaign_id) ? plan.campaign_id : (this.primaryActiveCampaignRow()?.id as string | undefined) ?? 'legacy';
+    const json = JSON.stringify({ ...plan, campaign_id: id });
+    if (this.db.prepare(`SELECT id FROM campaigns WHERE id=?`).get(id)) {
+      this.db.prepare(`UPDATE campaigns SET status='active', plan_json=?, updated_at=? WHERE id=?`).run(json, stamp, id);
+    } else {
+      this.db.prepare(`INSERT INTO campaigns(id,status,plan_json,doc_path,created_at,updated_at) VALUES(?,?,?,?,?,?)`).run(id, 'active', json, null, stamp, stamp);
+    }
+    const bind = this.db.prepare(`UPDATE tickets SET campaign_id=? WHERE id=? AND (campaign_id IS NULL OR campaign_id=?)`);
+    for (const tid of Array.isArray(plan.ticket_ids) ? plan.ticket_ids : []) if (typeof tid === 'string' && tid) bind.run(id, tid, id);
+    this.refreshCampaignPointer();
   }
   /** 旧库缺列时补列。decl 只来自本文件字面量，不接受外部字符串。不改 schema_version。 */
   private ensureColumn(table: string, cols: Set<string>, name: string, decl: string): void {
@@ -431,7 +503,10 @@ CREATE TABLE IF NOT EXISTS campaigns (id TEXT PRIMARY KEY, status TEXT NOT NULL 
   setMetaJson(key: string, value: unknown): void {
     if (key === 'schema_version') throw new Error('schema_version is immutable');
     const json = JSON.stringify(value ?? null);
-    this.tx(() => { this.db.prepare(`INSERT INTO meta(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value`).run(key, json); });
+    this.tx(() => {
+      this.db.prepare(`INSERT INTO meta(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value`).run(key, json);
+      if (key === 'campaign_plan') this.applyLegacyCampaignPlan(value);
+    });
   }
   /** 计分聚合的纯数学在 scorecard.ts；这里只保留读库入口。 */
   scorecardHistory(days = 7, nowDate = new Date(), opts?: { host?: string; tzOffsetMin?: number; pricing?: TokenPricing | null }): ModelScoreDay[] {

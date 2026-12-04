@@ -224,3 +224,84 @@ test('多战役 CRUD、票归属、视图计数与过渡期镜像回写', () => 
     assert.throws(() => cs.setCampaignStatus('camp-1', 'weird' as never), /status/);
   } finally { store.db.close(); }
 });
+
+test('过渡期旧入口对 campaign_plan 的确认更新与清空必须跨过渡期保留：不被迁移值复活，也不被镜像回写覆盖', () => {
+  const dir = tmp(), dbPath = path.join(dir, 'hufu.sqlite'), mainRoot = path.join(dir, 'main');
+  fs.mkdirSync(mainRoot, { recursive: true });
+  rawV1(dbPath, { tickets: ['T-A'], plan: JSON.stringify({ campaign_id: 'camp-a', goal: 'A', ticket_ids: ['T-A'] }) });
+  const open = () => { const store = new HufuStore(dbPath); return { store, cs: new CampaignStore(store, { mainRoot }) }; };
+
+  let { store, cs } = open();
+  try {
+    assert.equal(cs.getEffectiveCampaignPlan()?.goal, 'A', '迁移后的初值');
+    // 旧入口（mcp-submit.ts setCampaign）确认更新：只走 setMetaJson
+    store.setMetaJson('campaign_plan', { campaign_id: 'camp-a', goal: 'B', ticket_ids: ['T-A'] });
+    assert.equal(cs.getCampaign('camp-a')?.plan.goal, 'B', '确认更新必须同步进 campaigns');
+    assert.equal(cs.getEffectiveCampaignPlan()?.goal, 'B');
+    assert.equal(store.getMetaJson<{ goal: string }>('campaign_plan')?.goal, 'B', '镜像回写不得把迁移时的旧值写回旧槽');
+    // 更"新"的其他活跃战役不得盖掉旧入口刚确认的更新
+    cs.upsertCampaign({ id: 'camp-z', plan: { goal: 'Z' } });
+    store.setMetaJson('campaign_plan', { campaign_id: 'camp-a', goal: 'B2' });
+    assert.equal(cs.getEffectiveCampaignPlan()?.goal, 'B2', '旧入口确认的更新必须成为主活跃战役');
+    assert.equal(store.getMetaJson<{ goal: string }>('campaign_plan')?.goal, 'B2');
+  } finally { store.db.close(); }
+
+  // 重复开库：迁移因表非空跳过，确认过的更新必须还在
+  ({ store, cs } = open());
+  try {
+    assert.equal(cs.getEffectiveCampaignPlan()?.goal, 'B2', '重复开库不复活迁移时的旧值');
+    assert.equal(store.getMetaJson<{ goal: string }>('campaign_plan')?.goal, 'B2');
+    // 旧入口确认清空
+    store.setMetaJson('campaign_plan', null);
+    assert.equal(cs.getEffectiveCampaignPlan(), null, '清空后有效计划必须缺失');
+    assert.equal(store.getMetaJson('campaign_plan'), null, '清空后旧槽不得被镜像回写复活');
+    assert.equal(cs.getActiveCampaignId(), null);
+    assert.equal(cs.getCampaign('camp-a')?.status, 'archived', '清空只归档被镜像的战役，不销毁历史');
+    // 与战役无关的状态流转不得把已清空的旧值写回
+    cs.setCampaignStatus('camp-z', 'completed');
+    assert.equal(cs.getEffectiveCampaignPlan(), null);
+    assert.equal(store.getMetaJson('campaign_plan'), null);
+  } finally { store.db.close(); }
+
+  ({ store, cs } = open());
+  try {
+    assert.equal(cs.getEffectiveCampaignPlan(), null, '清空跨开库保留');
+    assert.equal(store.getMetaJson('campaign_plan'), null);
+    // 清空后旧入口再写新计划：必须重新生效
+    store.setMetaJson('campaign_plan', { goal: 'D' });
+    assert.equal(cs.getEffectiveCampaignPlan()?.goal, 'D');
+    assert.equal(store.getMetaJson<{ goal: string }>('campaign_plan')?.goal, 'D');
+    assert.equal(cs.getCampaign('legacy')?.plan.goal, 'D');
+  } finally { store.db.close(); }
+});
+
+test('显式战役 id 查无记录即缺失：绝不回落另一场战役的旧槽镜像，计划书读取也拒绝大小写碰撞', () => {
+  const { store, cs } = boot();
+  try {
+    cs.upsertCampaign({ id: 'camp-1', plan: { goal: 'g1' } });
+    assert.equal(cs.getEffectiveCampaignPlan('camp-1')?.goal, 'g1');
+    assert.equal(cs.getEffectiveCampaignPlan('camp-2'), null, '显式 id 查无记录必须缺失');
+    assert.equal(cs.getEffectiveCampaignPlan('CAMP-1'), null, '大小写不同的 id 不是同一条记录');
+    assert.equal(cs.getEffectiveCampaignPlan()?.goal, 'g1', '不带 id 仍走主活跃战役');
+    cs.writePlanDoc('camp-1', '# doc\n');
+    assert.equal(cs.readPlanDoc('camp-1'), '# doc\n');
+    assert.throws(() => cs.readPlanDoc('CAMP-1'), /collide/i, '读路径必须拒绝大小写碰撞，不能读出另一场战役的计划书');
+    assert.throws(() => cs.readPlanDoc('Camp-1'), /collide/i);
+    assert.equal(cs.readPlanDoc('camp-none'), null, '无碰撞的缺失仍是 null');
+  } finally { store.db.close(); }
+});
+
+test('计划书读写共用同一上限：超限写入被拒且不留文件，已存在的超限文件读取时明确报错而不是静默截断', () => {
+  const { store, cs } = boot();
+  try {
+    const LIMIT = 1_048_576;
+    const dir = path.join(cs.mainRoot, '.hufu', 'plans');
+    assert.throws(() => cs.writePlanDoc('camp-1', 'x'.repeat(LIMIT + 1)), /exceed|limit|上限/i);
+    assert.equal(fs.existsSync(path.join(dir, 'camp-1.md')), false, '超限写入不留半截文件');
+    assert.deepEqual(fs.existsSync(dir) ? fs.readdirSync(dir) : [], [], '超限写入不留临时文件');
+    cs.writePlanDoc('camp-1', 'y'.repeat(LIMIT));
+    assert.equal(cs.readPlanDoc('camp-1')!.length, LIMIT, '恰好等于上限可写可读');
+    fs.writeFileSync(path.join(dir, 'camp-2.md'), 'z'.repeat(LIMIT + 1));
+    assert.throws(() => cs.readPlanDoc('camp-2'), /exceed|limit|上限/i, '已有超限文件必须明确报告');
+  } finally { store.db.close(); }
+});
