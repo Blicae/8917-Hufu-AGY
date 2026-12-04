@@ -1636,8 +1636,9 @@ test('completeSignals trusts only a well-formed facts file that is not older tha
 });
 
 test('v0.2.14 counsel reads recent observations with a 300-byte cap, silent fallback, and non-raw cues', (t) => {
-  const home = tempDir(), repo = tempDir(), prefs = path.join(home, '.hufu', 'counsel-prefs.jsonl');
+  const home = tempDir(), repo = tempDir(), plain = tempDir(), prefs = path.join(home, '.hufu', 'counsel-prefs.jsonl');
   const prevUser = process.env.HUFU_USER_CONFIG;
+  let main = '', wt = '';
   const row = (takeaway: string, kind = 'resonance') => JSON.stringify({ ts: '2026-12-03T00:00:00.000Z', kind, scene: '私有场景原文', takeaway });
   try {
     assert.equal(readCounselTakeaways(prefs), '');
@@ -1662,8 +1663,20 @@ test('v0.2.14 counsel reads recent observations with a 300-byte cap, silent fall
     const tx = path.join(repo, 'tx.jsonl');
     fs.writeFileSync(tx, twelveTurns, 'utf8');
     fs.writeFileSync(userConfig, JSON.stringify({}), 'utf8');
+    fs.mkdirSync(path.join(plain, '.git'));
+    const plainTx = path.join(plain, 'tx.jsonl');
+    fs.writeFileSync(plainTx, twelveTurns, 'utf8');
+    assert.equal(runHook('PreInvocation', plain, plainTx, 'conv-counsel-plain'), '');
+    fs.mkdirSync(path.join(repo, '.hufu'), { recursive: true });
+    fs.writeFileSync(path.join(repo, '.hufu', 'STATE.md'), '<!-- hufu:v=1 -->\n# Hufu\n', 'utf8');
     const outDefault = messageOf(runHook('PreInvocation', repo, tx, 'conv-counsel-default'));
     assert.match(outDefault, /虎符参谋 · 心流陪伴/);
+    ({ main, wt } = linkedWorktree());
+    fs.mkdirSync(path.join(main, '.hufu'), { recursive: true });
+    fs.writeFileSync(path.join(main, '.hufu', 'STATE.md'), '<!-- hufu:v=1 -->\n# Main\n', 'utf8');
+    const wtTx = path.join(wt, 'tx.jsonl');
+    fs.writeFileSync(wtTx, twelveTurns, 'utf8');
+    assert.match(messageOf(runHook('PreInvocation', wt, wtTx, 'conv-counsel-wt')), /虎符参谋 · 心流陪伴/);
     fs.writeFileSync(userConfig, JSON.stringify({ hooks: { notify_mode: 'quiet' } }), 'utf8');
     assert.equal(runHook('PreInvocation', repo, tx, 'conv-counsel-quiet-default'), '');
     fs.writeFileSync(userConfig, JSON.stringify({ display: { counsel_active: false } }), 'utf8');
@@ -1704,8 +1717,13 @@ test('v0.2.14 counsel reads recent observations with a 300-byte cap, silent fall
   } finally {
     if (prevUser === undefined) delete process.env.HUFU_USER_CONFIG; else process.env.HUFU_USER_CONFIG = prevUser;
     for (const conv of ['conv-counsel-default', 'conv-counsel-quiet-default', 'conv-counsel-off', 'conv-counsel', 'conv-counsel-quiet', 'conv-counsel-reanchor', 'conv-counsel-degraded', 'conv-counsel-custom']) cleanupCursor(repo, conv);
+    cleanupCursor(plain, 'conv-counsel-plain');
+    if (wt) cleanupCursor(wt, 'conv-counsel-wt');
     fs.rmSync(home, { recursive: true, force: true });
     fs.rmSync(repo, { recursive: true, force: true });
+    fs.rmSync(plain, { recursive: true, force: true });
+    if (main) fs.rmSync(main, { recursive: true, force: true });
+    if (wt) fs.rmSync(wt, { recursive: true, force: true });
   }
 });
 

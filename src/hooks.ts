@@ -232,7 +232,8 @@ export function runHook(event: string, cwd: string, transcriptPath?: string, con
 
     if (event === 'PreInvocation') {
       const mustReanchor = Boolean(cur.pending_reanchor);
-      const companion = counselAnchor(cfg.display, cfg.notify_mode, mustReanchor, cur.user_turns ?? 0, newInput || (tx?.userTurns ?? 0) > 0 || !prev);
+      // 参谋只进入已有看板的虎符工作区（本工作树或 linked worktree 的主仓 STATE.md）。普通仓库第 12 轮保持静默。
+      const companion = stateRaw ? counselAnchor(cfg.display, cfg.notify_mode, mustReanchor, cur.user_turns ?? 0, newInput || (tx?.userTurns ?? 0) > 0 || !prev) : '';
       const userMd = warnPrompt(cur, cfg, conversationId, water);
       const resumeRes = wantsResume && cfg.handoff.enabled ? readFencedHandoff(anchorRoot, cfg.handoff.max_bytes, conversationId, true, resumeOwner) : { block: '', over: false };
       // Board pushes key on structured signals tracked per window, never on the STATE.md version or

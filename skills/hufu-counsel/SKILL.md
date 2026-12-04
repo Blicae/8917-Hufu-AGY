@@ -5,7 +5,7 @@ description: Lead Hufu brainstorming, prepare the Battle Map before multi-ticket
 
 # `hufu-counsel` · 参谋三态主服务
 
-开虎符即默认开启参谋三态主服务。如需关闭，可在 `~/.hufu/config.json` 显式设置 `display.counsel_active: false`，或将 `hooks.notify_mode` 设为 `"quiet"`。主会话根据当前工作主动切换发散、发车定盘、执行三态，并沿用既有 Skill 和工作流。定盘与复盘要核对额度遥测、值守手册、经验胶囊、门禁、工作树清理和自动推进的实际接入状态。
+开虎符即默认开启参谋三态主服务。陪伴锚只注入已有 `.hufu/STATE.md` 的虎符工作区（含 linked worktree 回退主仓）；未初始化的普通仓库保持静默。如需关闭，可在 `~/.hufu/config.json` 显式设置 `display.counsel_active: false`，或将 `hooks.notify_mode` 设为 `"quiet"`。主会话根据当前工作主动切换发散、发车定盘、执行三态，并沿用既有 Skill 和工作流。定盘与复盘要核对额度遥测、值守手册、经验胶囊、门禁、工作树清理和自动推进的实际接入状态。
 
 ## 一、发散期：主动引导，拓宽边界
 
