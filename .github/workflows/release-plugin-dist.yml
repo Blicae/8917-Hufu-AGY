@@ -3,8 +3,7 @@ name: Release plugin-dist
 on:
   push:
     tags:
-      - "v*"
-      - "0.*"
+      - "[0-9]*.[0-9]*.[0-9]*"
   workflow_dispatch:
 
 permissions:
@@ -106,6 +105,21 @@ jobs:
             .replace(/(src=")\.\/([^"]+)(")/g, (_match, before, rel, after) => before + rawBase + rel + after);
           fs.writeFileSync(path.join(stage, 'README.md'), marketReadme);
           fs.copyFileSync('LICENSE', path.join(stage, 'LICENSE'));
+          // latest.json 是给已安装客户端做版本比较的静态元数据：必须留在 stage 根目录，且绝不能进 PLUGIN_FILES。
+          if (files.includes('latest.json')) throw new Error('latest.json must stay out of PLUGIN_FILES');
+          const manifests = ['.claude-plugin/plugin.json', 'plugin.json'].filter((rel) => fs.existsSync(path.join(stage, rel)));
+          if (!manifests.length) throw new Error('missing plugin.json manifest');
+          let version = '';
+          for (const rel of manifests) {
+            const doc = JSON.parse(fs.readFileSync(path.join(stage, rel), 'utf8'));
+            if (typeof doc.name !== 'string' || !doc.name) throw new Error(rel + ' missing name');
+            if (typeof doc.version !== 'string' || !/^\d+\.\d+\.\d+$/.test(doc.version)) throw new Error(rel + ' missing version');
+            if (version && version !== doc.version) throw new Error('manifest versions differ');
+            version = doc.version;
+          }
+          // 只写受信任白名单字段（schema_version / version / published_at）：无文案、无外链，客户端不会解析任何可注入内容。
+          // 必须先于 SHA256SUMS.txt 与卫生扫描生成，才能一并计入校验和与扫描。
+          fs.writeFileSync(path.join(stage, 'latest.json'), JSON.stringify({ schema_version: 1, version, published_at: new Date().toISOString() }, null, 2) + '\n');
           const walk = (dir) => {
             const out = [];
             for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
@@ -123,16 +137,6 @@ jobs:
             return `${hash}  ${rel}`;
           });
           fs.writeFileSync(path.join(stage, 'SHA256SUMS.txt'), sums.join('\n') + '\n');
-          const manifests = ['.claude-plugin/plugin.json', 'plugin.json'].filter((rel) => fs.existsSync(path.join(stage, rel)));
-          if (!manifests.length) throw new Error('missing plugin.json manifest');
-          let version = '';
-          for (const rel of manifests) {
-            const doc = JSON.parse(fs.readFileSync(path.join(stage, rel), 'utf8'));
-            if (typeof doc.name !== 'string' || !doc.name) throw new Error(rel + ' missing name');
-            if (typeof doc.version !== 'string' || !/^\d+\.\d+\.\d+/.test(doc.version)) throw new Error(rel + ' missing version');
-            if (version && version !== doc.version) throw new Error('manifest versions differ');
-            version = doc.version;
-          }
           for (const rel of ['dist/mcp-server.mjs', 'dist/hooks.mjs', 'dist/remote-worker.mjs', 'hooks.json', 'mcp_config.json']) {
             if (!fs.existsSync(path.join(stage, rel))) throw new Error('missing entry ' + rel);
           }
@@ -169,6 +173,55 @@ jobs:
           NODE
           version="$(tr -d '\n' < "$stage/.hufu-plugin-version")"
           rm -f "$stage/.hufu-plugin-version"
+          if [[ "${GITHUB_REF:-}" == refs/tags/* ]]; then
+            tag="${GITHUB_REF#refs/tags/}"
+            if [[ ! "$tag" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+              echo "refusing to publish: tag $tag must be strict numeric X.Y.Z without v prefix" >&2
+              exit 1
+            fi
+            if [[ "$tag" != "$version" ]]; then
+              echo "refusing to publish: tag $tag does not match manifest version $version" >&2
+              exit 1
+            fi
+          fi
+          remote_url="https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+          prev_latest=""
+          set +e
+          git ls-remote --exit-code --heads "$remote_url" plugin-dist >/dev/null 2>&1
+          ls_rc=$?
+          set -e
+          if [[ $ls_rc -eq 0 ]]; then
+            probe="${RUNNER_TEMP}/plugin-dist-prev"
+            rm -rf "$probe"
+            git init -q "$probe"
+            git -C "$probe" fetch -q --depth=1 "$remote_url" "$dest_ref"
+            prev_sha="$(git -C "$probe" rev-parse FETCH_HEAD)"
+            prev_latest="$(git -C "$probe" show "${prev_sha}:latest.json" 2>/dev/null || true)"
+            rm -rf "$probe"
+            lease_arg="--force-with-lease=${dest_ref}:${prev_sha}"
+          elif [[ $ls_rc -eq 2 ]]; then
+            lease_arg="--force-with-lease=${dest_ref}:"
+          else
+            echo "refusing to publish: failed to inspect remote plugin-dist (exit $ls_rc)" >&2
+            exit 1
+          fi
+          node --input-type=module - "$version" "$prev_latest" <<'NODE'
+          const [nextVer, prevRaw] = process.argv.slice(2);
+          if (!prevRaw) process.exit(0);
+          let prev;
+          try { prev = JSON.parse(prevRaw); } catch { process.exit(0); }
+          if (typeof prev?.version !== 'string' || !/^\d+\.\d+\.\d+$/.test(prev.version)) process.exit(0);
+          const a = nextVer.split('.').map(BigInt), b = prev.version.split('.').map(BigInt);
+          for (let i = 0; i < 3; i += 1) {
+            if (a[i] !== b[i]) {
+              if (a[i] < b[i]) {
+                console.error(`refusing to downgrade plugin-dist/latest.json from ${prev.version} to ${nextVer}`);
+                process.exit(1);
+              }
+              break;
+            }
+          }
+          NODE
           if command -v agy >/dev/null 2>&1; then
             (cd "$stage" && agy plugin validate --strict)
           else
@@ -177,5 +230,5 @@ jobs:
           git -C "$stage" init -q -b plugin-dist
           git -C "$stage" add -A
           git -C "$stage" -c user.name="github-actions[bot]" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" commit -q -m "chore: publish plugin-dist ${version}"
-          git -C "$stage" push --force "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" "HEAD:${dest_ref}"
+          git -C "$stage" push "$lease_arg" "$remote_url" "HEAD:${dest_ref}"
           echo "published ${version} to ${dest_ref}; main was not updated"
