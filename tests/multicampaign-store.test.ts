@@ -291,6 +291,47 @@ test('显式战役 id 查无记录即缺失：绝不回落另一场战役的旧�
   } finally { store.db.close(); }
 });
 
+test('旧入口拒绝仅大小写不同的战役 id，保留原计划和计划书', () => {
+  const { store, cs } = boot();
+  try {
+    cs.upsertCampaign({ id: 'camp-1', plan: { goal: 'original' } });
+    cs.writePlanDoc('camp-1', '# original\n');
+    const previous = store.getMetaJson('campaign_plan');
+
+    assert.throws(() => store.setMetaJson('campaign_plan', { campaign_id: 'CAMP-1', goal: 'duplicate' }), /collide/i);
+    assert.deepEqual(cs.listCampaigns().map((c) => c.id), ['camp-1']);
+    assert.equal(cs.getActiveCampaignId(), 'camp-1');
+    assert.deepEqual(store.getMetaJson('campaign_plan'), previous);
+    assert.equal(cs.readPlanDoc('camp-1'), '# original\n');
+  } finally { store.db.close(); }
+});
+
+test('旧入口清空后，新活跃计划恢复活动指针和旧槽镜像', () => {
+  const { dir, mainRoot, store, cs } = boot();
+  try {
+    cs.upsertCampaign({ id: 'camp-other', plan: { goal: 'other' } });
+    cs.upsertCampaign({ id: 'camp-old', plan: { goal: 'old' } });
+    store.setMetaJson('campaign_plan', null);
+    cs.upsertCampaign({ id: 'camp-history', status: 'archived', plan: { goal: 'history' } });
+    assert.equal(cs.getEffectiveCampaignPlan(), null);
+    assert.equal(cs.getActiveCampaignId(), null);
+
+    cs.upsertCampaign({ id: 'camp-new', plan: { goal: 'new' } });
+    assert.equal(cs.getEffectiveCampaignPlan()?.campaign_id, 'camp-new');
+    assert.equal(cs.getActiveCampaignId(), 'camp-new');
+    assert.deepEqual(store.getMetaJson('campaign_plan'), { campaign_id: 'camp-new', goal: 'new' });
+    assert.equal(cs.getCampaign('camp-old')?.status, 'archived');
+  } finally { store.db.close(); }
+
+  const reopened = new HufuStore(path.join(dir, 'hufu.sqlite'));
+  try {
+    const campaigns = new CampaignStore(reopened, { mainRoot });
+    assert.equal(campaigns.getEffectiveCampaignPlan()?.campaign_id, 'camp-new');
+    assert.equal(campaigns.getActiveCampaignId(), 'camp-new');
+    assert.deepEqual(reopened.getMetaJson('campaign_plan'), { campaign_id: 'camp-new', goal: 'new' });
+  } finally { reopened.db.close(); }
+});
+
 test('计划书读写共用同一上限：超限写入被拒且不留文件，已存在的超限文件读取时明确报错而不是静默截断', () => {
   const { store, cs } = boot();
   try {

@@ -122,9 +122,17 @@ CREATE TABLE IF NOT EXISTS campaigns (id TEXT PRIMARY KEY, status TEXT NOT NULL 
   primaryActiveCampaignRow(): Record<string, unknown> | undefined {
     return this.db.prepare(`SELECT * FROM campaigns WHERE status='active' ORDER BY updated_at DESC, id ASC LIMIT 1`).get() as Record<string, unknown> | undefined;
   }
+  /** 新旧写入口在写事务内共用同一大小写检查，避免并发插入别名。 */
+  assertCampaignIdCase(id: string): void {
+    const hit = this.db.prepare(`SELECT id FROM campaigns WHERE id COLLATE NOCASE=? AND id<>?`).get(id, id) as { id: string } | undefined;
+    if (hit) throw new Error(`campaign_id collides with an existing campaign: ${hit.id}`);
+  }
   /** 旧入口确认清空后的墓碑：立起期间镜像回写与有效计划都不得复活旧值，直到有新计划写入。 */
   legacyPlanCleared(): boolean {
     return this.db.prepare(`SELECT 1 FROM meta WHERE key='campaign_plan_legacy_cleared'`).get() !== undefined;
+  }
+  clearLegacyPlanTombstone(): void {
+    this.db.prepare(`DELETE FROM meta WHERE key='campaign_plan_legacy_cleared'`).run();
   }
   /**
    * 只维护活动指针，不重写旧槽：旧入口刚写下的 meta['campaign_plan'] 必须保持调用方原样，
@@ -169,8 +177,9 @@ CREATE TABLE IF NOT EXISTS campaigns (id TEXT PRIMARY KEY, status TEXT NOT NULL 
       this.refreshCampaignPointer();
       return;
     }
-    this.db.prepare(`DELETE FROM meta WHERE key='campaign_plan_legacy_cleared'`).run();
     const id = isValidCampaignId(plan.campaign_id) ? plan.campaign_id : (this.primaryActiveCampaignRow()?.id as string | undefined) ?? 'legacy';
+    this.assertCampaignIdCase(id);
+    this.clearLegacyPlanTombstone();
     const json = JSON.stringify({ ...plan, campaign_id: id });
     if (this.db.prepare(`SELECT id FROM campaigns WHERE id=?`).get(id)) {
       this.db.prepare(`UPDATE campaigns SET status='active', plan_json=?, updated_at=? WHERE id=?`).run(json, stamp, id);

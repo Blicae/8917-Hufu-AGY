@@ -142,11 +142,11 @@ export class CampaignStore {
     if (!isValidCampaignId(id, this.mainRoot)) throw new Error(`invalid campaign_id: ${String(id)}`);
     const status = input.status ?? 'active';
     if (!CAMPAIGN_STATUSES.includes(status)) throw new Error(`invalid campaign status: ${String(status)}`);
-    const hit = this.findCaseCollision(id);
-    if (hit) throw new Error(`campaign_id collides with an existing campaign or plan doc: ${hit}`);
+    this.assertPlanDocCase(id);
     const plan: CampaignPlan = { ...input.plan, campaign_id: id };
     const ticketIds = Array.isArray(plan.ticket_ids) ? plan.ticket_ids.filter((t): t is string => typeof t === 'string' && t.length > 0) : [];
     this.store.tx(() => {
+      this.store.assertCampaignIdCase(id);
       const prev = this.getCampaign(id);
       const now = this.stamp();
       this.store.db.prepare(`INSERT INTO campaigns(id,status,plan_json,doc_path,created_at,updated_at) VALUES(?,?,?,?,?,?)
@@ -154,6 +154,7 @@ export class CampaignStore {
         .run(id, status, JSON.stringify(plan), input.doc_path === undefined ? (prev?.doc_path ?? null) : (input.doc_path ?? null), prev?.created_at ?? now, now);
       const bind = this.store.db.prepare(`UPDATE tickets SET campaign_id=? WHERE id=? AND (campaign_id IS NULL OR campaign_id=?)`);
       for (const tid of ticketIds) bind.run(id, tid, id);
+      if (status === 'active') this.store.clearLegacyPlanTombstone();
       this.refreshActiveMeta();
     });
     return this.getCampaign(id)!;
@@ -174,12 +175,13 @@ export class CampaignStore {
 
   private plansDir(): string { return path.join(this.mainRoot, '.hufu', 'plans'); }
   /** 大小写不敏感文件系统上，camp-1.md 与 Camp-1.md 是同一个文件，必须当成碰撞拒绝。 */
-  private findCaseCollision(id: string): string | undefined {
+  private assertPlanDocCase(id: string): void {
     const name = `${id}.md`;
-    const dbHit = this.listCampaigns().find((c) => c.id !== id && c.id.toLowerCase() === id.toLowerCase());
-    if (dbHit) return dbHit.id;
-    try { return fs.readdirSync(this.plansDir()).find((entry) => entry !== name && entry.toLowerCase() === name.toLowerCase()); }
-    catch { return undefined; }
+    let entries: string[];
+    try { entries = fs.readdirSync(this.plansDir()); }
+    catch { return; }
+    const hit = entries.find((entry) => entry !== name && entry.toLowerCase() === name.toLowerCase());
+    if (hit) throw new Error(`campaign_id collides with an existing plan doc: ${hit}`);
   }
 
   planDocPath(id: unknown): string | null { return campaignDocPath(this.mainRoot, id); }
@@ -192,8 +194,8 @@ export class CampaignStore {
     this.assertOutsideTx('readPlanDoc');
     const file = this.planDocPath(id);
     if (!file) throw new Error(`invalid campaign_id: ${String(id)}`);
-    const hit = this.findCaseCollision(id);
-    if (hit) throw new Error(`campaign_id collides with an existing campaign or plan doc: ${hit}`);
+    this.store.assertCampaignIdCase(id);
+    this.assertPlanDocCase(id);
     const res = inspectSafeFile(this.mainRoot, file, PLAN_DOC_MAX_BYTES);
     if (res.kind === 'missing') return null;
     if (res.kind === 'unsafe') throw new Error(`unsafe plan doc: ${file}`);
@@ -205,8 +207,8 @@ export class CampaignStore {
     this.assertOutsideTx('writePlanDoc');
     const file = this.planDocPath(id);
     if (!file) throw new Error(`invalid campaign_id: ${String(id)}`);
-    const hit = this.findCaseCollision(id);
-    if (hit) throw new Error(`campaign_id collides with an existing campaign or plan doc: ${hit}`);
+    this.store.assertCampaignIdCase(id);
+    this.assertPlanDocCase(id);
     const size = Buffer.byteLength(text, 'utf8');
     if (size > PLAN_DOC_MAX_BYTES) throw new Error(`plan doc exceeds the ${PLAN_DOC_MAX_BYTES}-byte limit: ${file} (${size} bytes)`);
     const dir = path.dirname(file);
