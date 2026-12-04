@@ -223,17 +223,17 @@ export function resolveAutopilotScope(c: Ctx, opts: { tickets: string; campaign:
   if (opts.campaign && !picked.length) return { ok: false, reason: 'unknown_campaign', detail: opts.campaign };
   const plan = picked.length ? null : c.store.getMetaJson<CampaignPlan>('campaign_plan');
   if (!opts.tickets && !picked.length && !plan) return { ok: false, reason: 'missing_autopilot_plan' };
-  const streamSet = plan?.streams?.length ? new Set(plan.streams.map((s) => s.id)) : null;
-  const open = (t: TicketRecord): boolean => !DONE.has(t.state) && (!streamSet || Boolean(t.stream_id && streamSet.has(t.stream_id)));
-  // 新表路径只认票的实际战役归属：别的战役的票即使被写进本场名单，也绝不进入本场的派发与自动合入范围。
-  const rosterOf = (rec: CampaignRecord): string[] => (Array.isArray(rec.plan.ticket_ids) ? rec.plan.ticket_ids.map((s) => String(s).trim()).filter(Boolean) : c.store.listTickets().filter((t) => t.campaign_id === rec.id && open(t)).map((t) => t.id)).filter((id) => c.store.getTicket(id)?.campaign_id === rec.id);
+  const openIn = (streams?: CampaignPlan['streams']) => { const ss = streams?.length ? new Set(streams.map((s) => s.id)) : null; return (t: TicketRecord) => !DONE.has(t.state) && (!ss || Boolean(t.stream_id && ss.has(t.stream_id))); };
+  // 新表路径只认票的实际战役归属；仅 legacy 过渡战役纳入无归属旧票并尊重 rec.plan.streams。
+  const owns = (rec: CampaignRecord, t?: TicketRecord) => Boolean(t && (t.campaign_id === rec.id || (rec.id === 'legacy' && !t.campaign_id)));
+  const rosterOf = (rec: CampaignRecord): string[] => (Array.isArray(rec.plan.ticket_ids) ? rec.plan.ticket_ids.map((s) => String(s).trim()).filter(Boolean) : c.store.listTickets().filter((t) => owns(rec, t) && openIn(rec.plan.streams)(t)).map((t) => t.id)).filter((id) => owns(rec, c.store.getTicket(id)));
   const candidateIds = opts.tickets
     ? opts.tickets.split(',').map((s) => s.trim()).filter(Boolean)
     : picked.length
       ? picked.flatMap(rosterOf)
       : plan?.ticket_ids !== undefined
         ? plan.ticket_ids.map((s) => String(s).trim()).filter(Boolean)
-        : c.store.listTickets().filter(open).map((t) => t.id);
+        : c.store.listTickets().filter(openIn(plan?.streams)).map((t) => t.id);
   const ticketIds = [...new Set(candidateIds)].filter((id) => Boolean(c.store.getTicket(id)));
   return ticketIds.length ? { ok: true, ticketIds } : { ok: false, reason: 'empty_autopilot_scope' };
 }
