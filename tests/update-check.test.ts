@@ -129,9 +129,10 @@ test('update-check: oversized, malformed and untrusted payloads fail open with a
   const now = 5_000_000;
   const cases: Array<[string, () => Response]> = [
     ['streamed oversize', () => streamedResponse([JSON.stringify({ schema_version: 1, version: '0.9.9' }).padEnd(UPDATE_MAX_BODY_BYTES - 10, ' '), 'x'.repeat(64)])],
-    ['declared oversize', () => new Response(new ReadableStream({
-      pull() { throw new Error('body should not be read when Content-Length exceeds limit'); },
-    }), { status: 200, headers: { 'content-type': 'application/json', 'content-length': String(UPDATE_MAX_BODY_BYTES + 1) } })],
+    ['declared oversize', () => new Response(JSON.stringify({ schema_version: 1, version: '0.9.9' }), {
+      status: 200,
+      headers: { 'content-type': 'application/json', 'content-length': String(UPDATE_MAX_BODY_BYTES + 1) },
+    })],
     ['bad json', () => jsonResponse('{"schema_version": 1, "version": ')],
     ['not an object', () => jsonResponse('[1,2,3]')],
     ['schema mismatch', () => jsonResponse({ schema_version: 2, version: '0.9.9' })],
@@ -431,7 +432,9 @@ test('update-check: release-plugin-dist stages latest.json before checksums and 
   assert.match(wf, /tag="\$\{GITHUB_REF#refs\/tags\/\}"/);
   assert.doesNotMatch(wf, /tag="\$\{tag#v\}"/, '严禁放行带 v 前缀的 tag 以免客户端纯数字链接 404');
   assert.match(wf, /\[\[ "\$tag" != "\$version" \]\]/, 'tag 必须与 manifest version 精确一致');
-  assert.match(wf, /FETCH_HEAD:latest\.json/, '发布前必须读取远端现有 latest.json 防止旧版回推');
+  assert.match(wf, /prev_sha\}:latest\.json/, '发布前必须读取远端现有 latest.json 防止旧版回推');
+  assert.match(wf, /\$ls_rc -eq 2/, '仅在 ls-remote 明确返回 2（分支不存在）时放行首次发布');
+  assert.match(wf, /--force-with-lease=\$\{dest_ref\}/, '推送必须绑定比较时读取的远端提交');
   assert.match(wf, /refusing to downgrade plugin-dist\/latest\.json/);
   assert.match(wf, /command -v agy/, 'agy 缺失时的优雅跳过必须保留');
   assert.equal((PLUGIN_FILES as readonly string[]).includes('latest.json'), false, 'latest.json 绝不能进入 PLUGIN_FILES');

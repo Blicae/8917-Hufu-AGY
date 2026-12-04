@@ -117,7 +117,8 @@ function acquireLock(lockPath: string): string | null {
   const token = `${process.pid}-${crypto.randomUUID()}`;
   if (createLockFile(lockPath, token)) return token;
   const stat = fs.statSync(lockPath, { throwIfNoEntry: false });
-  if (stat && Date.now() - stat.mtimeMs <= LOCK_STALE_MS) return null;
+  if (!stat) return createLockFile(lockPath, token) ? token : null;
+  if (Date.now() - stat.mtimeMs <= LOCK_STALE_MS) return null;
   const reclaimPath = `${lockPath}.reclaim`;
   if (!createLockFile(reclaimPath, token)) {
     const rstat = fs.statSync(reclaimPath, { throwIfNoEntry: false });
@@ -125,9 +126,10 @@ function acquireLock(lockPath: string): string | null {
     return null;
   }
   try {
-    // 临界区内复查过期状态并在持锁期内完成新建，避免延迟进程误删他人新锁。
+    // 临界区内复查过期状态：若锁已消失则直接新建而不 rmSync，防删掉并发快速路径的新锁。
     const fresh = fs.statSync(lockPath, { throwIfNoEntry: false });
-    if (fresh && Date.now() - fresh.mtimeMs <= LOCK_STALE_MS) return null;
+    if (!fresh) return createLockFile(lockPath, token) ? token : null;
+    if (Date.now() - fresh.mtimeMs <= LOCK_STALE_MS) return null;
     fs.rmSync(lockPath, { force: true });
     return createLockFile(lockPath, token) ? token : null;
   } finally { releaseLock(reclaimPath, token); }

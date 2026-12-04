@@ -186,13 +186,24 @@ jobs:
           fi
           remote_url="https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
           prev_latest=""
-          if git ls-remote --exit-code --heads "$remote_url" plugin-dist >/dev/null 2>&1; then
+          set +e
+          git ls-remote --exit-code --heads "$remote_url" plugin-dist >/dev/null 2>&1
+          ls_rc=$?
+          set -e
+          if [[ $ls_rc -eq 0 ]]; then
             probe="${RUNNER_TEMP}/plugin-dist-prev"
             rm -rf "$probe"
             git init -q "$probe"
             git -C "$probe" fetch -q --depth=1 "$remote_url" "$dest_ref"
-            prev_latest="$(git -C "$probe" show FETCH_HEAD:latest.json 2>/dev/null || true)"
+            prev_sha="$(git -C "$probe" rev-parse FETCH_HEAD)"
+            prev_latest="$(git -C "$probe" show "${prev_sha}:latest.json" 2>/dev/null || true)"
             rm -rf "$probe"
+            lease_arg="--force-with-lease=${dest_ref}:${prev_sha}"
+          elif [[ $ls_rc -eq 2 ]]; then
+            lease_arg="--force-with-lease=${dest_ref}:"
+          else
+            echo "refusing to publish: failed to inspect remote plugin-dist (exit $ls_rc)" >&2
+            exit 1
           fi
           node --input-type=module - "$version" "$prev_latest" <<'NODE'
           const [nextVer, prevRaw] = process.argv.slice(2);
@@ -219,5 +230,5 @@ jobs:
           git -C "$stage" init -q -b plugin-dist
           git -C "$stage" add -A
           git -C "$stage" -c user.name="github-actions[bot]" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" commit -q -m "chore: publish plugin-dist ${version}"
-          git -C "$stage" push --force "$remote_url" "HEAD:${dest_ref}"
+          git -C "$stage" push "$lease_arg" "$remote_url" "HEAD:${dest_ref}"
           echo "published ${version} to ${dest_ref}; main was not updated"
