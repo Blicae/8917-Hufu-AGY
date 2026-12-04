@@ -493,8 +493,9 @@ test('the autopilot pill opens a read-only trace card and the runbook metrics ex
   assert.match(src, /autopilotBriefHTML\(s\)/);
   const fromStats = autopilotChrome({ autopilot: snap.autopilot, runbook_stats: { rules_count: 0, auto_hits: 0, pending_candidates: 0, rules: [], recent_hits: [], candidates: [], autopilot_trace: trace } } as PanelSnap, true, true);
   assert.match(fromStats.pop, /自动合入/); assert.match(fromStats.pop, /值守免打断/);
-  const policy = policyHTML({ runbook_stats: { rules_count: 1, auto_hits: 0, pending_candidates: 0, rules: [{ id: 'retry', trigger: 'review_error', action: 'retry_review', enabled: true }], recent_hits: [], candidates: [] }, terms: { runbook: '值守手册' } } as Snap, false, t, false, 'rules');
+  const policy = policyHTML({ runbook_stats: { rules_count: 1, auto_hits: 0, pending_candidates: 0, rules: [{ id: 'retry', trigger: 'review_error', action: 'retry_review', enabled: true, path_prefixes: ['src/ui'], tags: ['readonly'] }], recent_hits: [], candidates: [] }, terms: { runbook: '值守手册' } } as Snap, false, t, false, 'rules');
   assert.match(policy, /data-act="rb-tab" data-id="rules"/); assert.match(policy, /凭据\/安全\/破坏性红线永留人工/); assert.match(policy, /已启用/);
+  assert.match(policy, /路径 src\/ui/); assert.match(policy, /标签 readonly/);
   assert.doesNotMatch(policy, /<input\b|<textarea\b|<select\b|<form\b|sendMessage/);
 });
 

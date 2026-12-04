@@ -263,11 +263,15 @@ const TRACE_LABEL: Record<string, string> = {
   merged: '自动合入', runbook_auto: '值守免打断', claim_merge: '认领合入', review_verdict: '串审接力',
   merge_conflict: '泊车原因', gate_cap: '泊车原因', review_cap: '泊车原因',
 };
-/** 只读：本轮 autopilot_state.ticket_ids 上最近 12 条里程碑，供悬浮层展示“自动推进替你干了什么”。 */
+/** 只读：本轮 started_at 及之后、ticket_ids 上最近 12 条里程碑。续跑保留已合入票号，旧轮不得占名额。 */
 export function autopilotTrace(c: Pick<Ctx, 'store'>): AutopilotTraceItem[] {
-  const ids = [...new Set((c.store.getMetaJson<AutopilotState>('autopilot_state')?.ticket_ids ?? []).filter((id): id is string => typeof id === 'string' && id.length > 0))];
+  const state = c.store.getMetaJson<AutopilotState>('autopilot_state');
+  const startedMs = Date.parse(state?.started_at ?? '');
+  if (!Number.isFinite(startedMs)) return [];
+  const ids = [...new Set((state?.ticket_ids ?? []).filter((id): id is string => typeof id === 'string' && id.length > 0))];
   if (!ids.length) return [];
-  const rows = c.store.db.prepare(`SELECT seq, ticket_id, event_type, summary, created_at FROM audit_log WHERE ticket_id IN (${ids.map(() => '?').join(',')}) AND event_type IN (${TRACE_EVENTS.map(() => '?').join(',')}) ORDER BY seq DESC LIMIT 12`).all(...ids, ...TRACE_EVENTS) as Array<{ seq: number; ticket_id: string; event_type: string; summary: string; created_at: string }>;
+  const started = new Date(startedMs).toISOString();
+  const rows = c.store.db.prepare(`SELECT seq, ticket_id, event_type, summary, created_at FROM audit_log WHERE ticket_id IN (${ids.map(() => '?').join(',')}) AND event_type IN (${TRACE_EVENTS.map(() => '?').join(',')}) AND created_at >= ? ORDER BY seq DESC LIMIT 12`).all(...ids, ...TRACE_EVENTS, started) as Array<{ seq: number; ticket_id: string; event_type: string; summary: string; created_at: string }>;
   return rows.map((row) => ({ seq: Number(row.seq), ticket_id: clipText(row.ticket_id, 80), event_type: row.event_type, label: TRACE_LABEL[row.event_type] ?? row.event_type, summary: clipText(row.summary, 180), created_at: row.created_at }));
 }
 
