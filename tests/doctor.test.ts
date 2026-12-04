@@ -355,7 +355,8 @@ describe('doctor', { concurrency: false }, () => {
     const userFile = path.join(cwd, 'user.json');
     const bin = path.join(cwd, 'bin', 'present-tool');
     fs.mkdirSync(path.dirname(bin), { recursive: true });
-    fs.writeFileSync(bin, '');
+    fs.writeFileSync(bin, '', { mode: 0o755 });
+    fs.chmodSync(bin, 0o755);
     writeJson(userFile, {
       schema_version: 1,
       runner: {
@@ -569,7 +570,8 @@ describe('doctor', { concurrency: false }, () => {
     const userFile = path.join(cwd, 'user.json');
     const bin = path.join(cwd, 'bin', 'impl-tool');
     fs.mkdirSync(path.dirname(bin), { recursive: true });
-    fs.writeFileSync(bin, '');
+    fs.writeFileSync(bin, '', { mode: 0o755 });
+    fs.chmodSync(bin, 0o755);
     writeJson(userFile, {
       schema_version: 1,
       runner: {

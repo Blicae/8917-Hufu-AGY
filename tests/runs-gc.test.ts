@@ -14,7 +14,7 @@ const OLD = new Date(NOW - 8 * DAY).toISOString(), FRESH = new Date(NOW - DAY).t
 const KIB = 1024;
 
 function fixture(t: TestContext) {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hufu-runs-gc-'));
+  const dir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'hufu-runs-gc-')));
   const store = new HufuStore(path.join(dir, 'hufu.sqlite'));
   t.after(() => { store.db.close(); fs.rmSync(dir, { recursive: true, force: true }); });
   const runDir = (slug: string): string => path.join(store.dbDir, 'runs', slug);

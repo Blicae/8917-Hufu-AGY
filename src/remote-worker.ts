@@ -75,7 +75,15 @@ function popen(argv: string[], opts: { cwd?: string; env?: NodeJS.ProcessEnv; ti
     let code: number | null = null, exited = false, done = false, timedOut = false, overflow = false, killing = false, spawnError: string | null = null;
     const finish = () => { if (!done) { done = true; clearTimeout(timer); resolve({ code: code ?? 1, stdout: parts.stdout, stderr: parts.stderr, timedOut, overflow, spawnError }); } };
     const maybeFinish = () => { if (!killing && exited && ended.stdout && ended.stderr) finish(); };
-    const child = spawn(argv[0]!, argv.slice(1), { cwd: opts.cwd, env: { ...(opts.env ?? process.env), GIT_TERMINAL_PROMPT: '0' }, shell: false, windowsHide: true, detached: !WIN, stdio: ['ignore', 'pipe', 'pipe'] });
+    let child: ReturnType<typeof spawn>;
+    try {
+      child = spawn(argv[0]!, argv.slice(1), { cwd: opts.cwd, env: { ...(opts.env ?? process.env), GIT_TERMINAL_PROMPT: '0' }, shell: false, windowsHide: true, detached: !WIN, stdio: ['ignore', 'pipe', 'pipe'] });
+    } catch (e) {
+      const msg = (e as Error).message;
+      spawnError = msg; parts.stderr += msg; code = 1; exited = true;
+      resolve({ code: 1, stdout: '', stderr: msg, timedOut: false, overflow: false, spawnError: msg });
+      return;
+    }
     const kill = (why: 'timedOut' | 'overflow') => { if (killing) return; killing = true; timedOut = why === 'timedOut'; overflow = why === 'overflow'; void killTree(child.pid).then(finish); };
     const timer = setTimeout(() => kill('timedOut'), Math.ceil(opts.timeoutMs));
     for (const [name, stream] of [['stdout', child.stdout], ['stderr', child.stderr]] as const) {

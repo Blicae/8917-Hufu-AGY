@@ -273,7 +273,7 @@ test('verifyPatch replays a literal bracketed path into the clean room', async (
   const head = commitAll(repo, 'add literal path');
   assert.deepEqual(verifyPatchDiffArgs(base, head, 'patch.diff', [rel], [rel]).slice(0, 2), ['--literal-pathspecs', 'diff']);
   const adapter = createAdapter(cfg(), { repoDir: repo });
-  const detail = await adapter.verifyPatch!('local', repo, base, head, [rel], [guard([[read(rel) + ' === "literal patch\\n"', 'missing bracketed path']])]);
+  const detail = await adapter.verifyPatch!('local', repo, base, head, [rel], [guard([[`${read(rel)}.replace(/\\r\\n/g, '\\n') === "literal patch\\n"`, 'missing bracketed path']])]);
   assert.equal(detail?.ok, true, JSON.stringify(detail));
 });
 

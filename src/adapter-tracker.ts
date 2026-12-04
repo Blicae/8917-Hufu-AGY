@@ -6,7 +6,7 @@ import { stripVTControlCharacters } from 'node:util';
 import { isSha40, isValidTrackerProject, SHA40_RE, type HufuConfig, type MergeBaseResult, type MrDetail, type PublishMrCode, type PublishMrResult, type Sha40, type TrackerSnapshot, type WorktreeInspection, type RunnerAdapter, type SshHostSpec, type TicketRecord } from './types.ts';
 import { redactRunnerText } from './runner-shared.ts';
 import { redactInlineDiff } from './env.ts';
-import { parseOriginTracker, remoteHost } from './workspace.ts';
+import { nearestReal, parseOriginTracker, remoteHost } from './workspace.ts';
 import type { RunResult, RunnerExec } from './adapter.ts';
 import type { HufuStore } from './store.ts';
 
@@ -62,9 +62,7 @@ const cliOf = (cli: string, args: string[]): [string, string[]] => /\.(?:mjs|cjs
 // 以下三个 git 小工具由 adapter.ts（建/删工作树）与本地 tracker 合入共用，单一出处避免漂移。
 export const BAD_BRANCH = /^$|^[-/]|[\s\x00-\x20\x7f~^:?*\\\[]|\.\.|@\{|\/\/|[/.]$|(?:^|\/)\.|\.lock(?:\/|$)/;
 export function normWtPath(p: string): string {
-  const abs = path.resolve(p);
-  let real = abs;
-  try { real = fs.realpathSync.native(abs); } catch { /* path may not exist yet */ }
+  const real = nearestReal(p);
   return process.platform === 'win32' ? real.toLowerCase() : real;
 }
 export function parseWtEntry(porcelain: string, target: string): { registered: boolean; isMain: boolean; branch: string | null } {

@@ -997,7 +997,7 @@ test('hufu_set_campaign records plan, release and pins; telemetry refresh stays 
     checked_at_bj: '2026-11-28T07:00:00+08:00',
     pools: { grok: { pool: 'grok', decision: 'SPRINT_ADMIT', used_pct: 25, cap_pct: 98, hours_to_reset: 18 } },
   };
-  fs.writeFileSync(mockTel, `process.stdout.write(${JSON.stringify(JSON.stringify(telPayload))});\n`);
+  fs.writeFileSync(mockTel, `setTimeout(() => process.stdout.write(${JSON.stringify(JSON.stringify(telPayload))}), 300);\n`);
   const userCfgPath = path.join(root, 'user-config.json');
   fs.writeFileSync(userCfgPath, JSON.stringify({
     version: 1,
