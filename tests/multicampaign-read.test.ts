@@ -150,6 +150,14 @@ test('计划书预览走真实入口：两参 readDocPreview(cwd, rel) 自查登
   assert.throws(() => docPreviewRel('plan', ''), /invalid_owner/);
   assert.throws(() => docPreviewRel('plan', 42), /invalid_owner/);
   assert.throws(() => readDocPreview(dir, '.hufu/plans/../../../evil.md'), /unsafe_path/);
+  // 从 linked worktree 调两参预览入口也能找到实际主工作树并校验通过。
+  const wtLink = path.join(os.tmpdir(), `wt-preview-${path.basename(dir)}`);
+  t.after(() => fs.rmSync(wtLink, { recursive: true, force: true }));
+  git(dir, ['init', '-q']); git(dir, ['config', 'user.email', 'p@example.com']); git(dir, ['config', 'user.name', 'p']);
+  fs.writeFileSync(path.join(dir, 'base.txt'), 'ok\n'); git(dir, ['add', 'base.txt']); git(dir, ['commit', '-m', 'init']);
+  git(dir, ['worktree', 'add', '-b', 'wt/preview', wtLink]);
+  assert.equal(readDocPreview(wtLink, docPreviewRel('plan', 'camp-a')).text, ok.text, 'linked worktree 两参入口必须落回实际主工作树读登记计划书');
+  git(dir, ['worktree', 'remove', '--force', wtLink]);
 });
 
 test('watch 范围按票实际归属补齐：计划不带名单的战役不退化读全仓，别的战役的卡不提前唤醒，唤醒标签带战役 id', (t) => {
@@ -164,15 +172,18 @@ test('watch 范围按票实际归属补齐：计划不带名单的战役不退�
   ins.run('A-1', 'running', 1, 'camp-a'); ins.run('A-2', 'running', 1, 'camp-a'); ins.run('B-1', 'running', 1, 'camp-b'); ins.run('OLD', 'failed', 1, null);
   const camp = db.prepare('INSERT INTO campaigns(id, status, plan_json, created_at, updated_at) VALUES (?, ?, ?, ?, ?)'), stamp = '2026-12-01T00:00:00.000Z';
   camp.run('camp-a', 'active', JSON.stringify({ goal: 'A', ticket_ids: ['A-1'] }), stamp, stamp);
-  camp.run('camp-b', 'active', JSON.stringify({ goal: 'B' }), stamp, stamp);
+  // B 的名单误引用了实际归属 A 的票 A-1：watch 必须按票的实际 campaign_id 归组，绝不把 A 的卡算进 B。
+  camp.run('camp-b', 'active', JSON.stringify({ goal: 'B', ticket_ids: ['A-1'] }), stamp, stamp);
+  db.prepare('INSERT INTO cards(id, ticket_id, title, decision) VALUES (?, ?, ?, NULL)').run('C-A', 'A-1', 'A 的待裁决卡');
   db.prepare('INSERT INTO cards(id, ticket_id, title, decision) VALUES (?, ?, ?, NULL)').run('C-B', 'B-1', 'B 的待裁决卡');
   db.close();
   const all = readWatchSnapshot(dbPath)!, onlyB = readWatchSnapshot(dbPath, 'camp-b')!, onlyA = readWatchSnapshot(dbPath, 'camp-a')!;
   assert.deepEqual([...all.tickets.keys()].sort(), ['A-1', 'A-2', 'B-1'], '票上实际归属也算范围，历史票不进');
-  assert.deepEqual([...onlyB.tickets.keys()], ['B-1'], '--campaign 跟的是实际归属票，不退化成读全仓');
+  assert.equal(all.campaignOf.get('A-1'), 'camp-a', '默认多战役监视中已有归属的票不得被另一场名单改写归属');
+  assert.deepEqual([...onlyB.tickets.keys()], ['B-1'], '--campaign 跟的是实际归属票，不被别的战役名单拉走也不退化成全仓');
   assert.deepEqual([...onlyA.tickets.keys()].sort(), ['A-1', 'A-2'], '名单只写了一张也不漏掉同战役的票');
-  assert.deepEqual([...onlyA.openCards], [], '别的战役的待裁决卡不会把本场值守提前唤醒');
-  assert.deepEqual([...onlyB.openCards], ['C-B']);
+  assert.deepEqual([...onlyA.openCards], ['C-A'], '别的战役的待裁决卡不会把本场值守提前唤醒');
+  assert.deepEqual([...onlyB.openCards], ['C-B'], 'B 名单误引 A 的票时，A 的待裁决卡不得把 B 提前唤醒');
   const writer = new DatabaseSync(dbPath);
   writer.prepare('UPDATE tickets SET state=? WHERE id IN (?, ?)').run('merged', 'A-1', 'A-2');
   writer.close();
@@ -273,10 +284,11 @@ test('autopilot 终验按该组目标分支核验：主工作树在 main 时，�
   git(repo, ['worktree', 'add', '-b', 'feat/r', wtR]);
   fs.writeFileSync(path.join(wtR, 'r.txt'), 'r\n'); git(wtR, ['add', 'r.txt']); git(wtR, ['commit', '-m', 'r']);
   const headR = git(wtR, ['rev-parse', 'HEAD']);
-  // 早先把 feat/r 合进了 release/1.0，随后撤掉那个工作树：主工作树仍在 main，release 分支无人检出。
+  // 早先把 feat/r 合进了 release/1.0，随后撤掉那个工作树并让主工作树处于 detached HEAD（模拟检出旧标签）。
   git(repo, ['worktree', 'add', wtRel, 'release/1.0']);
   git(wtRel, ['merge', '--no-ff', '-m', 'merge r', 'feat/r']);
   git(repo, ['worktree', 'remove', wtRel]);
+  git(repo, ['checkout', '--detach', baseSha]);
   const c = openCtx(repo, ''), cs = new CampaignStore(c.store, { mainRoot: repo });
   try {
     c.store.putTicket(ticket({ id: 'T-R', state: 'ready_to_merge', worktree: wtR, branch: 'feat/r', target_branch: 'release/1.0', base_sha: baseSha, head_sha: headR, reviewed_sha: headR, author_family: 'openai' }));

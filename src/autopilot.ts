@@ -99,15 +99,16 @@ function maskVerifyFail(argv: readonly string[], output: string): string {
   return cleanNote(`${masked.map((a) => a.replace(URI_CRED_RE, '://[REDACTED_SECRET]@')).join(' ')} -> ${out}`, 200);
 }
 
-function mainWorktreeOf(cwd: string): { dir: string; branch: string } {
+function mainWorktreeOf(cwd: string): { dir: string; branch: string; detached: boolean } {
   try {
     const out = execFileSync('git', ['-C', cwd, 'worktree', 'list', '--porcelain'], { encoding: 'utf8', shell: false, windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] });
     const first = (out.trim().split(/\r?\n\r?\n/)[0] ?? '').split(/\r?\n/);
     const dir = first.find((l) => l.startsWith('worktree '))?.slice(9).trim() ?? '';
     const br = first.find((l) => l.startsWith('branch '))?.slice(7).replace(/^refs\/heads\//, '').trim() ?? '';
-    if (dir && fs.existsSync(dir)) return { dir, branch: br };
+    const detached = first.some((l) => l.trim() === 'detached');
+    if (dir && fs.existsSync(dir)) return { dir, branch: br, detached };
   } catch {}
-  return { dir: cwd, branch: '' };
+  return { dir: cwd, branch: '', detached: false };
 }
 
 function classifyMergeState(c: Ctx, t: TicketRecord, mergeTries?: Map<string, number>): { blocked: string | null; ciWaiting: boolean } {
@@ -269,8 +270,8 @@ export function upstreamBlockers(c: Ctx, ticketIds: readonly string[]): string[]
 /** 该组目标分支的可核验目录：主工作树 → 任一已检出该分支的注册工作树 → 临时只读 detached 检出；分支在本仓不存在时返回 null。 */
 function resolveVerifyDir(cwd: string, branch: string): { dir: string; cleanup?: () => void } | null {
   const main = mainWorktreeOf(cwd);
-  // 主工作树分支查不出来时保持旧口径（就在主工作树上核验），不把「查不到」变成新的硬失败。
-  if (!branch || !main.branch || main.branch === branch) return { dir: main.dir };
+  // 主工作树已确认 detached HEAD 时必须继续按目标分支检出；仅在分支探测失败时保持旧口径。
+  if (!branch || main.branch === branch || (!main.branch && !main.detached)) return { dir: main.dir };
   const git = (args: string[], quiet = false) => execFileSync('git', ['-C', main.dir, ...args], { encoding: 'utf8', shell: false, windowsHide: true, stdio: ['ignore', quiet ? 'ignore' : 'pipe', 'ignore'] });
   try {
     for (const block of git(['worktree', 'list', '--porcelain']).trim().split(/\r?\n\r?\n/)) {

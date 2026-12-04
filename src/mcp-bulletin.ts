@@ -8,7 +8,7 @@ import type { Ctx, snapshot } from './mcp-snapshot.ts';
 import { resolveDbPath, type HufuStore } from './store.ts';
 import type { BulletinEntry, GcRecord, TicketRecord, TodayWorkload } from './types.ts';
 import { campaignDocPath, isValidCampaignId } from './campaign-store.ts';
-import { isInsideReal, normFsPath } from './workspace.ts';
+import { isInsideReal, normFsPath, resolveWorkspace } from './workspace.ts';
 
 export const oneLine = (s: string, n = 120) => [...s.replace(/\s+/g, ' ').trim()].slice(0, n).join('');
 
@@ -276,10 +276,10 @@ export function docPreviewRel(doc: unknown, ownerRaw: unknown): string {
 export function readDocPreview(root: string, rel: string, planGate?: PlanDocGate): { text: string; rel: string; truncated: boolean; bytes: number } {
   const planId = PLAN_REL_RE.exec(rel)?.[1];
   if (planId) {
-    // 未登记的战役一律当作缺失，绝不回落主活跃战役的计划书；落点必须是受控路径。
-    // 没传闸门（即面板真实入口）时按工作区库现查登记，两参调用形态同样过登记校验。
-    const mainRoot = planGate?.mainRoot ?? root;
-    if (!(planGate ? planGate.registered(planId) : workspacePlanDocRegistered(root, planId))) throw new Error('missing_doc');
+    // 未登记的战役一律当作缺失，绝不回落主活跃战役的计划书；linked worktree 也必须落到实际主工作树校验并读取。
+    const ws = resolveWorkspace(root);
+    const mainRoot = planGate?.mainRoot ?? ws.gitMainRoot ?? ws.worktreeRoot;
+    if (!(planGate ? planGate.registered(planId) : workspacePlanDocRegistered(mainRoot, planId))) throw new Error('missing_doc');
     const controlled = campaignDocPath(mainRoot, planId);
     if (!controlled || normFsPath(controlled) !== normFsPath(path.resolve(mainRoot, ...rel.split('/')))) throw new Error('unsafe_path');
     return readSafePreview(mainRoot, rel);

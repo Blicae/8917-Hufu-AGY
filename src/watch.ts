@@ -92,14 +92,21 @@ function campaignScope(db: SqliteDatabaseSync, filter: string | undefined, owned
     const picked = rows.filter((row) => (filter ? text(row['id']) === filter : text(row['status']) === 'active'));
     if (rows.length && (!filter || picked.length)) {
       const ids = new Set<string>(), campaignOf = new Map<string, string>(), campaigns = new Set(picked.map((row) => text(row['id'])));
+      for (const [id, cid] of owned) if (campaigns.has(cid)) { ids.add(id); campaignOf.set(id, cid); }
       for (const row of picked) {
         const cid = text(row['id']);
         let list: unknown;
         try { list = (JSON.parse(String(row['plan_json'])) as { ticket_ids?: unknown } | null)?.ticket_ids; } catch { list = undefined; }
         if (!Array.isArray(list)) continue;
-        for (const id of list) if (typeof id === 'string' && id) { ids.add(id); campaignOf.set(id, cid); }
+        for (const id of list) {
+          if (typeof id !== 'string' || !id) continue;
+          const actual = owned.get(id);
+          // 已有真实战役归属的票不准被另一场战役的名单拉走；计划名单仅兜底无归属旧票。
+          if (actual && actual !== cid) continue;
+          ids.add(id);
+          if (!campaignOf.has(id)) campaignOf.set(id, cid);
+        }
       }
-      for (const [id, cid] of owned) if (campaigns.has(cid)) { ids.add(id); if (!campaignOf.has(id)) campaignOf.set(id, cid); }
       return { ids: ids.size ? ids : filter ? new Set<string>() : null, campaignOf, strict: Boolean(filter) };
     }
   } catch { /* 表缺失或结构异常：走过渡期降级 */ }
@@ -120,8 +127,9 @@ function readOpen(db: SqliteDatabaseSync, filter?: string): WatchSnapshot {
     if (!id) continue;
     snap.tickets.set(id, state);
     snap.waveOf.set(id, Number(row['wave']) || 1);
-    // 名单归属优先于票上的 campaign_id 列：同一场战役的票不会被拆成两把波次键。
-    snap.campaignOf.set(id, scope.campaignOf.get(id) ?? (hasCampaign ? text(row['campaign_id']) : ''));
+    // 票上已有的实际战役归属优先，计划名单仅兜底无归属旧票。
+    const actualCampaign = hasCampaign ? text(row['campaign_id']) : '';
+    snap.campaignOf.set(id, actualCampaign || scope.campaignOf.get(id) || '');
     if (plan?.has(id)) scoped.set(id, state);
   }
   // With a campaign plan only its tickets decide waves and the final state: a queued later wave or a failed
