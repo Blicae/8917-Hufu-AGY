@@ -25,7 +25,7 @@ export type Snap = {
   today_workload?: { merged_tickets?: number; dispatches?: number; input_tokens?: number; output_tokens?: number };
   detected_tracker?: { kind?: string; project?: string };
   policy?: Policy | null; executors?: { coding?: string[]; review?: string[]; pools?: Record<string, string>; coding_tiers?: { tier1?: string[]; tier2?: string[]; escalation?: string[] } | null; review_tiers?: { tier1?: string[]; tier2?: string[] } | null }; busy_executors?: Record<string, BusyExec>; host_health?: HostHealthSnapshot | null; guard?: Guard | null; scorecard?: Day[]; telemetry?: Telemetry | null;
-  auto_merge?: boolean; gc_auto_delete?: boolean;
+  auto_merge?: boolean; gc_auto_delete?: boolean; counsel_active?: boolean;
   bulletin_total?: number; bulletin_today?: number; today_events_count?: number; events_total?: number; scorecard_by_host?: Record<string, Day[]>;
   telemetry_source_label?: string;
   slots?: Array<Pick<OrchestrationSlotSpec, 'id' | 'label' | 'summary' | 'review_mode' | 'max_parallel' | 'overflow_to_ssh'>>;

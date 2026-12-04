@@ -92,7 +92,7 @@ export type PanelActionContext = {
   selectedStream: string | null; panoramaTicket: string | null; progressTicket: string | null; showHistory: boolean;
   workloadOpen: boolean; parkedOpen: boolean; showDrafts: boolean; debtOpen: boolean; briefOpen: boolean; showRel: boolean;
   rawCfgOpen: boolean; showLegacy: boolean; showDone: boolean; boardLimit: number; boardTicket: string | null; tab: number;
-  selectedCampaign: string | null; updateOpen: boolean;
+  selectedCampaign: string | null; updateOpen: boolean; isGlobalSurface: boolean;
   boardView: 'stream' | 'digest'; boardFilter: 'all' | 'active' | 'warn' | 'done'; scoreKey: string | null;
   scoreMode: 'version' | 'executor'; scoreHost: string; canLink: boolean;
   closedPlanWaves: Set<string>; openGates: Set<string>; openMrFiles: Set<string>; openTasks: Set<string>;
@@ -103,6 +103,9 @@ export type PanelActionContext = {
   openMr(url: string): Promise<void>; loadDetail(id: string): Promise<void>; wideSurface(): boolean;
   activeWorkspace(): string; callUiTool(name: string, args: Record<string, unknown>): Promise<ToolBody>;
 };
+/** 工作区切换分权：仅全局总看板或尚未认领的冷启动 unbound 态允许切仓/认领；认领发出即同步锁定。 */
+export const canSwitchWorkspace = (isGlobalSurface: boolean, snap: PanelSnap, selectedWorkspace: string | null = null): boolean =>
+  isGlobalSurface || (Boolean(snap.unbound) && !selectedWorkspace);
 const AP_STATUS: Record<string, string> = {
   running: '运行中', verifying: '终验中', completed: '已通关', partial_parked: '部分泊车',
   verify_failed: '终验未过', stale: '已失联', timeout: '已超时', stalled: '已停滞',
@@ -212,9 +215,10 @@ export function dispatchPanelAction(act: string, btn: HTMLElement, ctx: PanelAct
   if (act === 'ws-pick') {
     const id = btn.dataset.ws ?? '';
     ctx.wsPopOpen = false;
+    if (!canSwitchWorkspace(ctx.isGlobalSurface, ctx.last, ctx.selectedWorkspace)) { ctx.syncChrome(rowsOf(ctx.last)); return; }
     if (id) {
       if (id !== ctx.selectedWorkspace) { ctx.docPreview = null; ctx.docSeq += 1; }
-      ctx.selectedWorkspace = id; void ctx.poll(true);
+      ctx.selectedWorkspace = id; ctx.syncChrome(rowsOf(ctx.last)); void ctx.poll(true);
     } else ctx.syncChrome(rowsOf(ctx.last));
     return;
   }

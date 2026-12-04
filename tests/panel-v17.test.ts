@@ -7,7 +7,7 @@ import { overviewControls, panoramaHTML, streamsOf } from '../src/ui/panorama.ts
 import {
   boardHTML, bulletinTodayOf, canvasRows, historyTicketCount, isReleaseUrl, overviewHTML, progressRows, rowsOf, scopeRows, translate, uiTerms, visibleBulletinsOf, type Snap,
 } from '../src/ui/views.ts';
-import { autopilotBriefHTML, autopilotChrome, updateCapsuleHTML, type PanelSnap } from '../src/ui/panel-actions.ts';
+import { autopilotBriefHTML, autopilotChrome, canSwitchWorkspace, dispatchPanelAction, updateCapsuleHTML, type PanelActionContext, type PanelSnap } from '../src/ui/panel-actions.ts';
 import { guardDockHTML, planHTML, policyHTML, routeStagesHTML, runtimeHTML, scoreHTML } from '../src/ui/views-tabs.ts';
 
 const t = (key: string) => translate('zh', key);
@@ -36,7 +36,7 @@ function delegatedClick(state: Record<string, unknown>): (target: ClickTarget) =
   assert.ok(registration);
   let handler: ((ev: { target: ClickTarget }) => void) | undefined;
   Object.assign(state, {
-    Element: ClickTarget, HTMLElement: ClickTarget, rowsOf, last: {},
+    Element: ClickTarget, HTMLElement: ClickTarget, rowsOf, last: {}, canSwitchWorkspace, isGlobalSurface: true, selectedWorkspace: null,
     board: {
       addEventListener: (_event: string, listener: typeof handler) => { handler = listener; },
       contains: (target: ClickTarget) => target.attached,
@@ -493,10 +493,66 @@ test('the autopilot pill opens a read-only trace card and the runbook metrics ex
   assert.match(src, /autopilotBriefHTML\(s\)/);
   const fromStats = autopilotChrome({ autopilot: snap.autopilot, runbook_stats: { rules_count: 0, auto_hits: 0, pending_candidates: 0, rules: [], recent_hits: [], candidates: [], autopilot_trace: trace } } as PanelSnap, true, true);
   assert.match(fromStats.pop, /自动合入/); assert.match(fromStats.pop, /值守免打断/);
-  const policy = policyHTML({ runbook_stats: { rules_count: 1, auto_hits: 0, pending_candidates: 0, rules: [{ id: 'retry', trigger: 'review_error', action: 'retry_review', enabled: true, path_prefixes: ['src/ui'], tags: ['readonly'] }], recent_hits: [], candidates: [] }, terms: { runbook: '值守手册' } } as Snap, false, t, false, 'rules');
+  const policy = policyHTML({ runbook_stats: { rules_count: 1, auto_hits: 0, pending_candidates: 0, rules: [{ id: 'retry', trigger: 'review_error', action: 'retry_review', enabled: true, path_prefixes: ['src/ui'], tags: ['readonly'] }], recent_hits: [], candidates: [] }, terms: { runbook: '值守手册', counsel: '虎符参谋' }, counsel_active: true } as Snap, false, t, false, 'rules');
   assert.match(policy, /data-act="rb-tab" data-id="rules"/); assert.match(policy, /凭据\/安全\/破坏性红线永留人工/); assert.match(policy, /已启用/);
   assert.match(policy, /路径 src\/ui/); assert.match(policy, /标签 readonly/);
+  assert.match(policy, /虎符参谋.*默认开启（用户层可设 display\.counsel_active: false 关闭）/);
+  const policyOff = policyHTML({ counsel_active: false } as Snap, false, t);
+  assert.match(policyOff, /虎符参谋.*已关闭（用户层 display\.counsel_active: false）/);
   assert.doesNotMatch(policy, /<input\b|<textarea\b|<select\b|<form\b|sendMessage/);
+});
+
+test('workspace surface locks once bound while global surface and cold-start unbound stay switchable', () => {
+  assert.equal(canSwitchWorkspace(true, { unbound: false }, 'ws-a'), true);
+  assert.equal(canSwitchWorkspace(false, { unbound: true }, null), true);
+  assert.equal(canSwitchWorkspace(false, { unbound: true }, 'ws-c'), false, '冷启动认领在途时立即锁定，防连续切仓');
+  assert.equal(canSwitchWorkspace(false, { unbound: false }, null), false);
+  const src = ui('panel.ts');
+  assert.match(src, /const showWsSwitcher = \(isGlobalSurface && wsList\.length > 1\) \|\| \(Boolean\(last\.unbound\) && !selectedWorkspace && wsList\.length > 0\)/);
+  assert.match(src, /已锁定当前工作区（切换多项目请打开左侧栏虎符总看板）/);
+  assert.match(src, /if \(claiming && \(!matched \|\| snap\.unbound\)\) selectedWorkspace = null;/, '冷启动认领失败回包后应解除在途锁允许重试');
+  const lockedState: Record<string, unknown> = { hostPopOpen: false, wsPopOpen: false, apPopOpen: false, panoramaTicket: null, syncChrome() {}, render() {} };
+  const lockedClick = delegatedClick(lockedState);
+  lockedState.isGlobalSurface = false;
+  lockedState.last = { unbound: false, workspace_id: 'ws-a' };
+  lockedClick(new ClickTarget({ act: 'ws-toggle' }));
+  assert.equal(lockedState.wsPopOpen, false, '工作区侧栏绑定后点击 ws-toggle 不得展开切仓菜单');
+  lockedState.last = { unbound: true };
+  lockedState.selectedWorkspace = null;
+  lockedClick(new ClickTarget({ act: 'ws-toggle' }));
+  assert.equal(lockedState.wsPopOpen, true, '冷启动 unbound 态允许一次性认领');
+  lockedState.wsPopOpen = false;
+  lockedState.selectedWorkspace = 'ws-c';
+  lockedClick(new ClickTarget({ act: 'ws-toggle' }));
+  assert.equal(lockedState.wsPopOpen, false, '冷启动认领在途时点击 ws-toggle 必须拦截');
+  let polled = 0;
+  const baseCtx = {
+    last: { unbound: false, workspace_id: 'ws-a' } as PanelSnap,
+    isGlobalSurface: false,
+    selectedWorkspace: 'ws-a' as string | null,
+    wsPopOpen: true,
+    docPreview: { title: 'keep', text: 'x' },
+    docSeq: 1,
+    syncChrome() {},
+    async poll() { polled += 1; },
+  } as unknown as PanelActionContext;
+  dispatchPanelAction('ws-pick', { dataset: { ws: 'ws-b' } } as unknown as HTMLElement, baseCtx);
+  assert.equal(baseCtx.selectedWorkspace, 'ws-a', '工作区侧栏绑定后 ws-pick 不得切仓');
+  assert.equal(baseCtx.wsPopOpen, false);
+  assert.equal(polled, 0);
+  baseCtx.isGlobalSurface = true;
+  dispatchPanelAction('ws-pick', { dataset: { ws: 'ws-b' } } as unknown as HTMLElement, baseCtx);
+  assert.equal(baseCtx.selectedWorkspace, 'ws-b', '全局总看板允许 ws-pick 跨仓切换');
+  assert.equal(polled, 1);
+  baseCtx.isGlobalSurface = false;
+  baseCtx.last = { unbound: true };
+  baseCtx.selectedWorkspace = null;
+  dispatchPanelAction('ws-pick', { dataset: { ws: 'ws-c' } } as unknown as HTMLElement, baseCtx);
+  assert.equal(baseCtx.selectedWorkspace, 'ws-c', '冷启动 unbound 态允许首次 ws-pick 一次性认领');
+  assert.equal(polled, 2);
+  dispatchPanelAction('ws-pick', { dataset: { ws: 'ws-d' } } as unknown as HTMLElement, baseCtx);
+  assert.equal(baseCtx.selectedWorkspace, 'ws-c', '回包前连续第二次 ws-pick 不得覆盖首次认领');
+  assert.equal(polled, 2);
 });
 
 test('readonly UI sources keep sendMessage and form controls out of every panel module', () => {

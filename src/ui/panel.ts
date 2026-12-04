@@ -9,7 +9,7 @@ import { createPanorama, overviewControls, panoramaHTML, streamsOf } from './pan
 import { guardDockHTML, planHTML, policyHTML, routeStagesHTML, runtimeHTML, scoreHTML } from './views-tabs.ts';
 import { createWizardState, reduceWizard, wizardHTML } from './wizard.ts';
 import {
-  asSnap, autopilotBriefHTML, autopilotChrome, clockSec, dispatchPanelAction, replaceScrollContent, taskDetailHTML as renderTaskDetailHTML, unpack, updateCapsuleHTML, workspaceButtons,
+  asSnap, autopilotBriefHTML, autopilotChrome, canSwitchWorkspace, clockSec, dispatchPanelAction, replaceScrollContent, taskDetailHTML as renderTaskDetailHTML, unpack, updateCapsuleHTML, workspaceButtons,
   type DetailBody, type PanelActionContext, type PanelSnap, type ToolBody,
 } from './panel-actions.ts';
 declare const __HUFU_LOGO_URI__: string | undefined;
@@ -120,8 +120,10 @@ const visibleBulletinsOf = (s: Snap, rows: Row[]) => filterBulletins(s, rows, sh
 function syncChrome(rows: Row[]): void {
   const repo = [last.repo || '当前仓库', last.target_branch].filter(Boolean).join(' · ');
   const wsList = last.workspaces ?? [];
-  const showWsSwitcher = wsList.length > 1 || (Boolean(last.unbound) && wsList.length > 0);
+  const wsCanSwitch = canSwitchWorkspace(isGlobalSurface, last, selectedWorkspace);
+  const showWsSwitcher = (isGlobalSurface && wsList.length > 1) || (Boolean(last.unbound) && !selectedWorkspace && wsList.length > 0);
   if (showWsSwitcher) {
+    repoEl.removeAttribute('title');
     repoEl.innerHTML = `<button type="button" class="repo-btn" data-act="ws-toggle" aria-expanded="${wsPopOpen ? 'true' : 'false'}" title="切换观测项目（各项目库物理隔离）">${esc(repo)} ▾</button>`;
     if (wsPopOpen) {
       wsPopEl.hidden = false;
@@ -133,6 +135,8 @@ function syncChrome(rows: Row[]): void {
     wsPopOpen = false;
     wsPopEl.hidden = true;
     if (repoEl.textContent !== repo || repoEl.children.length > 0) repoEl.textContent = repo;
+    if (!wsCanSwitch && !last.unbound) repoEl.title = '已锁定当前工作区（切换多项目请打开左侧栏虎符总看板）';
+    else repoEl.removeAttribute('title');
   }
   const hostCounts = new Map<string, number>();
   for (const r of rows) {
@@ -413,6 +417,7 @@ async function poll(force = false): Promise<void> {
   if (pending) { again = true; againForce = againForce || force; return; }
   pending = true;
   const activeWs = selectedWorkspace || lastWorkspaceId || '';
+  const claiming = !isGlobalSurface && Boolean(last.unbound) && Boolean(selectedWorkspace);
   const prevConn = connState;
   if (force) { refreshing = true; syncChrome(rowsOf(last)); }
   try {
@@ -425,10 +430,11 @@ async function poll(force = false): Promise<void> {
           unbound: true, repo: '未绑定工作区', synced_at: snap.synced_at, server_version: snap.server_version,
           mcp_drift: snap.mcp_drift, workspaces: snap.workspaces?.map((w) => ({ ...w, current: false })),
         });
+        if (claiming && (!matched || snap.unbound)) selectedWorkspace = null;
         pollFails = 0; connState = 'ok'; render();
-      } else { pollFails += 1; if (pollFails >= 2) connState = 'lost'; }
+      } else { if (claiming) selectedWorkspace = null; pollFails += 1; if (pollFails >= 2) connState = 'lost'; }
     }
-  } catch { pollFails += 1; if (pollFails >= 2) connState = 'lost'; }
+  } catch { if (claiming) selectedWorkspace = null; pollFails += 1; if (pollFails >= 2) connState = 'lost'; }
   pending = false; refreshing = false;
   if (connState !== prevConn) render(); else syncChrome(rowsOf(last));
   ensureTick();
@@ -535,7 +541,7 @@ const actionCtx: PanelActionContext = {
   get boardView() { return boardView; }, set boardView(v) { boardView = v; }, get boardFilter() { return boardFilter; }, set boardFilter(v) { boardFilter = v; },
   get selectedCampaign() { return selectedCampaign; }, set selectedCampaign(v) { selectedCampaign = v; }, get updateOpen() { return updateOpen; }, set updateOpen(v) { updateOpen = v; },
   get scoreKey() { return scoreKey; }, set scoreKey(v) { scoreKey = v; }, get scoreMode() { return scoreMode; }, set scoreMode(v) { scoreMode = v; },
-  get scoreHost() { return scoreHost; }, set scoreHost(v) { scoreHost = v; }, get canLink() { return canLink; },
+  get scoreHost() { return scoreHost; }, set scoreHost(v) { scoreHost = v; }, get canLink() { return canLink; }, get isGlobalSurface() { return isGlobalSurface; },
   closedPlanWaves, openGates, openMrFiles, openTasks, openMs, openStream, openDims, detailCache, viewEl, panCtrl,
   render, applyTheme, applyLang, guardIsOpen, syncChrome, openDoc, poll, openMr, loadDetail, wideSurface,
   activeWorkspace: () => selectedWorkspace || lastWorkspaceId || '', callUiTool,
@@ -571,7 +577,7 @@ board.addEventListener('click', (ev: MouseEvent): void => {
   }
   const act = btn.dataset.act ?? '';
   if (act === 'host-health') { hostPopOpen = !hostPopOpen; wsPopOpen = false; apPopOpen = false; syncChrome(rowsOf(last)); return; }
-  if (act === 'ws-toggle') { wsPopOpen = !wsPopOpen; hostPopOpen = false; apPopOpen = false; syncChrome(rowsOf(last)); return; }
+  if (act === 'ws-toggle') { if (!canSwitchWorkspace(isGlobalSurface, last, selectedWorkspace)) { wsPopOpen = false; syncChrome(rowsOf(last)); return; } wsPopOpen = !wsPopOpen; hostPopOpen = false; apPopOpen = false; syncChrome(rowsOf(last)); return; }
   if (act === 'ap-pop') { apPopOpen = !apPopOpen; hostPopOpen = false; wsPopOpen = false; syncChrome(rowsOf(last)); return; }
   if (act === 'rb-tab') { const id = btn.dataset.id ?? ''; rbOpen = rbOpen === id ? '' : id; render(); return; }
   if (act === 'pan-focus-active') { panCtrl.focusActiveWave(); return; }
