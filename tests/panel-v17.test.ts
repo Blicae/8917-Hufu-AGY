@@ -424,3 +424,16 @@ test('the today badge uses today’s count and the stylesheet stays inside the l
   }
   for (const color of ['#131210', '#F4F1EA', '#62A8CE', '#E58E3C', '#A280E0']) assert.match(css, new RegExp(color, 'i'));
 });
+
+test('readonly UI sources keep sendMessage and form controls out of every panel module', () => {
+  const uiSrc = ['panel.ts', 'panel-actions.ts', 'panel.css', 'views.ts', 'views-tabs.ts', 'panorama.ts', 'wizard.ts'].map((file) => ui(file)).join('\n');
+  assert.equal(/<textarea/i.test(uiSrc), false);
+  assert.equal(/<input\b/i.test(uiSrc), false);
+  assert.equal(/<select\b/i.test(uiSrc), false);
+  assert.equal(uiSrc.includes('sendMessage'), false);
+  for (const banned of [/backdrop-filter/i, /radial-gradient/i, /\bdrawer-bg\b/i, /AudioContext/]) assert.doesNotMatch(uiSrc, banned);
+  for (const banned of ['hufu_ui_approve_merge', 'hufu_ui_gc_worktree', 'hufu_ui_decide_card', 'hufu_ui_set_config']) {
+    assert.equal(uiSrc.includes(banned), false, banned);
+  }
+  assert.doesNotMatch(ui('panel-actions.ts'), /callServerTool|hufu_submit|hufu_set_campaign/);
+});
