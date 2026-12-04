@@ -341,8 +341,8 @@
       "properties": {
         "counsel_active": {
           "type": "boolean",
-          "default": false,
-          "description": "仅在受信任用户层 ~/.hufu/config.json 中开启；仓库层设置会被剥离。"
+          "default": true,
+          "description": "默认开启；仅受信任用户层 ~/.hufu/config.json 可显式设为 false 关闭，仓库层设置会被剥离。"
         },
         "terms": { "$ref": "#/$defs/displayTerms" }
       }
