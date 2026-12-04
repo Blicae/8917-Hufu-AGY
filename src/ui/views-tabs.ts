@@ -1,4 +1,4 @@
-import type { ModelScoreDay as Day, ModelScoreItem as Model } from '../types.ts';
+import type { ModelScoreDay as Day, ModelScoreItem as Model, RunbookStatsView } from '../types.ts';
 import {
   ACTIVE, HOLD, HOT, MODE, TRACK, bulletinTodayOf, campaignPlanOf, campaignsOf, clamp, clean, contextBand, dur, elapsedHtml, esc, execPill,
   historyTicketCount, hostTxt, mark, num, num0, planMemberIds, poolFor, rawTitle, resetTxt, stLabel, taskEffectsHTML, taskVisualClass, todayWorkloadHTML, uiTerms,
@@ -196,7 +196,8 @@ function slotStepsHTML(slot: NonNullable<Snap['slots']>[number]): string {
   const steps: Array<[string, string]> = [['单卡编码', ''], [rev, 'rev'], [`并行 ≤ ${num0(slot.max_parallel, 1)}`, slot.overflow_to_ssh ? 'gate' : ''], ['全绿合入', 'ok']];
   return `<div class="step-flow">${steps.map(([txt, cls], i) => `${i > 0 ? '<span class="sf-arr">──▶</span>' : ''}<span class="sf-node ${cls}">${esc(txt)}</span>`).join('')}</div>`;
 }
-function runbookGrowthHTML(stats: Snap['runbook_stats'], term: string, open: string): string {
+const runbookOf = (s: Snap): RunbookStatsView | undefined => (s as Snap & { runbook_stats?: RunbookStatsView }).runbook_stats;
+function runbookGrowthHTML(stats: RunbookStatsView | undefined, term: string, open: string): string {
   if (!stats) return '';
   const tab = (id: string, cls: string, n: number, label: string) => `<button type="button" class="rb-kpi ${cls}" data-act="rb-tab" data-id="${id}" aria-expanded="${open === id ? 'true' : 'false'}"><b>${num0(n)}</b><span>${label}</span></button>`;
   const ruleRows = (stats.rules ?? []).map((rule) => `<li class="rb-item"><code>${esc(rule.id)}</code><span>触发 ${esc(rule.trigger)}</span><span>动作 ${esc(rule.action)}</span><span>上限 ${rule.max_auto ?? '不限'}</span><em class="cap-badge ${rule.enabled ? 'enforce' : 'advisory'}">${rule.enabled ? '已启用' : '已停用'}</em>${rule.note ? `<span>${esc(rule.note)}</span>` : ''}</li>`).join('');
@@ -225,7 +226,7 @@ export function policyHTML(s: Snap, rawCfgOpen: boolean, t: Translate, showDraft
   const hidden = capsules.filter(draft).length;
   const rules = visible.map((capsule) => `<article class="capsule-card" data-mode="${ruleMode(capsule)}"><div class="cap-hd"><b>${esc(capsule.title || capsule.summary || capsule.capsule_id)}</b><span class="cap-badge ${ruleMode(capsule)}">${esc(ruleStatus(capsule))} · ${ruleModeLabel(capsule)}</span></div>${capsule.summary && capsule.summary !== capsule.title ? `<p>${clean(capsule.summary)}</p>` : ''}</article>`).join('');
   const { runbook: runbookTerm, capsules: capsuleTerm } = uiTerms(s);
-  const growth = runbookGrowthHTML(s.runbook_stats, runbookTerm, rbOpen);
+  const growth = runbookGrowthHTML(runbookOf(s), runbookTerm, rbOpen);
   const codeHint = hasTelPools ? '按梯队 + 评分 + 额度路由' : '原生 CLI 梯队直驱 · 无需外部额度';
   return `<article class="paper-card"><div class="pol-hd"><h3>${esc(t('whoCodes'))}</h3><span class="pol-hint">${codeHint}</span></div>${codingTiers}<div class="route-list">${routePolicyHTML(s, coding, s.policy?.coding_pin, s.busy_executors, s.telemetry, capPct)}</div></article><article class="paper-card"><div class="pol-hd"><h3>${esc(t('whoReviews'))}</h3><span class="pol-hint">严禁同族自审</span></div>${reviewTiers}<div class="route-list">${routePolicyHTML(s, review, s.policy?.review_pin, s.busy_executors, s.telemetry, capPct)}</div></article>${growth}<section class="rt-box">${sectionHead('CAPSULES · 实战沉淀避坑', `${capsuleTerm}与护栏`)}<div class="capsule-list">${rules || '<p class="empty">暂无经验规则</p>'}</div>${hidden ? `<button type="button" class="text-link" data-act="draft-caps">${showDrafts ? '折叠零样本草稿' : `展开零样本草稿 (${hidden})`}</button>` : ''}</section><article class="paper-card"><div class="pol-hd"><h3>${esc(t('policyTitle'))}</h3></div><div class="spec-list"><div class="spec-row"><span class="spec-k">代码仓</span><span class="spec-v">${esc(TRACK[s.tracker_kind ?? 'auto'])}</span></div><div class="spec-row"><span class="spec-k">复核策略</span><span class="spec-v">${esc(MODE[s.workflow?.review_mode ?? 'single'])}</span></div><div class="spec-row"><span class="spec-k">自动合入</span><span class="spec-v">${s.auto_merge ? '全绿自动合入' : '等待人工确认'}</span></div><div class="spec-row"><span class="spec-k">自动清理</span><span class="spec-v">${s.gc_auto_delete ? '安全回收工作树' : '手动确认清理'}</span></div></div><button type="button" class="dim-toggle" data-act="rawcfg">${rawCfgOpen ? '收起原始配置 ▴' : '查看原始配置 ▸'}</button><div class="acc ${rawCfgOpen ? 'open' : ''}"><div class="acc-in"><pre class="raw-cfg">${esc(JSON.stringify({ workflow: s.workflow, routing: s.routing, policy: s.policy }, null, 2))}</pre></div></div></article><section class="rt-box">${sectionHead('官方内置预设 · 写集防撞与错峰端口', '编排模板')}<div class="slot-grid">${slots || '<p class="empty">暂无编排模板</p>'}</div></section>`;
 }

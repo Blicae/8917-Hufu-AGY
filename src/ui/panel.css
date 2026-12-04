@@ -223,6 +223,7 @@ button.mx-cell:hover { transform: scale(1.22); }
 .ap-pop { flex-direction: column; align-items: stretch; gap: 4px; max-width: calc(100% - 40px); overflow: hidden; }
 .ap-pop-hd, .ap-pop-meta { display: flex; flex-wrap: wrap; gap: 6px 12px; }
 .ap-pop-hd b { color: var(--ink); }
+.ap-brief { display: flex; flex-direction: column; gap: 4px; margin: 0 0 8px; }
 .ap-sum { margin: 0; color: var(--secondary); overflow-wrap: anywhere; }
 .ap-trace { margin: 0; padding: 0; list-style: none; display: flex; flex-direction: column; gap: 3px; width: 100%; }
 .ap-trace li { display: flex; flex-wrap: wrap; gap: 6px; align-items: baseline; }

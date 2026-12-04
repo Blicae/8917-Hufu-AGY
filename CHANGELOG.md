@@ -16,7 +16,7 @@
 - **只读远端更新胶囊与 mcp-drift 接力（[update-check.ts](./src/update-check.ts)、[mcp-drift.ts](./src/mcp-drift.ts)、[panel-actions.ts](./src/ui/panel-actions.ts)）**：
   - 顶栏只读更新胶囊只展示远端版本与手动升级指引，零自动安装、零写按钮；请求地址硬编码不可覆盖、拒绝重定向、响应体按 4KB 封顶、只解析受信任白名单字段，失败写 1h 短退避并保留上次有效值；
   - 三方版本漂移期间变更类工具一律刹车，3s 定时同步与 `force` 轮询零副作用，只读看板继续可用；更新胶囊与漂移横幅严格互斥。
-- **自动推进悬浮痕迹与值守手册只读明细（[snapshot-views.ts](./src/snapshot-views.ts)、[panel.ts](./src/ui/panel.ts)、[views-tabs.ts](./src/ui/views-tabs.ts)）**：顶栏「自动推进」可点开只读痕迹悬浮层（状态、PID、进度与最近里程碑）；策略页值守手册三张指标卡可展开真实规则、免打断命中与待沉淀候选。看板保持零写按钮、零输入表单。
+- **自动推进悬浮痕迹与值守手册只读明细（[snapshot-views.ts](./src/snapshot-views.ts)、[panel.ts](./src/ui/panel.ts)、[views-tabs.ts](./src/ui/views-tabs.ts)）**：顶栏「自动推进」可点开只读痕迹悬浮层（状态、PID、进度与最近里程碑，痕迹随既有 `runbook_stats` 下发）；总览可只读查看最近一轮战报；策略页值守手册三张指标卡可展开真实规则、免打断命中与待沉淀候选。看板保持零写按钮、零输入表单。
 - **红队边界回归补测（[multicampaign-redteam.test.ts](./tests/multicampaign-redteam.test.ts)）**：
   - 覆盖端到端多战役合流、>200 张历史完成票的计数与规模边界、linked worktree 共享计划书与 Windows 保留设备名 / 路径穿越拒收、远端更新与漂移全状态机、竖版顶栏 CSS 换行/溢出与切屏可见性门禁，以及全仓 `loc` 零 FAIL 零 WARN 与隔离目录打包卫生扫描。
 

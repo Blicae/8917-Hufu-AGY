@@ -9,7 +9,7 @@ import { createPanorama, overviewControls, panoramaHTML, streamsOf } from './pan
 import { guardDockHTML, planHTML, policyHTML, routeStagesHTML, runtimeHTML, scoreHTML } from './views-tabs.ts';
 import { createWizardState, reduceWizard, wizardHTML } from './wizard.ts';
 import {
-  asSnap, autopilotChrome, clockSec, dispatchPanelAction, replaceScrollContent, taskDetailHTML as renderTaskDetailHTML, unpack, updateCapsuleHTML, workspaceButtons,
+  asSnap, autopilotBriefHTML, autopilotChrome, clockSec, dispatchPanelAction, replaceScrollContent, taskDetailHTML as renderTaskDetailHTML, unpack, updateCapsuleHTML, workspaceButtons,
   type DetailBody, type PanelActionContext, type PanelSnap, type ToolBody,
 } from './panel-actions.ts';
 declare const __HUFU_LOGO_URI__: string | undefined;
@@ -287,14 +287,14 @@ function overview(s: Snap, rows: Row[]): string {
   const scoped = canvasRows(s, showHistory);
   const streams = streamsOf(s, scoped), streamId = streams.some((stream) => stream.id === selectedStream) ? selectedStream : null;
   const active = !wide ? scoped.find((r) => r.id === panoramaTicket && (streamId === null || r.streamId === streamId)) : undefined;
-  return overviewHTML(s, rows, {
+  return `${overviewHTML(s, rows, {
     lang, t, showDone, guardPinned, debtOpen, briefOpen, showRel, openTasks, docButtons: stateDocButtons(s), streamId, taskDetailHTML,
     canLink, connLost: connState !== 'ok', todayLabel: lang === 'zh' ? '今日推进' : 'Moved today', workloadOpen, parkedOpen,
     controls: wide ? '' : overviewControls(streams, streamId, lang, showHistory, historyTicketCount(s)), panorama: null,
     selectedDetail: active ? panoramaDetailHTML(active) : '',
     runtime: runtimeHTML(s, progressRows(s, showHistory), { lang, openTasks, taskDetailHTML, streamId, showHistory, progressTicket, wide }),
     routes: routeStagesHTML(scoped, streamId, s.plan?.streams),
-  });
+  })}${autopilotBriefHTML(s)}`;
 }
 function viewHTML(rows: Row[]): string {
   let body: string;

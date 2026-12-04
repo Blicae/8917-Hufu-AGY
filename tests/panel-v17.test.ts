@@ -7,7 +7,7 @@ import { overviewControls, panoramaHTML, streamsOf } from '../src/ui/panorama.ts
 import {
   boardHTML, bulletinTodayOf, canvasRows, historyTicketCount, isReleaseUrl, overviewHTML, progressRows, rowsOf, scopeRows, translate, uiTerms, visibleBulletinsOf, type Snap,
 } from '../src/ui/views.ts';
-import { autopilotChrome, updateCapsuleHTML, type PanelSnap } from '../src/ui/panel-actions.ts';
+import { autopilotBriefHTML, autopilotChrome, updateCapsuleHTML, type PanelSnap } from '../src/ui/panel-actions.ts';
 import { guardDockHTML, planHTML, policyHTML, routeStagesHTML, runtimeHTML, scoreHTML } from '../src/ui/views-tabs.ts';
 
 const t = (key: string) => translate('zh', key);
@@ -460,9 +460,10 @@ test('the read-only update capsule yields to drift, and the vertical sidebar hea
 });
 
 test('the autopilot pill opens a read-only trace card and the runbook metrics expand in place', () => {
+  const trace = [{ seq: 9, ticket_id: 'T-A', event_type: 'merged', label: '自动合入', summary: '已合入', created_at: '2026-12-05T00:10:00.000Z' }, { seq: 8, ticket_id: 'T-B', event_type: 'runbook_auto', label: '值守免打断', summary: 'retry_review', created_at: '2026-12-05T00:09:00.000Z' }];
   const snap = {
     autopilot: { active: false, status: 'partial_parked', pid: 42, started_at: '2026-12-05T00:00:00.000Z', heartbeat_at: new Date().toISOString(), deadline_at: '2026-12-05T01:00:00.000Z', ticket_ids: ['T-A', 'T-B'], merged_count: 1, parked_count: 1, chain_waiting: 2, summary: '本轮战报 [REDACTED_SECRET]' },
-    autopilot_trace: [{ seq: 9, ticket_id: 'T-A', event_type: 'merged', label: '自动合入', summary: '已合入', created_at: '2026-12-05T00:10:00.000Z' }, { seq: 8, ticket_id: 'T-B', event_type: 'runbook_auto', label: '值守免打断', summary: 'retry_review', created_at: '2026-12-05T00:09:00.000Z' }],
+    autopilot_trace: trace,
   } as PanelSnap;
   const closed = autopilotChrome(snap, false, true);
   assert.equal(closed.show, true); assert.equal(closed.pop, '');
@@ -487,8 +488,11 @@ test('the autopilot pill opens a read-only trace card and the runbook metrics ex
   assert.equal(state.rbOpen, 'rules');
   click(new ClickTarget({ act: 'rb-tab', id: 'rules' }));
   assert.equal(state.rbOpen, '');
-  const overviewHtml = overview({ ...snap, plan: { goal: '收复' } } as Snap);
+  const overviewHtml = `${overview({ ...snap, plan: { goal: '收复' } } as Snap)}${autopilotBriefHTML(snap)}`;
   assert.match(overviewHtml, /本轮战报/); assert.match(overviewHtml, /自动合入/); assert.match(overviewHtml, /\[REDACTED_SECRET\]/);
+  assert.match(src, /autopilotBriefHTML\(s\)/);
+  const fromStats = autopilotChrome({ autopilot: snap.autopilot, runbook_stats: { rules_count: 0, auto_hits: 0, pending_candidates: 0, rules: [], recent_hits: [], candidates: [], autopilot_trace: trace } } as PanelSnap, true, true);
+  assert.match(fromStats.pop, /自动合入/); assert.match(fromStats.pop, /值守免打断/);
   const policy = policyHTML({ runbook_stats: { rules_count: 1, auto_hits: 0, pending_candidates: 0, rules: [{ id: 'retry', trigger: 'review_error', action: 'retry_review', enabled: true }], recent_hits: [], candidates: [] }, terms: { runbook: '值守手册' } } as Snap, false, t, false, 'rules');
   assert.match(policy, /data-act="rb-tab" data-id="rules"/); assert.match(policy, /凭据\/安全\/破坏性红线永留人工/); assert.match(policy, /已启用/);
   assert.doesNotMatch(policy, /<input\b|<textarea\b|<select\b|<form\b|sendMessage/);

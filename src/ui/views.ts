@@ -1,4 +1,4 @@
-import type { AutopilotTraceItem, AutopilotView, BulletinEntry, CampaignPlan as Plan, CapabilityItem as Capability, CardRecord as Card, ConfigMeta, ExecutorLiveStatus as BusyExec, GcRecord as Gc, HandoffCompass, HostHealthSnapshot, MergeGateView, ModelScoreDay as Day, OrchestrationSlotSpec, ReleaseState as Release, ReviewMode, RoutingConfig, RunbookStatsView, SessionGuardSnapshot, SessionPolicy as Policy, TelemetryPool as Pool, TelemetrySnapshot as Telemetry, TrackerKind, TrackSummary, WaveSummary, WorkflowConfig, WorkspaceSummary } from '../types.ts';
+import type { AutopilotView, BulletinEntry, CampaignPlan as Plan, CapabilityItem as Capability, CardRecord as Card, ConfigMeta, ExecutorLiveStatus as BusyExec, GcRecord as Gc, HandoffCompass, HostHealthSnapshot, MergeGateView, ModelScoreDay as Day, OrchestrationSlotSpec, ReleaseState as Release, ReviewMode, RoutingConfig, SessionGuardSnapshot, SessionPolicy as Policy, TelemetryPool as Pool, TelemetrySnapshot as Telemetry, TrackerKind, TrackSummary, WaveSummary, WorkflowConfig, WorkspaceSummary } from '../types.ts';
 
 export type Stream = { id: string; label: string; summary?: string; total?: number; merged?: number; active?: number };
 type Bulletin = BulletinEntry & { actor_from?: string | null; actor_to?: string | null };
@@ -19,7 +19,7 @@ export type Snap = {
   unbound?: boolean;
   workspace_id?: string; workspaces?: WorkspaceSummary[]; synced_at?: string; server_version?: string;
   repo?: string; target_branch?: string; tracker_kind?: TrackerKind; workflow?: WorkflowConfig; routing?: RoutingConfig; config_meta?: ConfigMeta; capabilities?: Capability[]; bulletin?: Bulletin[];
-  cards?: Card[]; ready?: Ticket[]; flying?: Ticket[]; gc_queue?: Gc[]; done?: Ticket[]; waves?: WaveSummary[]; tracks?: TrackSummary[]; autopilot?: AutopilotView | null; autopilot_trace?: AutopilotTraceItem[]; runbook_stats?: RunbookStatsView; streams?: Stream[]; release?: Release | null;
+  cards?: Card[]; ready?: Ticket[]; flying?: Ticket[]; gc_queue?: Gc[]; done?: Ticket[]; waves?: WaveSummary[]; tracks?: TrackSummary[]; autopilot?: AutopilotView | null; streams?: Stream[]; release?: Release | null;
   plan?: PlanView | null;
   campaigns?: CampaignViewLike[]; update_info?: UpdateInfoView | null;
   today_workload?: { merged_tickets?: number; dispatches?: number; input_tokens?: number; output_tokens?: number };
@@ -597,12 +597,9 @@ export function overviewHTML(s: Snap, rows: Row[], opts: OverviewOptions): strin
     const right = `已合 ${num0(ap.merged_count)}/${total}${ap.chain_waiting ? ` · 同域串审 ${num0(ap.chain_waiting)}` : ''}${paused ? ` · 已暂停 ${paused}` : ''}${apLive && hbSec != null ? ` · 心跳 ${fmtAgo(hbSec)}` : ''}`;
     const parkedHtml = opts.parkedOpen ? `<ul class="parked-list">${parked.map((item) => `<li><code>${esc(item.id)}</code><span>${esc(item.reason || '待确认')}</span></li>`).join('') || '<li>暂无暂停明细</li>'}</ul>` : '';
     const main = `<span class="ap-l"><span class="dot ${tone}"></span><b>${esc(label)}</b></span><span class="ap-r">${esc(right)}</span>`;
-    const trace = s.autopilot_trace ?? ap.trace ?? [];
-    const sumHtml = ap.summary ? `<p class="ap-sum">${esc(ap.summary)}</p>` : '';
-    const traceHtml = trace.length ? `<ol class="ap-trace">${trace.map((item) => `<li><code>${esc(item.ticket_id)}</code><b>${esc(item.label)}</b><span>${esc(item.summary)}</span><time>${esc(clock(item.created_at))}</time></li>`).join('')}</ol>` : '';
     return parked.length || ap.status === 'partial_parked'
-      ? `<div class="ap-strip tone-${tone}"><button type="button" class="ap-toggle" data-act="parked" aria-expanded="${opts.parkedOpen ? 'true' : 'false'}">${main}<i>${opts.parkedOpen ? '收起' : '展开明细'}</i></button>${parkedHtml}${sumHtml}${traceHtml}</div>`
-      : `<div class="ap-strip tone-${tone}">${main}${sumHtml}${traceHtml}</div>`;
+      ? `<div class="ap-strip tone-${tone}"><button type="button" class="ap-toggle" data-act="parked" aria-expanded="${opts.parkedOpen ? 'true' : 'false'}">${main}<i>${opts.parkedOpen ? '收起' : '展开明细'}</i></button>${parkedHtml}</div>`
+      : `<div class="ap-strip tone-${tone}">${main}</div>`;
   })() : '';
 
   const goalText = s.plan?.goal ? clean(s.plan.goal) : '尚未登记当前战役目标';

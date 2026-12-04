@@ -69,6 +69,8 @@ export interface RunbookCandidateView { id: string; trigger: string; action: str
 export interface RunbookStatsView {
   rules_count: number; auto_hits: number; pending_candidates: number;
   rules: RunbookRuleView[]; recent_hits: RunbookHitView[]; candidates: RunbookCandidateView[];
+  /** 本轮自动推进痕迹。挂在既有 snapshot.runbook_stats 上，轮询原样带出，无需另改快照组装器。 */
+  autopilot_trace: AutopilotTraceItem[];
 }
 /** 本轮自动推进的只读里程碑。label 已是给悬浮层用的动作标签。 */
 export interface AutopilotTraceItem {

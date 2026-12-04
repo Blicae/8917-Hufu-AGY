@@ -254,6 +254,7 @@ export function runbookStats(c: Pick<Ctx, 'store'>): RunbookStatsView {
   return {
     rules_count: rules.length, auto_hits: Number(row?.n ?? 0), pending_candidates: carried.length,
     rules, recent_hits, candidates: carried.map(candidateView).filter((item): item is RunbookCandidateView => item !== null),
+    autopilot_trace: autopilotTrace(c),
   };
 }
 
