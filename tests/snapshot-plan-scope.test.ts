@@ -3,6 +3,7 @@ import { mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from 'node:
 import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
+import { CampaignStore } from '../src/campaign-store.ts';
 import { autoMergeEvidenceOk, maybeReloadConfig, openCtx, probeIdentityOf, SERVER_VERSION, snapshot, ticketDetail } from '../src/mcp-snapshot.ts';
 import { collectBuiltinOrcaTelemetry } from '../src/orca-telemetry.ts';
 import type { TicketRecord } from '../src/types.ts';
@@ -37,6 +38,17 @@ const seedCurrent = (c: ReturnType<typeof isolate>) => {
   c.store.putTicket(ticket({ id: 'P-2', state: 'running', branch: 'feat/p2', stream_id: 'core', wave: 2, updated_at: '2026-12-03T02:00:00.000Z' }));
   c.store.putTicket(ticket({ id: 'P-3', state: 'queued', branch: 'feat/p3', stream_id: 'core', wave: 2, updated_at: '2026-12-03T03:00:00.000Z' }));
 };
+
+test('轨道折叠键带战役 id：同主机同波次同名分支的两场战役各占一条轨道，归属不被胜出者覆盖', (t) => {
+  const c = isolate(t), cs = new CampaignStore(c.store, { mainRoot: c.cwd });
+  // 两场战役同主机、同波次、同名分支：旧战役的已合票不得压掉另一场的在途票。
+  c.store.putTicket(ticket({ id: 'A-OLD', state: 'merged', branch: 'shared/branch', wave: 1, updated_at: '2026-12-01T00:00:00.000Z' }));
+  c.store.putTicket(ticket({ id: 'B-LIVE', state: 'running', branch: 'shared/branch', wave: 1, updated_at: '2026-12-03T00:00:00.000Z' }));
+  cs.upsertCampaign({ id: 'camp-a', plan: { goal: '战役 A', ticket_ids: ['A-OLD'] } });
+  cs.upsertCampaign({ id: 'camp-b', plan: { goal: '战役 B', ticket_ids: ['A-OLD', 'B-LIVE'] } });
+  const shared = snapshot(c).tracks.filter((x) => x.branch === 'shared/branch');
+  assert.deepEqual(shared.map((x) => [x.active_id, x.campaign_id, x.state]).sort(), [['A-OLD', 'camp-a', 'merged'], ['B-LIVE', 'camp-b', 'running']]);
+});
 
 test('auto merge binds to the detected project and accepts public tracker host aliases', (t) => {
   const c = isolate(t);

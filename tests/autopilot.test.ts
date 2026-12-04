@@ -572,6 +572,9 @@ test('autopilot scopes by campaign, refuses the lease on unfinished upstream, an
       finalVerifyGroups([row('X', { campaign_id: 'camp-a' }), row('Y', { campaign_id: 'camp-b' }), row('Z', { campaign_id: 'camp-a', target_branch: 'release/1.0' })]).map((g) => [g.label, g.tickets.map((x) => x.id)]),
       [['camp-a@main', ['X']], ['camp-b@main', ['Y']], ['camp-a@release/1.0', ['Z']]],
     );
+    // B 的计划引用了已归属 A 的票：--campaign B 绝不推进它，新表路径只认票的实际战役归属。
+    cs.upsertCampaign({ id: 'camp-b', plan: { goal: 'B', ticket_ids: ['T-B', 'T-A'] } });
+    assert.deepEqual(scopeOf('camp-b'), { ok: true, ticketIds: ['T-B'] }, '别的战役的票不因被写进本场名单而进入推进范围');
   } finally { c.stale = true; c.store.db.close(); }
 });
 

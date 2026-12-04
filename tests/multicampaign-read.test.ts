@@ -1,16 +1,23 @@
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
+import { runAutopilot } from '../src/autopilot.ts';
 import { CampaignStore } from '../src/campaign-store.ts';
 import { completeSignals, readStateSignals, type BoardFacts } from '../src/hooks-notify.ts';
 import { docPreviewRel, planDocGateOf, readDocPreview } from '../src/mcp-bulletin.ts';
 import { openCtx, snapshot, writeStateMd } from '../src/mcp-snapshot.ts';
+import { guidance } from '../src/review-prompt.ts';
+import { HufuStore } from '../src/store.ts';
 import { reviewGroupInflight } from '../src/sync-dispatch.ts';
 import type { TicketRecord } from '../src/types.ts';
+import { detectWatchEvents, readWatchSnapshot, wakeTag } from '../src/watch.ts';
 
 const BASE = 'a'.repeat(40), SHA = (n: number) => String(n % 10).repeat(40);
+const git = (cwd: string, args: string[]): string => execFileSync('git', args, { cwd, encoding: 'utf8', shell: false, windowsHide: true }).trim();
 
 function ticket(overrides: Partial<TicketRecord> = {}): TicketRecord {
   return {
@@ -85,25 +92,57 @@ test('多活跃战役的 STATE.md 与 signals.json 按战役隔离波次键与�
   assert.deepEqual(facts.failed, ['A-FAIL']);
 });
 
-test('计划书预览只读已登记战役的受控落点：合法读盘、16 KiB 上限、脱敏，未登记与穿越一律拒绝', (t) => {
+test('STATE 正文与完整信号同一作用域：已归档战役的波次与失败都不进 signals，名单外孤儿失败票两边都不算', (t) => {
   const { c, cs, dir } = isolate(t);
-  cs.upsertCampaign({ id: 'camp-a', plan: { goal: '战役 A' } });
+  c.store.putTicket(ticket({ id: 'A-1', state: 'running', branch: 'a/1', wave: 1 }));
+  c.store.putTicket(ticket({ id: 'A-FAIL', state: 'failed', branch: 'a/fail', wave: 1 }));
+  c.store.putTicket(ticket({ id: 'A-ORPHAN', state: 'failed', branch: 'a/orphan', wave: 1 }));
+  c.store.putTicket(ticket({ id: 'B-1', state: 'running', branch: 'b/1', wave: 1 }));
+  c.store.putTicket(ticket({ id: 'C-1', state: 'merged', branch: 'c/1', wave: 1 }));
+  c.store.putTicket(ticket({ id: 'C-FAIL', state: 'failed', branch: 'c/fail', wave: 1 }));
+  cs.upsertCampaign({ id: 'camp-a', plan: { goal: '战役 A', ticket_ids: ['A-1', 'A-FAIL'] } });
+  cs.upsertCampaign({ id: 'camp-c', plan: { goal: '战役 C', ticket_ids: ['C-1', 'C-FAIL'] } });
+  cs.upsertCampaign({ id: 'camp-b', plan: { goal: '战役 B' } });
+  cs.setCampaignStatus('camp-c', 'archived');
+  c.store.saveTicket({ ...c.store.getTicket('A-ORPHAN')!, campaign_id: 'camp-a' });
+  c.store.saveTicket({ ...c.store.getTicket('B-1')!, campaign_id: 'camp-b' });
+  writeStateMd(c);
+  const md = fs.readFileSync(path.join(dir, '.hufu', 'STATE.md'), 'utf8');
+  const facts = JSON.parse(fs.readFileSync(path.join(dir, '.hufu', 'signals.json'), 'utf8')) as BoardFacts;
+  assert.deepEqual(facts.waves.filter((w) => w[3] === 'camp-c'), [], '已归档战役的波次不进 signals');
+  assert.deepEqual(facts.failed, ['A-FAIL'], '归档战役与名单外孤儿失败票都不算活跃战役的账');
+  assert.match(md, /\[failed\] A-FAIL/);
+  assert.doesNotMatch(md, /\[failed\] (A-ORPHAN|C-FAIL)/, '正文失败行与完整信号同一作用域');
+  const raw = JSON.stringify(facts);
+  assert.deepEqual(completeSignals({ buf: Buffer.from(raw), size: Buffer.byteLength(raw) }, readStateSignals(md), facts.v).failures, ['failed:A-FAIL'], '回退文本与完整信号对同一快照报同一批失败项');
+});
+
+test('计划书预览走真实入口：两参 readDocPreview(cwd, rel) 自查登记闸门，空 doc_path 与未登记一律拒绝', (t) => {
+  const { c, cs, dir } = isolate(t);
+  const docPath = (id: string) => path.join(dir, '.hufu', 'plans', `${id}.md`);
+  const register = (id: string, goal: string, doc: string | null = docPath(id)) => cs.upsertCampaign({ id, plan: { goal }, doc_path: doc });
+  register('camp-a', '战役 A');
   cs.writePlanDoc('camp-a', '# 战役 A 计划书\n凭据 AKIAIOSFODNN7EXAMPLE\n');
-  cs.upsertCampaign({ id: 'camp-empty', plan: { goal: '无文件' } });
-  cs.upsertCampaign({ id: 'camp-big', plan: { goal: '超预览上限' } });
+  register('camp-empty', '无文件');
+  register('camp-big', '超预览上限');
   cs.writePlanDoc('camp-big', 'x'.repeat(20 * 1024));
-  const gate = planDocGateOf(c.store.db, dir);
+  register('camp-null', '未登记落点', null);
   assert.equal(docPreviewRel('plan', 'camp-a'), '.hufu/plans/camp-a.md');
-  const ok = readDocPreview(dir, docPreviewRel('plan', 'camp-a'), gate);
+  // 真实入口形态（面板 hufu_ui_doc_preview 就是这么调的）：不传闸门也必须过登记校验。
+  const ok = readDocPreview(dir, docPreviewRel('plan', 'camp-a'));
   assert.equal(ok.truncated, false);
   assert.match(ok.text, /# 战役 A 计划书/);
   assert.doesNotMatch(ok.text, /AKIAIOSFODNN7EXAMPLE/, '预览必须脱敏');
-  const big = readDocPreview(dir, docPreviewRel('plan', 'camp-big'), gate);
+  assert.deepEqual(readDocPreview(dir, docPreviewRel('plan', 'camp-a'), planDocGateOf(c.store.db, dir)).text, ok.text, '显式闸门与真实入口同结论');
+  const big = readDocPreview(dir, docPreviewRel('plan', 'camp-big'));
   assert.deepEqual([big.truncated, big.bytes, big.text.length], [true, 20 * 1024, 16384]);
-  // 未登记 / 登记但文件不存在 / 没接登记闸门：一律 missing_doc，绝不回落主活跃战役的计划书。
-  assert.throws(() => readDocPreview(dir, docPreviewRel('plan', 'camp-ghost'), gate), /missing_doc/);
-  assert.throws(() => readDocPreview(dir, docPreviewRel('plan', 'camp-empty'), gate), /missing_doc/);
-  assert.throws(() => readDocPreview(dir, '.hufu/plans/camp-a.md'), /missing_doc/);
+  // 空 doc_path / 未登记 / 登记但文件不存在 / 落点越界：一律 missing_doc，绝不回落主活跃战役的计划书。
+  assert.throws(() => readDocPreview(dir, docPreviewRel('plan', 'camp-null')), /missing_doc/);
+  assert.throws(() => readDocPreview(dir, docPreviewRel('plan', 'camp-null'), planDocGateOf(c.store.db, dir)), /missing_doc/);
+  assert.throws(() => readDocPreview(dir, docPreviewRel('plan', 'camp-ghost')), /missing_doc/);
+  assert.throws(() => readDocPreview(dir, docPreviewRel('plan', 'camp-empty')), /missing_doc/);
+  register('camp-out', '越界', path.join(dir, 'elsewhere.md'));
+  assert.throws(() => readDocPreview(dir, docPreviewRel('plan', 'camp-out')), /missing_doc/);
   // 非法标识与路径穿越。
   assert.throws(() => docPreviewRel('plan', '../../etc/passwd'), /unsafe_path/);
   assert.throws(() => docPreviewRel('plan', 'a/b'), /unsafe_path/);
@@ -111,9 +150,37 @@ test('计划书预览只读已登记战役的受控落点：合法读盘、16 Ki
   assert.throws(() => docPreviewRel('plan', ''), /invalid_owner/);
   assert.throws(() => docPreviewRel('plan', 42), /invalid_owner/);
   assert.throws(() => readDocPreview(dir, '.hufu/plans/../../../evil.md'), /unsafe_path/);
-  // doc_path 指向受控落点之外的战役不算登记。
-  cs.upsertCampaign({ id: 'camp-out', plan: { goal: '越界' }, doc_path: path.join(dir, 'elsewhere.md') });
-  assert.throws(() => readDocPreview(dir, docPreviewRel('plan', 'camp-out'), gate), /missing_doc/);
+});
+
+test('watch 范围按票实际归属补齐：计划不带名单的战役不退化读全仓，别的战役的卡不提前唤醒，唤醒标签带战役 id', (t) => {
+  const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'hufu-watch-camp-')));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const dbPath = path.join(dir, 'hufu.sqlite'), db = new DatabaseSync(dbPath);
+  db.exec(`CREATE TABLE tickets (id TEXT PRIMARY KEY, state TEXT NOT NULL, wave INTEGER NOT NULL DEFAULT 1, campaign_id TEXT);
+    CREATE TABLE cards (id TEXT PRIMARY KEY, ticket_id TEXT NOT NULL, title TEXT NOT NULL, decision TEXT);
+    CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+    CREATE TABLE campaigns (id TEXT PRIMARY KEY, status TEXT NOT NULL, plan_json TEXT NOT NULL, doc_path TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);`);
+  const ins = db.prepare('INSERT INTO tickets(id, state, wave, campaign_id) VALUES (?, ?, ?, ?)');
+  ins.run('A-1', 'running', 1, 'camp-a'); ins.run('A-2', 'running', 1, 'camp-a'); ins.run('B-1', 'running', 1, 'camp-b'); ins.run('OLD', 'failed', 1, null);
+  const camp = db.prepare('INSERT INTO campaigns(id, status, plan_json, created_at, updated_at) VALUES (?, ?, ?, ?, ?)'), stamp = '2026-12-01T00:00:00.000Z';
+  camp.run('camp-a', 'active', JSON.stringify({ goal: 'A', ticket_ids: ['A-1'] }), stamp, stamp);
+  camp.run('camp-b', 'active', JSON.stringify({ goal: 'B' }), stamp, stamp);
+  db.prepare('INSERT INTO cards(id, ticket_id, title, decision) VALUES (?, ?, ?, NULL)').run('C-B', 'B-1', 'B 的待裁决卡');
+  db.close();
+  const all = readWatchSnapshot(dbPath)!, onlyB = readWatchSnapshot(dbPath, 'camp-b')!, onlyA = readWatchSnapshot(dbPath, 'camp-a')!;
+  assert.deepEqual([...all.tickets.keys()].sort(), ['A-1', 'A-2', 'B-1'], '票上实际归属也算范围，历史票不进');
+  assert.deepEqual([...onlyB.tickets.keys()], ['B-1'], '--campaign 跟的是实际归属票，不退化成读全仓');
+  assert.deepEqual([...onlyA.tickets.keys()].sort(), ['A-1', 'A-2'], '名单只写了一张也不漏掉同战役的票');
+  assert.deepEqual([...onlyA.openCards], [], '别的战役的待裁决卡不会把本场值守提前唤醒');
+  assert.deepEqual([...onlyB.openCards], ['C-B']);
+  const writer = new DatabaseSync(dbPath);
+  writer.prepare('UPDATE tickets SET state=? WHERE id IN (?, ?)').run('merged', 'A-1', 'A-2');
+  writer.close();
+  const events = detectWatchEvents(all, readWatchSnapshot(dbPath)!, { alertStates: new Set(['failed']), finalStates: true });
+  assert.deepEqual(events.filter((e) => e.type === 'wave_done'), [{ type: 'wave_done', wave: 1, total: 2, campaign: 'camp-a' }]);
+  assert.equal(wakeTag({ type: 'wave_done', wave: 1, total: 2, campaign: 'camp-a' }), 'wave_done:camp-a:W1', '默认里程碑输出必须能区分两场 W1');
+  assert.equal(wakeTag({ type: 'campaign_done', total: 2, campaign: 'camp-a' }), 'campaign_done:camp-a:2');
+  assert.equal(wakeTag({ type: 'wave_done', wave: 1, total: 2 }), 'wave_done:W1', '单战役逐字节不变');
 });
 
 test('同名 review_group 跨战役不互锁：同组在飞判定按 (campaign_id, review_group) 隔离', (t) => {
@@ -130,4 +197,93 @@ test('同名 review_group 跨战役不互锁：同组在飞判定按 (campaign_i
   // 归属缺失的票与已划入战役的票不共享分组作用域。
   c.store.putTicket(ticket({ id: 'LOOSE', state: 'running', branch: 'loose', review_group: 'shared' }));
   assert.equal(reviewGroupInflight(c, c.store.getTicket('LOOSE')!, open), false);
+});
+
+test('审查波次规则按票所属战役读取：已登记但未配规则的战役不会收到另一场战役的规则', (t) => {
+  const { c, cs } = isolate(t);
+  c.engine.workflow = { ...c.engine.workflow, review_mode: 'standard', enabled_skills: [], extra_instructions: [] };
+  c.store.putTicket(ticket({ id: 'A-1', state: 'reviewing', branch: 'a/1', wave: 1 }));
+  c.store.putTicket(ticket({ id: 'B-1', state: 'reviewing', branch: 'b/1', wave: 1 }));
+  cs.upsertCampaign({ id: 'camp-a', plan: { goal: '战役 A', ticket_ids: ['A-1'] } });
+  cs.upsertCampaign({ id: 'camp-b', plan: { goal: '战役 B', ticket_ids: ['B-1'], wave_slots: { '1': { label: 'W1', rules: ['B 的专属规则'] } } } });
+  const host = { maxReview: c.engine.maxReview, workflow: c.engine.workflow, store: c.store };
+  assert.doesNotMatch(guidance(host, c.store.getTicket('A-1')!, 'review'), /B 的专属规则/, '已登记但未配规则的战役不得注入别场规则');
+  assert.match(guidance(host, c.store.getTicket('B-1')!, 'review'), /B 的专属规则/);
+  // 只有票无归属（或查无所属战役记录）时才降级主活跃战役。
+  c.store.putTicket(ticket({ id: 'LOOSE', state: 'reviewing', branch: 'loose', wave: 1 }));
+  assert.match(guidance(host, c.store.getTicket('LOOSE')!, 'review'), /B 的专属规则/, '无归属票降级主活跃战役');
+});
+
+/** 真实执行路径用的最小可信仓：main 工作树 + 只读看板忽略目录 + 受信用户配置（含可信终验命令）。 */
+function autopilotRepo(t: { after: (fn: () => void) => void }, tag: string): { root: string; repo: string; marker: string } {
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), `hufu-${tag}-`)));
+  const repo = path.join(root, 'repo'), userCfg = path.join(root, 'user.json'), marker = path.join(root, 'verified.txt');
+  const prev = { db: process.env.HUFU_DB_PATH, user: process.env.HUFU_USER_CONFIG };
+  delete process.env.HUFU_DB_PATH; process.env.HUFU_USER_CONFIG = userCfg;
+  t.after(() => {
+    if (prev.db === undefined) delete process.env.HUFU_DB_PATH; else process.env.HUFU_DB_PATH = prev.db;
+    if (prev.user === undefined) delete process.env.HUFU_USER_CONFIG; else process.env.HUFU_USER_CONFIG = prev.user;
+    try { fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); } catch {}
+  });
+  fs.mkdirSync(repo, { recursive: true });
+  git(repo, ['init', '-b', 'main']);
+  git(repo, ['config', 'user.email', 'ap@example.com']); git(repo, ['config', 'user.name', 'ap']);
+  fs.writeFileSync(path.join(repo, '.gitignore'), '.hufu/\n');
+  fs.writeFileSync(path.join(repo, 'README.md'), 'base\n');
+  git(repo, ['add', '.']); git(repo, ['commit', '-m', 'base']);
+  fs.writeFileSync(userCfg, JSON.stringify({
+    schema_version: 1, trusted_workspaces: [repo],
+    tracker: { kind: 'local', target_branch: 'main' },
+    runner: { families: { reviewer: 'claude' } },
+    workflow: { review_mode: 'single', auto_merge: true, final_verify_commands: [[process.execPath, '-e', `require('node:fs').writeFileSync(${JSON.stringify(marker)}, 'ok')`]] },
+  }));
+  return { root, repo, marker };
+}
+
+test('autopilot 组收口即终验：A 全合入后立刻按目标分支终验，不等 B 的票把整轮拖到超时', { timeout: 240_000 }, async (t) => {
+  const { root, repo, marker } = autopilotRepo(t, 'ap-closure');
+  const baseSha = git(repo, ['rev-parse', 'HEAD']), wtA = path.join(root, 'wt-a');
+  git(repo, ['worktree', 'add', '-b', 'feat/a', wtA]);
+  fs.writeFileSync(path.join(wtA, 'a.txt'), 'a\n'); git(wtA, ['add', 'a.txt']); git(wtA, ['commit', '-m', 'a']);
+  const headA = git(wtA, ['rev-parse', 'HEAD']);
+  const c = openCtx(repo, ''), cs = new CampaignStore(c.store, { mainRoot: repo });
+  try {
+    c.store.putTicket(ticket({ id: 'T-A', state: 'ready_to_merge', worktree: wtA, branch: 'feat/a', base_sha: baseSha, head_sha: headA, reviewed_sha: headA, author_family: 'openai', hops: 1 }));
+    c.store.insertDispatch({
+      dispatch_id: 'D-A-REV', ticket_id: 'T-A', revision: 1, role: 'review', executor: 'reviewer', family: 'claude', host: 'local',
+      state: 'pass', remote_handle: 'rh-a', exit_code: 0, error_code: null, retry_after_at: null,
+      receipt_path: path.join(root, 'a.json'), created_at: c.store.now(), finished_at: c.store.now(), head_sha: headA,
+    });
+    c.store.audit('T-A', 'review_bound', 'single', 'D-A-REV', { head_sha: headA, merge_base: baseSha, review_mode: 'single', executors: ['reviewer'], round_handle: 'rh-a', target_branch: 'main', tracker_kind: 'local', project: '' });
+    // B 的票一直在飞（无派发可收敛）：整轮必然超时，A 的终验不能因此被整轮跳过。
+    c.store.putTicket(ticket({ id: 'T-B', state: 'running', worktree: path.join(root, 'wt-b'), branch: 'feat/b', head_sha: null, reviewed_sha: null }));
+    cs.upsertCampaign({ id: 'camp-a', plan: { goal: 'A', ticket_ids: ['T-A'] } });
+    cs.upsertCampaign({ id: 'camp-b', plan: { goal: 'B', ticket_ids: ['T-B'] } });
+  } finally { c.stale = true; c.store.db.close(); }
+  assert.equal(await runAutopilot(['--cwd', repo, '--all-campaigns', '--interval', '250', '--max-minutes', '1', '--notify-mode', 'quiet']), 2, 'B 的票把整轮拖到超时');
+  assert.equal(fs.existsSync(marker), true, 'A 收口即终验：整轮超时也必须跑完 A 的终验');
+  const check = new HufuStore(path.join(repo, '.git', 'hufu', 'hufu.sqlite'));
+  try { assert.equal(check.getTicket('T-A')?.state, 'merged'); } finally { check.db.close(); }
+});
+
+test('autopilot 终验按该组目标分支核验：主工作树在 main 时，已合入 release/* 的组在临时只读检出上终验', { timeout: 180_000 }, async (t) => {
+  const { root, repo, marker } = autopilotRepo(t, 'ap-branch');
+  const baseSha = git(repo, ['rev-parse', 'HEAD']), wtR = path.join(root, 'wt-r'), wtRel = path.join(root, 'wt-rel');
+  git(repo, ['branch', 'release/1.0']);
+  git(repo, ['worktree', 'add', '-b', 'feat/r', wtR]);
+  fs.writeFileSync(path.join(wtR, 'r.txt'), 'r\n'); git(wtR, ['add', 'r.txt']); git(wtR, ['commit', '-m', 'r']);
+  const headR = git(wtR, ['rev-parse', 'HEAD']);
+  // 早先把 feat/r 合进了 release/1.0，随后撤掉那个工作树：主工作树仍在 main，release 分支无人检出。
+  git(repo, ['worktree', 'add', wtRel, 'release/1.0']);
+  git(wtRel, ['merge', '--no-ff', '-m', 'merge r', 'feat/r']);
+  git(repo, ['worktree', 'remove', wtRel]);
+  const c = openCtx(repo, ''), cs = new CampaignStore(c.store, { mainRoot: repo });
+  try {
+    c.store.putTicket(ticket({ id: 'T-R', state: 'ready_to_merge', worktree: wtR, branch: 'feat/r', target_branch: 'release/1.0', base_sha: baseSha, head_sha: headR, reviewed_sha: headR, author_family: 'openai' }));
+    cs.upsertCampaign({ id: 'camp-r', plan: { goal: 'R', ticket_ids: ['T-R'] } });
+  } finally { c.stale = true; c.store.db.close(); }
+  assert.equal(await runAutopilot(['--cwd', repo, '--campaign', 'camp-r', '--interval', '250', '--max-minutes', '1', '--notify-mode', 'quiet']), 0, '按该组目标分支核验通过，不得误报 target_head_missing_merged_commits');
+  assert.equal(fs.existsSync(marker), true, '终验命令必须在该组目标分支的检出上执行');
+  const trees = git(repo, ['worktree', 'list', '--porcelain']).split(/\r?\n/).filter((l) => l.startsWith('worktree ')).map((l) => path.basename(l.slice(9).trim())).sort();
+  assert.deepEqual(trees, ['repo', 'wt-r'], '临时检出必须清理干净');
 });

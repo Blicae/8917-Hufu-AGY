@@ -145,7 +145,8 @@ export function openCtx(dir: string, uiToken: string): Ctx {
   return ctx;
 }
 const TRACK_RANK: Record<string, number> = { merged: 7, merging: 6, ready_to_merge: 5, reviewing: 4, running: 4, launching: 4, queued: 3, waiting_human: 2, cancel_uncertain: 1, failed: 0, stopped: 0 };
-const trackKeyOf = (t: TicketRecord): string => t.mr_iid != null ? `mr:${t.mr_iid}` : (t.branch?.trim() ? `h:${t.host || 'local'}:w${t.wave ?? 1}:br:${t.branch.trim()}` : `id:${t.id}`);
+/** 折叠键带战役 id：两场战役同主机同波次用同名分支时，旧战役的已合票不会压掉另一场的在途票，轨道归属不被胜出者覆盖。 */
+const trackKeyOf = (t: TicketRecord): string => `c:${t.campaign_id ?? ''}:${t.mr_iid != null ? `mr:${t.mr_iid}` : (t.branch?.trim() ? `h:${t.host || 'local'}:w${t.wave ?? 1}:br:${t.branch.trim()}` : `id:${t.id}`)}`;
 function probeKey(c: Ctx, iid: number): string {
   return `${probeIdentityOf(c)}:${iid}`;
 }

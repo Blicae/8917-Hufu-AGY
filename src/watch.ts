@@ -65,7 +65,7 @@ function resolveWatchDb(cwd: string): string | null {
   return resolveDbPath(undefined, cwd);
 }
 
-type CampaignScope = { ids: Set<string> | null; campaignOf: Map<string, string> };
+type CampaignScope = { ids: Set<string> | null; campaignOf: Map<string, string>; strict: boolean };
 /** 过渡期降级：无 campaigns 表或空表时读 meta['campaign_plan']，口径与旧版一致。 */
 function legacyScope(db: SqliteDatabaseSync): CampaignScope {
   const campaignOf = new Map<string, string>();
@@ -73,42 +73,49 @@ function legacyScope(db: SqliteDatabaseSync): CampaignScope {
     const row = db.prepare(`SELECT value FROM meta WHERE key='campaign_plan'`).get() as { value?: unknown } | undefined;
     const plan = JSON.parse(String(row?.value ?? 'null')) as { ticket_ids?: unknown; campaign_id?: unknown } | null;
     const ids = plan?.ticket_ids;
-    if (!Array.isArray(ids) || !ids.length) return { ids: null, campaignOf };
+    if (!Array.isArray(ids) || !ids.length) return { ids: null, campaignOf, strict: false };
     const list = ids.filter((id): id is string => typeof id === 'string');
     if (typeof plan?.campaign_id === 'string' && plan.campaign_id) for (const id of list) campaignOf.set(id, plan.campaign_id);
-    return { ids: list.length ? new Set(list) : null, campaignOf };
-  } catch { return { ids: null, campaignOf }; }
+    return { ids: list.length ? new Set(list) : null, campaignOf, strict: false };
+  } catch { return { ids: null, campaignOf, strict: false }; }
 }
 /**
- * 只读定范围：优先 campaigns 表（默认全部活跃战役，`--campaign <cid>` 只跟那一场）；
+ * 只读定范围：优先 campaigns 表（默认全部活跃战役，`--campaign <cid>` 只跟那一场）。
+ * 范围 = 计划名单 ∪ 票上实际归属该战役的票：计划不带名单的战役不会退化成读全仓，也不会被默认多战役监视漏掉。
+ * 显式 `--campaign` 是严格范围（那一场没票就只跟那一场的空范围，绝不因别的战役的卡被提前唤醒）；
  * 表缺失/为空/损坏，或指定的战役不存在时，优雅降级读 meta['campaign_plan']，绝不因读库失败静音值守。
  */
-function campaignScope(db: SqliteDatabaseSync, filter?: string): CampaignScope {
+function campaignScope(db: SqliteDatabaseSync, filter: string | undefined, owned: ReadonlyMap<string, string>): CampaignScope {
   try {
     const has = db.prepare(`SELECT 1 FROM sqlite_master WHERE type='table' AND name='campaigns'`).get();
     const rows = has ? (db.prepare(`SELECT id, status, plan_json FROM campaigns`).all() as Array<Record<string, unknown>>) : [];
     const picked = rows.filter((row) => (filter ? text(row['id']) === filter : text(row['status']) === 'active'));
     if (rows.length && (!filter || picked.length)) {
-      const ids = new Set<string>(), campaignOf = new Map<string, string>();
+      const ids = new Set<string>(), campaignOf = new Map<string, string>(), campaigns = new Set(picked.map((row) => text(row['id'])));
       for (const row of picked) {
         const cid = text(row['id']);
         let list: unknown;
-        try { list = (JSON.parse(String(row['plan_json'])) as { ticket_ids?: unknown } | null)?.ticket_ids; } catch { continue; }
+        try { list = (JSON.parse(String(row['plan_json'])) as { ticket_ids?: unknown } | null)?.ticket_ids; } catch { list = undefined; }
         if (!Array.isArray(list)) continue;
         for (const id of list) if (typeof id === 'string' && id) { ids.add(id); campaignOf.set(id, cid); }
       }
-      return { ids: ids.size ? ids : null, campaignOf };
+      for (const [id, cid] of owned) if (campaigns.has(cid)) { ids.add(id); if (!campaignOf.has(id)) campaignOf.set(id, cid); }
+      return { ids: ids.size ? ids : filter ? new Set<string>() : null, campaignOf, strict: Boolean(filter) };
     }
   } catch { /* 表缺失或结构异常：走过渡期降级 */ }
   return legacyScope(db);
 }
 
 function readOpen(db: SqliteDatabaseSync, filter?: string): WatchSnapshot {
-  const snap = emptySnapshot(), scope = campaignScope(db, filter), plan = scope.ids;
+  const snap = emptySnapshot();
   const cols = (db.prepare(`PRAGMA table_info(tickets)`).all() as Array<{ name: unknown }>).map((col) => text(col.name));
   const hasWave = cols.includes('wave'), hasCampaign = cols.includes('campaign_id');
+  const rows = db.prepare(`SELECT id, state${hasWave ? ', wave' : ''}${hasCampaign ? ', campaign_id' : ''} FROM tickets`).all() as Array<Record<string, unknown>>;
+  const owned = new Map<string, string>();
+  for (const row of rows) if (hasCampaign && text(row['id'])) owned.set(text(row['id']), text(row['campaign_id']));
+  const scope = campaignScope(db, filter, owned), plan = scope.ids;
   const scoped = new Map<string, string>();
-  for (const row of db.prepare(`SELECT id, state${hasWave ? ', wave' : ''}${hasCampaign ? ', campaign_id' : ''} FROM tickets`).all()) {
+  for (const row of rows) {
     const id = text(row['id']), state = text(row['state']);
     if (!id) continue;
     snap.tickets.set(id, state);
@@ -119,8 +126,9 @@ function readOpen(db: SqliteDatabaseSync, filter?: string): WatchSnapshot {
   }
   // With a campaign plan only its tickets decide waves and the final state: a queued later wave or a failed
   // ticket left by the previous campaign never hides that this campaign's lowest wave just finished.
-  // A plan naming no known ticket scopes nothing (that would mute the watcher).
-  if (plan && scoped.size) { snap.tickets = scoped; snap.scoped = true; }
+  // A plan naming no known ticket scopes nothing (that would mute the watcher) — unless the caller asked for
+  // one campaign explicitly, where widening to the whole library would wake on another campaign's business.
+  if (plan && (scoped.size || scope.strict)) { snap.tickets = scoped; snap.scoped = true; }
   for (const [id, state] of snap.tickets) {
     snap.total += 1;
     if (FLYING.has(state)) snap.flying += 1;
@@ -129,8 +137,10 @@ function readOpen(db: SqliteDatabaseSync, filter?: string): WatchSnapshot {
     if (FINAL_STATES.has(state)) snap.done += 1;
   }
   for (const row of db.prepare('SELECT id, ticket_id, title FROM cards WHERE decision IS NULL').all()) {
-    const id = text(row['id']);
-    if (id) { snap.openCards.add(id); snap.cards.push({ id, ticket_id: text(row['ticket_id']), title: text(row['title']) }); }
+    const id = text(row['id']), ticketId = text(row['ticket_id']);
+    // 卡与票同一战役范围：别的战役的待裁决卡不会进入本场的 openCards 把值守提前唤醒。
+    if (!id || (snap.scoped && !snap.tickets.has(ticketId))) continue;
+    snap.openCards.add(id); snap.cards.push({ id, ticket_id: ticketId, title: text(row['title']) });
   }
   return snap;
 }
@@ -213,7 +223,13 @@ const emit = (human: string, json: unknown, jsonOnly: boolean) => { if (!jsonOnl
 const emitExisting = (hit: ExistingWake, jsonOnly: boolean) => emit(`【虎符 · 到态唤醒】[hufu-watch] IMMEDIATE cards=${hit.cards.length} ready=${hit.ready.length}`, { event: 'existing', cards: hit.cards, ready_to_merge: hit.ready }, jsonOnly);
 const emitWake = (events: WatchEvent[], cur: WatchSnapshot, jsonOnly: boolean) => emit(`【虎符 · 到态唤醒】[hufu-watch] WAKEUP ${events.map((e) => (e.type === 'all_idle' ? 'all_idle:' : wakeTag(e))).join(', ')}`, { event: 'transition', events, flying: cur.flying, openCards: [...cur.openCards] }, jsonOnly);
 const emitTimeout = (jsonOnly: boolean) => { console.log(jsonOnly ? JSON.stringify({ event: 'timeout' }) : '[hufu-watch] TIMEOUT'); };
-const wakeTag = (e: WatchEvent): string => (e.type === 'all_idle' ? 'all_idle' : e.type === 'campaign_done' ? `campaign_done:${e.total}` : e.type === 'wave_done' ? `wave_done:W${e.wave}` : `${e.type}:${e.id}`);
+/** 唤醒标签带上战役 id：默认里程碑输出里两场战役各自的 W1 也分得清（单战役无战役 id 时逐字节不变）。 */
+export const wakeTag = (e: WatchEvent): string => {
+  if (e.type === 'all_idle') return 'all_idle';
+  if (e.type === 'campaign_done') return `campaign_done:${e.campaign ? `${e.campaign}:` : ''}${e.total}`;
+  if (e.type === 'wave_done') return `wave_done:${e.campaign ? `${e.campaign}:` : ''}W${e.wave}`;
+  return `${e.type}:${e.id}`;
+};
 
 /**
  * `milestone` shapes the human wake line: only new cards, cleared waves, failures and the final state

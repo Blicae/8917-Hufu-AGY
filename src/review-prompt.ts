@@ -86,11 +86,17 @@ export function extractReviewBlockers(text: string, summaryPath?: string | null,
 export type ReviewSiblingHint = { ticket_id: string; branch: string; head_sha?: string | null; verdict?: string | null; allowed_files?: string[] | null };
 export interface PromptHost { maxReview: number; workflow: WorkflowConfig; store: HufuStore }
 
-/** 波次附加规则按票所属战役读取；无归属或查无记录时降级主活跃战役，再退过渡期镜像。 */
+/**
+ * 波次附加规则按票所属战役读取。已登记的战役只用它自己的规则——没配就是没配，绝不注入另一场战役的规则；
+ * 只有票无归属或查无所属战役记录时，才降级主活跃战役，再退过渡期镜像。
+ */
 function waveSlotsOf(store: HufuStore, campaignId?: string | null): CampaignPlan['wave_slots'] | undefined {
   const row = (sql: string, id?: string) => { try { return store.db.prepare(sql).get(...(id === undefined ? [] : [id])) as { plan_json?: unknown } | undefined; } catch { return undefined; } };
   const pick = (r?: { plan_json?: unknown }) => { try { return (JSON.parse(String(r?.plan_json)) as CampaignPlan | null)?.wave_slots; } catch { return undefined; } };
-  if (campaignId) { const own = pick(row(`SELECT plan_json FROM campaigns WHERE id=?`, campaignId)); if (own) return own; }
+  if (campaignId) {
+    const own = row(`SELECT plan_json FROM campaigns WHERE id=?`, campaignId);
+    if (own) return pick(own);
+  }
   return pick(row(`SELECT plan_json FROM campaigns WHERE status='active' ORDER BY updated_at DESC, id ASC LIMIT 1`)) ?? store.getMetaJson<CampaignPlan>('campaign_plan')?.wave_slots;
 }
 

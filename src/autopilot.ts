@@ -1,6 +1,7 @@
 import { execFileSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { isDispatchFrozen, REPO_FREEZE_KEY } from './engine.ts';
 import { redactCommandArgv, redactInlineDiff, redactSecrets } from './env.ts';
@@ -69,10 +70,7 @@ export function guardRepoDispatch(c: Ctx): Ctx {
 }
 
 export function renewAutopilotLeaseHeartbeat(saveState: () => boolean, failures: { count: number }): boolean {
-  try {
-    if (!saveState()) return false;
-    failures.count = 0; return true;
-  } catch { failures.count += 1; return failures.count < 3; }
+  try { if (!saveState()) return false; failures.count = 0; return true; } catch { failures.count += 1; return failures.count < 3; }
 }
 /** 落进 autopilot_state 的泊车明细：票号 + 脱敏原因，供看板总览展开查看。 */
 function parkedList(dead: ReadonlyMap<string, string>): Array<{ id: string; reason: string }> {
@@ -87,10 +85,7 @@ async function waitAutopilotClaimGate(): Promise<void> {
   if (!gate) return;
   try { fs.writeFileSync(`${gate}.ready`, String(process.pid)); } catch { /* 只给测试观察窗口 */ }
   const deadline = Date.now() + 8_000;
-  while (!fs.existsSync(gate)) {
-    if (Date.now() >= deadline) return;
-    await new Promise((r) => setTimeout(r, 20));
-  }
+  while (!fs.existsSync(gate) && Date.now() < deadline) await new Promise((r) => setTimeout(r, 20));
 }
 function argVal(argv: string[], key: string, fb: string): string {
   const i = argv.indexOf(key), v = i >= 0 ? argv[i + 1] : undefined;
@@ -229,9 +224,8 @@ export function resolveAutopilotScope(c: Ctx, opts: { tickets: string; campaign:
   if (!opts.tickets && !picked.length && !plan) return { ok: false, reason: 'missing_autopilot_plan' };
   const streamSet = plan?.streams?.length ? new Set(plan.streams.map((s) => s.id)) : null;
   const open = (t: TicketRecord): boolean => !DONE.has(t.state) && (!streamSet || Boolean(t.stream_id && streamSet.has(t.stream_id)));
-  const rosterOf = (rec: CampaignRecord): string[] => Array.isArray(rec.plan.ticket_ids)
-    ? rec.plan.ticket_ids.map((s) => String(s).trim()).filter(Boolean)
-    : c.store.listTickets().filter((t) => t.campaign_id === rec.id && open(t)).map((t) => t.id);
+  // 新表路径只认票的实际战役归属：别的战役的票即使被写进本场名单，也绝不进入本场的派发与自动合入范围。
+  const rosterOf = (rec: CampaignRecord): string[] => (Array.isArray(rec.plan.ticket_ids) ? rec.plan.ticket_ids.map((s) => String(s).trim()).filter(Boolean) : c.store.listTickets().filter((t) => t.campaign_id === rec.id && open(t)).map((t) => t.id)).filter((id) => c.store.getTicket(id)?.campaign_id === rec.id);
   const candidateIds = opts.tickets
     ? opts.tickets.split(',').map((s) => s.trim()).filter(Boolean)
     : picked.length
@@ -270,6 +264,70 @@ export function upstreamBlockers(c: Ctx, ticketIds: readonly string[]): string[]
   };
   for (const id of ticketIds) walk(id, new Set([id]));
   return [...blockers].sort();
+}
+
+/** 该组目标分支的可核验目录：主工作树 → 任一已检出该分支的注册工作树 → 临时只读 detached 检出；分支在本仓不存在时返回 null。 */
+function resolveVerifyDir(cwd: string, branch: string): { dir: string; cleanup?: () => void } | null {
+  const main = mainWorktreeOf(cwd);
+  // 主工作树分支查不出来时保持旧口径（就在主工作树上核验），不把「查不到」变成新的硬失败。
+  if (!branch || !main.branch || main.branch === branch) return { dir: main.dir };
+  const git = (args: string[], quiet = false) => execFileSync('git', ['-C', main.dir, ...args], { encoding: 'utf8', shell: false, windowsHide: true, stdio: ['ignore', quiet ? 'ignore' : 'pipe', 'ignore'] });
+  try {
+    for (const block of git(['worktree', 'list', '--porcelain']).trim().split(/\r?\n\r?\n/)) {
+      const lines = block.split(/\r?\n/), dir = lines.find((l) => l.startsWith('worktree '))?.slice(9).trim() ?? '';
+      const br = lines.find((l) => l.startsWith('branch '))?.slice(7).replace(/^refs\/heads\//, '').trim() ?? '';
+      if (dir && br === branch && fs.existsSync(dir)) return { dir };
+    }
+    git(['rev-parse', '--verify', `refs/heads/${branch}`]);
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'hufu-final-verify-'));
+    try { git(['worktree', 'add', '--detach', tmp, `refs/heads/${branch}`]); } catch (e) { try { fs.rmSync(tmp, { recursive: true, force: true }); } catch {} throw e; }
+    return { dir: tmp, cleanup: () => { try { git(['worktree', 'remove', '--force', tmp], true); } catch {} try { fs.rmSync(tmp, { recursive: true, force: true }); } catch {} } };
+  } catch { return null; }
+}
+type VerifyGroups = ReturnType<typeof finalVerifyGroups>;
+/** 逐组终验：已验过的组跳过，失败即停并交回结论；单组时结论里不带分组标签。 */
+async function verifyGroupsFinal(c: Ctx, groups: VerifyGroups, o: { deadline: number; before: () => boolean; alive: () => boolean }, verified: Set<string>): Promise<{ outcome?: AutopilotStatus; note?: string }> {
+  const finalCmds = c.cfg.workflow?.final_verify_commands ?? [], explicitFinalCmds = Boolean(finalCmds.length), multiGroup = groups.length > 1;
+  let note = '';
+  for (const g of groups) {
+    if (verified.has(g.label) || !g.tickets.length) continue;
+    verified.add(g.label);
+    const res = await verifyGroupFinal(c, g, { finalCmds, explicitFinalCmds, multiGroup, deadline: o.deadline, before: o.before, alive: o.alive });
+    if (res.note) note = [note, res.note].filter(Boolean).join(' · ');
+    if (!res.ok) return { outcome: res.outcome ?? 'verify_failed', note: res.note ?? note };
+  }
+  return { note };
+}
+/** 单组终验：祖先关系与命令都在该组目标分支上核验，结论以返回值给出，绝不抛。 */
+async function verifyGroupFinal(c: Ctx, group: { label: string; branch: string; tickets: TicketRecord[] }, o: { finalCmds: string[][]; explicitFinalCmds: boolean; multiGroup: boolean; deadline: number; before: () => boolean; alive: () => boolean }): Promise<{ ok: boolean; outcome?: AutopilotStatus; note?: string }> {
+  const list = group.tickets, cmds = o.explicitFinalCmds || c.targetHost !== 'local' || list.every((t) => t.mr_iid != null) ? o.finalCmds : dedupMergedVerify(list);
+  if (!cmds.length) return { ok: true };
+  const target = resolveVerifyDir(c.cwd, group.branch), dir = target?.dir ?? '';
+  try {
+    const insp = dir ? await c.adapter.inspectWorktree('local', dir).catch(() => null) : null;
+    // 祖先关系一律对该组目标分支的头核验：主工作树在别的分支上时也不会误报缺提交。
+    const tip = insp?.clean && isSha40(insp.head_sha) ? insp.head_sha : '';
+    let ancOk = Boolean(dir && tip && c.adapter.isAncestor);
+    for (const t of ancOk ? list : []) {
+      const tr = t.mr_iid != null ? probeCached(c, t.mr_iid) : null, sha = (tr?.state === 'merged' ? tr.result_sha : null) || t.reviewed_sha || t.head_sha;
+      if (!isSha40(sha) || !(await c.adapter.isAncestor!('local', dir, sha, tip).catch(() => false))) { ancOk = false; break; }
+    }
+    if (!ancOk) {
+      const remoteFinal = o.explicitFinalCmds && (c.targetHost !== 'local' || list.some((t) => t.mr_iid != null));
+      if (remoteFinal && await remoteMergesConfirmed(c, list, dir || mainWorktreeOf(c.cwd).dir)) return { ok: true, note: o.multiGroup ? `local_final_verify_skipped(remote_merged:${group.label})` : 'local_final_verify_skipped(remote_merged)' };
+      const reason = remoteFinal ? 'remote_merge_unconfirmed' : !insp?.clean ? 'dirty_main_worktree' : 'target_head_missing_merged_commits';
+      return { ok: false, outcome: 'verify_failed', note: o.multiGroup ? `${reason}(${group.label})` : reason };
+    }
+    if (!o.before()) return { ok: false, outcome: 'stale', note: 'lease_lost' };
+    for (const argv of cmds) {
+      const rem = o.deadline - Date.now();
+      if (rem <= 0) return { ok: false, outcome: 'timeout', note: 'deadline_during_verify' };
+      const r = await runVerifyCommand(dir, argv, Math.min(300_000, rem));
+      if (!o.alive()) return { ok: false, outcome: 'stale', note: 'lease_lost' };
+      if (!r.ok) return { ok: false, outcome: Date.now() >= o.deadline && /timed out/i.test(r.output) ? 'timeout' : 'verify_failed', note: maskVerifyFail(argv, r.output) };
+    }
+    return { ok: true };
+  } finally { target?.cleanup?.(); }
 }
 
 function dedupMergedVerify(tickets: TicketRecord[]): string[][] {
@@ -487,6 +545,9 @@ export async function runAutopilot(argv: string[]): Promise<number> {
     const mergeTries = new Map<string, number>();
     let lastSeq = -1, quietSince = 0, unchangedCycles = 0, outcome: AutopilotStatus = 'timeout', detailNote = '';
     let lastProgress = '', lastProgressAt = 0;
+    // 已终验的组不再重复；收口即验，整轮超时也不会漏掉早已全合入的那一场。
+    const verifiedGroups = new Set<string>();
+    const markVerifying = (cls: { merged: number; dead: ReadonlyMap<string, string> }): boolean => { if (leaseLost) return false; if (!saveState({ status: 'verifying', merged_count: cls.merged, parked_count: cls.dead.size, chain_waiting: 0 })) { leaseLost = true; return false; } return true; };
     while (Date.now() < deadline) {
       maybeReloadConfig(c);
       if (leaseLost || !saveState({})) { leaseLost = true; break; }
@@ -506,6 +567,15 @@ export async function runAutopilot(argv: string[]): Promise<number> {
       if (progress !== lastProgress || Date.now() - lastProgressAt >= 60_000) {
         process.stderr.write(`[${new Date().toISOString()}] [hufu-autopilot] merged=${progress}\n`);
         lastProgress = progress; lastProgressAt = Date.now();
+      }
+
+      // 组收口即终验：A 全合入不必等 B 泊车或整轮超时；按该组目标分支核验，收口后不再重复。
+      if (c.cfg.config_meta?.repo_trusted === true) {
+        const closed = finalVerifyGroups([...cls.byId.values()]).filter((g) => g.tickets.every((t) => t.state === 'merged')).map((g) => ({ ...g, tickets: g.tickets.filter((t) => !preMerged.has(t.id)) }));
+        const res = await verifyGroupsFinal(c, closed, { deadline, before: () => markVerifying(cls), alive: () => !leaseLost }, verifiedGroups);
+        if (res.note) detailNote = [detailNote, res.note].filter(Boolean).join(' · ');
+        if (res.outcome) { outcome = res.outcome; detailNote = res.note ?? detailNote; break; }
+        if (!leaseLost) saveState({ status: 'running' });
       }
 
       if (cls.active === 0 && cls.runnable === 0 && cls.pendingGc === 0 && cls.maxNotBefore <= Date.now()) {
@@ -530,53 +600,11 @@ export async function runAutopilot(argv: string[]): Promise<number> {
 
     const finalCls = classifyPlanScope(c, ticketIds, { deadlineMs: deadline, mergeTries });
     const mergedNow = ticketIds.map((id) => finalCls.byId.get(id)).filter((t): t is TicketRecord => Boolean(t && t.state === 'merged' && !preMerged.has(t.id)));
+    // 退出时补验尚未收口核验的组（含只合了一部分的组）；单组保持旧消息逐字节不变。
     if (outcome !== 'timeout' && mergedNow.length > 0 && c.cfg.config_meta?.repo_trusted === true) {
-      const finalCmds = c.cfg.workflow?.final_verify_commands ?? [];
-      const explicitFinalCmds = Boolean(finalCmds.length);
-      const { dir: verifyDir, branch: verifyBr } = mainWorktreeOf(c.cwd);
-      const insp = await c.adapter.inspectWorktree('local', verifyDir).catch(() => null);
-      // 终验按 (战役, 目标分支) 分组核验收口：A 已全合入不必等 B 泊车，跨分支也不漏验。
-      // 只有真的多于一组时才在结论里标注分组，单组保持旧消息逐字节不变。
-      const verifyGroups = finalVerifyGroups(mergedNow), multiGroup = verifyGroups.length > 1;
-      for (const { label, branch, tickets: list } of verifyGroups) {
-        if (outcome === 'verify_failed' || outcome === 'timeout') break;
-        const skipInherited = c.targetHost !== 'local' || list.every((t) => t.mr_iid != null);
-        const cmds = explicitFinalCmds || skipInherited ? finalCmds : dedupMergedVerify(list);
-        if (!cmds.length) continue;
-        let ancOk = false;
-        if (insp?.clean && isSha40(insp.head_sha) && (!verifyBr || verifyBr === branch) && c.adapter.isAncestor) {
-          ancOk = true;
-          for (const t of list) {
-            const tr = t.mr_iid != null ? probeCached(c, t.mr_iid) : null;
-            const sha = (tr?.state === 'merged' ? tr.result_sha : null) || t.reviewed_sha || t.head_sha;
-            if (!isSha40(sha) || !(await c.adapter.isAncestor('local', verifyDir, sha, insp.head_sha).catch(() => false))) { ancOk = false; break; }
-          }
-        }
-        if (!ancOk) {
-          const remoteFinal = explicitFinalCmds && (c.targetHost !== 'local' || list.some((t) => t.mr_iid != null));
-          if (remoteFinal && await remoteMergesConfirmed(c, list, verifyDir)) {
-            detailNote = [detailNote, multiGroup ? `local_final_verify_skipped(remote_merged:${label})` : 'local_final_verify_skipped(remote_merged)'].filter(Boolean).join(' · ');
-            continue;
-          }
-          outcome = 'verify_failed';
-          const reason = remoteFinal ? 'remote_merge_unconfirmed' : !insp?.clean ? 'dirty_main_worktree' : 'target_head_missing_merged_commits';
-          detailNote = multiGroup ? `${reason}(${label})` : reason;
-          break;
-        }
-        if (leaseLost || !saveState({ status: 'verifying', merged_count: finalCls.merged, parked_count: finalCls.dead.size, chain_waiting: 0 })) leaseLost = true;
-        if (leaseLost) break;
-        for (const argv of cmds) {
-          const rem = deadline - Date.now();
-          if (rem <= 0) { outcome = 'timeout'; detailNote = 'deadline_during_verify'; break; }
-          const r = await runVerifyCommand(verifyDir, argv, Math.min(300_000, rem));
-          if (leaseLost) break;
-          if (!r.ok) {
-            outcome = Date.now() >= deadline && /timed out/i.test(r.output) ? 'timeout' : 'verify_failed';
-            detailNote = maskVerifyFail(argv, r.output);
-            break;
-          }
-        }
-      }
+      const res = await verifyGroupsFinal(c, finalVerifyGroups(mergedNow), { deadline, before: () => markVerifying(finalCls), alive: () => !leaseLost }, verifiedGroups);
+      if (res.note) detailNote = [detailNote, res.note].filter(Boolean).join(' · ');
+      if (res.outcome) { outcome = res.outcome; detailNote = res.note ?? detailNote; }
     }
 
     if (leaseLost) { c.stale = true; outcome = 'stale'; detailNote = 'lease_lost'; process.stderr.write('[hufu] autopilot lease_lost\n'); }
