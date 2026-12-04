@@ -152,11 +152,11 @@ export function openTicketsOf(store: HufuStore, campaignId: string, extraIds: re
  * 战役状态写入与归档校验必须同事务：先按最终成员校验未终态票，通过后才落状态与绑定。
  * CampaignStore.upsertCampaign 拒绝在事务内运行，这里内联同一份写入语义，并发归档/派单无法插队。
  */
-export function writeCampaignTx(c: Ctx, w: { id: string; plan?: Record<string, unknown>; status: CampaignStatus; docPath?: string }): string {
+export function writeCampaignTx(c: Ctx, w: { id: string; plan?: Record<string, unknown>; status: CampaignStatus }): string {
   return c.store.tx(() => {
     const db = c.store.db;
     c.store.assertCampaignIdCase(w.id);
-    const prev = db.prepare(`SELECT plan_json,doc_path,created_at FROM campaigns WHERE id=?`).get(w.id) as { plan_json: string; doc_path: string | null; created_at: string } | undefined;
+    const prev = db.prepare(`SELECT plan_json,created_at FROM campaigns WHERE id=?`).get(w.id) as { plan_json: string; created_at: string } | undefined;
     let plan: CampaignPlan = { goal: '' };
     if (w.plan) plan = { ...(w.plan as unknown as CampaignPlan), campaign_id: w.id };
     else if (prev) { try { const parsed = JSON.parse(prev.plan_json) as unknown; if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) plan = parsed as CampaignPlan; } catch { /* 坏 plan_json 退化为空计划 */ } }
@@ -166,9 +166,9 @@ export function writeCampaignTx(c: Ctx, w: { id: string; plan?: Record<string, u
       if (open.length) return `campaign_has_open_tickets: ${w.id} 仍有未终态票（${open.join(', ')}），不能归档`;
     }
     const now = c.store.campaignStamp();
-    db.prepare(`INSERT INTO campaigns(id,status,plan_json,doc_path,created_at,updated_at) VALUES(?,?,?,?,?,?)
-      ON CONFLICT(id) DO UPDATE SET status=excluded.status, plan_json=excluded.plan_json, doc_path=excluded.doc_path, updated_at=excluded.updated_at`)
-      .run(w.id, w.status, JSON.stringify(plan), w.docPath ?? prev?.doc_path ?? null, prev?.created_at ?? now, now);
+    db.prepare(`INSERT INTO campaigns(id,status,plan_json,created_at,updated_at) VALUES(?,?,?,?,?)
+      ON CONFLICT(id) DO UPDATE SET status=excluded.status, plan_json=excluded.plan_json, updated_at=excluded.updated_at`)
+      .run(w.id, w.status, JSON.stringify(plan), prev?.created_at ?? now, now);
     const bind = db.prepare(`UPDATE tickets SET campaign_id=? WHERE id=? AND (campaign_id IS NULL OR campaign_id=?)`);
     for (const tid of ticketIds) bind.run(w.id, tid, w.id);
     if (w.status === 'active') c.store.clearLegacyPlanTombstone();

@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test, { type TestContext } from 'node:test';
+import { fileURLToPath } from 'node:url';
 import { CampaignStore } from '../src/campaign-store.ts';
 import { openCtx, snapshot, writeStateMd } from '../src/mcp-snapshot.ts';
 import { runSubmitTicket, runSubmitWave, setCampaign } from '../src/mcp-submit.ts';
@@ -84,19 +85,24 @@ test('多活跃战役下 hufu_set_campaign 拒绝隐式覆写，显式 campaign_
 test('归档在飞战役被拒并列出未完票号；票全部终态后才允许归档', async (t) => {
   const { ctx, campaigns, item } = repoFixture(t);
   const flag = { mutated: false };
-  setCampaign(ctx, { campaign_id: 'camp-a', plan: { goal: 'A' } }, flag);
+  const created = setCampaign(ctx, { campaign_id: 'camp-a', plan: { goal: 'A' }, plan_markdown: '# 现有计划书\n' }, flag);
+  assert.equal(isErr(created), false, text(created));
+  const pathBefore = campaigns.getCampaign('camp-a')?.doc_path;
   const submitted = await runSubmitTicket(ctx, { ...item('T-OPEN', { campaign_id: 'camp-a', allowed_files: ['src/a.ts'] }) }, flag);
   assert.equal(isErr(submitted), false, text(submitted));
   assert.equal(ctx.store.getTicket('T-OPEN')?.campaign_id, 'camp-a');
 
-  const blocked = setCampaign(ctx, { campaign_id: 'camp-a', status: 'archived' }, flag);
+  const blocked = setCampaign(ctx, { campaign_id: 'camp-a', status: 'archived', plan_markdown: '# 归档计划书\n' }, flag);
   assert.match(text(blocked), /^campaign_has_open_tickets: camp-a 仍有未终态票（T-OPEN），不能归档$/);
   assert.equal(campaigns.getCampaign('camp-a')?.status, 'active');
+  assert.equal(campaigns.getCampaign('camp-a')?.doc_path, pathBefore);
+  assert.equal(campaigns.readPlanDoc('camp-a'), '# 现有计划书\n');
 
   ctx.store.saveTicket({ ...ctx.store.getTicket('T-OPEN')!, state: 'merged' });
-  const archived = setCampaign(ctx, { campaign_id: 'camp-a', status: 'archived' }, flag);
+  const archived = setCampaign(ctx, { campaign_id: 'camp-a', status: 'archived', plan_markdown: '# 归档计划书\n' }, flag);
   assert.equal(isErr(archived), false, text(archived));
   assert.equal(campaigns.getCampaign('camp-a')?.status, 'archived');
+  assert.equal(campaigns.readPlanDoc('camp-a'), '# 归档计划书\n');
   const unknown = setCampaign(ctx, { campaign_id: 'camp-none', status: 'completed' }, flag);
   assert.match(text(unknown), /^unknown_campaign: camp-none$/);
 });
@@ -205,30 +211,50 @@ test('建树后的最终 persist 事务重验：并发归档与并发写集碰�
 test('同战役存量票同样进写集判定：单票与批票都拒，依赖豁免与终态放行不变', async (t) => {
   const { ctx, item } = repoFixture(t);
   const flag = { mutated: false };
-  setCampaign(ctx, { campaign_id: 'camp-a', plan: { goal: 'A' } }, flag);
-  const first = await runSubmitTicket(ctx, { ...item('T-S1', { campaign_id: 'camp-a', allowed_files: ['src/a.ts'] }) }, flag);
+  const scope = { campaign_id: 'camp-a' };
+  setCampaign(ctx, { ...scope, plan: { goal: 'A' } }, flag);
+  const first = await runSubmitTicket(ctx, item('T-S1', { ...scope, allowed_files: ['src/a.ts'] }), flag);
   assert.equal(isErr(first), false, text(first));
+  assert.equal(ctx.store.getTicket('T-S1')?.campaign_id, 'camp-a');
 
-  const single = await runSubmitTicket(ctx, { ...item('T-S2', { campaign_id: 'camp-a', allowed_files: ['src/a.ts'] }) }, flag);
+  const single = await runSubmitTicket(ctx, item('T-S2', { ...scope, allowed_files: ['src/a.ts'] }), flag);
   assert.match(text(single), /^allowed_files_collision: T-S2 x T-S1 \[src\/a\.ts\]$/);
   assert.equal(ctx.store.getTicket('T-S2'), undefined, '被拒的票绝不落库');
 
-  const wave = await runSubmitWave(ctx, { kick: false, campaign_id: 'camp-a', tickets: [item('T-S3', { allowed_files: ['src/**'] }), item('T-S4', { allowed_files: ['docs/x.md'] })] }, flag);
+  const wave = await runSubmitWave(ctx, { kick: false, ...scope, tickets: [item('T-S3', { allowed_files: ['src/**'] }), item('T-S4', { allowed_files: ['docs/x.md'] })] }, flag);
   assert.match(text(wave), /^allowed_files_collision: T-S3 x T-S1 /);
   assert.equal(ctx.store.getTicket('T-S3'), undefined);
   assert.equal(ctx.store.getTicket('T-S4'), undefined, '整批原子拒绝');
 
-  const dep = await runSubmitTicket(ctx, { ...item('T-S5', { campaign_id: 'camp-a', depends_on: ['T-S1'], allowed_files: ['src/a.ts'] }) }, flag);
+  const dep = await runSubmitTicket(ctx, item('T-S5', { ...scope, depends_on: ['T-S1'], allowed_files: ['src/a.ts'] }), flag);
   assert.equal(isErr(dep), false, `传递 depends_on 依赖豁免必须保留: ${text(dep)}`);
-  const empty = await runSubmitTicket(ctx, { ...item('T-S6', { campaign_id: 'camp-a' }) }, flag);
-  assert.equal(isErr(empty), false, `同战役空写集契约不破: ${text(empty)}`);
+  const oneSide = await runSubmitWave(ctx, { kick: false, ...scope, tickets: [
+    item('T-ONESIDE-1', { allowed_files: ['lib/**'] }), item('T-ONESIDE-2'),
+  ] }, flag);
+  assert.equal(isErr(oneSide), false, text(oneSide));
 
   ctx.store.saveTicket({ ...ctx.store.getTicket('T-S1')!, state: 'merged' });
-  const stillBlocked = await runSubmitTicket(ctx, { ...item('T-S7', { campaign_id: 'camp-a', allowed_files: ['src/a.ts'] }) }, flag);
+  const stillBlocked = await runSubmitTicket(ctx, item('T-S7', { ...scope, allowed_files: ['src/a.ts'] }), flag);
   assert.match(text(stillBlocked), /^allowed_files_collision: T-S7 x T-S5 /, '终态票不再参与判定，仍在飞的同战役票照拦');
   ctx.store.saveTicket({ ...ctx.store.getTicket('T-S5')!, state: 'merged' });
-  const freed = await runSubmitTicket(ctx, { ...item('T-S8', { campaign_id: 'camp-a', allowed_files: ['src/a.ts'] }) }, flag);
+  const freed = await runSubmitTicket(ctx, item('T-S8', { ...scope, allowed_files: ['src/a.ts'] }), flag);
   assert.equal(isErr(freed), false, `全部终态后放行: ${text(freed)}`);
+});
+
+test('两侧都未划入战役的历史派单保持旧契约：跨批同写集放行，本批内部照旧互拦', async (t) => {
+  const { ctx, item } = repoFixture(t);
+  const flag = { mutated: false };
+  const first = await runSubmitTicket(ctx, item('T-U1', { allowed_files: ['src/a.ts'] }), flag);
+  assert.equal(isErr(first), false, text(first));
+  assert.equal(ctx.store.getTicket('T-U1')?.campaign_id, null);
+
+  const second = await runSubmitTicket(ctx, item('T-U2', { allowed_files: ['src/a.ts'] }), flag);
+  assert.equal(isErr(second), false, `未归属历史票不参与跨批判定（mcp-e2e 单战役契约）: ${text(second)}`);
+
+  const wave = await runSubmitWave(ctx, { kick: false, tickets: [item('T-U3', { allowed_files: ['src/a.ts'] }), item('T-U4', { allowed_files: ['src/**'] })] }, flag);
+  assert.match(text(wave), /^allowed_files_collision: T-U3 x T-U4 /, '本批内部照旧互拦');
+  assert.equal(ctx.store.getTicket('T-U3'), undefined);
+  assert.equal(ctx.store.getTicket('T-U4'), undefined);
 });
 
 test('所有归档入口都在状态写入的同一事务内校验最终成员：旧槽清空、显式归档与 ticket_ids 绑定都拦在飞票', async (t) => {
@@ -271,14 +297,32 @@ test('sync_remote 只同步目标战役自己的票，且歧义检查先于任�
   const savedLog = process.env.HUFU_FAKE_CLI_LOG;
   process.env.HUFU_FAKE_CLI_LOG = log;
   t.after(() => { if (savedLog === undefined) delete process.env.HUFU_FAKE_CLI_LOG; else process.env.HUFU_FAKE_CLI_LOG = savedLog; });
-  fs.writeFileSync(path.join(repo, 'api'), FAKE_API);
+  const api = path.join(repo, 'api');
   fs.writeFileSync(path.join(repo, 'label'), FAKE_LABEL);
   const flag = { mutated: false };
   const remotePlan = { goal: 'A', milestone: 'M7', tracker_binding: { mode: 'bound_plan' as const, kind: 'github' as const, project: 'example/Hufu' } };
-  campaigns.upsertCampaign({ id: 'camp-b', plan: { goal: 'B', tracker_binding: { mode: 'bound_plan', kind: 'github', project: 'example/Hufu', milestone_number: 9 } }, status: 'active' });
+  setCampaign(ctx, { campaign_id: 'camp-a', plan: { goal: '原 A' } }, flag);
   ctx.store.putTicket(record('T-B', { campaign_id: 'camp-b' }));
   ctx.store.putTicket(record('T-A', { campaign_id: 'camp-a' }));
 
+  const dbFile = path.join(ctx.store.dbDir, 'hufu.sqlite');
+  const storeModule = fileURLToPath(new URL('../src/store.ts', import.meta.url));
+  fs.writeFileSync(api, `
+    if (process.argv.includes('POST') && process.argv.some((a) => a.includes('/milestones'))) {
+      const { HufuStore } = require(${JSON.stringify(storeModule)});
+      const other = new HufuStore(${JSON.stringify(dbFile)});
+      other.setMetaJson('campaign_plan', { campaign_id: 'camp-b', goal: 'B', tracker_binding: { mode: 'bound_plan', kind: 'github', project: 'example/Hufu', milestone_number: 9 } });
+      other.db.close();
+    }
+  ` + FAKE_API);
+  const raced = setCampaign(ctx, { plan: remotePlan, sync_remote: true }, flag);
+  assert.match(text(raced), /^ambiguous_campaign: /);
+  assert.equal(campaigns.getCampaign('camp-a')?.plan.goal, '原 A');
+  assert.equal(campaigns.getCampaign('camp-b')?.plan.tracker_binding?.milestone_number, 9);
+  assert.doesNotMatch(fs.readFileSync(log, 'utf8'), /\/issues|\[T-B\]/, '归属变化后不得同步任何 Issue');
+
+  fs.writeFileSync(api, FAKE_API);
+  fs.writeFileSync(log, '');
   const bound = setCampaign(ctx, { campaign_id: 'camp-a', plan: remotePlan, sync_remote: true }, flag);
   assert.equal(isErr(bound), false, text(bound));
   const calls = fs.readFileSync(log, 'utf8').split('\n').filter(Boolean);
@@ -414,4 +458,25 @@ test('campaign prompts for remote binding and still uses local merge semantics',
   const fallback = setCampaign(ctx, { plan: boundPlan, sync_remote: true }, flag);
   assert.equal(JSON.parse(fallback.content[0]!.text).plan.tracker_binding.mode, 'local_only');
   assert.equal(ctx.store.getMetaJson<CampaignPlan>('campaign_plan')?.tracker_binding?.kind, 'local');
+});
+
+test('纯库内写路径不受 .hufu 外部 junction 影响；带 plan_markdown 时仍然拒写且不外泄', (t) => {
+  const { ctx, repo, campaigns } = repoFixture(t);
+  const flag = { mutated: false };
+  const ext = path.join(path.dirname(repo), `ext-${path.basename(repo)}`);
+  const dropLink = () => { try { fs.rmSync(path.join(repo, '.hufu'), { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }); } catch { /* 已清理 */ } };
+  t.after(() => { dropLink(); try { fs.rmSync(ext, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); } catch { /* 已清理 */ } });
+  fs.mkdirSync(path.join(ext, 'states'), { recursive: true });
+  fs.writeFileSync(path.join(ext, 'config.json'), JSON.stringify({ tracker: { kind: 'local' } }));
+  dropLink();
+  fs.symlinkSync(ext, path.join(repo, '.hufu'), 'junction');
+
+  const plain = setCampaign(ctx, { campaign_id: 'camp-j', plan: { goal: 'J' } }, flag);
+  assert.equal(isErr(plain), false, `纯库内立项不得因 junction 拒单: ${text(plain)}`);
+  assert.equal(campaigns.getCampaign('camp-j')?.plan.goal, 'J');
+
+  const withDoc = setCampaign(ctx, { campaign_id: 'camp-j', plan_markdown: '# 不许外泄\n' }, flag);
+  assert.match(text(withDoc), /^invalid_campaign_id: camp-j$/);
+  assert.equal(fs.existsSync(path.join(ext, 'plans')), false, '绝不把计划书写进外部目录');
+  assert.equal(campaigns.getCampaign('camp-j')?.doc_path, null);
 });
