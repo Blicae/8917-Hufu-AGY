@@ -4277,7 +4277,7 @@ test('panel update capsule, multi-campaign sandbox and campaign plan doc stay re
   assert.match(actions, /if \(btn\.closest\('\.upd-pill'\) && !isReleaseUrl\(url\)\) return;/);
   assert.match(panel, /updateCapsuleHTML\(last, updateOpen, connState === 'ok' && !last\.mcp_drift\?\.stale && !verMismatch\)/, '断线 > 漂移 > 版本不一致 > 远端更新');
   assert.match(panel, /class="doc-pre">\$\{esc\(docPreview\.text\)\}/);
-  assert.match(actions, /hufu_ui_doc_preview', \{ doc: 'plan', campaign_id: target/);
+  assert.match(actions, /hufu_ui_doc_preview', \{ doc: 'plan', \.\.\.\(target \? \{ campaign_id: target \}/);
   assert.match(panorama, /stage\.querySelectorAll<HTMLElement>\('\.camp-zone-box'\)/, '必须遍历全部战役外框');
   assert.equal(/querySelector<HTMLElement>\('\.camp-zone-box'\)/.test(panorama), false, '绝不再用单数 querySelector');
   assert.match(panorama, /const key = waveKeyOf\(b\.cid, wave\)/, '波次机箱键必须带战役前缀');
