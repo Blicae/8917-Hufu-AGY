@@ -1,23 +1,20 @@
 /// <reference lib="dom" />
 import { App, applyDocumentTheme, applyHostStyleVariables } from '@modelcontextprotocol/ext-apps';
-import type { MergeGateView, MrDetail } from '../types.ts';
 import {
-  ACTIVE, HOLD, HOT, boardHTML, bulletinTodayOf, canvasRows, clean, contextBand, dur, durMs, elapsedHtml, esc, execPill, fmtAgo, gateBannerHTML, hostTxt,
-  historyTicketCount, isArchivedRow, mrPreviewHTML, num, num0, overviewHTML, progressRows, rowsOf, scopeRows,
-  safeHttpUrl, stLabel, tokenPair, translate, uiTerms, visibleBulletinsOf as filterBulletins,
-  type Lang, type Row, type Snap, type Ticket,
+  ACTIVE, HOLD, HOT, boardHTML, bulletinTodayOf, canvasRows, clean, contextBand, dur, esc, hostTxt, historyTicketCount,
+  num, num0, overviewHTML, progressRows, rowsOf, safeHttpUrl, translate, uiTerms, visibleBulletinsOf as filterBulletins,
+  type Lang, type Row, type Snap,
 } from './views.ts';
 import { createPanorama, overviewControls, panoramaHTML, streamsOf } from './panorama.ts';
 import { guardDockHTML, planHTML, policyHTML, routeStagesHTML, runtimeHTML, scoreHTML } from './views-tabs.ts';
-import { copyLaunchCommand, createWizardState, launchCommand, reduceWizard, wizardHTML } from './wizard.ts';
-
+import { createWizardState, reduceWizard, wizardHTML } from './wizard.ts';
+import {
+  asSnap, clockSec, dispatchPanelAction, replaceScrollContent, taskDetailHTML as renderTaskDetailHTML, unpack, workspaceButtons,
+  type DetailBody, type PanelActionContext, type PanelSnap, type ToolBody,
+} from './panel-actions.ts';
 declare const __HUFU_LOGO_URI__: string | undefined;
 declare const __HUFU_VERSION__: string | undefined;
 const PANEL_VERSION = typeof __HUFU_VERSION__ === 'string' && __HUFU_VERSION__ ? __HUFU_VERSION__ : '0.2.7';
-type DetailDispatch = { role: string; executor: string; model_version?: string | null; thinking?: string | null; state: string; error_code?: string | null; created_at: string; finished_at?: string | null; duration_ms?: number | null; input_tokens?: number | null; output_tokens?: number | null; cache_read_tokens?: number | null; live_activity?: string | null };
-type DetailBody = { ticket?: Ticket; merge_gate?: MergeGateView | null; dispatches?: DetailDispatch[]; events?: Array<{ event_type: string; summary: string; created_at: string }>; mr_detail?: MrDetail | null };
-type ToolBody = { isError?: boolean; structuredContent?: unknown; content?: Array<{ type: string; text?: string }> };
-type PanelSnap = Snap & { mcp_drift?: { stale: boolean; running_version: string; disk_version: string | null; mtime_changed: boolean } };
 let lang: Lang = (() => {
   try { const saved = window.localStorage.getItem('hufu.lang'); if (saved === 'zh' || saved === 'en') return saved; } catch {}
   return (navigator.language || 'zh').toLowerCase().startsWith('zh') ? 'zh' : 'en';
@@ -26,30 +23,6 @@ const t = (k: string): string => translate(lang, k);
 const mount = document.getElementById('app');
 if (!mount) throw new Error('missing #app');
 const board: HTMLElement = mount;
-function clockSec(ts?: string | null): string {
-  const ms = ts ? Date.parse(ts) : Date.now();
-  if (!Number.isFinite(ms)) return '--:--:--';
-  const d = new Date(ms);
-  return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}:${String(d.getSeconds()).padStart(2, '0')}`;
-}
-const isPlain = (x: unknown): boolean => Boolean(x && typeof x === 'object' && !Array.isArray(x));
-const asSnap = (v: unknown): PanelSnap | null => {
-  if (!isPlain(v)) return null;
-  const s = v as Record<string, unknown>;
-  const arrOk = (k: string) => s[k] === undefined || (Array.isArray(s[k]) && (s[k] as unknown[]).every(isPlain));
-  const objOk = (k: string) => s[k] === undefined || s[k] === null || isPlain(s[k]);
-  if (!['streams', 'cards', 'ready', 'flying', 'gc_queue', 'done', 'bulletin', 'scorecard', 'capabilities', 'waves', 'tracks', 'workspaces'].every(arrOk)) return null;
-  if (!['plan', 'autopilot', 'release', 'policy', 'workflow', 'config_meta', 'routing', 'executors', 'telemetry', 'guard', 'busy_executors', 'host_health'].every(objOk)) return null;
-  return s.unbound === true || Array.isArray(s.cards) || Array.isArray(s.flying) || Array.isArray(s.bulletin) || Array.isArray(s.scorecard) || Array.isArray(s.tracks) ? (s as PanelSnap) : null;
-};
-function unpack(res: ToolBody): PanelSnap | null {
-  const direct = asSnap(res.structuredContent);
-  if (direct) return direct;
-  for (const b of res.content ?? []) {
-    if (b.type === 'text' && b.text) { try { const s = asSnap(JSON.parse(b.text)); if (s) return s; } catch { /* next */ } }
-  }
-  return null;
-}
 function bulletinMax(s: Snap): number { return (s.bulletin ?? []).reduce((m, b) => Math.max(m, b.seq), 0); }
 let canLink = false, connected = false, pending = false, again = false, refreshing = false, tab = 0;
 let debtOpen = false, briefOpen = false, showRel = false, showDone = false, hostPopOpen = false, wsPopOpen = false;
@@ -144,17 +117,6 @@ const applyLang = (): void => {
 };
 applyLang();
 const visibleBulletinsOf = (s: Snap, rows: Row[]) => filterBulletins(s, rows, showDone);
-function workspaceButtons(list: NonNullable<Snap['workspaces']>): string {
-  return list.map((w) => {
-    const badges = [
-      w.attention ? `<span class="ws-b warn">待裁 ${num0(w.attention)}</span>` : '',
-      w.ready ? `<span class="ws-b ready">待合 ${num0(w.ready)}</span>` : '',
-      w.active ? `<span class="ws-b accent">在飞 ${num0(w.active)}</span>` : '',
-    ].join('');
-    const label = [w.name, w.target_branch].filter(Boolean).join(' · ');
-    return `<button type="button" class="ws-item ${w.current ? 'on' : ''}" data-act="ws-pick" data-ws="${esc(w.id)}"><span>${w.current ? '✓ ' : ''}${esc(label)}</span>${badges}</button>`;
-  }).join('');
-}
 function syncChrome(rows: Row[]): void {
   const repo = [last.repo || '当前仓库', last.target_branch].filter(Boolean).join(' · ');
   const wsList = last.workspaces ?? [];
@@ -275,27 +237,12 @@ function accept(snap: PanelSnap): void {
   }
   if (first && !isPartial) { seenSeq = bulletinMax(snap); booted = true; }
 }
-function taskDetailHTML(r: Row): string {
-  const cache = detailCache.get(r.id);
-  const det = cache?.data;
-  const disps = det?.dispatches ?? [];
-  const latest = disps[0];
-  const liveAct = r.liveActivity || det?.ticket?.live_activity || latest?.live_activity;
-  const actionLine = liveAct ? `当前动作：${clean(liveAct)}` : r.events ? `最近状态：${clean(r.events)}` : esc(stLabel(r.state, lang));
+const taskDetailHTML = (r: Row): string => {
+  const det = detailCache.get(r.id)?.data;
   const gate = r.state === 'ready_to_merge' ? (det?.merge_gate ?? r.gate ?? null) : null;
   const dotTone = gate?.tone === 'err' ? 'err' : gate?.tone === 'warn' ? 'warn' : r.state === 'merged' ? 'ok' : r.state === 'ready_to_merge' ? 'ready' : 'accent';
-  const url = safeHttpUrl(det?.mr_detail?.web_url ?? det?.ticket?.mr_url ?? r.mr);
-  const extBtn = canLink && url ? `<button type="button" class="text-link" data-act="link" data-url="${esc(url)}">${url.includes('/pull/') ? 'GitHub ↗' : '外部打开 ↗'}</button>` : '';
-  const dispNote = disps.length ? disps.slice(0, 2).map((d) => {
-    const t = tokenPair(d.input_tokens, d.output_tokens);
-    return `${d.role === 'review' ? '复核' : '编码'} ${execPill(d.executor, d.model_version, d.thinking)} · ${d.duration_ms != null ? durMs(d.duration_ms) : d.state}${t ? ` · ${t}` : ''}`;
-  }).join('；') : '';
-  const ageTag = r.updatedAt ? fmtAgo(Math.max(0, Math.floor((Date.now() - Date.parse(r.updatedAt)) / 1000))) : '';
-  const diagHint = r.state === 'failed' || r.state === 'ready_to_merge' || HOLD.has(r.state)
-    ? `<div style="font-size:11.5px;color:var(--warn)">诊断建议：目标分支 ${esc(r.target || 'main')} 如有整合合入/变基，可在主对话执行 <code>hufu_reconcile</code> 对账</div>`
-    : '';
-  return `<div class="task-detail"><div>${actionLine}${cache?.loading && !det ? '（拉取详情…）' : ''}</div>${diagHint}<div class="tech-line"><span>票号 <b>${esc(r.id)}</b></span><span>宿主机 <b>${esc(hostTxt(r.host))}</b></span><span>执行器 <b>${esc(execPill(r.executor, r.mv, r.th))}</b></span><span>耗时 <b>${elapsedHtml(r.elapsed, HOT.has(r.state))}</b></span>${ageTag && ageTag !== '—' ? `<span>更新 <b>${esc(ageTag)}</b></span>` : ''}${r.iid != null ? `<span>关联 <b>#${esc(r.iid)}</b></span>` : ''}</div>${dispNote ? `<div style="font-size:12px;color:var(--muted)">轮次账本：${esc(dispNote)}</div>` : ''}${det?.mr_detail ? mrPreviewHTML(r, det.mr_detail, openMrFiles.has(r.id)) : ''}${gate ? gateBannerHTML(r, gate, openGates.has(r.id), dotTone) : ''}<div class="detail-foot"><span style="font-size:11.5px;color:var(--subtle)">分支 ${esc(r.branch || '—')}</span><span style="display:inline-flex;gap:10px">${extBtn}<button type="button" class="text-link" data-act="jump-ticket" data-id="${esc(r.id)}">查看流水 ↗</button></span></div></div>`;
-}
+  return renderTaskDetailHTML(r, { detailCache, canLink, lang, openMrFiles, openGates, gate, dotTone });
+};
 let docScale = 100;
 const closedPlanWaves = new Set<string>();
 function docPreviewHTML(): string {
@@ -358,27 +305,6 @@ function viewHTML(rows: Row[]): string {
   else if (tab === 4) body = policyHTML(last, rawCfgOpen, t, showDrafts);
   else body = overview(last, rows);
   return body;
-}
-function captureFocus(root: HTMLElement): (() => void) | null {
-  const ae = document.activeElement;
-  if (!(ae instanceof HTMLElement) || !root.contains(ae)) return null;
-  if (ae.id) { const id = ae.id; return () => { const n = document.getElementById(id); if (n instanceof HTMLElement && root.contains(n)) n.focus({ preventScroll: true }); }; }
-  const attrs = (['data-act', 'data-id', 'data-wave', 'data-key', 'data-ticket', 'data-tab', 'data-mode', 'data-stream', 'data-ws'] as const)
-    .map((k) => [k, ae.getAttribute(k)] as const).filter((pair): pair is readonly [typeof pair[0], string] => pair[1] !== null);
-  if (!attrs.length) return null;
-  const sel = ae.tagName.toLowerCase() + attrs.map(([k, v]) => `[${k}="${CSS.escape(v)}"]`).join('');
-  return () => { root.querySelector<HTMLElement>(sel)?.focus({ preventScroll: true }); };
-}
-function replaceScrollContent(root: HTMLElement, html: string): void {
-  const selectors = ['.pan-viewport', '.ov-controls > .ov-routes'];
-  const positions = selectors.map((selector) => {
-    const el = root.querySelector<HTMLElement>(selector);
-    return { selector, left: el?.scrollLeft ?? 0, top: el?.scrollTop ?? 0 };
-  });
-  const restoreFocus = captureFocus(root);
-  root.innerHTML = html;
-  for (const { selector, left, top } of positions) root.querySelector<HTMLElement>(selector)?.scrollTo(left, top);
-  restoreFocus?.();
 }
 const stripElapsed = (html: string): string => html.replace(/<span class="tick-elapsed" data-elapsed="\d+">[^<]*<\/span>/g, '<span class="tick-elapsed"></span>');
 function render(): void {
@@ -580,6 +506,35 @@ window.addEventListener('keydown', (ev: KeyboardEvent): void => {
   ev.preventDefault();
   render();
 });
+const actionCtx: PanelActionContext = {
+  get last() { return last; }, get wizard() { return wizard; }, set wizard(v) { wizard = v; },
+  get lang() { return lang; }, set lang(v) { lang = v; }, get themePref() { return themePref; }, set themePref(v) { themePref = v; },
+  get guardPinned() { return guardPinned; }, set guardPinned(v) { guardPinned = v; },
+  get surfacePreference() { return surfacePreference; }, set surfacePreference(v) { surfacePreference = v; },
+  get drawerOpen() { return drawerOpen; }, set drawerOpen(v) { drawerOpen = v; },
+  get docScale() { return docScale; }, set docScale(v) { docScale = v; }, get docSeq() { return docSeq; }, set docSeq(v) { docSeq = v; },
+  get docPreview() { return docPreview; }, set docPreview(v) { docPreview = v; },
+  get selectedWorkspace() { return selectedWorkspace; }, set selectedWorkspace(v) { selectedWorkspace = v; },
+  get wsPopOpen() { return wsPopOpen; }, set wsPopOpen(v) { wsPopOpen = v; },
+  get selectedStream() { return selectedStream; }, set selectedStream(v) { selectedStream = v; },
+  get panoramaTicket() { return panoramaTicket; }, set panoramaTicket(v) { panoramaTicket = v; },
+  get progressTicket() { return progressTicket; }, set progressTicket(v) { progressTicket = v; },
+  get showHistory() { return showHistory; }, set showHistory(v) { showHistory = v; },
+  get workloadOpen() { return workloadOpen; }, set workloadOpen(v) { workloadOpen = v; },
+  get parkedOpen() { return parkedOpen; }, set parkedOpen(v) { parkedOpen = v; },
+  get showDrafts() { return showDrafts; }, set showDrafts(v) { showDrafts = v; },
+  get debtOpen() { return debtOpen; }, set debtOpen(v) { debtOpen = v; },
+  get briefOpen() { return briefOpen; }, set briefOpen(v) { briefOpen = v; }, get showRel() { return showRel; }, set showRel(v) { showRel = v; },
+  get rawCfgOpen() { return rawCfgOpen; }, set rawCfgOpen(v) { rawCfgOpen = v; },
+  get showLegacy() { return showLegacy; }, set showLegacy(v) { showLegacy = v; }, get showDone() { return showDone; }, set showDone(v) { showDone = v; },
+  get boardLimit() { return boardLimit; }, set boardLimit(v) { boardLimit = v; },
+  get boardTicket() { return boardTicket; }, set boardTicket(v) { boardTicket = v; }, get tab() { return tab; }, set tab(v) { tab = v; },
+  get boardView() { return boardView; }, set boardView(v) { boardView = v; }, get boardFilter() { return boardFilter; }, set boardFilter(v) { boardFilter = v; },
+  get scoreKey() { return scoreKey; }, set scoreKey(v) { scoreKey = v; }, get scoreMode() { return scoreMode; }, set scoreMode(v) { scoreMode = v; },
+  get scoreHost() { return scoreHost; }, set scoreHost(v) { scoreHost = v; }, get canLink() { return canLink; },
+  closedPlanWaves, openGates, openMrFiles, openTasks, openMs, openStream, openDims, detailCache, viewEl, panCtrl,
+  render, applyTheme, applyLang, guardIsOpen, syncChrome, openDoc, poll, openMr, loadDetail, wideSurface,
+};
 board.addEventListener('click', (ev: MouseEvent): void => {
   const t = ev.target;
   if (!(t instanceof Element)) return;
@@ -609,82 +564,9 @@ board.addEventListener('click', (ev: MouseEvent): void => {
     return;
   }
   const act = btn.dataset.act ?? '';
-  if (act === 'surface-toggle') { surfacePreference = wideSurface() ? 'narrow' : 'wide'; drawerOpen = true; render(); return; }
-  if (act === 'drawer-toggle') { drawerOpen = !drawerOpen; render(); return; }
-  if (act === 'wizard-copy') {
-    const command = launchCommand(last, wizard);
-    if (!command) { wizard.notice = '请先选择当前快照中的编排模板'; render(); return; }
-    wizard.notice = '正在复制…'; render();
-    void copyLaunchCommand(command).then((notice) => { wizard.notice = notice; render(); });
-    return;
-  }
-  if (act.startsWith('wizard-') || act === 'plan-preview' || act === 'plan-close' || act === 'plan-zoom') {
-    wizard = reduceWizard(wizard, act, btn.dataset.id ?? '', last, rowsOf(last)); render(); return;
-  }
-  if (act === 'plan-wave-toggle') {
-    const w = btn.dataset.wave ?? '';
-    if (w) { if (closedPlanWaves.has(w)) closedPlanWaves.delete(w); else closedPlanWaves.add(w); render(); }
-    return;
-  }
-  if (act === 'plan-waves-all') {
-    closedPlanWaves.clear();
-    if (btn.dataset.id === 'collapse') for (const w of Object.keys(last.plan?.wave_slots ?? {})) closedPlanWaves.add(w);
-    render(); return;
-  }
-  if (act === 'doc-zoom') {
-    const d = Number(btn.dataset.id);
-    docScale = btn.dataset.id === 'reset' ? 100 : Math.max(75, Math.min(160, docScale + (Number.isFinite(d) ? d : 0)));
-    render(); return;
-  }
-  if (act === 'theme') {
-    themePref = themePref === 'auto' ? 'light' : themePref === 'light' ? 'dark' : 'auto';
-    try { window.localStorage.setItem('hufu.theme', themePref); } catch {}
-    applyTheme();
-    return;
-  }
-  if (act === 'lang') {
-    lang = lang === 'zh' ? 'en' : 'zh';
-    try { window.localStorage.setItem('hufu.lang', lang); } catch {}
-    applyLang();
-    render();
-    return;
-  }
-  if (act === 'guard-toggle') { guardPinned = !guardIsOpen(); render(); return; }
-  if (act === 'doc') { void openDoc(btn.dataset.doc ?? '', btn.dataset.owner); return; }
-  if (act === 'doc-close') { docPreview = null; docSeq += 1; render(); return; }
-  if (act === 'refresh' || act === 'reconnect') { void poll(true); return; }
   if (act === 'host-health') { hostPopOpen = !hostPopOpen; wsPopOpen = false; syncChrome(rowsOf(last)); return; }
   if (act === 'ws-toggle') { wsPopOpen = !wsPopOpen; hostPopOpen = false; syncChrome(rowsOf(last)); return; }
-  if (act === 'ws-pick') {
-    const id = btn.dataset.ws ?? '';
-    wsPopOpen = false;
-    if (id) {
-      if (id !== selectedWorkspace) { docPreview = null; docSeq += 1; }
-      selectedWorkspace = id;
-      void poll(true);
-    } else syncChrome(rowsOf(last));
-    return;
-  }
-  if (act === 'link') { const url = btn.dataset.url; if (canLink && url) void openMr(url); return; }
-  if (act === 'ov-stream') {
-    selectedStream = btn.dataset.stream ?? null;
-    panoramaTicket = null;
-    panCtrl.reset();
-    render();
-    return;
-  }
-  if (act === 'pan-history') { showHistory = !showHistory; if (!showHistory) progressTicket = null; panCtrl.reset(); render(); return; }
-  if (act === 'pan-fit') { panCtrl.fit(true); return; }
   if (act === 'pan-focus-active') { panCtrl.focusActiveWave(); return; }
-  if (act === 'pan-zoom-in') { panCtrl.zoom(1.18); return; }
-  if (act === 'pan-zoom-out') { panCtrl.zoom(1 / 1.18); return; }
-  if (act === 'pan-zoom-100') { panCtrl.reset100(); return; }
-  if (act === 'workload') { workloadOpen = !workloadOpen; render(); return; }
-  if (act === 'parked') { parkedOpen = !parkedOpen; render(); return; }
-  if (act === 'draft-caps') { showDrafts = !showDrafts; render(); return; }
-  if (act === 'pan-close' && panoramaTicket) {
-    panoramaTicket = null; render(); return;
-  }
   if (act === 'pan-ticket') {
     const id = btn.dataset.id ?? '';
     if (wideSurface() && btn.closest('.panorama')) {
@@ -708,30 +590,6 @@ board.addEventListener('click', (ev: MouseEvent): void => {
     viewEl.scrollTop = 0;
     return;
   }
-  if (act === 'debt') { debtOpen = !debtOpen; render(); return; }
-  if (act === 'brief') { briefOpen = !briefOpen; render(); return; }
-  if (act === 'rel') { showRel = !showRel; render(); return; }
-  if (act === 'rawcfg') { rawCfgOpen = !rawCfgOpen; render(); return; }
-  if (act === 'legacy') { showLegacy = !showLegacy; render(); return; }
-  if (act === 'toggle-done') { showDone = !showDone; render(); return; }
-  if (act === 'gate-raw') { const id = btn.dataset.id ?? ''; if (id) { if (openGates.has(id)) openGates.delete(id); else openGates.add(id); render(); } return; }
-  if (act === 'mr-files') { const id = btn.dataset.id ?? ''; if (id) { if (openMrFiles.has(id)) openMrFiles.delete(id); else openMrFiles.add(id); render(); } return; }
-  if (act === 'bmore') { boardLimit += 40; render(); return; }
-  if (act === 'focus-task') {
-    const id = btn.dataset.id ?? '';
-    if (!id) return;
-    const targetRow = rowsOf(last).find((r) => r.id === id);
-    if (targetRow) {
-      if (isArchivedRow(targetRow)) showDone = true;
-      if (selectedStream !== null) selectedStream = targetRow.streamId;
-    }
-    openTasks.add(id);
-    void loadDetail(id);
-    const escSel = typeof CSS !== 'undefined' && typeof CSS.escape === 'function' ? CSS.escape(id) : id.replace(/["\\]/g, '\\$&');
-    const target = viewEl.querySelector(`[data-task-id="${escSel}"]`);
-    if (target instanceof HTMLElement) target.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
-    return;
-  }
   if (act === 'progress-ticket') {
     const id = btn.dataset.id;
     if (!id) return;
@@ -741,33 +599,7 @@ board.addEventListener('click', (ev: MouseEvent): void => {
     else render();
     return;
   }
-  if (act === 'detail') {
-    const id = btn.dataset.id ?? '';
-    if (!id) return;
-    if (openTasks.has(id)) { openTasks.delete(id); render(); }
-    else { openTasks.add(id); void loadDetail(id); }
-    return;
-  }
-  if (act === 'jump-feed') { tab = 2; boardView = 'stream'; boardFilter = 'all'; boardTicket = null; boardLimit = 40; render(); return; }
-  if (act === 'jump-ticket') {
-    const id = btn.dataset.id ?? '';
-    const targetRow = id ? rowsOf(last, true).find((r) => r.id === id) : undefined;
-    if (targetRow && isArchivedRow(targetRow)) showDone = true;
-    tab = 2; boardView = 'stream'; boardFilter = 'all'; boardTicket = id || null; boardLimit = 40;
-    if (id) openMs.add(id);
-    render();
-    return;
-  }
-  if (act === 'bview') { boardView = btn.dataset.mode === 'digest' ? 'digest' : 'stream'; boardLimit = 40; render(); return; }
-  if (act === 'bfilter') { boardFilter = btn.dataset.mode === 'warn' || btn.dataset.mode === 'active' || btn.dataset.mode === 'done' ? btn.dataset.mode : 'all'; boardLimit = 40; render(); return; }
-  if (act === 'clear-tk') { boardTicket = null; render(); return; }
-  if (act === 'ftk') { const id = btn.dataset.id ?? ''; boardTicket = boardTicket === id ? null : id; render(); return; }
-  if (act === 'ms') { const id = btn.dataset.id ?? ''; if (openMs.has(id)) openMs.delete(id); else openMs.add(id); render(); return; }
-  if (act === 'tl') { const seq = Number(btn.dataset.seq); if (openStream.has(seq)) openStream.delete(seq); else openStream.add(seq); render(); return; }
-  if (act === 'day') { scoreKey = !btn.dataset.key || btn.dataset.key === 'live' ? null : btn.dataset.key; render(); return; }
-  if (act === 'smode') { scoreMode = btn.dataset.mode === 'executor' ? 'executor' : 'version'; render(); return; }
-  if (act === 'shost') { scoreHost = btn.dataset.host || 'all'; scoreKey = null; render(); return; }
-  if (act === 'sdim') { const id = btn.dataset.id ?? ''; if (openDims.has(id)) openDims.delete(id); else openDims.add(id); render(); return; }
+  dispatchPanelAction(act, btn, actionCtx);
 });
 
 void (async (): Promise<void> => {

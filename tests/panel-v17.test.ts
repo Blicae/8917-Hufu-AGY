@@ -304,7 +304,7 @@ test('rules and templates use separate words, with drafts folded', () => {
   assert.doesNotMatch(html, /零样本草稿标题|CAP-KEEP|兵书残页|锦囊/);
   assert.match(policyHTML(snap, false, t, true), /零样本草稿标题/);
   assert.match(html, /title="编排模板">编排模板 · 标准特性双审/);
-  assert.doesNotMatch([ui('views.ts'), ui('views-tabs.ts'), ui('panorama.ts'), ui('panel.ts'), ui('wizard.ts')].join('\n'), /锦囊/);
+  assert.doesNotMatch([ui('views.ts'), ui('views-tabs.ts'), ui('panorama.ts'), ui('panel.ts'), ui('panel-actions.ts'), ui('wizard.ts')].join('\n'), /锦囊/);
   const plan = planHTML({ capsules: snap.capsules, plan: { goal: '目标', streams: [] } } as Snap);
   assert.match(plan, /经验规则 4 条/);
   assert.match(plan, /零样本草稿 1 条已折叠/);
@@ -387,7 +387,7 @@ test('policy order, Orca-free routing hint, drift banner, and the autopilot term
   });
   assert.match(renamed, /守夜人/);
   assert.doesNotMatch(renamed, /无人值守|夜巡/);
-  assert.doesNotMatch([ui('panel.ts'), ui('views.ts'), ui('views-tabs.ts'), ui('wizard.ts'), ui('panorama.ts')].join('\n'), /夜巡/);
+  assert.doesNotMatch([ui('panel.ts'), ui('panel-actions.ts'), ui('views.ts'), ui('views-tabs.ts'), ui('wizard.ts'), ui('panorama.ts')].join('\n'), /夜巡/);
 });
 
 test('the narrow header stays on one row and the session drawer starts slim', () => {
@@ -418,7 +418,7 @@ test('the today badge uses today’s count and the stylesheet stays inside the l
   assert.match(html, /<b>2<\/b><span>今日战报<\/span>/);
   const css = ui('panel.css');
   assert.ok(css.split(/\r?\n/).length <= 950, `panel.css lines ${css.split(/\r?\n/).length}`);
-  for (const file of ['panel.ts', 'views.ts', 'views-tabs.ts', 'panorama.ts', 'wizard.ts']) {
+  for (const file of ['panel.ts', 'panel-actions.ts', 'views.ts', 'views-tabs.ts', 'panorama.ts', 'wizard.ts']) {
     const lines = ui(file).split(/\r?\n/).length;
     assert.ok(lines <= 800, `${file} lines ${lines}`);
   }
