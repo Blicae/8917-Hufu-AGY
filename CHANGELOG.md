@@ -2,6 +2,34 @@
 
 本文件按 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.0.0/) 与三段式语义版本（`X.Y.Z`）记录 `hufu-AGY` 的发布变更。
 
+## [0.2.16] - 2026-12-04
+
+### 新增
+
+- **真多战役并行与跨战役合流（[campaign-store.ts](./src/campaign-store.ts)、[mcp-submit.ts](./src/mcp-submit.ts)、[submit-validate.ts](./src/submit-validate.ts)、[autopilot.ts](./src/autopilot.ts)）**：
+  - SQLite 在 `schema_version = 5` 上无损扩展 `campaigns` 表与 `tickets.campaign_id` 字段，多场活跃战役同时存活而非单槽位覆盖；旧库热升级只回填显式名单交集，旧槽 `meta['campaign_plan']` 原样保留，重复开库幂等；
+  - 每场战役维护独立计划书原文（主工作树 `.hufu/plans/<cid>.md`），linked worktree 解析回主工作树并共享同一份；计划书读写一律在事务外原子完成，超限写入被拒且不留半截文件；
+  - 战役 C 的票可跨战役 `depends_on` 战役 A 与 B 的票：A/B 未全合入时 C 被上游锁死（`autopilot` 拒绝占租约并点名阻塞票），A/B 全合入后自动解锁；同波跨战役写集碰撞（含单票独立提交与跨战役空写集＝全仓重叠）一律拦截且不留库。
+- **多战役快照与看板投影（[mcp-snapshot.ts](./src/mcp-snapshot.ts)、[views.ts](./src/ui/views.ts)、[panorama.ts](./src/ui/panorama.ts)、[views-tabs.ts](./src/ui/views-tabs.ts)）**：
+  - `snapshot.campaigns[]` 按 `CampaignView` 输出全量计数，分母与合入数不受 `done` / `history_done` 的 200 条显示窗口截断；有界历史计数与独立历史行分离，展开开关不改变分母；
+  - V16 沙盘升级为多战役多框布局：分色 `Stream` 徽标、卡片原地展开、整链依赖金线高亮与战役快切；计划书走单源原文预览，登记闸门与脱敏口径统一。
+- **只读远端更新胶囊与 mcp-drift 接力（[update-check.ts](./src/update-check.ts)、[mcp-drift.ts](./src/mcp-drift.ts)、[panel-actions.ts](./src/ui/panel-actions.ts)）**：
+  - 顶栏只读更新胶囊只展示远端版本与手动升级指引，零自动安装、零写按钮；请求地址硬编码不可覆盖、拒绝重定向、响应体按 4KB 封顶、只解析受信任白名单字段，失败写 1h 短退避并保留上次有效值；
+  - 三方版本漂移期间变更类工具一律刹车，3s 定时同步与 `force` 轮询零副作用，只读看板继续可用；更新胶囊与漂移横幅严格互斥。
+- **红队边界回归补测（[multicampaign-redteam.test.ts](./tests/multicampaign-redteam.test.ts)）**：
+  - 覆盖端到端多战役合流、>200 张历史完成票的计数与规模边界、linked worktree 共享计划书与 Windows 保留设备名 / 路径穿越拒收、远端更新与漂移全状态机、竖版顶栏 CSS / DOM 盒模型门禁，以及全仓 `loc` 零 FAIL 零 WARN 与隔离目录打包卫生扫描。
+
+### 修复
+
+- **竖版顶栏溢出根治（[panel.css](./src/ui/panel.css)、[panel.ts](./src/ui/panel.ts)）**：宽窗切到 `.surface-narrow`（428px 侧栏）时 `.hdr` 受控换行、裁剪溢出、零横向滚动，`.brand` 与 `.hdr-right` 均 `min-width: 0` 可收缩，右侧控件独占一行；保留 `#surface-btn` 可随时切回宽屏，只有真实窄宿主（`<= 520px`）才隐藏切屏按钮。
+- **竖版时钟、计划书竞态与无计划书战役隔离**：窄屏保留当前时钟可见性；关闭 `openPlanDoc` 迟到响应覆盖与旧回退分支；无计划书的战役不再互相借用计划书或旧槽镜像。
+- **6 文件瘦身与运行边界（[routing.ts](./src/routing.ts)、[verify-gate.ts](./src/verify-gate.ts)、[hooks.ts](./src/hooks.ts)、[mcp-submit.ts](./src/mcp-submit.ts)、[ui/panel.ts](./src/ui/panel.ts)、[ui/views.ts](./src/ui/views.ts)）**：对超过 650 行的核心文件做职责拆薄降熵，全仓 `src/**/*.ts` 回落到 `<= 650` 行的健康区间。
+
+### 验证
+
+- `npm run loc`（全仓 `src/**/*.ts` 零 FAIL 零 WARN，全部 `<= 650` 行）、`npm run typecheck`（`0` 错误）、`npm run build`、`tests/multicampaign-redteam.test.ts`（8/8）、`tests/mcp-drift.test.ts` 仓库版本自洽断言，以及 `node dist/hooks.mjs doctor --cwd . --offline --json`（`ok: true`）通过；运行时 `dependencies` 为 `{}`。全量 `npm test` 由发版门禁统一接管。
+- 隔离目录打包 14 个交付文件 + `latest.json` 后做开源卫生扫描（私钥 / 令牌 / 内网主机 / RFC1918 / 家目录路径）`0` 命中；`latest.json` 绝不进入 `PLUGIN_FILES`。
+
 ## [0.2.15] - 2026-12-04
 
 ### 新增

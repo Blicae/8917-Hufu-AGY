@@ -46,6 +46,8 @@
 
 `hooks.notify_mode: "milestone"` 默认只推送里程碑、失败熔断与待拍板裁决；日常过程保持 **0 字节注入**，主会话不必沦为第二个终端。
 
+**多场活跃战役并行与跨战役合流（0.2.16）**：多场战役可同时存活，各自维护独立计划书原文；战役 C 的票可以跨战役 `depends_on` 战役 A 与 B 的票——A/B 未全合入时 C 被上游锁死，全合入后自动解锁；同波跨战役写集碰撞（含单票独立提交与跨战役空写集）一律拦截。顶栏另有只读更新胶囊：只展示远端版本与手动升级指引，零自动安装、零写按钮，且与 MCP 版本漂移横幅严格互斥。
+
 ### 03 · 异家族盲审 × 双树净室门禁，证据先于结论
 
 - 编码家族与审查家族强制不同，审查绑定完整 **40 位 `HEAD SHA`**；第 2 轮只看上轮阻塞和修法回归，最多 **2 轮**，防止无限挑刺。
@@ -125,7 +127,7 @@ git pull && npm ci && npm run install:plugin
 
 ## 老版本平滑升级
 
-适用于 **0.2.11–0.2.14 → 0.2.15**：
+适用于 **0.2.11–0.2.15 → 0.2.16**：
 
 1. 先运行 `node <plugin_dir>/dist/hooks.mjs doctor --cwd <repo> --json` 留基线，再按 `hufu-setup` 或 `npm run install:plugin` 更新 14 个交付文件（安装器会自动清理退役的 `dist/remote-worker.py`）。
 2. 保留 `<git-common-dir>/hufu/`；SQLite `schema_version=5` 自动无损迁移，**不要删库**。
@@ -166,8 +168,8 @@ Doctor 检查 Node 24、`node:sqlite`、Git、四层配置、本机 / SSH 执行
 
 ## 文档与安全
 
-- [架构说明与安全边界（0.2.15）](./docs/ARCHITECTURE.md)：纯 TypeScript 模块地图、14 文件清单、四层配置隔离与 Worker 零信任边界
-- [声明式护栏契约](./docs/GUARDRAIL-CONTRACT.md) · [Runner 与额度遥测接入协议](./docs/RUNNER-PROTOCOL.md) · [0.2.16 路线锚点](./docs/ROADMAP.md)
+- [架构说明与安全边界（0.2.16）](./docs/ARCHITECTURE.md)：纯 TypeScript 模块地图、14 文件清单、四层配置隔离与 Worker 零信任边界
+- [声明式护栏契约](./docs/GUARDRAIL-CONTRACT.md) · [Runner 与额度遥测接入协议](./docs/RUNNER-PROTOCOL.md) · [0.2.17 路线锚点](./docs/ROADMAP.md)
 - [虎符参谋 Skill](./skills/hufu-counsel/SKILL.md) · [初始化 / 升级 Skill](./skills/hufu-setup/SKILL.md) · [协作规则](./rules/AGENTS.md)
 - [变更日志](./CHANGELOG.md) · [贡献指南](./CONTRIBUTING.md) · [English contributing guide](./CONTRIBUTING.en.md) · [安全政策](./SECURITY.md) · [MIT License](./LICENSE)
 
