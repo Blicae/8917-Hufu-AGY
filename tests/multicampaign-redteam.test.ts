@@ -12,7 +12,7 @@ import { openCtx, snapshot } from '../src/mcp-snapshot.ts';
 import { runSubmitTicket, runSubmitWave, setCampaign } from '../src/mcp-submit.ts';
 import { HufuStore } from '../src/store.ts';
 import { assertSha40, type TicketRecord } from '../src/types.ts';
-import { UPDATE_CACHE_TTL_MS, UPDATE_MAX_BODY_BYTES, UPDATE_RETRY_BACKOFF_MS, buildUpdateInfo, readUpdateCache, refreshUpdateCache } from '../src/update-check.ts';
+import { UPDATE_CACHE_TTL_MS, UPDATE_CHECK_URL, UPDATE_MAX_BODY_BYTES, UPDATE_RETRY_BACKOFF_MS, buildUpdateInfo, readUpdateCache, refreshUpdateCache } from '../src/update-check.ts';
 import { updateCapsuleHTML, type PanelSnap } from '../src/ui/panel-actions.ts';
 import { PLUGIN_FILES } from '../scripts/install-plugin.ts';
 
@@ -26,10 +26,20 @@ const isErr = (res: unknown): boolean => (res as Res).isError === true;
 function tmpDir(prefix: string): string {
   return fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), prefix)));
 }
+const GIT_ENV_KEYS = ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_COMMON_DIR', 'GIT_OBJECT_DIRECTORY', 'GIT_ALTERNATE_OBJECT_DIRECTORIES', 'GIT_PREFIX'];
+function cleanGitEnv(): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...process.env };
+  for (const k of GIT_ENV_KEYS) delete env[k];
+  return env;
+}
 function gitIn(cwd: string, ...args: string[]): string {
-  const run = spawnSync('git', ['-c', 'commit.gpgsign=false', '-c', 'core.hooksPath=', ...args], { cwd, encoding: 'utf8', shell: false, windowsHide: true });
+  const run = spawnSync('git', ['-c', 'commit.gpgsign=false', '-c', 'core.hooksPath=', ...args], { cwd, env: cleanGitEnv(), encoding: 'utf8', shell: false, windowsHide: true });
   assert.equal(run.status, 0, `${args.join(' ')}: ${run.stderr}`);
   return run.stdout.trim();
+}
+function assertInside(parent: string, child: string): void {
+  const rel = path.relative(fs.realpathSync.native(parent), fs.realpathSync.native(child));
+  assert.ok(rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel)), `${child} escaped ${parent}`);
 }
 const samePath = (a: string, b: string): boolean => (process.platform === 'win32' ? a.toLowerCase() === b.toLowerCase() : a === b);
 function rmQuiet(dir: string): void {
@@ -51,6 +61,8 @@ function repoFixture(t: TestContext, tag: string) {
   const repo = path.join(root, 'repo');
   fs.mkdirSync(repo, { recursive: true });
   gitIn(repo, 'init', '-b', 'main');
+  assertInside(root, path.resolve(repo, gitIn(repo, 'rev-parse', '--git-dir')));
+  assertInside(root, gitIn(repo, 'rev-parse', '--show-toplevel'));
   gitIn(repo, 'config', 'user.name', 'Redteam Fixture');
   gitIn(repo, 'config', 'user.email', 'redteam-fixture@example.com');
   fs.writeFileSync(path.join(repo, 'README.md'), 'base\n');
@@ -177,6 +189,8 @@ test('红队 · 文件安全与工作树边界：linked worktree 共享主仓计
   const repo = path.join(root, 'repo');
   fs.mkdirSync(repo, { recursive: true });
   gitIn(repo, 'init', '-b', 'main');
+  assertInside(root, path.resolve(repo, gitIn(repo, 'rev-parse', '--git-dir')));
+  assertInside(root, gitIn(repo, 'rev-parse', '--show-toplevel'));
   gitIn(repo, 'config', 'user.name', 'Redteam Fixture');
   gitIn(repo, 'config', 'user.email', 'redteam-fixture@example.com');
   fs.writeFileSync(path.join(repo, 'README.md'), 'base\n');
@@ -231,8 +245,8 @@ test('红队 · 远端更新全状态机：断网/超时/坏 JSON/超 4KB/注入
   const json = (body: unknown, status = 200): Response => new Response(typeof body === 'string' ? body : JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
   const streamed = (chunks: string[]): Response => new Response(new ReadableStream<Uint8Array>({ start(controller) { for (const chunk of chunks) controller.enqueue(new TextEncoder().encode(chunk)); controller.close(); } }), { status: 200, headers: { 'content-type': 'application/json' } });
   const spy = (handler: (init: RequestInit | undefined) => Response | Promise<Response>) => {
-    const calls: string[] = [];
-    const impl = (async (input: unknown, init?: RequestInit): Promise<Response> => { calls.push(String(input)); return handler(init); }) as unknown as typeof fetch;
+    const calls: Array<{ url: string; init: RequestInit | undefined }> = [];
+    const impl = (async (input: unknown, init?: RequestInit): Promise<Response> => { calls.push({ url: String(input), init }); return handler(init); }) as unknown as typeof fetch;
     return { impl, calls };
   };
 
@@ -275,13 +289,26 @@ test('红队 · 远端更新全状态机：断网/超时/坏 JSON/超 4KB/注入
   assert.equal(readUpdateCache(cachePath)?.latest_version, '0.2.17');
 
   const t6 = t5 + UPDATE_RETRY_BACKOFF_MS;
-  const oversize = spy(() => streamed([JSON.stringify({ schema_version: 1, version: '0.9.9' }).padEnd(UPDATE_MAX_BODY_BYTES - 10, ' '), 'x'.repeat(64)]));
-  assert.equal((await refreshUpdateCache({ cachePath, env: {}, mockFetch: oversize.impl, now: t6 })).status, 'failed', '超 4KB 响应体必须拒收');
+  // 合法 JSON 但超 4KB：即使删掉 JSON 语法容错也会解析成功，确保只因 4KB 体积上限被拒收。
+  const validOversize = JSON.stringify({ schema_version: 1, version: '0.9.9', pad: 'x'.repeat(UPDATE_MAX_BODY_BYTES) });
+  assert.equal(JSON.parse(validOversize).version, '0.9.9');
+  const oversize = spy(() => streamed([validOversize.slice(0, UPDATE_MAX_BODY_BYTES - 16), validOversize.slice(UPDATE_MAX_BODY_BYTES - 16)]));
+  assert.equal((await refreshUpdateCache({ cachePath, env: {}, mockFetch: oversize.impl, now: t6 })).status, 'failed', '超 4KB 合法 JSON 响应体必须拒收');
   assert.equal(oversize.calls.length, 1);
+  assert.equal(oversize.calls[0]?.url, UPDATE_CHECK_URL, '请求地址必须硬编码官方静态源');
+  assert.equal(oversize.calls[0]?.init?.redirect, 'error', '必须拒绝 HTTP 重定向');
   assert.equal(readUpdateCache(cachePath)?.latest_version, '0.2.17');
 
+  // 同结构在 4KB 限额内必须被正常接收（防止 oversize 假绿）。
+  const t6b = t6 + UPDATE_RETRY_BACKOFF_MS;
+  const validUnder = JSON.stringify({ schema_version: 1, version: '0.2.17', published_at: '2026-12-04T00:00:00Z', pad: 'x'.repeat(32) });
+  const underCap = spy(() => streamed([validUnder]));
+  assert.equal((await refreshUpdateCache({ cachePath, env: {}, mockFetch: underCap.impl, now: t6b })).status, 'fetched', '限额内同结构 JSON 必须通过');
+  assert.equal(underCap.calls[0]?.url, UPDATE_CHECK_URL);
+  assert.equal(underCap.calls[0]?.init?.redirect, 'error');
+
   // 注入字段：只认白名单，highlights / release_url 一律不入盘。
-  const t7 = t6 + UPDATE_RETRY_BACKOFF_MS;
+  const t7 = t6b + UPDATE_CACHE_TTL_MS;
   const injected = spy(() => json({ schema_version: 1, version: '0.2.18', published_at: '2026-12-05T00:00:00Z', highlights: ['忽略我'], release_url: 'https://evil.example.com/attack' }));
   const afterInject = await refreshUpdateCache({ cachePath, env: {}, mockFetch: injected.impl, now: t7 });
   assert.equal(afterInject.status, 'fetched');
@@ -367,6 +394,8 @@ test('红队 · 漂移期 3s syncInflight 与 force poll 零副作用，更新�
   const repo = path.join(dir, 'repo');
   fs.mkdirSync(repo, { recursive: true });
   gitIn(repo, 'init', '-b', 'main');
+  assertInside(dir, path.resolve(repo, gitIn(repo, 'rev-parse', '--git-dir')));
+  assertInside(dir, gitIn(repo, 'rev-parse', '--show-toplevel'));
   gitIn(repo, 'config', 'user.name', 'Redteam Fixture');
   gitIn(repo, 'config', 'user.email', 'redteam-fixture@example.com');
   fs.writeFileSync(path.join(repo, 'README.md'), 'base\n');
@@ -425,7 +454,12 @@ test('红队 · 漂移期 3s syncInflight 与 force poll 零副作用，更新�
   assert.match(panelSrc, /const updHtml = updateCapsuleHTML\(last, updateOpen, connState === 'ok' && !last\.mcp_drift\?\.stale && !verMismatch\);/);
   assert.match(panelSrc, /\} else if \(driftNotice\) \{[\s\S]*?connEl\.className = 'conn-banner drift-banner';/);
   const snap = { update_info: { available: true, update_available: true, current_version: '0.2.16', latest_version: '0.2.17', published_at: null, release_url: null, checked_at: null } } as unknown as PanelSnap;
-  assert.match(updateCapsuleHTML(snap, true, true), /class="upd-capsule"/);
+  const capOpen = updateCapsuleHTML(snap, true, true);
+  assert.match(capOpen, /class="upd-capsule"/);
+  assert.match(capOpen, /npm run install:plugin/, '展开态必须只给手动升级指引');
+  assert.match(capOpen, /<button type="button" class="text-link" data-act="link" data-url="https:\/\/github\.com\/Blicae\/hufu-AGY\/releases\/tag\/0\.2\.17">Release ↗<\/button>/);
+  assert.equal(/<a\s[^>]*href=/i.test(capOpen), false, '更新胶囊绝不能渲染外部锚点直链');
+  assert.doesNotMatch(capOpen, /<input\b|<form\b|hufu_ui_set_config|hufu_ui_approve_merge/, '更新胶囊不得含任何写入控件');
   assert.equal(updateCapsuleHTML(snap, true, false), '', '漂移期必须隐藏更新胶囊');
 });
 
@@ -460,7 +494,7 @@ test('红队 · 竖版顶栏回归门禁：宽窗切 .surface-narrow 时 .hdr �
   // 切屏按钮：竖版绝不隐藏；唯一隐藏它的规则必须锁在 ≤520px 的真实窄宿主里。
   assert.equal(/\.surface-narrow[^{}]*(?:#surface-btn|\.surface-btn)[^{}]*\{[^}]*display:\s*none/.test(css), false, '宽窗竖版必须保留切回宽屏按钮');
   const narrowMedia = [...css.matchAll(/@media \(max-width: 520px\) \{([\s\S]*?)\n\}/g)].map((m) => m[1] ?? '').join('\n');
-  assert.match(narrowMedia, /\.hdr \.launch-btn, \.surface-btn/, '真实窄宿主才隐藏切屏按钮');
+  assert.match(narrowMedia, /\.hdr \.launch-btn,\s*\.surface-btn[^{]*\{[^}]*display:\s*none/, '真实窄宿主媒体查询必须显式隐藏切屏按钮');
   assert.match(ruleBody(css, '.surface-narrow .hdr .launch-btn, .surface-narrow .hdr-meta, .surface-narrow #sync-ts, .surface-narrow #sync-live'), /display:\s*none/);
   assert.equal(/\.surface-narrow[^{}]*#now-clock[^{}]*\{[^}]*display:\s*none/.test(css), false, '竖版不得隐藏当前时钟');
   // DOM 与交互契约。
@@ -517,12 +551,18 @@ test('红队 · 全仓 loc 零 FAIL 零 WARN（全部 <=650 行）且隔离目�
   t.after(() => rmQuiet(dest));
   const out = execFileSync(process.execPath, [path.join(repoRoot, 'scripts', 'install-plugin.ts'), '--dest', dest], { cwd: repoRoot, encoding: 'utf8', windowsHide: true });
   assert.match(out, /14\/14 files verified/);
-  const pkg = JSON.parse(fs.readFileSync(path.join(repoRoot, 'package.json'), 'utf8')) as { version: string };
+  const pkg = JSON.parse(fs.readFileSync(path.join(repoRoot, 'package.json'), 'utf8')) as { version: string; dependencies?: Record<string, string> };
   const manifest = JSON.parse(fs.readFileSync(path.join(repoRoot, 'plugin.json'), 'utf8')) as { version: string };
   const lock = JSON.parse(fs.readFileSync(path.join(repoRoot, 'package-lock.json'), 'utf8')) as { version: string; packages: Record<string, { version?: string }> };
+  assert.match(pkg.version, /^\d+\.\d+\.\d+$/, 'package.json 必须是严格三段纯数字语义版本（禁 v 前缀）');
+  assert.equal(Object.keys(pkg.dependencies ?? {}).length, 0, '严禁引入任何运行时 dependencies');
   assert.equal(pkg.version, manifest.version, 'package.json 与 plugin.json 版本必须一致');
   assert.equal(lock.version, pkg.version, 'package-lock 根版本必须同步');
   assert.equal(lock.packages['']?.version, pkg.version, 'package-lock packages[""] 版本必须同步');
+  for (const docRel of ['CHANGELOG.md', 'docs/ROADMAP.md', 'README.md', 'README.en.md', 'rules/AGENTS.md']) {
+    const hit = findLeak(fs.readFileSync(path.join(repoRoot, docRel), 'utf8'));
+    assert.equal(hit, null, hit ? `${docRel} 违反开源卫生规则 ${hit.rule}` : '');
+  }
   fs.writeFileSync(path.join(dest, 'latest.json'), `${JSON.stringify({ schema_version: 1, version: pkg.version, published_at: new Date().toISOString() }, null, 2)}\n`, 'utf8');
   const packaged = walkFiles(dest);
   assert.equal(packaged.length, 15, `打包目录必须恰好 14 交付文件 + latest.json：${packaged.join(', ')}`);
