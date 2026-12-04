@@ -107,7 +107,8 @@ function campaignScope(db: SqliteDatabaseSync, filter: string | undefined, owned
           if (!campaignOf.has(id)) campaignOf.set(id, cid);
         }
       }
-      return { ids: ids.size ? ids : filter ? new Set<string>() : null, campaignOf, strict: Boolean(filter) };
+      const hasScoped = Boolean(filter) || picked.length > 0;
+      return { ids: ids.size ? ids : hasScoped ? new Set<string>() : null, campaignOf, strict: hasScoped };
     }
   } catch { /* 表缺失或结构异常：走过渡期降级 */ }
   return legacyScope(db);

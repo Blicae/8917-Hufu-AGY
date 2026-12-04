@@ -184,6 +184,24 @@ test('watch 范围按票实际归属补齐：计划不带名单的战役不退�
   assert.deepEqual([...onlyA.tickets.keys()].sort(), ['A-1', 'A-2'], '名单只写了一张也不漏掉同战役的票');
   assert.deepEqual([...onlyA.openCards], ['C-A'], '别的战役的待裁决卡不会把本场值守提前唤醒');
   assert.deepEqual([...onlyB.openCards], ['C-B'], 'B 名单误引 A 的票时，A 的待裁决卡不得把 B 提前唤醒');
+
+  // 空范围活跃战役回归：默认监视下活跃战役 A 尚无自有票、仅误引非活跃战役 B 的票时，不得退化读全仓，也不得被旧票或 B 的待裁决卡唤醒。
+  const emptyDbPath = path.join(dir, 'empty-active.sqlite'), edb = new DatabaseSync(emptyDbPath);
+  edb.exec(`CREATE TABLE tickets (id TEXT PRIMARY KEY, state TEXT NOT NULL, wave INTEGER NOT NULL DEFAULT 1, campaign_id TEXT);
+    CREATE TABLE cards (id TEXT PRIMARY KEY, ticket_id TEXT NOT NULL, title TEXT NOT NULL, decision TEXT);
+    CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+    CREATE TABLE campaigns (id TEXT PRIMARY KEY, status TEXT NOT NULL, plan_json TEXT NOT NULL, doc_path TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);`);
+  edb.prepare('INSERT INTO tickets(id, state, wave, campaign_id) VALUES (?, ?, ?, ?)').run('B-ARCH', 'waiting_human', 1, 'camp-b');
+  edb.prepare('INSERT INTO tickets(id, state, wave, campaign_id) VALUES (?, ?, ?, ?)').run('OLD-CARD', 'waiting_human', 1, null);
+  edb.prepare('INSERT INTO campaigns(id, status, plan_json, created_at, updated_at) VALUES (?, ?, ?, ?, ?)').run('camp-a', 'active', JSON.stringify({ goal: 'A', ticket_ids: ['B-ARCH'] }), stamp, stamp);
+  edb.prepare('INSERT INTO campaigns(id, status, plan_json, created_at, updated_at) VALUES (?, ?, ?, ?, ?)').run('camp-b', 'archived', JSON.stringify({ goal: 'B', ticket_ids: ['B-ARCH'] }), stamp, stamp);
+  edb.prepare('INSERT INTO cards(id, ticket_id, title, decision) VALUES (?, ?, ?, NULL)').run('C-ARCH', 'B-ARCH', '归档战役的卡');
+  edb.prepare('INSERT INTO cards(id, ticket_id, title, decision) VALUES (?, ?, ?, NULL)').run('C-OLD', 'OLD-CARD', '历史孤儿票的卡');
+  edb.close();
+  const emptyDefault = readWatchSnapshot(emptyDbPath)!;
+  assert.equal(emptyDefault.scoped, true, '存在活跃战役时即便空范围也不得退化回全仓');
+  assert.deepEqual([...emptyDefault.tickets.keys()], [], '归档战役与旧票均不得进入默认活跃监视范围');
+  assert.deepEqual([...emptyDefault.openCards], [], '归档战役与旧票的待裁决卡均不得提前唤醒默认监视');
   const writer = new DatabaseSync(dbPath);
   writer.prepare('UPDATE tickets SET state=? WHERE id IN (?, ?)').run('merged', 'A-1', 'A-2');
   writer.close();
