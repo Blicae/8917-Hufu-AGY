@@ -2,14 +2,14 @@
 import { App, applyDocumentTheme, applyHostStyleVariables } from '@modelcontextprotocol/ext-apps';
 import {
   ACTIVE, HOLD, HOT, boardHTML, bulletinTodayOf, canvasRows, clean, contextBand, dur, esc, hostTxt, historyTicketCount,
-  num, num0, overviewHTML, progressRows, rowsOf, safeHttpUrl, translate, uiTerms, visibleBulletinsOf as filterBulletins,
+  num, num0, overviewHTML, progressRows, rowsOf, safeHttpUrl, translate, visibleBulletinsOf as filterBulletins,
   type Lang, type Row, type Snap,
 } from './views.ts';
 import { createPanorama, overviewControls, panoramaHTML, streamsOf } from './panorama.ts';
 import { guardDockHTML, planHTML, policyHTML, routeStagesHTML, runtimeHTML, scoreHTML } from './views-tabs.ts';
 import { createWizardState, reduceWizard, wizardHTML } from './wizard.ts';
 import {
-  asSnap, clockSec, dispatchPanelAction, replaceScrollContent, taskDetailHTML as renderTaskDetailHTML, unpack, updateCapsuleHTML, workspaceButtons,
+  asSnap, autopilotBriefHTML, autopilotChrome, clockSec, dispatchPanelAction, replaceScrollContent, taskDetailHTML as renderTaskDetailHTML, unpack, updateCapsuleHTML, workspaceButtons,
   type DetailBody, type PanelActionContext, type PanelSnap, type ToolBody,
 } from './panel-actions.ts';
 declare const __HUFU_LOGO_URI__: string | undefined;
@@ -25,11 +25,11 @@ if (!mount) throw new Error('missing #app');
 const board: HTMLElement = mount;
 function bulletinMax(s: Snap): number { return (s.bulletin ?? []).reduce((m, b) => Math.max(m, b.seq), 0); }
 let canLink = false, connected = false, pending = false, again = false, refreshing = false, tab = 0;
-let debtOpen = false, briefOpen = false, showRel = false, showDone = false, hostPopOpen = false, wsPopOpen = false, updateOpen = false;
+let debtOpen = false, briefOpen = false, showRel = false, showDone = false, hostPopOpen = false, wsPopOpen = false, apPopOpen = false, updateOpen = false;
 let isGlobalSurface = false, selectedWorkspace: string | null = null, selectedCampaign: string | null = null;
 let lastWorkspaceId: string | null = null;
 let boardView: 'stream' | 'digest' = 'stream', boardFilter: 'all' | 'active' | 'warn' | 'done' = 'all', boardTicket: string | null = null, boardLimit = 40;
-let scoreMode: 'version' | 'executor' = 'version', showLegacy = false, scoreKey: string | null = null, scoreHost = 'all', rawCfgOpen = false;
+let scoreMode: 'version' | 'executor' = 'version', showLegacy = false, scoreKey: string | null = null, scoreHost = 'all', rawCfgOpen = false, rbOpen = '';
 let guardPinned: boolean | null = null;
 let docSeq = 0;
 let docPreview: { title: string; text: string; err?: string } | null = null;
@@ -80,12 +80,12 @@ type HostPaint = { theme?: 'light' | 'dark'; styles?: { variables?: Parameters<t
 const brandLogoHtml = typeof __HUFU_LOGO_URI__ === 'string' && __HUFU_LOGO_URI__
   ? `<img class="brand-logo" src="${__HUFU_LOGO_URI__}" alt="虎符" width="26" height="26">`
   : '';
-board.innerHTML = `<div class="hufu"><header class="hdr"><div class="brand">${brandLogoHtml}<h1>虎符</h1><span class="ver-pill" id="ver-pill">v${esc(PANEL_VERSION)}</span><span class="ap-pill" id="ap-pill" hidden></span><span class="repo" id="repo"></span></div><div class="hdr-right"><button type="button" class="launch-btn" data-act="wizard-open">30 秒发车</button><button type="button" class="surface-btn" id="surface-btn" data-act="surface-toggle">切屏</button><span class="upd-pill" id="upd-pill" hidden></span><button type="button" class="host-pill" id="host-pill" data-act="host-health" hidden></button><span class="hdr-meta" id="hdr-meta">连接中</span><span class="sync-clock-bar"><span id="now-clock">现在 --:--:--</span><span class="sync-live" id="sync-live" hidden></span><span class="sync-ts" id="sync-ts">上次刷新 --:--:--</span><button type="button" class="refresh-btn" id="refresh-btn" data-act="refresh" title="立即对账刷新" aria-label="刷新">↻</button></span><button type="button" class="lang-btn" id="lang-btn" data-act="lang" title="中文 / English">中</button><button type="button" class="theme-btn" id="theme-btn" data-act="theme" title="切换主题：跟随宿主/系统 / 暖白 / 暖暗"></button></div></header>
-<div class="host-pop" id="ws-pop" hidden></div><div class="host-pop" id="host-pop" hidden></div>
+board.innerHTML = `<div class="hufu"><header class="hdr"><div class="brand">${brandLogoHtml}<h1>虎符</h1><span class="ver-pill" id="ver-pill">v${esc(PANEL_VERSION)}</span><button type="button" class="ap-pill" id="ap-pill" data-act="ap-pop" aria-expanded="false" hidden></button><span class="repo" id="repo"></span></div><div class="hdr-right"><button type="button" class="launch-btn" data-act="wizard-open">30 秒发车</button><button type="button" class="surface-btn" id="surface-btn" data-act="surface-toggle">切屏</button><span class="upd-pill" id="upd-pill" hidden></span><button type="button" class="host-pill" id="host-pill" data-act="host-health" hidden></button><span class="hdr-meta" id="hdr-meta">连接中</span><span class="sync-clock-bar"><span id="now-clock">现在 --:--:--</span><span class="sync-live" id="sync-live" hidden></span><span class="sync-ts" id="sync-ts">上次刷新 --:--:--</span><button type="button" class="refresh-btn" id="refresh-btn" data-act="refresh" title="立即对账刷新" aria-label="刷新">↻</button></span><button type="button" class="lang-btn" id="lang-btn" data-act="lang" title="中文 / English">中</button><button type="button" class="theme-btn" id="theme-btn" data-act="theme" title="切换主题：跟随宿主/系统 / 暖白 / 暖暗"></button></div></header>
+<div class="host-pop ap-pop" id="ap-pop" hidden></div><div class="host-pop" id="ws-pop" hidden></div><div class="host-pop" id="host-pop" hidden></div>
 <div class="conn-banner hidden" id="conn-banner"></div><p class="link-note" id="link-note"></p><div class="guard-dock" id="guard-dock"></div>
 <div class="workspace-shell" id="workspace-shell"><section class="canvas-pane" id="canvas-pane" aria-label="路线与波次矩阵" hidden></section><aside class="side-drawer" id="side-drawer"><nav class="tabs-bar" id="tabs" role="tablist"><button type="button" class="tab on" data-tab="0" role="tab" aria-selected="true"><span class="tab-label">总览</span></button><button type="button" class="tab" data-tab="1" role="tab" aria-selected="false"><span class="tab-label">计划书</span></button><button type="button" class="tab" data-tab="2" role="tab" aria-selected="false"><span class="tab-label">战报</span> <span id="tl-badge" class="tab-badge"></span><span id="tl-dot" class="tab-dot hidden"></span></button><button type="button" class="tab" data-tab="3" role="tab" aria-selected="false"><span class="tab-label">评分</span> <span id="sc-num" class="tab-badge"></span></button><button type="button" class="tab" data-tab="4" role="tab" aria-selected="false"><span class="tab-label">策略</span></button></nav><main class="body" id="view" role="tabpanel"></main></aside><button type="button" class="drawer-ear" id="drawer-ear" data-act="drawer-toggle" hidden>收起侧栏</button></div><div id="wizard-root"></div><div id="doc-root"></div></div>`;
 const need = (id: string): HTMLElement => { const n = document.getElementById(id); if (!n) throw new Error(`missing #${id}`); return n; };
-const repoEl = need('repo'), verEl = need('ver-pill'), apEl = need('ap-pill'), hostPillEl = need('host-pill'), hostPopEl = need('host-pop'), wsPopEl = need('ws-pop'), metaEl = need('hdr-meta'), liveEl = need('sync-live'), syncEl = need('sync-ts'), nowEl = need('now-clock'), connEl = need('conn-banner'), refreshEl = need('refresh-btn'), langBtn = need('lang-btn'), themeEl = need('theme-btn'), linkEl = need('link-note'), tabsEl = need('tabs'), viewEl = need('view'), tlBadgeEl = need('tl-badge'), dotEl = need('tl-dot'), scEl = need('sc-num');
+const repoEl = need('repo'), verEl = need('ver-pill'), apEl = need('ap-pill'), apPopEl = need('ap-pop'), hostPillEl = need('host-pill'), hostPopEl = need('host-pop'), wsPopEl = need('ws-pop'), metaEl = need('hdr-meta'), liveEl = need('sync-live'), syncEl = need('sync-ts'), nowEl = need('now-clock'), connEl = need('conn-banner'), refreshEl = need('refresh-btn'), langBtn = need('lang-btn'), themeEl = need('theme-btn'), linkEl = need('link-note'), tabsEl = need('tabs'), viewEl = need('view'), tlBadgeEl = need('tl-badge'), dotEl = need('tl-dot'), scEl = need('sc-num');
 const surfaceBtn = need('surface-btn'), updEl = need('upd-pill'), guardDockEl = need('guard-dock'), canvasEl = need('canvas-pane'), sideDrawerEl = need('side-drawer'), drawerEarEl = need('drawer-ear'), wizardRootEl = need('wizard-root'), docRootEl = need('doc-root');
 const applyTheme = (): void => {
   const eff = resolvedTheme();
@@ -181,17 +181,14 @@ function syncChrome(rows: Row[]): void {
   const verText = verMismatch ? `v${PANEL_VERSION} ≠ v${last.server_version}` : `v${PANEL_VERSION}`;
   if (verEl.textContent !== verText) verEl.textContent = verText;
   verEl.classList.toggle('warn', verMismatch);
-  const ap = last.autopilot;
-  if (ap?.active && connState === 'ok') {
-    apEl.hidden = false;
-    apEl.title = `PID ${ap.pid} · 已合 ${ap.merged_count}/${(ap.ticket_ids ?? []).length}${ap.chain_waiting ? ` · 串审排队 ${ap.chain_waiting}` : ''}`;
-    const term = uiTerms(last).autopilot;
-    apEl.innerHTML = `<span class="dot accent"></span><span>${ap.status === 'verifying' ? `${esc(term)}终验` : `${esc(term)}中`}</span>`;
-  } else {
-    apEl.hidden = true;
-    apEl.textContent = '';
-  }
-  const hotNow = rows.some((r) => HOT.has(r.state)) || Boolean(ap?.active);
+  const apChrome = autopilotChrome(last, apPopOpen, connState === 'ok');
+  apEl.hidden = !apChrome.show;
+  apEl.title = apChrome.title;
+  if (apEl.innerHTML !== apChrome.pill) apEl.innerHTML = apChrome.pill;
+  apEl.setAttribute('aria-expanded', apPopOpen && apChrome.show ? 'true' : 'false');
+  apPopEl.hidden = !(apPopOpen && apChrome.show);
+  if (apPopEl.innerHTML !== apChrome.pop) apPopEl.innerHTML = apChrome.pop;
+  const hotNow = rows.some((r) => HOT.has(r.state)) || Boolean(last.autopilot?.active);
   liveEl.hidden = connState !== 'ok';
   liveEl.classList.toggle('fly', connState === 'ok' && hotNow);
   liveEl.classList.toggle('idle', connState === 'ok' && !hotNow);
@@ -233,7 +230,7 @@ function accept(snap: PanelSnap): void {
   lastSyncIso = snap.synced_at || new Date().toISOString();
   if (prevWs !== snap.workspace_id) {
     detailCache.clear(); openTasks.clear(); openGates.clear(); openMrFiles.clear(); openMs.clear(); openStream.clear(); openDims.clear();
-    boardTicket = null; scoreKey = null; hostPopOpen = false; seenSeq = bulletinMax(snap);
+    boardTicket = null; scoreKey = null; hostPopOpen = false; apPopOpen = false; rbOpen = ''; seenSeq = bulletinMax(snap);
     docPreview = null;
     wizard = createWizardState();
     selectedCampaign = null;
@@ -290,14 +287,14 @@ function overview(s: Snap, rows: Row[]): string {
   const scoped = canvasRows(s, showHistory);
   const streams = streamsOf(s, scoped), streamId = streams.some((stream) => stream.id === selectedStream) ? selectedStream : null;
   const active = !wide ? scoped.find((r) => r.id === panoramaTicket && (streamId === null || r.streamId === streamId)) : undefined;
-  return overviewHTML(s, rows, {
+  return `${overviewHTML(s, rows, {
     lang, t, showDone, guardPinned, debtOpen, briefOpen, showRel, openTasks, docButtons: stateDocButtons(s), streamId, taskDetailHTML,
     canLink, connLost: connState !== 'ok', todayLabel: lang === 'zh' ? '今日推进' : 'Moved today', workloadOpen, parkedOpen,
     controls: wide ? '' : overviewControls(streams, streamId, lang, showHistory, historyTicketCount(s)), panorama: null,
     selectedDetail: active ? panoramaDetailHTML(active) : '',
     runtime: runtimeHTML(s, progressRows(s, showHistory), { lang, openTasks, taskDetailHTML, streamId, showHistory, progressTicket, wide }),
     routes: routeStagesHTML(scoped, streamId, s.plan?.streams),
-  });
+  })}${autopilotBriefHTML(s)}`;
 }
 function viewHTML(rows: Row[]): string {
   let body: string;
@@ -307,7 +304,7 @@ function viewHTML(rows: Row[]): string {
     body = boardHTML(last, rows, { lang, t, showDone, boardView, boardFilter, boardTicket, boardLimit, openMs, openStream, feed, emptyDigestMsg });
   } else if (tab === 1) body = planHTML(last, rowsOf(last, true), closedPlanWaves, selectedCampaign);
   else if (tab === 3) body = scoreHTML(last, rows, { lang, t, scoreMode, showLegacy, scoreKey, scoreHost, openDims });
-  else if (tab === 4) body = policyHTML(last, rawCfgOpen, t, showDrafts);
+  else if (tab === 4) body = policyHTML(last, rawCfgOpen, t, showDrafts, rbOpen);
   else body = overview(last, rows);
   return body;
 }
@@ -472,7 +469,7 @@ function closeTopLayer(): boolean {
   if (docPreview) { docPreview = null; docSeq += 1; return true; }
   if (expandedCards.size > 0) { expandedCards.clear(); panoramaTicket = null; setTimeout(() => panCtrl.syncWires(), 240); return true; }
   if (panoramaTicket) { panoramaTicket = null; return true; }
-  if (hostPopOpen || wsPopOpen) { hostPopOpen = false; wsPopOpen = false; return true; }
+  if (hostPopOpen || wsPopOpen || apPopOpen) { hostPopOpen = false; wsPopOpen = false; apPopOpen = false; return true; }
   return false;
 }
 function jumpToCanvasTicket(id: string): void {
@@ -558,6 +555,7 @@ board.addEventListener('click', (ev: MouseEvent): void => {
   if (!t.closest('[data-act="host-health"], [data-act="ws-toggle"]')) {
     if (hostPopOpen && !t.closest('#host-pop, [data-act="host-health"]')) { hostPopOpen = false; syncChrome(rowsOf(last)); }
     if (wsPopOpen && !t.closest('#ws-pop, [data-act="ws-toggle"]')) { wsPopOpen = false; syncChrome(rowsOf(last)); }
+    if (apPopOpen && !t.closest('#ap-pop, [data-act="ap-pop"]')) { apPopOpen = false; syncChrome(rowsOf(last)); }
   }
   const btn = t.closest('[data-act], .tab');
   if (!(btn instanceof HTMLElement) || !board.contains(btn)) {
@@ -572,8 +570,10 @@ board.addEventListener('click', (ev: MouseEvent): void => {
     return;
   }
   const act = btn.dataset.act ?? '';
-  if (act === 'host-health') { hostPopOpen = !hostPopOpen; wsPopOpen = false; syncChrome(rowsOf(last)); return; }
-  if (act === 'ws-toggle') { wsPopOpen = !wsPopOpen; hostPopOpen = false; syncChrome(rowsOf(last)); return; }
+  if (act === 'host-health') { hostPopOpen = !hostPopOpen; wsPopOpen = false; apPopOpen = false; syncChrome(rowsOf(last)); return; }
+  if (act === 'ws-toggle') { wsPopOpen = !wsPopOpen; hostPopOpen = false; apPopOpen = false; syncChrome(rowsOf(last)); return; }
+  if (act === 'ap-pop') { apPopOpen = !apPopOpen; hostPopOpen = false; wsPopOpen = false; syncChrome(rowsOf(last)); return; }
+  if (act === 'rb-tab') { const id = btn.dataset.id ?? ''; rbOpen = rbOpen === id ? '' : id; render(); return; }
   if (act === 'pan-focus-active') { panCtrl.focusActiveWave(); return; }
   if (act === 'pan-ticket') {
     const id = btn.dataset.id ?? '';

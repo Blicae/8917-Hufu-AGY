@@ -16,11 +16,13 @@
 - **只读远端更新胶囊与 mcp-drift 接力（[update-check.ts](./src/update-check.ts)、[mcp-drift.ts](./src/mcp-drift.ts)、[panel-actions.ts](./src/ui/panel-actions.ts)）**：
   - 顶栏只读更新胶囊只展示远端版本与手动升级指引，零自动安装、零写按钮；请求地址硬编码不可覆盖、拒绝重定向、响应体按 4KB 封顶、只解析受信任白名单字段，失败写 1h 短退避并保留上次有效值；
   - 三方版本漂移期间变更类工具一律刹车，3s 定时同步与 `force` 轮询零副作用，只读看板继续可用；更新胶囊与漂移横幅严格互斥。
+- **自动推进悬浮痕迹与值守手册只读明细（[snapshot-views.ts](./src/snapshot-views.ts)、[panel.ts](./src/ui/panel.ts)、[views-tabs.ts](./src/ui/views-tabs.ts)）**：顶栏「自动推进」可点开只读痕迹悬浮层（状态、PID、进度与本轮开跑之后的里程碑，痕迹随既有 `runbook_stats` 下发）；总览可只读查看最近一轮战报；策略页值守手册三张指标卡可展开真实规则（含路径与标签）、免打断命中与待沉淀候选。看板保持零写按钮、零输入表单。
 - **红队边界回归补测（[multicampaign-redteam.test.ts](./tests/multicampaign-redteam.test.ts)）**：
   - 覆盖端到端多战役合流、>200 张历史完成票的计数与规模边界、linked worktree 共享计划书与 Windows 保留设备名 / 路径穿越拒收、远端更新与漂移全状态机、竖版顶栏 CSS 换行/溢出与切屏可见性门禁，以及全仓 `loc` 零 FAIL 零 WARN 与隔离目录打包卫生扫描。
 
 ### 修复
 
+- **自动推进痕迹按本轮开跑时间收口（[snapshot-views.ts](./src/snapshot-views.ts)、[views-tabs.ts](./src/ui/views-tabs.ts)、[panel.css](./src/ui/panel.css)）**：同一计划续跑时，已合入票仍留在 `ticket_ids`，痕迹只采集 `started_at` 及之后的里程碑，上一轮合入、免打断与冲突不再占用本轮 12 条名额；已生效规则抽屉展示路径前缀与标签。`panel.css` 只并排相邻单行规则，选择器与声明不变，行数回到 650 以内。
 - **竖版顶栏溢出根治（[panel.css](./src/ui/panel.css)、[panel.ts](./src/ui/panel.ts)）**：宽窗切到 `.surface-narrow`（428px 侧栏）时 `.hdr` 受控换行、裁剪溢出、零横向滚动，`.brand` 与 `.hdr-right` 均 `min-width: 0` 可收缩，右侧控件独占一行；保留 `#surface-btn` 可随时切回宽屏，只有真实窄宿主（`<= 520px`）才隐藏切屏按钮。
 - **竖版时钟、计划书竞态与无计划书战役隔离**：窄屏保留当前时钟可见性；关闭 `openPlanDoc` 迟到响应覆盖与旧回退分支；无计划书的战役不再互相借用计划书或旧槽镜像。
 - **6 文件瘦身与运行边界（[routing.ts](./src/routing.ts)、[verify-gate.ts](./src/verify-gate.ts)、[hooks.ts](./src/hooks.ts)、[mcp-submit.ts](./src/mcp-submit.ts)、[ui/panel.ts](./src/ui/panel.ts)、[ui/views.ts](./src/ui/views.ts)）**：对超过 650 行的核心文件做职责拆薄降熵，全仓 `src/**/*.ts` 回落到 `<= 650` 行的健康区间。

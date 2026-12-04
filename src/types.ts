@@ -57,8 +57,27 @@ export interface AutopilotState {
   parked_tickets?: Array<{ id: string; reason: string }>;
   runbook_candidates?: RunbookRule[]; runbook_auto_hits?: number;
 }
+export interface RunbookRuleView {
+  id: string; trigger: string; action: string; max_auto?: number; enabled: boolean;
+  note?: string; path_prefixes?: string[]; tags?: string[];
+}
+export interface RunbookHitView {
+  seq: number; ticket_id: string; rule_id?: string | null; trigger?: string | null; action?: string | null;
+  summary: string; created_at: string;
+}
+export interface RunbookCandidateView { id: string; trigger: string; action: string; max_auto?: number; note?: string; }
+export interface RunbookStatsView {
+  rules_count: number; auto_hits: number; pending_candidates: number;
+  rules: RunbookRuleView[]; recent_hits: RunbookHitView[]; candidates: RunbookCandidateView[];
+  /** 本轮自动推进痕迹。挂在既有 snapshot.runbook_stats 上，轮询原样带出，无需另改快照组装器。 */
+  autopilot_trace: AutopilotTraceItem[];
+}
+/** 本轮自动推进的只读里程碑。label 已是给悬浮层用的动作标签。 */
+export interface AutopilotTraceItem {
+  seq: number; ticket_id: string; event_type: string; label: string; summary: string; created_at: string;
+}
 export interface AutopilotView extends Omit<AutopilotState, 'owner' | 'expires_at'> {
-  active: boolean; parked_tickets?: Array<{ id: string; reason: string }>;
+  active: boolean; parked_tickets?: Array<{ id: string; reason: string }>; trace?: AutopilotTraceItem[];
 }
 export type NotifyMode = 'quiet' | 'milestone' | 'verbose';
 export type SnapshotMode = 'git' | 'folder';

@@ -10,11 +10,13 @@ import { boardSummary, openCtx, snapshot } from '../src/mcp-snapshot.ts';
 import { submitWarnings } from '../src/mcp-submit.ts';
 import { buildReviewPrompt } from '../src/review-prompt.ts';
 import { extractRunbookCandidates } from '../src/runbook.ts';
-import { runbookStats } from '../src/snapshot-views.ts';
+import { autopilotTrace, runbookStats } from '../src/snapshot-views.ts';
 import { HufuStore } from '../src/store.ts';
 import { HufuEngine } from '../src/engine.ts';
 import type { Ctx } from '../src/mcp-snapshot.ts';
 import type { DispatchRequest, RunnerAdapter, RunbookRule, TicketRecord, WorkflowConfig } from '../src/types.ts';
+import { autopilotBriefHTML, autopilotChrome, type PanelSnap } from '../src/ui/panel-actions.ts';
+import type { Snap } from '../src/ui/views.ts';
 import { policyHTML } from '../src/ui/views-tabs.ts';
 
 const BASE = 'a'.repeat(40), HEAD = 'b'.repeat(40);
@@ -289,21 +291,62 @@ test('snapshot, compact board and policy tab expose runbook growth without write
   const oldUser = process.env.HUFU_USER_CONFIG, oldRules = process.env.HUFU_RUNBOOK_PATH;
   try {
     initRepo(repo); process.env.HUFU_USER_CONFIG = path.join(dir, 'missing-user.json');
-    const rules = path.join(dir, 'runbook.json'); process.env.HUFU_RUNBOOK_PATH = rules;
-    fs.writeFileSync(rules, JSON.stringify([EXPAND, { id: 'retry', trigger: 'review_error', action: 'retry_review' }]));
+    const rules = path.join(dir, 'runbook.json'), secret = `sk-${'a'.repeat(24)}`, secretPath = `src/${secret}.ts`, startedAt = '2026-06-01T00:00:00.000Z';
+    process.env.HUFU_RUNBOOK_PATH = rules;
+    fs.writeFileSync(rules, JSON.stringify([EXPAND, { id: 'retry', trigger: 'review_error', action: 'retry_review', path_prefixes: ['src/core.ts', secretPath], tags: ['backend', secretPath] }]));
     const c = openCtx(repo, '');
     try {
       c.store.putTicket(ticket('T-board', repo, { state: 'waiting_human', head_sha: null }));
-      c.store.audit('T-board', 'runbook_auto', 'retry:retry_review', null, { rule_id: 'retry' });
-      c.store.setMetaJson('autopilot_state', { owner: 'ap:done', pid: process.pid, status: 'partial_parked', started_at: c.store.now(), heartbeat_at: c.store.now(), expires_at: 0, deadline_at: c.store.now(), ticket_ids: ['T-board'], merged_count: 0, parked_count: 1, chain_waiting: 0, runbook_auto_hits: 1, runbook_candidates: [EXPAND] });
-      assert.deepEqual(runbookStats(c), { rules_count: 2, auto_hits: 1, pending_candidates: 1 });
+      c.store.putTicket(ticket('T-other', repo, { state: 'queued', head_sha: null }));
+      c.store.db.prepare(`INSERT INTO audit_log(ticket_id,dispatch_id,event_type,summary,payload_json,created_at) VALUES(?,?,?,?,?,?)`).run('T-board', null, 'merged', `上一轮合入 ${secret}`, '{}', '2026-01-01T00:00:00.000Z');
+      c.store.db.prepare(`INSERT INTO audit_log(ticket_id,dispatch_id,event_type,summary,payload_json,created_at) VALUES(?,?,?,?,?,?)`).run('T-board', null, 'merged', '开跑瞬间合入', '{}', startedAt);
+      c.store.audit('T-board', 'runbook_auto', `retry:retry_review ${secret}`, null, { rule_id: 'retry', trigger: 'review_error', action: 'retry_review' });
+      c.store.audit('T-board', 'merged', `合入 ${secret}`, null, {});
+      c.store.audit('T-board', 'append', '噪声事件', null, {});
+      c.store.audit('T-other', 'merged', '别的票', null, {});
+      c.store.setMetaJson('autopilot_state', { owner: 'ap:done', pid: process.pid, status: 'partial_parked', started_at: startedAt, heartbeat_at: c.store.now(), expires_at: 0, deadline_at: c.store.now(), ticket_ids: ['T-board'], merged_count: 0, parked_count: 1, chain_waiting: 2, summary: `战报 ${secret}`, runbook_auto_hits: 1, runbook_candidates: [EXPAND] });
+      const stats = runbookStats(c);
+      assert.equal(stats.rules_count, 2); assert.equal(stats.auto_hits, 1); assert.equal(stats.pending_candidates, 1);
+      const retry = stats.rules.find((rule) => rule.id === 'retry');
+      assert.equal(stats.rules.length, 2); assert.equal(retry?.enabled, true);
+      assert.equal(retry?.path_prefixes?.[0], 'src/core.ts'); assert.match(retry?.path_prefixes?.[1] ?? '', /\[REDACTED_SECRET\]/);
+      assert.equal(retry?.tags?.[0], 'backend'); assert.equal([...(retry?.path_prefixes ?? []), ...(retry?.tags ?? [])].join(' ').includes(secret), false);
+      assert.equal(stats.recent_hits[0]?.ticket_id, 'T-board'); assert.equal(stats.recent_hits[0]?.action, 'retry_review');
+      assert.match(stats.recent_hits[0]?.summary ?? '', /\[REDACTED_SECRET\]/); assert.equal((stats.recent_hits[0]?.summary ?? '').includes(secret), false);
+      assert.equal(stats.candidates[0]?.id, 'expand-tests'); assert.equal(stats.candidates[0]?.trigger, 'test_scope_expand');
+      const trace = autopilotTrace(c);
+      assert.deepEqual(trace.map((item) => item.event_type), ['merged', 'runbook_auto', 'merged']);
+      assert.equal(trace[0]?.label, '自动合入'); assert.equal(trace[1]?.label, '值守免打断'); assert.equal(trace[2]?.summary, '开跑瞬间合入');
+      assert.equal(trace.some((item) => item.summary.includes(secret) || item.summary.includes('上一轮') || item.ticket_id === 'T-other' || item.summary.includes('噪声')), false);
       const s = snapshot(c, []);
-      assert.deepEqual(s.runbook_stats, { rules_count: 2, auto_hits: 1, pending_candidates: 1 }); assert.equal(s.terms.runbook, '值守手册');
+      assert.equal(s.runbook_stats.rules_count, 2); assert.equal(s.runbook_stats.auto_hits, 1); assert.equal(s.runbook_stats.pending_candidates, 1);
+      assert.equal(s.runbook_stats.rules.length, 2); assert.equal(s.runbook_stats.recent_hits[0]?.ticket_id, 'T-board');
+      assert.deepEqual(s.runbook_stats.autopilot_trace, trace); assert.equal(s.terms.runbook, '值守手册');
+      assert.match(s.autopilot?.summary ?? '', /\[REDACTED_SECRET\]/);
+      const traced = { autopilot: s.autopilot, runbook_stats: s.runbook_stats, terms: s.terms } as PanelSnap;
+      const pop = autopilotChrome(traced, true, true);
+      assert.match(pop.pop, /部分泊车/); assert.match(pop.pop, /自动合入/); assert.match(pop.pop, /值守免打断/);
+      assert.doesNotMatch(pop.pop, new RegExp(secret)); assert.doesNotMatch(pop.pop, /<input\b|<textarea\b|<select\b|<form\b|sendMessage/);
+      const brief = autopilotBriefHTML(traced);
+      assert.match(brief, /\[REDACTED_SECRET\]/); assert.match(brief, /自动合入/); assert.doesNotMatch(brief, new RegExp(secret));
       const compact = boardSummary(c, { compact: true }, []).content[0]!.text, full = boardSummary(c, { compact: false }, []).content[0]!.text;
       assert.match(compact, /待沉淀候选 1 条/); assert.doesNotMatch(compact, /T-board ·/);
       assert.match(full, /待拍板[\s\S]*T-board/); assert.notEqual(full, compact);
-      const html = policyHTML({ runbook_stats: s.runbook_stats, terms: s.terms }, false, (key) => key);
+      const policySnap = { runbook_stats: s.runbook_stats, terms: s.terms } as Snap;
+      const html = policyHTML(policySnap, false, (key) => key);
       assert.match(html, /值守手册规则数 2/); assert.match(html, /累计为你自动免打断 1 次/); assert.match(html, /待沉淀候选 1 条/);
+      assert.match(html, /data-act="rb-tab"/); assert.doesNotMatch(html, /<input\b|<textarea\b|<select\b|<form\b|sendMessage/);
+      const rulesHtml = policyHTML(policySnap, false, (key) => key, false, 'rules');
+      assert.match(rulesHtml, /凭据\/安全\/破坏性红线永留人工/); assert.match(rulesHtml, /retry/); assert.match(rulesHtml, /已启用/); assert.match(rulesHtml, /review_error/);
+      assert.match(rulesHtml, /路径 src\/core\.ts/); assert.match(rulesHtml, /标签 backend/); assert.match(rulesHtml, /\[REDACTED_SECRET\]/); assert.doesNotMatch(rulesHtml, new RegExp(secret));
+      const hitsHtml = policyHTML(policySnap, false, (key) => key, false, 'hits');
+      assert.match(hitsHtml, /T-board/); assert.match(hitsHtml, /retry_review/); assert.doesNotMatch(hitsHtml, new RegExp(secret));
+      const candHtml = policyHTML(policySnap, false, (key) => key, false, 'cands');
+      assert.match(candHtml, /expand-tests/); assert.match(candHtml, /在主对话确认后由虎符参谋写入 ~\/\.hufu\/runbook\.json，看板保持纯只读/);
+      for (const file of ['src/snapshot-views.ts', 'src/types.ts', 'src/mcp-snapshot.ts', 'src/ui/panel.ts', 'src/ui/panel-actions.ts', 'src/ui/panel.css', 'src/ui/views.ts', 'src/ui/views-tabs.ts']) {
+        const lines = fs.readFileSync(path.join(process.cwd(), file), 'utf8').split(/\r?\n/).length;
+        assert.ok(lines <= 650, `${file} lines ${lines}`);
+      }
     } finally { c.stale = true; c.store.db.close(); }
   } finally {
     if (oldUser === undefined) delete process.env.HUFU_USER_CONFIG; else process.env.HUFU_USER_CONFIG = oldUser;

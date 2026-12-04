@@ -8,7 +8,7 @@ import { capsulesRoot } from './capsules-crypto.ts';
 import { detectMcpDrift, type McpDriftInfo } from './mcp-drift.ts';
 import { oneLine, readDocPreview, redactViewText } from './mcp-bulletin.ts';
 import { localDayKey, localDayStartMs, tzOff } from './scorecard.ts';
-import { isStreamId, type AutopilotState, type CampaignPlan, type CapabilityItem, type HufuConfig, type ModelScoreDay, type StreamSummary, type TicketRecord, type TicketState } from './types.ts';
+import { isStreamId, type AutopilotState, type AutopilotTraceItem, type CampaignPlan, type CapabilityItem, type HufuConfig, type ModelScoreDay, type RunbookCandidateView, type RunbookHitView, type RunbookRuleView, type RunbookStatsView, type StreamSummary, type TicketRecord, type TicketState } from './types.ts';
 import { readRunbookRules } from './runbook.ts';
 import type { Ctx } from './mcp-snapshot.ts';
 
@@ -216,10 +216,63 @@ export function readPanelHtml(_cwd: string, uiToken: string): string {
   return html.includes('</head>') ? html.replace('</head>', `${inject}</head>`) : `${inject}${html}`;
 }
 
-export function runbookStats(c: Pick<Ctx, 'store'>): { rules_count: number; auto_hits: number; pending_candidates: number } {
+const clipText = (v: unknown, n = 180): string => oneLine(redactViewText(typeof v === 'string' ? v : ''), n);
+const optText = (v: unknown, n = 180): string | undefined => { const text = clipText(v, n); return text || undefined; };
+const asRecord = (v: unknown): Record<string, unknown> | null => v && typeof v === 'object' && !Array.isArray(v) ? v as Record<string, unknown> : null;
+const payloadOf = (raw: string): Record<string, unknown> => { try { return asRecord(JSON.parse(raw)) ?? {}; } catch { return {}; } };
+const ruleView = (rule: { id: string; trigger: string; action: string; max_auto?: number; enabled?: boolean; note?: string; path_prefixes?: string[]; tags?: string[] }): RunbookRuleView => {
+  const paths = (rule.path_prefixes ?? []).map((item) => clipText(item, 160)).filter(Boolean);
+  const tags = (rule.tags ?? []).map((item) => clipText(item, 64)).filter(Boolean);
+  return {
+    id: clipText(rule.id, 128), trigger: clipText(rule.trigger, 64), action: clipText(rule.action, 64), enabled: rule.enabled !== false,
+    ...(typeof rule.max_auto === 'number' ? { max_auto: rule.max_auto } : {}), ...(rule.note ? { note: clipText(rule.note, 240) } : {}),
+    ...(paths.length ? { path_prefixes: paths } : {}), ...(tags.length ? { tags } : {}),
+  };
+};
+const candidateView = (value: unknown): RunbookCandidateView | null => {
+  const rule = asRecord(value); if (!rule) return null;
+  const id = optText(rule.id, 128), trigger = optText(rule.trigger, 64), action = optText(rule.action, 64);
+  if (!id || !trigger || !action) return null;
+  const note = optText(rule.note, 240);
+  return { id, trigger, action, ...(typeof rule.max_auto === 'number' && Number.isFinite(rule.max_auto) ? { max_auto: rule.max_auto } : {}), ...(note ? { note } : {}) };
+};
+type HitRow = { seq: number; ticket_id: string; summary: string; payload_json: string; created_at: string };
+export function runbookStats(c: Pick<Ctx, 'store'>): RunbookStatsView {
   const row = c.store.db.prepare(`SELECT COUNT(*) AS n FROM audit_log WHERE event_type='runbook_auto'`).get() as { n: number | bigint } | undefined;
   const state = c.store.getMetaJson<AutopilotState>('autopilot_state');
-  return { rules_count: readRunbookRules().length, auto_hits: Number(row?.n ?? 0), pending_candidates: Array.isArray(state?.runbook_candidates) ? state.runbook_candidates.length : 0 };
+  const hits = c.store.db.prepare(`SELECT seq, ticket_id, summary, payload_json, created_at FROM audit_log WHERE event_type='runbook_auto' ORDER BY seq DESC LIMIT 10`).all() as HitRow[];
+  const recent_hits: RunbookHitView[] = hits.map((hit) => {
+    const payload = payloadOf(hit.payload_json), summary = clipText(hit.summary, 180);
+    const action = optText(payload.action, 64) ?? (summary.includes(':') ? summary.slice(summary.indexOf(':') + 1) : undefined);
+    return {
+      seq: Number(hit.seq), ticket_id: clipText(hit.ticket_id, 80), rule_id: optText(payload.rule_id, 128) ?? null,
+      trigger: optText(payload.trigger, 64) ?? null, action: action ?? null, summary, created_at: hit.created_at,
+    };
+  });
+  const carried = Array.isArray(state?.runbook_candidates) ? state.runbook_candidates : [];
+  const rules = readRunbookRules().map(ruleView);
+  return {
+    rules_count: rules.length, auto_hits: Number(row?.n ?? 0), pending_candidates: carried.length,
+    rules, recent_hits, candidates: carried.map(candidateView).filter((item): item is RunbookCandidateView => item !== null),
+    autopilot_trace: autopilotTrace(c),
+  };
+}
+
+const TRACE_EVENTS = ['merged', 'runbook_auto', 'claim_merge', 'review_verdict', 'merge_conflict', 'gate_cap', 'review_cap'] as const;
+const TRACE_LABEL: Record<string, string> = {
+  merged: '自动合入', runbook_auto: '值守免打断', claim_merge: '认领合入', review_verdict: '串审接力',
+  merge_conflict: '泊车原因', gate_cap: '泊车原因', review_cap: '泊车原因',
+};
+/** 只读：本轮 started_at 及之后、ticket_ids 上最近 12 条里程碑。续跑保留已合入票号，旧轮不得占名额。 */
+export function autopilotTrace(c: Pick<Ctx, 'store'>): AutopilotTraceItem[] {
+  const state = c.store.getMetaJson<AutopilotState>('autopilot_state');
+  const startedMs = Date.parse(state?.started_at ?? '');
+  if (!Number.isFinite(startedMs)) return [];
+  const ids = [...new Set((state?.ticket_ids ?? []).filter((id): id is string => typeof id === 'string' && id.length > 0))];
+  if (!ids.length) return [];
+  const started = new Date(startedMs).toISOString();
+  const rows = c.store.db.prepare(`SELECT seq, ticket_id, event_type, summary, created_at FROM audit_log WHERE ticket_id IN (${ids.map(() => '?').join(',')}) AND event_type IN (${TRACE_EVENTS.map(() => '?').join(',')}) AND created_at >= ? ORDER BY seq DESC LIMIT 12`).all(...ids, ...TRACE_EVENTS, started) as Array<{ seq: number; ticket_id: string; event_type: string; summary: string; created_at: string }>;
+  return rows.map((row) => ({ seq: Number(row.seq), ticket_id: clipText(row.ticket_id, 80), event_type: row.event_type, label: TRACE_LABEL[row.event_type] ?? row.event_type, summary: clipText(row.summary, 180), created_at: row.created_at }));
 }
 
 export type StateDocSummary = { text: string; lines: string[]; bytes: number; truncated: boolean; version: number | null };

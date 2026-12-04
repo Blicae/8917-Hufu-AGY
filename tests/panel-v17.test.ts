@@ -7,7 +7,7 @@ import { overviewControls, panoramaHTML, streamsOf } from '../src/ui/panorama.ts
 import {
   boardHTML, bulletinTodayOf, canvasRows, historyTicketCount, isReleaseUrl, overviewHTML, progressRows, rowsOf, scopeRows, translate, uiTerms, visibleBulletinsOf, type Snap,
 } from '../src/ui/views.ts';
-import { updateCapsuleHTML, type PanelSnap } from '../src/ui/panel-actions.ts';
+import { autopilotBriefHTML, autopilotChrome, updateCapsuleHTML, type PanelSnap } from '../src/ui/panel-actions.ts';
 import { guardDockHTML, planHTML, policyHTML, routeStagesHTML, runtimeHTML, scoreHTML } from '../src/ui/views-tabs.ts';
 
 const t = (key: string) => translate('zh', key);
@@ -133,7 +133,7 @@ test('crystal cells keep current merges and older unfinished tickets visible, an
   assert.match(runtimeHTML(snap, historical, { ...runtimeOpts, showHistory: true }), /data-act="progress-ticket" data-id="T-OLD-DONE" data-hover-ticket="T-OLD-DONE" aria-expanded="false"/);
   const requests: string[] = [];
   const state = {
-    hostPopOpen: false, wsPopOpen: false, showHistory: true, progressTicket: null, detailCache: new Map(),
+    hostPopOpen: false, wsPopOpen: false, apPopOpen: false, showHistory: true, progressTicket: null, detailCache: new Map(),
     wideSurface: () => false,
     loadDetail: (id: string) => requests.push(id), render() {},
   };
@@ -254,7 +254,7 @@ test('the host details and workspace menu switch with one click in both directio
   let hostChild = new ClickTarget({}, host);
   let workspace = new ClickTarget({ act: 'ws-toggle' });
   const state = {
-    hostPopOpen: true, wsPopOpen: false, panoramaTicket: null,
+    hostPopOpen: true, wsPopOpen: false, apPopOpen: false, panoramaTicket: null,
     syncChrome() {
       // Rebuilding the header replaces the workspace button and the host button's children.
       hostChild.parent = undefined;
@@ -457,6 +457,46 @@ test('the read-only update capsule yields to drift, and the vertical sidebar hea
   assert.equal(/\.surface-narrow[^{]*#surface-btn[^{]*\{[^}]*display: none/.test(css), false, '宽视口竖版必须保留切回宽屏按钮');
   const narrowMedia = css.match(/@media \(max-width: 520px\) \{[^]*?\n\}/)?.[0] ?? '';
   assert.match(narrowMedia, /\.hdr \.launch-btn, \.surface-btn/, '真实窄宿主仍隐藏切屏按钮');
+});
+
+test('the autopilot pill opens a read-only trace card and the runbook metrics expand in place', () => {
+  const trace = [{ seq: 9, ticket_id: 'T-A', event_type: 'merged', label: '自动合入', summary: '已合入', created_at: '2026-12-05T00:10:00.000Z' }, { seq: 8, ticket_id: 'T-B', event_type: 'runbook_auto', label: '值守免打断', summary: 'retry_review', created_at: '2026-12-05T00:09:00.000Z' }];
+  const snap = {
+    autopilot: { active: false, status: 'partial_parked', pid: 42, started_at: '2026-12-05T00:00:00.000Z', heartbeat_at: new Date().toISOString(), deadline_at: '2026-12-05T01:00:00.000Z', ticket_ids: ['T-A', 'T-B'], merged_count: 1, parked_count: 1, chain_waiting: 2, summary: '本轮战报 [REDACTED_SECRET]' },
+    autopilot_trace: trace,
+  } as PanelSnap;
+  const closed = autopilotChrome(snap, false, true);
+  assert.equal(closed.show, true); assert.equal(closed.pop, '');
+  assert.match(closed.pill, /自动推进 · 部分泊车/); assert.match(closed.title, /PID 42 · 已合 1\/2 · 串审排队 2 · 泊车 1/);
+  const open = autopilotChrome(snap, true, true);
+  assert.match(open.pop, /T-A/); assert.match(open.pop, /自动合入/); assert.match(open.pop, /值守免打断/); assert.match(open.pop, /\[REDACTED_SECRET\]/);
+  assert.doesNotMatch(open.pop, /<input\b|<textarea\b|<select\b|<form\b|sendMessage/);
+  assert.equal(autopilotChrome(snap, true, false).show, false);
+  const live = autopilotChrome({ autopilot: { ...snap.autopilot!, active: true, status: 'verifying' } } as PanelSnap, true, true);
+  assert.match(live.pill, /终验中/); assert.match(live.pop, /本轮还没有自动推进痕迹/);
+  const src = ui('panel.ts');
+  assert.match(src, /id="ap-pill"/); assert.match(src, /data-act="ap-pop"/); assert.match(src, /id="ap-pop"/);
+  assert.match(src, /apPopOpen && !t\.closest\('#ap-pop, \[data-act="ap-pop"\]'\)/);
+  assert.match(src, /act === 'ap-pop'/); assert.match(src, /act === 'rb-tab'/);
+  const state = { hostPopOpen: true, wsPopOpen: true, apPopOpen: false, panoramaTicket: null, rbOpen: '', syncChrome() {}, render() {} };
+  const click = delegatedClick(state);
+  click(new ClickTarget({ act: 'ap-pop' }));
+  assert.equal(state.apPopOpen, true); assert.equal(state.hostPopOpen, false); assert.equal(state.wsPopOpen, false);
+  click(new ClickTarget());
+  assert.equal(state.apPopOpen, false);
+  click(new ClickTarget({ act: 'rb-tab', id: 'rules' }));
+  assert.equal(state.rbOpen, 'rules');
+  click(new ClickTarget({ act: 'rb-tab', id: 'rules' }));
+  assert.equal(state.rbOpen, '');
+  const overviewHtml = `${overview({ ...snap, plan: { goal: '收复' } } as Snap)}${autopilotBriefHTML(snap)}`;
+  assert.match(overviewHtml, /本轮战报/); assert.match(overviewHtml, /自动合入/); assert.match(overviewHtml, /\[REDACTED_SECRET\]/);
+  assert.match(src, /autopilotBriefHTML\(s\)/);
+  const fromStats = autopilotChrome({ autopilot: snap.autopilot, runbook_stats: { rules_count: 0, auto_hits: 0, pending_candidates: 0, rules: [], recent_hits: [], candidates: [], autopilot_trace: trace } } as PanelSnap, true, true);
+  assert.match(fromStats.pop, /自动合入/); assert.match(fromStats.pop, /值守免打断/);
+  const policy = policyHTML({ runbook_stats: { rules_count: 1, auto_hits: 0, pending_candidates: 0, rules: [{ id: 'retry', trigger: 'review_error', action: 'retry_review', enabled: true, path_prefixes: ['src/ui'], tags: ['readonly'] }], recent_hits: [], candidates: [] }, terms: { runbook: '值守手册' } } as Snap, false, t, false, 'rules');
+  assert.match(policy, /data-act="rb-tab" data-id="rules"/); assert.match(policy, /凭据\/安全\/破坏性红线永留人工/); assert.match(policy, /已启用/);
+  assert.match(policy, /路径 src\/ui/); assert.match(policy, /标签 readonly/);
+  assert.doesNotMatch(policy, /<input\b|<textarea\b|<select\b|<form\b|sendMessage/);
 });
 
 test('readonly UI sources keep sendMessage and form controls out of every panel module', () => {
