@@ -106,6 +106,21 @@ jobs:
             .replace(/(src=")\.\/([^"]+)(")/g, (_match, before, rel, after) => before + rawBase + rel + after);
           fs.writeFileSync(path.join(stage, 'README.md'), marketReadme);
           fs.copyFileSync('LICENSE', path.join(stage, 'LICENSE'));
+          // latest.json 是给已安装客户端做版本比较的静态元数据：必须留在 stage 根目录，且绝不能进 PLUGIN_FILES。
+          if (files.includes('latest.json')) throw new Error('latest.json must stay out of PLUGIN_FILES');
+          const manifests = ['.claude-plugin/plugin.json', 'plugin.json'].filter((rel) => fs.existsSync(path.join(stage, rel)));
+          if (!manifests.length) throw new Error('missing plugin.json manifest');
+          let version = '';
+          for (const rel of manifests) {
+            const doc = JSON.parse(fs.readFileSync(path.join(stage, rel), 'utf8'));
+            if (typeof doc.name !== 'string' || !doc.name) throw new Error(rel + ' missing name');
+            if (typeof doc.version !== 'string' || !/^\d+\.\d+\.\d+$/.test(doc.version)) throw new Error(rel + ' missing version');
+            if (version && version !== doc.version) throw new Error('manifest versions differ');
+            version = doc.version;
+          }
+          // 只写受信任白名单字段（schema_version / version / published_at）：无文案、无外链，客户端不会解析任何可注入内容。
+          // 必须先于 SHA256SUMS.txt 与卫生扫描生成，才能一并计入校验和与扫描。
+          fs.writeFileSync(path.join(stage, 'latest.json'), JSON.stringify({ schema_version: 1, version, published_at: new Date().toISOString() }, null, 2) + '\n');
           const walk = (dir) => {
             const out = [];
             for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
@@ -123,16 +138,6 @@ jobs:
             return `${hash}  ${rel}`;
           });
           fs.writeFileSync(path.join(stage, 'SHA256SUMS.txt'), sums.join('\n') + '\n');
-          const manifests = ['.claude-plugin/plugin.json', 'plugin.json'].filter((rel) => fs.existsSync(path.join(stage, rel)));
-          if (!manifests.length) throw new Error('missing plugin.json manifest');
-          let version = '';
-          for (const rel of manifests) {
-            const doc = JSON.parse(fs.readFileSync(path.join(stage, rel), 'utf8'));
-            if (typeof doc.name !== 'string' || !doc.name) throw new Error(rel + ' missing name');
-            if (typeof doc.version !== 'string' || !/^\d+\.\d+\.\d+/.test(doc.version)) throw new Error(rel + ' missing version');
-            if (version && version !== doc.version) throw new Error('manifest versions differ');
-            version = doc.version;
-          }
           for (const rel of ['dist/mcp-server.mjs', 'dist/hooks.mjs', 'dist/remote-worker.mjs', 'hooks.json', 'mcp_config.json']) {
             if (!fs.existsSync(path.join(stage, rel))) throw new Error('missing entry ' + rel);
           }
@@ -169,6 +174,18 @@ jobs:
           NODE
           version="$(tr -d '\n' < "$stage/.hufu-plugin-version")"
           rm -f "$stage/.hufu-plugin-version"
+          if [[ "${GITHUB_REF:-}" == refs/tags/* ]]; then
+            tag="${GITHUB_REF#refs/tags/}"
+            tag="${tag#v}"
+            if [[ ! "$tag" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+              echo "refusing to publish: tag ${GITHUB_REF#refs/tags/} is not a strict X.Y.Z version" >&2
+              exit 1
+            fi
+            if [[ "$tag" != "$version" ]]; then
+              echo "refusing to publish: tag $tag does not match manifest version $version" >&2
+              exit 1
+            fi
+          fi
           if command -v agy >/dev/null 2>&1; then
             (cd "$stage" && agy plugin validate --strict)
           else
