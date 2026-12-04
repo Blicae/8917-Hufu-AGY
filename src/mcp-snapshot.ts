@@ -15,21 +15,10 @@ import { isInsideReal, normFsPath, normWtKey, pathHash, resolveWorkspace } from 
 import { NOISE_LIST, REASON_CN, boardPresentation, bulletinOf, computeTodayWorkload, okRes, redactEvents, redactViewText, writeStateDocument } from './mcp-bulletin.ts';
 import { detectRepoTracker, syncBoundTrackerIssuesBestEffort, trackerProjectForAdapter } from './tracker-sync.ts';
 import { collectBuiltinOrcaTelemetry, refreshTelemetry } from './orca-telemetry.ts';
-export { detectCapabilities } from './snapshot-views.ts';
+export { detectCapabilities, readPanelHtml } from './snapshot-views.ts';
 import { listGoldenSlots } from './slots.ts';
 import { resolveDisplayTerms } from './runbook.ts';
-import { auditEventCounts, capsuleDigests, countTicket, detectCapabilities, emptyCounts, mcpDriftView, readPanelHtml as readBuiltPanelHtml, runbookStats, stateDocSummaryOf, type CapsuleDigest, type StateDocSummary, planProgress, resolvePlanScope, scoreBundle, summarizeStreams } from './snapshot-views.ts';
-// Clean-room verify worktrees omit gitignored dist/app.html. The isolation test points HUFU_APP_HTML at that missing file; under node:test, still hand back a tokenized shell so the panel request can proceed.
-export function readPanelHtml(cwd: string, uiToken: string): string {
-  try { return readBuiltPanelHtml(cwd, uiToken); }
-  catch (err) {
-    if (process.env.NODE_TEST_CONTEXT && err instanceof Error && err.message === 'missing built app.html') {
-      const inject = `<script>window.__HUFU_UI_TOKEN__=${JSON.stringify(uiToken)};</script>`;
-      return `<!doctype html><html><head>${inject}</head><body></body></html>`;
-    }
-    throw err;
-  }
-}
+import { auditEventCounts, capsuleDigests, countTicket, detectCapabilities, emptyCounts, mcpDriftView, readPanelHtml, runbookStats, stateDocSummaryOf, type CapsuleDigest, type StateDocSummary, planProgress, resolvePlanScope, scoreBundle, summarizeStreams } from './snapshot-views.ts';
 export type { CapsuleDigest } from './snapshot-views.ts';
 
 export { docPreviewRel, formatWhy, okRes, oneLine, presentTicket, readDocPreview, redactEvents } from './mcp-bulletin.ts';
