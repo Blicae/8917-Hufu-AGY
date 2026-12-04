@@ -86,6 +86,20 @@ export function extractReviewBlockers(text: string, summaryPath?: string | null,
 export type ReviewSiblingHint = { ticket_id: string; branch: string; head_sha?: string | null; verdict?: string | null; allowed_files?: string[] | null };
 export interface PromptHost { maxReview: number; workflow: WorkflowConfig; store: HufuStore }
 
+/**
+ * 波次附加规则按票所属战役读取。已登记的战役只用它自己的规则——没配就是没配，绝不注入另一场战役的规则；
+ * 只有票无归属或查无所属战役记录时，才降级主活跃战役，再退过渡期镜像。
+ */
+function waveSlotsOf(store: HufuStore, campaignId?: string | null): CampaignPlan['wave_slots'] | undefined {
+  const row = (sql: string, id?: string) => { try { return store.db.prepare(sql).get(...(id === undefined ? [] : [id])) as { plan_json?: unknown } | undefined; } catch { return undefined; } };
+  const pick = (r?: { plan_json?: unknown }) => { try { return (JSON.parse(String(r?.plan_json)) as CampaignPlan | null)?.wave_slots; } catch { return undefined; } };
+  if (campaignId) {
+    const own = row(`SELECT plan_json FROM campaigns WHERE id=?`, campaignId);
+    if (own) return pick(own);
+  }
+  return pick(row(`SELECT plan_json FROM campaigns WHERE status='active' ORDER BY updated_at DESC, id ASC LIMIT 1`)) ?? store.getMetaJson<CampaignPlan>('campaign_plan')?.wave_slots;
+}
+
 export function skillList(raw: string | null | undefined): string[] {
   if (!raw?.trim()) return [];
   try { const v = JSON.parse(raw) as unknown; return Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string' && x.trim() !== '') : []; }
@@ -158,7 +172,7 @@ export function guidance(host: PromptHost, t: TicketRecord, role: 'impl' | 'revi
   }
   if (role === 'review') {
     if (host.workflow.review_mode === 'matt' || host.workflow.review_mode === 'standard') blocks.push('## Standards + Spec 双轴审查\n- Standards：与仓库规范对齐。\n- Spec：与本票目标对齐。\n- 先报告高风险阻塞项，再写其余意见。');
-    const slots = host.store.getMetaJson<CampaignPlan>('campaign_plan')?.wave_slots, wave = t.wave ?? 1;
+    const slots = waveSlotsOf(host.store, t.campaign_id), wave = t.wave ?? 1;
     const rules = [slots?.[String(wave)], slots?.[`W${wave}`]].map((slot) => slot && typeof slot === 'object' ? slot.rules : undefined).find((list) => Array.isArray(list) && list.length > 0 && list.every((rule) => typeof rule === 'string'));
     const lines = rules?.slice(0, 6).map((rule) => {
       const text = rule.replace(/<\/?[a-z][\w:.-]*(?:\s[^<>]*)?\/?>/gi, '').replaceAll('<', '＜').replaceAll('>', '＞');

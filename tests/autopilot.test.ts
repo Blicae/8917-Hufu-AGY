@@ -4,11 +4,19 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test, { type TestContext } from 'node:test';
-import { classifyPlanScope, renewAutopilotLeaseHeartbeat } from '../src/autopilot.ts';
+import { classifyPlanScope, finalVerifyGroups, renewAutopilotLeaseHeartbeat, resolveAutopilotScope, runAutopilot, upstreamBlockers } from '../src/autopilot.ts';
+import { CampaignStore } from '../src/campaign-store.ts';
+import type { TicketRecord } from '../src/types.ts';
 import { loadConfig } from '../src/config.ts';
 import { isExternalAutopilotLive, syncInflight } from '../src/mcp-reconcile.ts';
 import { openCtx, probeIdentityOf, setCampaign, setKickPending, snapshot } from '../src/mcp-snapshot.ts';
 import { HufuStore } from '../src/store.ts';
+
+// 端到端用例跑的是打包产物 dist/hooks.mjs 与 dist/mcp-server.mjs；净室裁判工作树（基于 base 的 detached 检出）里没有 dist（被 gitignore），
+// 缺失时先按项目构建脚本自建一次（产物同样落在被忽略的 dist/），否则 spawn 直接 MODULE_NOT_FOUND。
+if (!fs.existsSync(path.join(process.cwd(), 'dist', 'hooks.mjs')) || !fs.existsSync(path.join(process.cwd(), 'dist', 'mcp-server.mjs'))) {
+  execFileSync(process.execPath, [path.join(process.cwd(), 'scripts', 'build.ts')], { stdio: 'ignore', shell: false, windowsHide: true });
+}
 
 const git = (cwd: string, args: string[]): string =>
   execFileSync('git', args, { cwd, encoding: 'utf8', shell: false, windowsHide: true }).trim();
@@ -521,3 +529,52 @@ test('panel auto-reconnects on token_stale without permanent freeze and renders 
   const autopilotSrc = fs.readFileSync(path.join(process.cwd(), 'src', 'autopilot.ts'), 'utf8');
   assert.match(autopilotSrc, /if \(!leaseLost\)\s*\{\s*const tmp = `\$\{reportPath\}\.tmp\.\$\{process\.pid\}`;/);
 });
+
+test('autopilot scopes by campaign, refuses the lease on unfinished upstream, and verifies per campaign and branch', async (t) => {
+  const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'hufu-ap-scope-')));
+  const dbPath = path.join(dir, 'hufu.sqlite'), userCfg = path.join(dir, 'user.json');
+  fs.writeFileSync(userCfg, JSON.stringify({ schema_version: 1, trusted_workspaces: [dir] }));
+  const prev = { db: process.env.HUFU_DB_PATH, user: process.env.HUFU_USER_CONFIG };
+  process.env.HUFU_DB_PATH = dbPath; process.env.HUFU_USER_CONFIG = userCfg;
+  t.after(() => {
+    if (prev.db === undefined) delete process.env.HUFU_DB_PATH; else process.env.HUFU_DB_PATH = prev.db;
+    if (prev.user === undefined) delete process.env.HUFU_USER_CONFIG; else process.env.HUFU_USER_CONFIG = prev.user;
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+  const c = openCtx(dir, ''), cs = new CampaignStore(c.store, { mainRoot: dir });
+  const row = (id: string, extra: Partial<TicketRecord> = {}): TicketRecord => ({
+    id, title: id, state: 'queued', revision: 1, host: 'local', worktree: path.join(dir, `wt-${id}`), branch: `feat/${id}`,
+    target_branch: 'main', base_sha: 'a'.repeat(40), head_sha: null, reviewed_sha: null, author_family: null,
+    mr_iid: null, mr_url: null, start_fails: 0, review_fails: 0, hops: 0, pending_input_json: '[]', updated_at: c.store.now(), ...extra,
+  });
+  try {
+    c.store.putTicket(row('T-A'));
+    c.store.putTicket(row('T-B'));
+    c.store.putTicket(row('T-C', { depends_on_json: JSON.stringify(['T-A']) }));
+    cs.upsertCampaign({ id: 'camp-a', plan: { goal: 'A', ticket_ids: ['T-A'] } });
+    cs.upsertCampaign({ id: 'camp-b', plan: { goal: 'B', ticket_ids: ['T-B'] } });
+    cs.upsertCampaign({ id: 'camp-c', plan: { goal: 'C', ticket_ids: ['T-C'] } });
+    const scopeOf = (campaign: string, allCampaigns = false) => resolveAutopilotScope(c, { tickets: '', campaign, allCampaigns });
+    assert.deepEqual(scopeOf(''), { ok: true, ticketIds: ['T-C'] }, '默认只推进主活跃战役');
+    assert.deepEqual(scopeOf('camp-a'), { ok: true, ticketIds: ['T-A'] });
+    assert.deepEqual(scopeOf('', true), { ok: true, ticketIds: ['T-C', 'T-B', 'T-A'] }, '只有显式 --all-campaigns 才扩大到全部活跃战役');
+    assert.deepEqual(scopeOf('nope'), { ok: false, reason: 'unknown_campaign', detail: 'nope' });
+    assert.deepEqual(upstreamBlockers(c, ['T-C']), ['T-A'], '范围外仍在推进的上游必须点名');
+    assert.deepEqual(upstreamBlockers(c, ['T-A', 'T-B', 'T-C']), [], '范围内上游不算阻塞');
+    // 拿租约之前就退出：点名阻塞票，绝不写 autopilot_state 占住唯一租约。
+    assert.equal(await runAutopilot(['--cwd', dir, '--campaign', 'camp-c']), 1);
+    const after = new HufuStore(dbPath);
+    try { assert.equal(after.getMetaJson('autopilot_state'), null, '上游未合入时不得占租约'); } finally { after.db.close(); }
+    c.store.putTicket(row('T-A', { state: 'merged' }));
+    assert.deepEqual(upstreamBlockers(c, ['T-C']), [], '上游合入后不再阻塞');
+    // 终验按 (战役, 目标分支) 分组：A 已全合入不必等 B 泊车，跨分支也不漏验。
+    assert.deepEqual(
+      finalVerifyGroups([row('X', { campaign_id: 'camp-a' }), row('Y', { campaign_id: 'camp-b' }), row('Z', { campaign_id: 'camp-a', target_branch: 'release/1.0' })]).map((g) => [g.label, g.tickets.map((x) => x.id)]),
+      [['camp-a@main', ['X']], ['camp-b@main', ['Y']], ['camp-a@release/1.0', ['Z']]],
+    );
+    // B 的计划引用了已归属 A 的票：--campaign B 绝不推进它，新表路径只认票的实际战役归属。
+    cs.upsertCampaign({ id: 'camp-b', plan: { goal: 'B', ticket_ids: ['T-B', 'T-A'] } });
+    assert.deepEqual(scopeOf('camp-b'), { ok: true, ticketIds: ['T-B'] }, '别的战役的票不因被写进本场名单而进入推进范围');
+  } finally { c.stale = true; c.store.db.close(); }
+});
+

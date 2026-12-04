@@ -3,6 +3,7 @@ import { mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from 'node:
 import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
+import { CampaignStore } from '../src/campaign-store.ts';
 import { autoMergeEvidenceOk, maybeReloadConfig, openCtx, probeIdentityOf, SERVER_VERSION, snapshot, ticketDetail } from '../src/mcp-snapshot.ts';
 import { collectBuiltinOrcaTelemetry } from '../src/orca-telemetry.ts';
 import type { TicketRecord } from '../src/types.ts';
@@ -37,6 +38,17 @@ const seedCurrent = (c: ReturnType<typeof isolate>) => {
   c.store.putTicket(ticket({ id: 'P-2', state: 'running', branch: 'feat/p2', stream_id: 'core', wave: 2, updated_at: '2026-12-03T02:00:00.000Z' }));
   c.store.putTicket(ticket({ id: 'P-3', state: 'queued', branch: 'feat/p3', stream_id: 'core', wave: 2, updated_at: '2026-12-03T03:00:00.000Z' }));
 };
+
+test('轨道折叠键带战役 id：同主机同波次同名分支的两场战役各占一条轨道，归属不被胜出者覆盖', (t) => {
+  const c = isolate(t), cs = new CampaignStore(c.store, { mainRoot: c.cwd });
+  // 两场战役同主机、同波次、同名分支：旧战役的已合票不得压掉另一场的在途票。
+  c.store.putTicket(ticket({ id: 'A-OLD', state: 'merged', branch: 'shared/branch', wave: 1, updated_at: '2026-12-01T00:00:00.000Z' }));
+  c.store.putTicket(ticket({ id: 'B-LIVE', state: 'running', branch: 'shared/branch', wave: 1, updated_at: '2026-12-03T00:00:00.000Z' }));
+  cs.upsertCampaign({ id: 'camp-a', plan: { goal: '战役 A', ticket_ids: ['A-OLD'] } });
+  cs.upsertCampaign({ id: 'camp-b', plan: { goal: '战役 B', ticket_ids: ['A-OLD', 'B-LIVE'] } });
+  const shared = snapshot(c).tracks.filter((x) => x.branch === 'shared/branch');
+  assert.deepEqual(shared.map((x) => [x.active_id, x.campaign_id, x.state]).sort(), [['A-OLD', 'camp-a', 'merged'], ['B-LIVE', 'camp-b', 'running']]);
+});
 
 test('auto merge binds to the detected project and accepts public tracker host aliases', (t) => {
   const c = isolate(t);
@@ -182,6 +194,16 @@ test('live tickets of a previous campaign stay on the canvas while history is hi
   assert.ok(s.flying.some((x) => x.id === 'OLD-LIVE'));
   assert.ok(s.tracks.some((x) => x.active_id === 'OLD-LIVE'));
   assert.ok(s.waves.some((w) => w.wave === 6));
+});
+
+test('snapshot projects campaigns[] with full member counts and stamps every ticket row with its campaign', (t) => {
+  const c = isolate(t);
+  seedCurrent(c);
+  c.store.setMetaJson('campaign_plan', { goal: '新战役', ticket_ids: CURRENT, streams: STREAMS });
+  const s = snapshot(c);
+  assert.deepEqual(s.campaigns.map((x) => [x.id, x.status, x.total, x.merged, x.active]), [['legacy', 'active', 3, 1, 1]]);
+  assert.deepEqual(s.campaign_waves, [{ campaign_id: 'legacy', wave: 1, merged: 1, total: 1 }, { campaign_id: 'legacy', wave: 2, merged: 0, total: 2 }]);
+  assert.deepEqual([...s.ready, ...s.flying, ...s.done, ...s.history_done, ...s.tracks].map((x) => x.campaign_id), Array.from({ length: s.done.length + s.flying.length + s.tracks.length }, () => 'legacy'));
 });
 
 test('snapshot passes through mcp_drift, coding tiers, today events and empty remote scorecards', (t) => {

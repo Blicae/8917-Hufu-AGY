@@ -18,7 +18,8 @@ export type NotifyCursor = { notified_card_ids?: string[]; notified_milestones?:
 export type StateSignals = { cards: string[]; milestones: string[]; failures: string[] };
 type SignalKind = keyof StateSignals;
 /** Complete board facts filed by writeStateDocument as `.hufu/${FACTS_FILE}`, never cut. `v` is the version of the STATE.md they belong to. */
-export type BoardFacts = { v: number; cards: string[]; failed: string[]; fuse: string[]; waves: Array<[wave: number, merged: number, total: number]> };
+/** 第四位是战役 id：多活跃战役时波次键按战役隔离，两场 W1 互不串扰。 */
+export type BoardFacts = { v: number; cards: string[]; failed: string[]; fuse: string[]; waves: Array<[wave: number, merged: number, total: number, campaign?: string]> };
 export const FACTS_FILE = 'signals.json';
 /** Room for 200 ids of 96 CJK characters in each list, the most the reader keeps: anything larger is padding and is not parsed. */
 export const FACTS_MAX_BYTES = 262144;
@@ -33,13 +34,15 @@ const MAX_KEEP = 200;
 const EMPTY: StateSignals = { cards: [], milestones: [], failures: [] };
 
 const uniq = (xs: string[]): string[] => [...new Set(xs)];
-const waveMilestones = (progress: string): string[] => {
+const waveMilestones = (progress: string, campaign = ''): string[] => {
+  const tag = campaign ? `${campaign}:` : '';
   const waves = [...progress.matchAll(WAVE_RE)];
-  const done = waves.filter((w) => Number(w[3]) > 0 && Number(w[2]) >= Number(w[3])).map((w) => `wave:W${w[1]}`);
+  const done = waves.filter((w) => Number(w[3]) > 0 && Number(w[2]) >= Number(w[3])).map((w) => `wave:${tag}W${w[1]}`);
   // A wave list clipped by the STATE.md line budget cannot prove that the campaign is finished.
   const whole = [...progress.matchAll(/\bW\d+:/g)].length === waves.length;
-  return done.length && whole && done.length === waves.length ? [...done, 'campaign:done'] : done;
+  return done.length && whole && done.length === waves.length ? [...done, `campaign:${tag}done`] : done;
 };
+const CAMPAIGN_TAG_RE = /战役 ([A-Za-z0-9._-]{1,48})[:：]/;
 
 /** Structured facts currently shown on STATE.md. Free text (titles, bulletin prose) is never parsed. */
 export function readStateSignals(text: string): StateSignals {
@@ -48,14 +51,20 @@ export function readStateSignals(text: string): StateSignals {
   const failures = new Set<string>();
   for (const m of text.matchAll(FAILED_RE)) failures.add(`failed:${m[1]}`);
   for (const m of text.matchAll(FUSE_RE)) failures.add(`fuse:${m[1]}`);
-  const progress = text.split(/\r?\n/).find((line) => line.startsWith('- 方向:') && line.includes('波次:'))?.split('波次:')[1] ?? '';
-  return { cards, milestones: waveMilestones(progress), failures: [...failures] };
+  // 每条带波次的行各自结算：多活跃战役时每场战役一行，带战役标签的波次键不会与另一场混淆。
+  const milestones: string[] = [];
+  for (const line of text.split(/\r?\n/)) {
+    const at = line.indexOf('波次:');
+    if (at < 0) continue;
+    milestones.push(...waveMilestones(line.slice(at + 3), line.match(CAMPAIGN_TAG_RE)?.[1] ?? ''));
+  }
+  return { cards, milestones, failures: [...failures] };
 }
 
 const ID_ONLY = new RegExp(String.raw`^${ID}$`);
 const count = (n: unknown): n is number => typeof n === 'number' && Number.isSafeInteger(n) && n >= 0;
 const list = (xs: unknown): unknown[] | null => (Array.isArray(xs) ? xs : null);
-const waveOk = (w: unknown): w is BoardFacts['waves'][number] => Array.isArray(w) && w.length === 3 && w.every(count);
+const waveOk = (w: unknown): w is BoardFacts['waves'][number] => Array.isArray(w) && (w.length === 3 || (w.length === 4 && typeof w[3] === 'string')) && w.slice(0, 3).every(count);
 /** Ids only — redacted like the document text, capped so a padded file can neither smuggle prose nor grow the cursor. */
 const ids = (xs: unknown[]): string[] => xs.flatMap((x) => {
   if (typeof x !== 'string') return [];
@@ -81,25 +90,34 @@ function readBoardFacts(raw: { buf: Buffer; size: number } | null, stateVersion:
 /** The same signals off the complete facts: every open card, every failed track, every fuse row of the whole bulletin, every wave. */
 const factsSignals = (f: BoardFacts): StateSignals => {
   const failures = new Set([...f.failed.map((id) => `failed:${id}`), ...f.fuse.map((id) => `fuse:${id}`)]);
-  return { cards: uniq(f.cards), milestones: waveMilestones(f.waves.map(([w, m, t]) => `W${w}:${m}/${t}`).join(' ')), failures: [...failures] };
+  const byCampaign = new Map<string, string[]>();
+  for (const [w, m, t, campaign] of f.waves) byCampaign.set(campaign ?? '', [...(byCampaign.get(campaign ?? '') ?? []), `W${w}:${m}/${t}`]);
+  return { cards: uniq(f.cards), milestones: [...byCampaign].flatMap(([campaign, list]) => waveMilestones(list.join(' '), campaign)), failures: [...failures] };
 };
 
 const FINISHED = new Set(['merged', 'stopped']);
 /** The tickets a board track stands for: its active ticket plus the earlier tickets folded into its history. */
-type TrackStates = { active_id: string; state: string; history?: Array<{ id: string; state: string }> };
+type TrackStates = { active_id: string; state: string; campaign_id?: string | null; history?: Array<{ id: string; state: string }> };
 /**
  * Which tickets' failures and circuit breaks still count as open. A merged or stopped ticket's old
  * `quota_freeze` / fuse rows are history: they never raise an alarm for the campaign that follows it.
  * With a campaign plan (`ticket_ids` non-empty) only its tickets count; without one every open ticket does.
  */
-export function openFailureScope(tracks: readonly TrackStates[], plan: { ticket_ids?: unknown } | null | undefined): (id: string) => boolean {
-  const stateOf = new Map<string, string>();
+export function openFailureScope(tracks: readonly TrackStates[], plan: { ticket_ids?: unknown } | null | undefined, rosters?: ReadonlyMap<string, ReadonlySet<string> | null>): (id: string) => boolean {
+  const stateOf = new Map<string, string>(), campaignOf = new Map<string, string | null>();
   for (const t of tracks) {
     stateOf.set(t.active_id, t.state);
-    for (const h of t.history ?? []) stateOf.set(h.id, h.state);
+    campaignOf.set(t.active_id, t.campaign_id ?? null);
+    for (const h of t.history ?? []) { stateOf.set(h.id, h.state); campaignOf.set(h.id, t.campaign_id ?? null); }
   }
   const ids = plan?.ticket_ids, scope = Array.isArray(ids) && ids.length ? new Set(ids.filter((id): id is string => typeof id === 'string')) : null;
-  return (id) => !FINISHED.has(stateOf.get(id) ?? '') && (!scope || scope.has(id));
+  return (id) => {
+    if (FINISHED.has(stateOf.get(id) ?? '')) return false;
+    if (!rosters) return !scope || scope.has(id);
+    // 多战役：每张票只对所属战役的名单负责；未划入任何战役的孤儿票不受名单约束。
+    const roster = rosters.get(campaignOf.get(id) ?? '');
+    return roster == null || roster.has(id);
+  };
 }
 
 /** What the cursor reads: the complete facts when they are usable, otherwise only what the folded document shows. */

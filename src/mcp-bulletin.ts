@@ -1,12 +1,14 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import { createRequire } from 'node:module';
 import path from 'node:path';
 import { redactInlineDiff, redactSecrets, redactTicketForView } from './env.ts';
 import { FACTS_FILE, openFailureScope, type BoardFacts } from './hooks-notify.ts';
 import type { Ctx, snapshot } from './mcp-snapshot.ts';
-import type { HufuStore } from './store.ts';
+import { resolveDbPath, type HufuStore } from './store.ts';
 import type { BulletinEntry, GcRecord, TicketRecord, TodayWorkload } from './types.ts';
-import { isInsideReal } from './workspace.ts';
+import { campaignDocPath, isValidCampaignId } from './campaign-store.ts';
+import { isInsideReal, normFsPath, resolveWorkspace } from './workspace.ts';
 
 export const oneLine = (s: string, n = 120) => [...s.replace(/\s+/g, ' ').trim()].slice(0, n).join('');
 
@@ -128,13 +130,34 @@ function foldGcLines(items: GcRecord[]): string[] {
 }
 /** The document below stays folded; these are the same snapshot's signals complete, filed beside it for the hook cursor.
  *  Failures and fuse rows count only for the campaign's open tickets: a merged ticket's old breaker record is history. */
-const boardFacts = (s: ReturnType<typeof snapshot>, v: number): BoardFacts => {
-  const isOpen = openFailureScope(s.tracks, s.plan);
+type Snap = ReturnType<typeof snapshot>;
+/** 活跃战役（快照缺该字段时为空，兼容旧夹具）；多于一场即进入多战役隔离模式。 */
+const activeCampaignsOf = (s: Snap) => (Array.isArray(s.campaigns) ? s.campaigns.filter((x) => x.status === 'active') : []);
+const campaignRostersOf = (s: Snap): Map<string, Set<string> | null> => new Map(activeCampaignsOf(s).map((x) => [x.id, Array.isArray(x.plan?.ticket_ids) && x.plan.ticket_ids.length ? new Set(x.plan.ticket_ids.map(String)) : null]));
+/**
+ * 多活跃战役的统一作用域，正文与完整信号共用同一套过滤：只认活跃战役——
+ * 波次键按战役隔离（已归档战役的波次不进 signals），失败/熔断只算活跃战役的账，名单外的孤儿票不算该战役的账。
+ * 单活跃战役保持旧口径。
+ */
+function campaignScopeView(s: Snap): { multi: boolean; actives: ReturnType<typeof activeCampaignsOf>; isOpen: (id: string) => boolean; waves: BoardFacts['waves'] } {
+  const actives = activeCampaignsOf(s), multi = actives.length > 1;
+  const base = openFailureScope(s.tracks, s.plan, multi ? campaignRostersOf(s) : undefined);
+  const ownerOf = new Map<string, string>();
+  for (const t of s.tracks) { ownerOf.set(t.active_id, t.campaign_id ?? ''); for (const h of t.history ?? []) ownerOf.set(h.id, t.campaign_id ?? ''); }
+  const activeIds = new Set(actives.map((x) => x.id));
   return {
-    v, cards: s.cards.map((x) => x.id), failed: s.tracks.filter((x) => x.state === 'failed' && isOpen(x.active_id)).map((x) => x.active_id),
-    fuse: [...new Set((s.bulletin ?? []).filter((r) => r.code === 'fuse' && isOpen(r.ticket_id)).map((r) => r.ticket_id))], waves: s.waves.map((w) => [w.wave, w.merged, w.total]),
+    multi, actives,
+    isOpen: multi ? (id) => activeIds.has(ownerOf.get(id) ?? '') && base(id) : base,
+    waves: multi
+      ? (Array.isArray(s.campaign_waves) ? s.campaign_waves : []).filter((w) => activeIds.has(w.campaign_id)).map((w): BoardFacts['waves'][number] => [w.wave, w.merged, w.total, w.campaign_id])
+      : s.waves.map((w): BoardFacts['waves'][number] => [w.wave, w.merged, w.total]),
   };
-};
+}
+const boardFacts = (s: Snap, v: number, isOpen: (id: string) => boolean, waves: BoardFacts['waves']): BoardFacts => ({
+  v, cards: s.cards.map((x) => x.id), failed: s.tracks.filter((x) => x.state === 'failed' && isOpen(x.active_id)).map((x) => x.active_id),
+  fuse: [...new Set((s.bulletin ?? []).filter((r) => r.code === 'fuse' && isOpen(r.ticket_id)).map((r) => r.ticket_id))],
+  waves,
+});
 export function writeStateDocument(c: Ctx, readSnapshot: typeof snapshot): void {
   const tmps: string[] = [];
   try {
@@ -149,18 +172,24 @@ export function writeStateDocument(c: Ctx, readSnapshot: typeof snapshot): void 
     const trHold = s.tracks.filter((x) => x.state === 'waiting_human' || x.state === 'cancel_uncertain').length;
     const trActive = s.tracks.filter((x) => !['merged', 'ready_to_merge', 'waiting_human', 'cancel_uncertain', 'failed', 'stopped'].includes(x.state)).length;
     const wStr = s.waves.map((w) => `W${w.wave}:${w.merged}/${w.total}`).join(' ');
+    const { multi, actives, isOpen, waves: factWaves } = campaignScopeView(s);
+    const campaignLines = multi ? actives.map((x) => {
+      const waves = (Array.isArray(s.campaign_waves) ? s.campaign_waves : []).filter((w) => w.campaign_id === x.id).map((w) => `W${w.wave}:${w.merged}/${w.total}`).join(' ');
+      return oneLine(`- 战役 ${x.id}: 票 ${x.total}（已合 ${x.merged} · 在飞 ${x.active}）${waves ? `| 波次: ${waves}` : ''}`, 160);
+    }) : [];
     const headExtra = [
       goal ? oneLine(`- 目标: ${goal}${ms ? ` · ${ms}` : ''}`, 120) : '',
       binding ? oneLine(`- 远端绑定: ${[binding.mode, [binding.kind, binding.project].filter(Boolean).join(':'), binding.milestone].filter(Boolean).join(' · ')}`, 120) : '',
-      s.tracks.length ? oneLine(`- 方向: ${s.tracks.length}（已合 ${trMerged} · 待合 ${trReady} · 推进 ${trActive} · 待裁 ${trHold}）${wStr ? `| 波次: ${wStr}` : ''}`, 120) : '',
+      !multi && s.tracks.length ? oneLine(`- 方向: ${s.tracks.length}（已合 ${trMerged} · 待合 ${trReady} · 推进 ${trActive} · 待裁 ${trHold}）${wStr ? `| 波次: ${wStr}` : ''}`, 120) : '',
+      ...campaignLines,
       s.guard.prior_debt > 0 ? oneLine(`- 前轮欠账: ${s.guard.prior_debt} 项未收口（${s.guard.prior_debt_ids.slice(0, 4).join(', ')}）`, 120) : '',
       s.runbook_stats && (s.runbook_stats.auto_hits > 0 || s.runbook_stats.pending_candidates > 0) ? oneLine(`- ${s.terms.runbook}: 自动免打断 ${s.runbook_stats.auto_hits} 次 | 待沉淀候选 ${s.runbook_stats.pending_candidates} 条`, 120) : '',
     ].filter(Boolean);
     const activeTracks = s.tracks.filter((x) => !['merged', 'ready_to_merge', 'failed', 'stopped'].includes(x.state));
     // Priority order matters: the byte-budget loop below drops from the tail (GC first, cards last).
-    const mid = [...s.cards.slice(0, 4).map((x) => oneLine(`- [CARD ${x.kind}] ${x.ticket_id} (${x.id}): ${x.title}`, 120)), ...s.ready.slice(0, 4).map((r) => oneLine(`- [READY] ${r.id} (${String(r.reviewed_sha ?? '').slice(0, 8)}) ${r.title}`, 120)), ...s.tracks.filter((x) => x.state === 'failed').slice(0, 3).map((f) => oneLine(`- [${f.state}] ${f.active_id} (${f.attempts}轮) ${f.title}`, 120)), ...activeTracks.slice(0, 6).map((f) => oneLine(`- [${f.state}] ${f.active_id} (${f.attempts}轮) ${f.title}`, 120)), ...foldGcLines(gcBlocked)];
+    const mid = [...s.cards.slice(0, 4).map((x) => oneLine(`- [CARD ${x.kind}] ${x.ticket_id} (${x.id}): ${x.title}`, 120)), ...s.ready.slice(0, 4).map((r) => oneLine(`- [READY] ${r.id} (${String(r.reviewed_sha ?? '').slice(0, 8)}) ${r.title}`, 120)), ...s.tracks.filter((x) => x.state === 'failed' && isOpen(x.active_id)).slice(0, 3).map((f) => oneLine(`- [${f.state}] ${f.active_id} (${f.attempts}轮) ${f.title}`, 120)), ...activeTracks.slice(0, 6).map((f) => oneLine(`- [${f.state}] ${f.active_id} (${f.attempts}轮) ${f.title}`, 120)), ...foldGcLines(gcBlocked)];
     // The folded bulletin shows the same open tickets as the facts, so the document fallback never revives a finished ticket's fuse row.
-    const tail = ['## Latest Bulletin', ...stateBulletin(s.bulletin ?? [], openFailureScope(s.tracks, s.plan))];
+    const tail = ['## Latest Bulletin', ...stateBulletin(s.bulletin ?? [], isOpen)];
     const header = cid ? `<!-- hufu:v=${c.stateVersion} campaign=${cid} -->` : `<!-- hufu:v=${c.stateVersion} -->`;
     const pack = () => [header, '# Hufu Live State', sum, ...headExtra, ...mid, ...tail].slice(0, 60);
     let lines = pack();
@@ -180,7 +209,7 @@ export function writeStateDocument(c: Ctx, readSnapshot: typeof snapshot): void 
     // Facts first: a hook landing between the two writes then meets facts for the newer document, never the reverse.
     const factsTarget = path.join(dir, FACTS_FILE);
     refuseOutside(c, factsTarget, true);
-    writeAtomicSafe(factsTarget, `${JSON.stringify(boardFacts(s, c.stateVersion))}\n`);
+    writeAtomicSafe(factsTarget, `${JSON.stringify(boardFacts(s, c.stateVersion, isOpen, factWaves))}\n`);
     writeAtomicSafe(target, stamped);
     if (cid) {
       const cDir = path.join(dir, 'states'), cTarget = path.join(cDir, `${cid}.md`);
@@ -191,11 +220,50 @@ export function writeStateDocument(c: Ctx, readSnapshot: typeof snapshot): void 
   finally { for (const tmp of tmps) { try { fs.rmSync(tmp, { force: true }); } catch {} } }
 }
 
-const PREVIEW_MAX = 16384, PREVIEW_OWNER = /^[0-9a-f]{6,24}$/i;
+const PREVIEW_MAX = 16384, PREVIEW_OWNER = /^[0-9a-f]{6,24}$/i, PLAN_REL_RE = /^\.hufu\/plans\/([A-Za-z0-9._-]{1,48})\.md$/;
+/** 计划书预览闸门：战役必须登记在 campaigns 表，且 doc_path 正是主工作树受控落点——空 doc_path 不算登记。 */
+export type PlanDocGate = { mainRoot: string; registered: (campaignId: string) => boolean };
+export function planDocGateOf(db: { prepare(sql: string): { get(...args: unknown[]): unknown } }, mainRoot: string): PlanDocGate {
+  return {
+    mainRoot,
+    registered: (id) => {
+      try {
+        const row = db.prepare(`SELECT doc_path FROM campaigns WHERE id=?`).get(id) as { doc_path?: unknown } | undefined;
+        const controlled = campaignDocPath(mainRoot, id);
+        if (!row || !controlled) return false;
+        const doc = typeof row.doc_path === 'string' ? row.doc_path.trim() : '';
+        return Boolean(doc) && normFsPath(doc) === normFsPath(controlled);
+      } catch { return false; }
+    },
+  };
+}
+/**
+ * 面板真实入口（`readDocPreview(cwd, rel)` 两参形态）自带的登记闸门：按 openCtx 同一口径解析工作区库，
+ * 只读打开、绝不构造会写库迁表的 store；库缺失、无 campaigns 表或战役未登记一律当作未登记。
+ */
+function workspacePlanDocRegistered(root: string, id: string): boolean {
+  let db: { close(): void } | undefined;
+  try {
+    const file = resolveDbPath(process.env.HUFU_DB_PATH, root);
+    if (!fs.existsSync(file)) return false;
+    const { DatabaseSync } = createRequire(import.meta.url)('node:sqlite') as typeof import('node:sqlite');
+    const handle = new DatabaseSync(file, { readOnly: true, timeout: 200 });
+    db = handle;
+    return planDocGateOf(handle, root).registered(id);
+  } catch { return false; }
+  finally { try { db?.close(); } catch {} }
+}
 export function docPreviewRel(doc: unknown, ownerRaw: unknown): string {
   if (doc === 'state') {
     if (ownerRaw !== undefined && ownerRaw !== null && String(ownerRaw).trim() !== '') throw new Error('invalid_owner');
     return '.hufu/STATE.md';
+  }
+  if (doc === 'plan') {
+    const id = typeof ownerRaw === 'string' ? ownerRaw.trim() : '';
+    if (!id) throw new Error('invalid_owner');
+    if (id.includes('..') || /[\\/]/.test(id)) throw new Error('unsafe_path');
+    if (!isValidCampaignId(id)) throw new Error('invalid_owner');
+    return `.hufu/plans/${id}.md`;
   }
   if (doc !== 'handoff') throw new Error('invalid_doc');
   if (typeof ownerRaw === 'string' && ownerRaw.trim()) {
@@ -205,7 +273,20 @@ export function docPreviewRel(doc: unknown, ownerRaw: unknown): string {
   }
   return '.hufu/HANDOFF.md';
 }
-export function readDocPreview(root: string, rel: string): { text: string; rel: string; truncated: boolean; bytes: number } {
+export function readDocPreview(root: string, rel: string, planGate?: PlanDocGate): { text: string; rel: string; truncated: boolean; bytes: number } {
+  const planId = PLAN_REL_RE.exec(rel)?.[1];
+  if (planId) {
+    // 未登记的战役一律当作缺失，绝不回落主活跃战役的计划书；linked worktree 也必须落到实际主工作树校验并读取。
+    const ws = resolveWorkspace(root);
+    const mainRoot = planGate?.mainRoot ?? ws.gitMainRoot ?? ws.worktreeRoot;
+    if (!(planGate ? planGate.registered(planId) : workspacePlanDocRegistered(mainRoot, planId))) throw new Error('missing_doc');
+    const controlled = campaignDocPath(mainRoot, planId);
+    if (!controlled || normFsPath(controlled) !== normFsPath(path.resolve(mainRoot, ...rel.split('/')))) throw new Error('unsafe_path');
+    return readSafePreview(mainRoot, rel);
+  }
+  return readSafePreview(root, rel);
+}
+function readSafePreview(root: string, rel: string): { text: string; rel: string; truncated: boolean; bytes: number } {
   const file = path.resolve(root, ...rel.split('/'));
   const dir = path.dirname(file);
   if (!isInsideReal(root, dir)) throw new Error('unsafe_path');

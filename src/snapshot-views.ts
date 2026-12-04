@@ -41,6 +41,21 @@ export function resolvePlanScope(plan: CampaignPlan | null, tickets: readonly Ti
 }
 export const planMembers = (scope: PlanScope, tickets: readonly TicketRecord[]): TicketRecord[] => (scope.scoped ? tickets.filter((t) => memberSet(scope).has(t.id)) : [...tickets]);
 
+export type CampaignWave = { campaign_id: string; wave: number; merged: number; total: number };
+/** 按 (campaign_id, wave) 聚合全量票：历史与在途票都进分母，不受 `done.slice(0, 200)` 显示截断影响。 */
+export function campaignWaves(tickets: readonly TicketRecord[]): CampaignWave[] {
+  const out = new Map<string, CampaignWave>();
+  for (const t of tickets) {
+    const campaign_id = t.campaign_id ?? '';
+    if (!campaign_id) continue;
+    const wave = t.wave ?? 1, key = `${campaign_id}\u0000${wave}`, cur = out.get(key) ?? { campaign_id, wave, merged: 0, total: 0 };
+    cur.total += 1;
+    if (t.state === 'merged') cur.merged += 1;
+    out.set(key, cur);
+  }
+  return [...out.values()].sort((a, b) => a.campaign_id.localeCompare(b.campaign_id) || a.wave - b.wave);
+}
+
 export type StateCounts = Partial<Record<TicketState, number>>;
 export type PlanProgress = Counts & { stopped: number; basis: PlanScopeBasis; scoped: boolean; finished: number; pct: number; by_state: StateCounts };
 const memberSet = (scope: PlanScope): Set<string> => new Set(scope.member_ids);
