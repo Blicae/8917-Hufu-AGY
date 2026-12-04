@@ -145,7 +145,8 @@ export function panoramaHTML(
     for (const r of list) { const w = byWave.get(r.wave); if (w) w.push(r); else byWave.set(r.wave, [r]); }
     const waves = [...byWave.keys()].sort((a, b) => a - b);
     const merged = list.filter((r) => r.state === 'merged').length;
-    const plan = camps.find((c) => c.id === cid)?.plan ?? s.plan ?? null;
+    const matched = cid ? camps.find((c) => c.id === cid) : null;
+    const plan = cid ? (matched?.plan ?? null) : (s.plan ?? null);
     const named = cid || s.plan?.campaign_id || '';
     return {
       cid, rows: list, byWave, waves, merged, plan,

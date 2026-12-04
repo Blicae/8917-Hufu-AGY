@@ -453,6 +453,7 @@ test('the read-only update capsule yields to drift, and the vertical sidebar hea
   assert.match(css, /\.surface-narrow \.hdr-right \{[^}]*flex: 1 1 100%;/);
   assert.match(css, /\.surface-narrow \.ov-controls > \.ov-routes \{[^}]*flex-wrap: wrap;/);
   assert.match(css, /\.surface-narrow \.stage-hover-hint \{ display: none; \}/);
+  assert.equal(/\.surface-narrow[^{]*#now-clock[^{]*\{[^}]*display: none/.test(css), false, '宽视口竖版不得隐藏当前时钟 #now-clock');
   assert.equal(/\.surface-narrow[^{]*#surface-btn[^{]*\{[^}]*display: none/.test(css), false, '宽视口竖版必须保留切回宽屏按钮');
   const narrowMedia = css.match(/@media \(max-width: 520px\) \{[^]*?\n\}/)?.[0] ?? '';
   assert.match(narrowMedia, /\.hdr \.launch-btn, \.surface-btn/, '真实窄宿主仍隐藏切屏按钮');

@@ -82,8 +82,8 @@ export function guardDockHTML(s: Snap, docButtons: string, open: boolean): strin
   return `<section class="guard-anchor-box guard-slim ${open ? 'open' : ''}"><div class="guard-slim-row"><button type="button" class="guard-anchor-head" data-act="guard-toggle" aria-expanded="${open}"><span class="green-dot"></span><span><small>会话状态</small><b>${status} · 重锚 ${reanchors} · 待收口 ${debt}</b></span><i>${open ? '▴' : '▾'}</i></button><span class="guard-doc-actions">${docButtons}</span></div>${open ? `<div class="acc open"><div class="acc-in"><div class="guard-drawer-wrap"><pre class="state-doc-glance">${esc(state)}</pre></div></div></div>` : ''}</section>`;
 }
 
-function streamBar(s: Snap, id: string, label: string, rows: Row[]): string {
-  const found = (s.streams ?? []).find((stream) => stream.id === id);
+function streamBar(s: Snap, id: string, label: string, rows: Row[], scoped = false): string {
+  const found = scoped ? undefined : (s.streams ?? []).find((stream) => stream.id === id);
   const own = rows.filter((r) => r.streamId === id);
   const total = num0(found?.total, own.length), merged = num0(found?.merged, own.filter((r) => r.state === 'merged').length);
   const pct = total ? Math.round(merged * 100 / total) : 0;
@@ -92,24 +92,25 @@ function streamBar(s: Snap, id: string, label: string, rows: Row[]): string {
 
 export function planHTML(s: Snap, allRows: Row[] = [], closedWaves: ReadonlySet<string> = new Set(), campaignId: string | null = null): string {
   const campPlan = campaignPlanOf(s, campaignId);
-  const plan = campPlan ?? s.plan, waves = Object.entries(plan?.wave_slots ?? {});
+  const plan = campaignId ? campPlan : (campPlan ?? s.plan), waves = Object.entries(plan?.wave_slots ?? {});
   const listed = (campPlan?.ticket_ids ?? []).map((id) => String(id).trim()).filter(Boolean);
-  const members = listed.length ? new Set(listed) : planMemberIds(s);
+  const members = listed.length ? new Set(listed) : campaignId ? null : planMemberIds(s);
   const camps = campaignsOf(s);
   const campBar = camps.length > 1
     ? `<div class="plan-camp-bar" role="group" aria-label="切换战役"><button type="button" class="ov-chip" data-act="camp-all" aria-pressed="${campaignId === null}">全部战役</button>${camps.map((c) => `<button type="button" class="ov-chip" data-act="camp-pick" data-cid="${esc(c.id)}" aria-pressed="${c.id === campaignId}">${esc(c.id)}</button>`).join('')}</div>`
     : '';
-  const planRows = members ? allRows.filter((r) => members.has(r.id)) : allRows;
+  const planRows = members ? allRows.filter((r) => members.has(r.id)) : campaignId ? allRows.filter((r) => r.campaignId === campaignId) : allRows;
   const planDone = planRows.filter((r) => r.state === 'merged').length;
   const planPct = planRows.length ? Math.round(planDone * 100 / planRows.length) : 0;
   const historyN = historyTicketCount(s);
   const rules = (s.capsules ?? []).filter((capsule) => capsule.status !== 'draft' || num0(capsule.verified_saves) > 0).length;
   const drafts = (s.capsules ?? []).length - rules;
   const bind = plan?.tracker_binding;
-  const metaBadge = [plan?.campaign_id ? `战役 ${plan.campaign_id}` : '', bind?.mode, plan?.milestone ? `Milestone ${plan.milestone}` : ''].filter(Boolean).join(' · ');
+  const metaBadge = [plan?.campaign_id || campaignId ? `战役 ${plan?.campaign_id || campaignId}` : '', bind?.mode, plan?.milestone ? `Milestone ${plan.milestone}` : ''].filter(Boolean).join(' · ');
   const allClosed = waves.length > 0 && waves.every(([w]) => closedWaves.has(w));
 
-  const streamBars = (plan?.streams?.length ? plan.streams : (s.streams ?? [])).map((st) => streamBar(s, st.id, st.label || st.id, planRows)).join('') || '<p class="empty">暂无分路线资料。</p>';
+  const rawStreams = plan?.streams?.length ? plan.streams : campaignId ? [...new Set(planRows.map((r) => r.streamId).filter(Boolean))].map((id) => ({ id, label: id })) : (s.streams ?? []);
+  const streamBars = rawStreams.map((st) => streamBar(s, st.id, st.label || st.id, planRows, Boolean(campaignId))).join('') || '<p class="empty">暂无分路线资料。</p>';
   const waveBlocks = waves.map(([wave, raw]) => {
     const slot = typeof raw === 'string' ? { label: raw, summary: '', slot_id: '' } : raw;
     const wNum = Number(wave);

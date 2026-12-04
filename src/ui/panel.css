@@ -806,8 +806,10 @@ body.hovering-deps .war-tile:not(.dep-related) { opacity: .34; }
 .surface-narrow .brand h1 { font-size: 16px; }
 .surface-narrow .ver-pill { padding: 1px 5px; font-size: 10px; }
 .surface-narrow .repo { display: none; }
-.surface-narrow .hdr-right { flex: 1 1 100%; flex-wrap: wrap; justify-content: flex-start; gap: 5px; max-width: 100%; min-width: 0; }
-.surface-narrow .hdr .launch-btn, .surface-narrow .hdr-meta, .surface-narrow #now-clock, .surface-narrow #sync-ts, .surface-narrow #sync-live { display: none; }
+.surface-narrow .hdr-right { flex: 1 1 100%; flex-wrap: wrap; justify-content: flex-start; gap: 4px 5px; max-width: 100%; min-width: 0; }
+.surface-narrow .host-pill { padding: 2px 6px; font-size: 10.5px; max-width: 100%; overflow: hidden; text-overflow: ellipsis; }
+.surface-narrow .sync-clock-bar { display: inline-flex; font-size: 10.5px; gap: 4px; }
+.surface-narrow .hdr .launch-btn, .surface-narrow .hdr-meta, .surface-narrow #sync-ts, .surface-narrow #sync-live { display: none; }
 .surface-narrow .ov-controls > .ov-routes { flex-wrap: wrap; overflow-x: visible; gap: 5px; }
 .surface-narrow .stage-hover-hint { display: none; }
 @media (max-width: 520px) {

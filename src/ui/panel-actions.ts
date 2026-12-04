@@ -113,16 +113,18 @@ export function updateCapsuleHTML(s: PanelSnap, open: boolean, show: boolean): s
     : '';
   return `<button type="button" class="upd-capsule" data-act="upd-toggle" aria-expanded="${open}">⬆ v${esc(latest)} 可升级</button>${guide}`;
 }
-/** 计划书单源原文：登记 doc_path 才读盘；未登记或 missing_doc 平滑回退内存合成文本；迟到响应按 token 丢弃。 */
+/** 计划书单源原文：登记 doc_path 或旧快照 plan.doc 均走 hufu_ui_doc_preview；未登记或 missing_doc 回退内存合成；所有分支先递增 token 防迟到响应覆盖。 */
 async function openPlanDoc(ctx: PanelActionContext, cid: string | null): Promise<void> {
   const target = cid || ctx.selectedCampaign || activeCampaignId(ctx.last, null);
   const camp = campaignsOf(ctx.last).find((c) => c.id === target) ?? null;
+  const legacyDoc = !camp && typeof ctx.last.plan?.doc === 'string' && ctx.last.plan.doc.trim() ? ctx.last.plan.doc.trim() : '';
+  const seq = ++ctx.docSeq;
   const fallback = (): void => { ctx.docPreview = null; ctx.wizard = { ...ctx.wizard, planOpen: true, campaignId: target }; ctx.render(); };
-  if (!camp?.doc_path) { fallback(); return; }
-  const ws = ctx.activeWorkspace(), seq = ++ctx.docSeq, title = `计划书原文 · ${target}`;
+  if (!camp?.doc_path && !legacyDoc) { fallback(); return; }
+  const ws = ctx.activeWorkspace(), title = target ? `计划书原文 · ${target}` : '计划书原文';
   ctx.docPreview = { title, text: '读取中…' }; ctx.render();
   try {
-    const res = await ctx.callUiTool('hufu_ui_doc_preview', { doc: 'plan', campaign_id: target, ...(ws ? { workspace: ws } : {}) });
+    const res = await ctx.callUiTool('hufu_ui_doc_preview', { doc: 'plan', ...(target ? { campaign_id: target } : {}), ...(ws ? { workspace: ws } : {}) });
     if (seq !== ctx.docSeq || ws !== ctx.activeWorkspace()) return;
     const sc = res.isError ? null : (res.structuredContent as { text?: string; truncated?: boolean } | null);
     if (typeof sc?.text !== 'string') { fallback(); return; }

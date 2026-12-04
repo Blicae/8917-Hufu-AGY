@@ -578,19 +578,35 @@ test('syncWires stacks every campaign box per column by measured chassis height 
 
 test('plan original text prefers the registered campaign doc and drops late responses after a switch', () => {
   const actions = readFileSync(new URL('../src/ui/panel-actions.ts', import.meta.url), 'utf8');
-  assert.match(actions, /if \(!camp\?\.doc_path\) \{ fallback\(\); return; \}/, '未登记 doc_path 直接回退内存合成');
-  assert.match(actions, /hufu_ui_doc_preview', \{ doc: 'plan', campaign_id: target/);
-  assert.match(actions, /seq = \+\+ctx\.docSeq/, '递增 token 丢弃迟到响应');
+  const seqIdx = actions.indexOf('const seq = ++ctx.docSeq;');
+  const fbIdx = actions.indexOf('if (!camp?.doc_path && !legacyDoc) { fallback(); return; }');
+  assert.ok(seqIdx > 0 && fbIdx > seqIdx, '切到无原文战役前必须先递增 docSeq，防止前一场迟到响应覆盖');
+  assert.match(actions, /ctx\.last\.plan\?\.doc/, '旧快照登记 plan.doc 也必须走单源预览入口');
+  assert.match(actions, /hufu_ui_doc_preview', \{ doc: 'plan'/);
   assert.match(actions, /if \(seq !== ctx\.docSeq \|\| ws !== ctx\.activeWorkspace\(\)\) return;/);
   assert.match(actions, /ctx\.wizard = \{ \.\.\.ctx\.wizard, planOpen: true, campaignId: target \}/, 'missing_doc 平滑回退');
   const snap: Snap = {
-    plan: { goal: '主战役目标' },
-    campaigns: [{ id: 'A', plan: { goal: '甲战役目标', wave_slots: { '1': { label: '首波' } } } }],
+    plan: { goal: '主战役目标', ticket_ids: ['A-1'] },
+    campaigns: [
+      { id: 'A', plan: { goal: '甲战役目标', ticket_ids: ['A-1'], wave_slots: { '1': { label: '首波' } } } },
+      { id: 'B' },
+    ],
+    flying: [
+      { id: 'A-1', title: '甲一', state: 'running', wave: 1, campaign_id: 'A', stream_id: 's-a' },
+      { id: 'B-1', title: '乙一', state: 'queued', wave: 1, campaign_id: 'B', stream_id: 's-b' },
+    ],
   };
   assert.match(planDocumentText(snap, [], 'A'), /# 甲战役目标/);
   assert.match(planDocumentText(snap, [], 'A'), /计划编号：A/);
   assert.match(planDocumentText(snap, [], 'A'), /波次 1：首波/);
   assert.match(planDocumentText(snap, []), /# 主战役目标/, '未选战役时回退过渡期镜像 plan');
+  const rows = rowsOf(snap);
+  const panHtml = panoramaHTML(snap, rows, streamsOf(snap, rows), null, undefined, 'zh');
+  const bBox = panHtml.slice(panHtml.indexOf('data-cid="B"'));
+  assert.doesNotMatch(bBox, /主战役目标/, '缺少自身 plan 的战役不得借用全局 s.plan 目标');
+  const bPlan = planHTML(snap, rows, new Set(), 'B');
+  assert.doesNotMatch(bPlan, /主战役目标|甲一|s-a/, '缺 ticket_ids 的战役不得借用其他战役成员或路线');
+  assert.match(bPlan, /0\/1/, '仅按自身 campaignId 计入 B-1');
   const panel = readFileSync(new URL('../src/ui/panel.ts', import.meta.url), 'utf8');
   assert.match(panel, /<pre style="font-size:\$\{px\}px" class="doc-pre">\$\{esc\(docPreview\.text\)\}<\/pre>/);
 });
