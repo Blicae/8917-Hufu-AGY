@@ -225,7 +225,8 @@ test('bound Issue observations avoid repeated CLI calls for open and closed tick
     assert.equal(store.db.isTransaction, false);
     return exec(file, args, opts);
   };
-  const row = ticket('T-1', 'queued');
+  // 票必须先划入战役：未划入战役的票没有自己的绑定，绝不借用别的战役的 Milestone。
+  const row = ticket('T-1', 'queued', { campaign_id: 'C1' });
   store.putTicket(row);
   trackerSync.syncBoundTrackerIssuesBestEffort(store, '/gh', cfg, 'upsert', undefined, outsideTx);
   trackerSync.syncBoundTrackerIssuesBestEffort(store, '/gh', cfg, 'upsert', undefined, outsideTx);
@@ -236,6 +237,38 @@ test('bound Issue observations avoid repeated CLI calls for open and closed tick
   assert.equal(calls, 6);
   assert.deepEqual(store.getMetaJson('tracker_issue_sync:github:example/Hufu:7'), { 'T-1': 'closed' });
   done();
+});
+
+test('issue sync stays inside each campaign own milestone: no cross-campaign writes and no full-store fallback', (t) => {
+  const store = new HufuStore(':memory:');
+  t.after(() => store.db.close());
+  const cfg = config({ kind: 'github', project: github.project });
+  const bind = (id: string, milestone: number | null) => ({ campaign_id: id, goal: id, ...(milestone === null ? {} : { tracker_binding: { mode: 'bound_plan' as const, kind: 'github' as const, project: github.project, milestone_number: milestone } }) });
+  store.setMetaJson('campaign_plan', bind('C-A', 7));
+  store.setMetaJson('campaign_plan', bind('C-B', 9));
+  store.setMetaJson('campaign_plan', bind('C-LOCAL', null));
+  for (const [id, cid] of [['T-A', 'C-A'], ['T-B', 'C-B'], ['T-LOCAL', 'C-LOCAL'], ['T-LOOSE', undefined]] as const) store.putTicket(ticket(id, 'queued', cid ? { campaign_id: cid } : {}));
+  const calls: string[] = [];
+  const exec = ((file: string, args: string[]) => {
+    calls.push(`${file} ${args.join(' ')}`);
+    if (args[0] === '--version') return 'gh version 2.105.0\n';
+    if (file === 'git') return 'https://github.com/example/Hufu.git\n';
+    return args.includes('POST') ? '{"number":11,"state":"open"}' : '[]';
+  }) as unknown as typeof execFileSync;
+  trackerSync.syncBoundTrackerIssuesBestEffort(store, '/gh', cfg, 'upsert', undefined, exec);
+  const posts = calls.filter((c) => c.includes('POST'));
+  assert.equal(posts.length, 2, `每个绑定战役只建自己的 Issue: ${posts.join(' | ')}`);
+  assert.ok(posts.some((c) => c.includes('milestone=7') && c.includes('[T-A]')), posts.join(' | '));
+  assert.ok(posts.some((c) => c.includes('milestone=9') && c.includes('[T-B]')), posts.join(' | '));
+  for (const stray of ['T-LOOSE', 'T-LOCAL']) assert.equal(calls.some((c) => c.includes(stray)), false, `${stray} 不得被写进任何 Milestone`);
+  const mark = calls.length;
+  trackerSync.syncBoundTrackerIssuesBestEffort(store, '/gh', cfg, 'upsert', [], exec);
+  assert.equal(calls.length, mark, '空成员列表必须零次远端写');
+  store.putTicket(ticket('T-A2', 'queued', { campaign_id: 'C-A' }));
+  trackerSync.syncBoundTrackerIssuesBestEffort(store, '/gh', cfg, 'upsert', [store.getTicket('T-A2')!], exec);
+  const fresh = calls.slice(mark);
+  assert.ok(fresh.some((c) => c.includes('POST') && c.includes('milestone=7') && c.includes('[T-A2]')), fresh.join(' | '));
+  assert.equal(fresh.some((c) => c.includes('milestone=9') || c.includes('T-B')), false, 'A 战役的票绝不能写进 B 战役的 Milestone');
 });
 
 test('ready tickets check immediately, claim successful publication and retry transient failures after authorization fallback', async (t) => {

@@ -12,6 +12,8 @@ import { bindMr, isExternalAutopilotLive, runCloseTicket, runGcPrune, runReconci
 import { armSubmitUnfreeze, disarmSubmitUnfreeze, guardRepoDispatch, isDispatchFrozen, liftRepoDispatch, REPO_FREEZE_KEY, runAutopilot } from './autopilot.ts';
 import { type Ctx, FLYING, SERVER_VERSION, admissionCfgFor, admissionFor, boardSummary, clearKickPending, depsOf, detectCapabilities, docPreviewRel, ensureFreshHostHealth, enter, errRes, formatWhy, leave, maybeReloadConfig, okRes, oneLine, openCtx, presentTicket, readDocPreview, readPanelHtml, redactEvents, setCampaign, snapshot, ticketDetail, unboundBoardSummary, unboundSnapshot, writeStateMd } from './mcp-snapshot.ts';
 import { detectMcpDrift, mcpDriftGate, type McpDriftInfo } from './mcp-drift.ts';
+import { CampaignStore } from './campaign-store.ts';
+import { buildUpdateInfo, readUpdateCache, refreshUpdateCache, resolveUpdateCachePath } from './update-check.ts';
 
 export { detectCapabilities };
 
@@ -21,8 +23,8 @@ const PANE_META = { ui: { resourceUri: UI_URI }, 'com.google.antigravity/ui': { 
 const PROTO = new Set(['2024-11-05', '2025-03-26', '2025-06-18', '2025-11-25']);
 const TOOLS = [
   { name: 'hufu_board_summary', description: '读取当前虎符看板摘要并打开面板', inputSchema: { type: 'object', properties: { cwd: S_OPT, compact: B_OPT, wave: N_OPT } }, _meta: PANE_META },
-  { name: 'hufu_submit_ticket', description: '提交一张单票并可选立即派发（branch/worktree/base_sha 可省略自动派生并确保隔离工作树）', inputSchema: { type: 'object', required: ['title'], properties: { id: S_OPT, title: S_OPT, prompt: S_OPT, worktree: S_OPT, branch: S_OPT, target_branch: S_OPT, base_sha: S_OPT, host: S_OPT, cwd: S_OPT, author_family: S_OPT, mr_iid: N_OPT, mr_url: S_OPT, kick: B_OPT, executor: S_OPT, wave: N_OPT, depends_on: S_ARR, skills: S_ARR, tags: S_ARR, stream_id: S_OPT, tips: S_OPT, allowed_files: S_ARR, verify_commands: ARGV_ARR, review_group: S_OPT, timeout_seconds: N_OPT, slot: S_OPT } } },
-  { name: 'hufu_submit_wave', description: '原子校验 DAG 依赖并批量提交一个波次的多张票据，按主机健康准入平滑起跑', inputSchema: { type: 'object', required: ['tickets'], properties: { cwd: S_OPT, wave: N_OPT, target_branch: S_OPT, host: S_OPT, coding_pin: S_OPT, review_pin: S_OPT, kick: B_OPT, slot: S_OPT, tickets: { type: 'array', items: { type: 'object', required: ['title'], properties: { id: S_OPT, title: S_OPT, prompt: S_OPT, worktree: S_OPT, branch: S_OPT, target_branch: S_OPT, base_sha: S_OPT, host: S_OPT, author_family: S_OPT, mr_iid: N_OPT, mr_url: S_OPT, executor: S_OPT, wave: N_OPT, depends_on: S_ARR, skills: S_ARR, tags: S_ARR, stream_id: S_OPT, tips: S_OPT, allowed_files: S_ARR, verify_commands: ARGV_ARR, review_group: S_OPT, timeout_seconds: N_OPT } } } } } },
+  { name: 'hufu_submit_ticket', description: '提交一张单票并可选立即派发（branch/worktree/base_sha 可省略自动派生并确保隔离工作树；campaign_id 多活跃战役时必填）', inputSchema: { type: 'object', required: ['title'], properties: { campaign_id: S_OPT, id: S_OPT, title: S_OPT, prompt: S_OPT, worktree: S_OPT, branch: S_OPT, target_branch: S_OPT, base_sha: S_OPT, host: S_OPT, cwd: S_OPT, author_family: S_OPT, mr_iid: N_OPT, mr_url: S_OPT, kick: B_OPT, executor: S_OPT, wave: N_OPT, depends_on: S_ARR, skills: S_ARR, tags: S_ARR, stream_id: S_OPT, tips: S_OPT, allowed_files: S_ARR, verify_commands: ARGV_ARR, review_group: S_OPT, timeout_seconds: N_OPT, slot: S_OPT } } },
+  { name: 'hufu_submit_wave', description: '原子校验 DAG 依赖并批量提交一个波次的多张票据，按主机健康准入平滑起跑', inputSchema: { type: 'object', required: ['tickets'], properties: { campaign_id: S_OPT, cwd: S_OPT, wave: N_OPT, target_branch: S_OPT, host: S_OPT, coding_pin: S_OPT, review_pin: S_OPT, kick: B_OPT, slot: S_OPT, tickets: { type: 'array', items: { type: 'object', required: ['title'], properties: { id: S_OPT, title: S_OPT, prompt: S_OPT, worktree: S_OPT, branch: S_OPT, target_branch: S_OPT, base_sha: S_OPT, host: S_OPT, author_family: S_OPT, mr_iid: N_OPT, mr_url: S_OPT, executor: S_OPT, wave: N_OPT, depends_on: S_ARR, skills: S_ARR, tags: S_ARR, stream_id: S_OPT, tips: S_OPT, allowed_files: S_ARR, verify_commands: ARGV_ARR, review_group: S_OPT, timeout_seconds: N_OPT } } } } } },
   { name: 'hufu_bind_mr', description: '后补绑定票据的 PR/MR 编号与链接', inputSchema: { type: 'object', required: ['ticket_id', 'mr_iid'], properties: { cwd: S_OPT, ticket_id: S_OPT, mr_iid: N_OPT, mr_url: S_OPT } } },
   { name: 'hufu_append_input', description: '向指定票据软追加需求并递增 revision（传入 retry: true 可将 failed 票据原地重置失败计数并重新入队）', inputSchema: { type: 'object', required: ['ticket_id'], properties: { cwd: S_OPT, ticket_id: S_OPT, text: S_OPT, retry: B_OPT } } },
   { name: 'hufu_answer_card', description: '参谋回答阻塞卡片（单写幂等；note / append_text 与裁决同一事务写入票据，不再需要先 append_input）', inputSchema: { type: 'object', required: ['card_id', 'decision'], properties: { cwd: S_OPT, card_id: S_OPT, decision: S_OPT, note: S_OPT, append_text: S_OPT } } },
@@ -38,21 +40,31 @@ const TOOLS = [
   { name: 'hufu_close_ticket', description: '手动核销或收口单张非在飞票据（indirect_merged 或 stopped）', inputSchema: { type: 'object', required: ['ticket_id', 'resolution'], properties: { cwd: S_OPT, ticket_id: S_OPT, resolution: S_OPT, reason: S_OPT } } },
   { name: 'hufu_gc_prune', description: '清理已合入票据的工作树残留（默认只预览，dry_run=false 且 confirm=true 才执行，prune_missing=true 可核销缺失或退役主机条目）', inputSchema: { type: 'object', properties: { cwd: S_OPT, ticket_ids: S_ARR, dry_run: B_OPT, confirm: B_OPT, force_dirty: B_OPT, prune_missing: B_OPT } } },
   { name: 'hufu_why', description: '读取指定票据的审计因果链', inputSchema: { type: 'object', required: ['ticket_id'], properties: { cwd: S_OPT, ticket_id: S_OPT } } },
-  { name: 'hufu_set_campaign', description: '记录战役计划（含波次插槽 wave_slots）、发版态势与本会话置顶策略，并可选更新工作流技能', inputSchema: { type: 'object', properties: { cwd: S_OPT, plan: NULL_OBJ, release: NULL_OBJ, policy: NULL_OBJ, enabled_skills: S_ARR, sync_remote: B_OPT } } },
+  { name: 'hufu_set_campaign', description: '记录战役计划（含波次插槽 wave_slots）、发版态势与本会话置顶策略，并可选更新工作流技能；campaign_id / status / plan_markdown 走多战役写路径', inputSchema: { type: 'object', properties: { cwd: S_OPT, campaign_id: S_OPT, status: S_OPT, plan_markdown: S_OPT, plan: NULL_OBJ, release: NULL_OBJ, policy: NULL_OBJ, enabled_skills: S_ARR, sync_remote: B_OPT } } },
   { name: 'hufu_ui_poll', description: '面板只读轮询', inputSchema: { type: 'object', properties: { force: B_OPT, workspace: S_OPT } }, _meta: APP_META },
   { name: 'hufu_ui_ticket_detail', description: '面板只读读取票据与 MR/CI 详情', inputSchema: { type: 'object', required: ['ticket_id'], properties: { ticket_id: S_OPT, workspace: S_OPT } }, _meta: APP_META },
-  { name: 'hufu_ui_doc_preview', description: '面板只读预览当前工作区的 STATE.md 或 HANDOFF 交接文档（脱敏纯文本，不提供写入）', inputSchema: { type: 'object', required: ['doc'], properties: { doc: S_OPT, owner: S_OPT, workspace: S_OPT } }, _meta: APP_META },
+  { name: 'hufu_ui_doc_preview', description: '面板只读预览当前工作区的 STATE.md、HANDOFF 交接文档或战役计划书（doc: plan 配 campaign_id；脱敏纯文本，不提供写入）', inputSchema: { type: 'object', required: ['doc'], properties: { doc: S_OPT, owner: S_OPT, campaign_id: S_OPT, workspace: S_OPT } }, _meta: APP_META },
 ];
 /** 面板顶部的醒目漂移提示：只读看板可继续看，写入已被拦截。 */
 const driftNoticeText = (info: McpDriftInfo): string => `⚠️ MCP 版本漂移：插件磁盘已更新至 ${info.disk_version ?? 'unknown'}，当前 MCP 进程仍为 ${info.running_version}，请在 Customizations 中关闭并重新开启 hufu-agy 重载后再操作（只读看板可继续查看，写入已被拦截）`;
 
-/** 把 mcp_drift 挂到 structuredContent 供面板消费；notice=true 时在文本顶部插入漂移横幅。 */
+/** 只读透传本地更新缓存：0ms 同步读盘，绝不在看板轮询路径上发起任何网络请求。 */
+const updateInfoOf = () => buildUpdateInfo(SERVER_VERSION, readUpdateCache(resolveUpdateCachePath()));
+/**
+ * 漂移期后台逃逸堵洞：除 HUFU_ALLOW_STALE_MCP=1 显式放行外，漂移时一律不跑 syncInflight，
+ * 后台派发 / 合入 / 远端写全部停摆，只读看板继续可用。
+ */
+export function driftBlocksBackground(info: McpDriftInfo = detectMcpDrift()): boolean {
+  return info.stale && process.env.HUFU_ALLOW_STALE_MCP !== '1';
+}
+
+/** 把 mcp_drift 与 update_info 挂到 structuredContent 供面板消费；notice=true 时在文本顶部插入漂移横幅。 */
 function attachDrift(res: any, info: McpDriftInfo, notice = false): any {
   const base = res && typeof res === 'object' ? res : {};
   const first = Array.isArray(base.content) ? base.content[0] : undefined;
   const text = typeof first?.text === 'string' ? first.text : '';
   const body = base.structuredContent && typeof base.structuredContent === 'object' ? base.structuredContent : {};
-  return { ...base, content: [{ type: 'text', text: notice && info.stale ? `${driftNoticeText(info)}\n${text}` : text }], structuredContent: { ...body, mcp_drift: info } };
+  return { ...base, content: [{ type: 'text', text: notice && info.stale ? `${driftNoticeText(info)}\n${text}` : text }], structuredContent: { ...body, mcp_drift: info, update_info: updateInfoOf() } };
 }
 
 const uriToDir = (u: unknown): string | null => { if (typeof u !== 'string' || !u) return null; try { return u.startsWith('file:') ? fileURLToPath(u) : path.resolve(u); } catch { return null; } };
@@ -244,6 +256,7 @@ async function main(): Promise<void> {
     try { await c0.engine.reconcileOnBoot(); writeStateMd(c0); } catch (e) { process.stderr.write(`[hufu] boot reconcile err: ${(e as Error).message}\n`); } finally { leave(c0); }
   }
   setInterval(() => {
+    if (driftBlocksBackground()) return;
     for (const ctx of ctxPool.values()) {
       if (ctx.stale || ctx.managedTicketWorktree || isSelfPluginDir(ctx.cwd) || isDispatchFrozen(ctx.store)) continue;
       if (ctx !== holder.cur) {
@@ -253,6 +266,13 @@ async function main(): Promise<void> {
       void syncInflight(ctx);
     }
   }, 3000).unref();
+  // 版本更新检查：启动延迟 3s 后异步刷新本地缓存（零阻塞）；stdin 结束立即 abort，绝不挂起退出。
+  const updateAbort = new AbortController();
+  const updateTimer = setTimeout(() => {
+    if (process.env.HUFU_NO_UPDATE_CHECK === '1' || holder.cur.cfg.updates?.check === false) return;
+    void refreshUpdateCache({ signal: updateAbort.signal }).catch(() => {});
+  }, 3000);
+  updateTimer.unref?.();
   let buf = Buffer.alloc(0), lspMode = false;
   const send = (msg: Record<string, unknown>) => { const b = JSON.stringify(msg); process.stdout.write(lspMode ? `Content-Length: ${Buffer.byteLength(b, 'utf8')}\r\n\r\n${b}` : `${b}\n`); };
   const handleTool = async (name: string, args: Record<string, any>, meta: Record<string, any> | undefined) => {
@@ -334,7 +354,7 @@ async function main(): Promise<void> {
     try {
       if (name === 'hufu_board_summary') return attachDrift(boardSummary(c, args, listWorkspaceSummaries(c.cwd)), drift, true);
       if (name === 'hufu_ui_poll') {
-        if (isDispatchFrozen(c.store)) return attachDrift(okRes(snapshot(c, listWorkspaceSummaries(c.cwd))), drift);
+        if (isDispatchFrozen(c.store) || driftBlocksBackground(drift)) return attachDrift(okRes(snapshot(c, listWorkspaceSummaries(c.cwd))), drift);
         if (args.force === true && !isSelfPluginDir(c.cwd)) {
           await Promise.race([syncInflight(c).catch(() => {}), new Promise<void>((r) => setTimeout(r, 4000))]);
         } else {
@@ -345,6 +365,15 @@ async function main(): Promise<void> {
       if (name === 'hufu_ui_ticket_detail') return await ticketDetail(c, args);
       if (name === 'hufu_ui_doc_preview') {
         if (isSelfPluginDir(c.cwd)) return errRes('unknown_workspace');
+        if (args.doc === 'plan') {
+          const cs = new CampaignStore(c.store, { cwd: c.cwd });
+          const cid = typeof args.campaign_id === 'string' && args.campaign_id.trim() ? args.campaign_id.trim() : (cs.primaryActiveCampaign()?.id ?? '');
+          if (!cid) return errRes('missing_campaign_id: doc=plan 需要 campaign_id');
+          const full = cs.readPlanDoc(cid);
+          if (full === null) return errRes('missing_doc');
+          const clipped = full.slice(0, 16384);
+          return okRes({ text: redactSecrets(clipped).text, rel: `.hufu/plans/${cid}.md`, truncated: clipped.length < full.length, bytes: Buffer.byteLength(full, 'utf8') }, redactSecrets(clipped).text);
+        }
         const rel = docPreviewRel(args.doc, args.owner);
         const preview = readDocPreview(c.cwd, rel);
         return okRes(preview, preview.text);
@@ -531,6 +560,8 @@ async function main(): Promise<void> {
     }
   });
   process.stdin.on('end', () => {
+    updateAbort.abort();
+    clearTimeout(updateTimer);
     try { holder.cur.store.db.close(); } catch {}
     for (const ctx of ctxPool.values()) try { ctx.store.db.close(); } catch {}
   });

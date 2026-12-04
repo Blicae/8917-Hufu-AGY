@@ -7,15 +7,18 @@ import { allowedPatternsOverlap } from './slots.ts';
 import type { HufuStore } from './store.ts';
 import { fileMatchesAllowed, hasUnsupportedAllowedGlob, normalizeRepoPath, normalizeReviewGroup, normalizeTicketSpec, normalizeTimeoutSeconds, type TicketRecord, type TicketSpec } from './types.ts';
 import { normFsPath, readRecentWorkspaces, resolveWorkspace } from './workspace.ts';
-import { depsOf, type Ctx } from './mcp-snapshot.ts';
+import { depsOf, DONE, type Ctx } from './mcp-snapshot.ts';
 import type { PreparedTicket } from './mcp-submit.ts';
 
 type OpenCardCounts = { repo: string; open_cards: number };
 const countOpenCards = (db: Pick<DatabaseSync, 'prepare'>): number => Number((db.prepare(`SELECT COUNT(*) AS n FROM cards WHERE decision IS NULL`).get() as { n: number }).n);
 const positiveInt = (v: unknown): number | null => typeof v === 'number' && Number.isInteger(v) && v > 0 ? v : null;
 
-/** 配置加载器不认识的新增预算键由派单侧窄读取；显式非法值等同未配置，不阻断旧配置。 */
+/** 配置加载器不认识的新增预算键由派单侧窄读取；显式非法值等同未配置，不阻断旧配置。
+ *  已装载的 cfg 优先（配置加载器认识该键后立即生效），原始文件兜底保证同 Ctx 内即时生效。 */
 function openCardLimit(c: Ctx): number | null {
+  const loaded = positiveInt(c.cfg.budgets?.max_open_cards);
+  if (loaded !== null) return loaded;
   try {
     const raw = JSON.parse(fs.readFileSync(c.cfgPath, 'utf8')) as { budgets?: { max_open_cards?: unknown } };
     return positiveInt(raw.budgets?.max_open_cards);
@@ -102,16 +105,35 @@ function overlapLabels(a: string[], b: string[]): string[] {
   }
   return out;
 }
+/** 两个战役 id 都能确定且不相等才算跨战役；任一侧未划入战役（NULL）按同战役旧契约处理，绝不误伤历史票。 */
+const crossCampaign = (a: string | null | undefined, b: string | null | undefined): boolean => Boolean(a) && Boolean(b) && a !== b;
+/** 跨战役空写集＝全仓重叠：不同战役的两张票同时在飞且有一张不限写集，等于整仓互踩。 */
+const EMPTY_WRITE_SET_LABEL = '全仓（空 allowed_files）';
+/**
+ * 单票与批票共用的写集防撞：本批新票 × (本批新票 ∪ 库内其他战役的未终态票)。
+ * 同战役（含未划入战役的历史票）保持既有契约——空写集不视为重叠；跨战役一律按全量比对。
+ * 传递 depends_on 依赖豁免与原生 Glob 语义不变。
+ */
 export function allowedFilesCollisionError(store: HufuStore, items: Array<{ record: TicketRecord; deps: string[] }>): string {
   const graph = new Map<string, string[]>();
-  for (const t of store.listTickets()) graph.set(t.id, depsOf(t));
+  const existing = store.listTickets();
+  for (const t of existing) graph.set(t.id, depsOf(t));
   for (const it of items) graph.set(it.record.id, it.deps);
   const parts: string[] = [];
-  for (let i = 0; i < items.length; i += 1) for (let j = i + 1; j < items.length; j += 1) {
-    const a = items[i]!.record, b = items[j]!.record, af = a.allowed_files ?? [], bf = b.allowed_files ?? [];
-    if (!af.length || !bf.length || reachesDep(a.id, b.id, graph) || reachesDep(b.id, a.id, graph)) continue;
+  const check = (a: TicketRecord, b: TicketRecord): void => {
+    if (reachesDep(a.id, b.id, graph) || reachesDep(b.id, a.id, graph)) return;
+    const af = a.allowed_files ?? [], bf = b.allowed_files ?? [];
+    if (!af.length || !bf.length) {
+      if (crossCampaign(a.campaign_id, b.campaign_id)) parts.push(`${a.id} x ${b.id} [${EMPTY_WRITE_SET_LABEL}]`);
+      return;
+    }
     const labels = overlapLabels(af, bf);
     if (labels.length) parts.push(`${a.id} x ${b.id} [${labels.join(', ')}]`);
+  };
+  for (let i = 0; i < items.length; i += 1) {
+    const mine = items[i]!.record;
+    for (let j = i + 1; j < items.length; j += 1) check(mine, items[j]!.record);
+    for (const t of existing) if (!DONE.has(t.state) && crossCampaign(mine.campaign_id, t.campaign_id)) check(mine, t);
   }
   return parts.length ? `allowed_files_collision: ${parts.join('; ')}` : '';
 }

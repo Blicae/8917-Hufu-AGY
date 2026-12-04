@@ -195,14 +195,35 @@ export function syncTrackerTickets(detected: DetectedTracker, binding: TrackerBi
 }
 
 const issueCloseRetry = new WeakMap<HufuStore, Map<string, number>>();
-export function syncBoundTrackerIssuesBestEffort(store: HufuStore, cwd: string, cfg: HufuConfig, mode: 'upsert' | 'close_merged', tickets?: readonly IssueTicket[], execSyncFn: ExecSync = execFileSync): void {
+/** 票所属战役：优先用调用方带来的记录字段，缺失时按票号查库；查不到即未划入任何战役。 */
+function campaignOfTicket(store: HufuStore, t: IssueTicket): string | null {
+  const inline = (t as { campaign_id?: unknown }).campaign_id;
+  if (typeof inline === 'string' && inline) return inline;
+  if (inline === null) return null;
+  const row = store.db.prepare(`SELECT campaign_id FROM tickets WHERE id=?`).get(t.id) as { campaign_id: string | null } | undefined;
+  return typeof row?.campaign_id === 'string' && row.campaign_id ? row.campaign_id : null;
+}
+/** 战役自己的 tracker_binding：只认 campaigns 表里那一条记录，绝不回落别的战役或旧槽镜像。 */
+function campaignBinding(store: HufuStore, campaignId: string | null): TrackerBinding | null {
+  if (!campaignId) return null;
+  const row = store.db.prepare(`SELECT plan_json FROM campaigns WHERE id=?`).get(campaignId) as { plan_json: string } | undefined;
+  if (!row) return null;
   try {
-    const binding = store.getMetaJson<CampaignPlan>('campaign_plan')?.tracker_binding;
-    if (!isTrackerBinding(binding) || binding.mode === 'local_only') return;
-    const upsert = mode === 'upsert';
-    const candidates = (tickets ?? store.listTickets()).filter((t) => upsert || t.state === 'merged');
-    if (!candidates.length) return;
-    let detected: DetectedTracker | undefined;
+    const plan = JSON.parse(row.plan_json) as { tracker_binding?: unknown };
+    return isTrackerBinding(plan.tracker_binding) ? plan.tracker_binding : null;
+  } catch { return null; }
+}
+/** 未显式给成员时只按战役逐个取自己的票，绝不退回遍历全库把 A 战役的票写进 B 战役的 Milestone。 */
+function boundMembers(store: HufuStore): IssueTicket[] {
+  const out: IssueTicket[] = [];
+  for (const { id } of store.db.prepare(`SELECT id FROM campaigns`).all() as Array<{ id: string }>) {
+    if (!campaignBinding(store, id)) continue;
+    out.push(...store.db.prepare(`SELECT id,title,state,stream_id FROM tickets WHERE campaign_id=?`).all(id) as unknown as IssueTicket[]);
+  }
+  return out;
+}
+function syncCampaignGroup(store: HufuStore, cwd: string, cfg: HufuConfig, upsert: boolean, binding: TrackerBinding, candidates: readonly IssueTicket[], execSyncFn: ExecSync): void {
+  let detected: DetectedTracker | undefined;
     const kind = binding.kind ?? (detected ??= detectRepoTracker(cwd, cfg, execSyncFn)).kind;
     const project = binding.project ?? (detected ??= detectRepoTracker(cwd, cfg, execSyncFn)).project;
     const milestone = issueMilestone(kind, binding);
@@ -233,6 +254,27 @@ export function syncBoundTrackerIssuesBestEffort(store: HufuStore, cwd: string, 
         if (Object.keys(seen).some((id) => before[id] !== seen[id])) store.setMetaJson(key, Object.assign(before, seen));
       }
     } finally { store.releaseMetaLock(lock, owner); }
+}
+/** 按票所属 campaign_id 分组，各自查自己的 tracker_binding；空成员列表零次远端写。 */
+export function syncBoundTrackerIssuesBestEffort(store: HufuStore, cwd: string, cfg: HufuConfig, mode: 'upsert' | 'close_merged', tickets?: readonly IssueTicket[], execSyncFn: ExecSync = execFileSync): void {
+  try {
+    const upsert = mode === 'upsert';
+    const members = (tickets ?? boundMembers(store)).filter((t) => upsert || t.state === 'merged');
+    if (!members.length) return;
+    const groups = new Map<string, IssueTicket[]>();
+    for (const t of members) {
+      const cid = campaignOfTicket(store, t);
+      if (!cid) continue;
+      const rows = groups.get(cid);
+      if (rows) rows.push(t); else groups.set(cid, [t]);
+    }
+    for (const [cid, rows] of groups) {
+      try {
+        const binding = campaignBinding(store, cid);
+        if (!binding || binding.mode === 'local_only') continue;
+        syncCampaignGroup(store, cwd, cfg, upsert, binding, rows, execSyncFn);
+      } catch { /* 单个战役远端同步失败不影响其他战役与本地工单。 */ }
+    }
   } catch { /* 远端 Issue 同步失败不影响本地工单。 */ }
 }
 

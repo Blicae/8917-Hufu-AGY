@@ -1,11 +1,14 @@
 import assert from 'node:assert/strict';
-import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
+import { spawn, spawnSync, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import { detectMcpDrift, MCP_WRITE_TOOLS, mcpDriftGate, mcpDriftReloadText } from '../src/mcp-drift.ts';
 import { SERVER_VERSION } from '../src/mcp-snapshot.ts';
+import { HufuStore } from '../src/store.ts';
+import { assertSha40 } from '../src/types.ts';
 
 const repoRoot = process.cwd();
 
@@ -269,10 +272,12 @@ class McpTestClient {
     return this.request('tools/call', { name, arguments: args });
   }
 
+  /** 超时强杀只用于兜底：一旦走到这里，说明进程自己没能退出（挂起）。 */
+  killedByTimeout = false;
   async close(): Promise<void> {
     this.proc.stdin.end();
     await new Promise<void>((resolve) => {
-      const timer = setTimeout(() => { this.proc.kill(); resolve(); }, 5000);
+      const timer = setTimeout(() => { this.killedByTimeout = true; this.proc.kill(); resolve(); }, 5000);
       this.proc.on('close', () => { clearTimeout(timer); resolve(); });
     });
   }
@@ -360,4 +365,97 @@ test('mcp drift: a rebuilt entry script on disk also trips the write brake', asy
     await client.close();
   }
   assert.ok(fs.existsSync(path.join(dir, 'src', 'mcp-drift.ts')));
+});
+
+const MARKER_KEY = 'ticket_summary_ledger:T-MERGED';
+function readMetaValue(dbPath: string, key: string): string | null {
+  const db = new DatabaseSync(dbPath, { readOnly: true });
+  try { return (db.prepare('SELECT value FROM meta WHERE key=?').get(key) as { value: string } | undefined)?.value ?? null; }
+  finally { db.close(); }
+}
+
+/** 绑定真实工作区并预置一张已合入票：syncInflight 一旦跑起来就会补写账本标记（可观测副作用）。 */
+async function startBoundServer(mutate: (dir: string) => void): Promise<{ client: McpTestClient; dbPath: string }> {
+  const dir = tmpDir('hufu-drift-bound-');
+  const repo = path.join(dir, 'repo');
+  fs.mkdirSync(repo, { recursive: true });
+  const git = (...args: string[]) => {
+    const run = spawnSync('git', ['-c', 'commit.gpgsign=false', '-c', 'core.hooksPath=', ...args], { cwd: repo, encoding: 'utf8', shell: false, windowsHide: true });
+    assert.equal(run.status, 0, `${args.join(' ')}: ${run.stderr}`);
+    return run.stdout.trim();
+  };
+  git('init', '-b', 'main');
+  git('config', 'user.name', 'Drift Fixture');
+  git('config', 'user.email', 'drift-fixture@example.com');
+  fs.writeFileSync(path.join(repo, 'README.md'), 'base\n');
+  git('add', '-A');
+  git('commit', '-m', 'base');
+  const baseSha = assertSha40(git('rev-parse', 'HEAD'), 'fixture commit');
+  fs.mkdirSync(path.join(repo, '.hufu'));
+  fs.writeFileSync(path.join(repo, '.hufu', 'config.json'), JSON.stringify({ tracker: { kind: 'local' } }));
+  const dbPath = path.join(tmpDir('hufu-drift-bound-db-'), 'hufu.sqlite');
+  const seed = new HufuStore(dbPath);
+  seed.putTicket({
+    id: 'T-MERGED', title: 'merged', state: 'merged', revision: 1, host: 'local', worktree: path.join(repo, 'wt-merged'),
+    branch: 'feat/merged', target_branch: 'main', base_sha: baseSha, head_sha: null, reviewed_sha: null,
+    author_family: null, mr_iid: null, mr_url: null, start_fails: 0, review_fails: 0, hops: 0,
+    pending_input_json: '[]', updated_at: seed.now(),
+  });
+  seed.db.close();
+  fs.cpSync(path.join(repoRoot, 'src'), path.join(dir, 'src'), { recursive: true, preserveTimestamps: true });
+  fs.writeFileSync(path.join(dir, 'package.json'), JSON.stringify({ name: 'hufu-agy', version: '9.9.9' }, null, 2));
+  writeManifest(dir, '9.9.9');
+  fs.writeFileSync(path.join(dir, 'app.html'), '<!doctype html><html><head></head><body>stub</body></html>');
+  const env: NodeJS.ProcessEnv = {
+    ...process.env,
+    HUFU_USER_CONFIG: path.join(dir, 'user-config.json'),
+    HUFU_DB_PATH: dbPath,
+    HUFU_APP_HTML: path.join(dir, 'app.html'),
+    HUFU_CWD: repo,
+    HUFU_SKIP_BOOT_RECONCILE: '1',
+  };
+  delete env.HUFU_ALLOW_STALE_MCP;
+  const client = new McpTestClient(path.join(dir, 'src', 'mcp-server.ts'), dir, env);
+  await client.request('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'hufu-drift-bound', version: '1.0.0' } });
+  mutate(dir);
+  return { client, dbPath };
+}
+
+test('mcp drift: a stale resident server runs zero background sync side effects yet keeps serving the read-only board and update_info', async () => {
+  const { client, dbPath } = await startBoundServer((dir) => writeManifest(dir, '9.9.10'));
+  try {
+    const html = (await client.request('resources/read', { uri: 'ui://hufu/panel' })).result.contents[0].text as string;
+    const uiToken = html.match(/__HUFU_UI_TOKEN__="([0-9a-f]+)"/)![1]!;
+    const poll = await client.callTool('hufu_ui_poll', { _ui_token: uiToken, force: true });
+    assert.notEqual(poll.result.isError, true);
+    assert.equal(poll.result.structuredContent.mcp_drift.stale, true);
+    assert.equal(poll.result.structuredContent.update_info.current_version, '9.9.9');
+    assert.equal(typeof poll.result.structuredContent.update_info.update_available, 'boolean');
+    await new Promise((r) => setTimeout(r, 4200));
+    const forced = await client.callTool('hufu_ui_poll', { _ui_token: uiToken, force: true });
+    assert.notEqual(forced.result.isError, true);
+    assert.equal(readMetaValue(dbPath, MARKER_KEY), null, '漂移期 3s 定时与 force poll 必须零 syncInflight 副作用');
+    const board = await client.callTool('hufu_board_summary', { compact: true });
+    assert.notEqual(board.result.isError, true);
+    assert.equal(board.result.structuredContent.mcp_drift.stale, true);
+    assert.equal(board.result.structuredContent.update_info.current_version, '9.9.9', '看板摘要同样只读透传本地更新缓存');
+  } finally {
+    await client.close();
+  }
+});
+
+test('mcp drift: an unstale resident server still runs background sync, and stdin end never hangs the process', async () => {
+  const { client, dbPath } = await startBoundServer(() => {});
+  try {
+    const html = (await client.request('resources/read', { uri: 'ui://hufu/panel' })).result.contents[0].text as string;
+    const uiToken = html.match(/__HUFU_UI_TOKEN__="([0-9a-f]+)"/)![1]!;
+    const poll = await client.callTool('hufu_ui_poll', { _ui_token: uiToken, force: true });
+    assert.notEqual(poll.result.isError, true);
+    assert.equal(poll.result.structuredContent.mcp_drift.stale, false);
+    assert.notEqual(readMetaValue(dbPath, MARKER_KEY), null, '未漂移时后台同步必须照常补写账本');
+    await new Promise((r) => setTimeout(r, 3600));
+  } finally {
+    await client.close();
+  }
+  assert.equal(client.killedByTimeout, false, 'stdin 结束后进程必须自行退出，更新检查绝不挂起退出');
 });
