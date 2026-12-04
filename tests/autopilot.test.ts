@@ -12,6 +12,12 @@ import { isExternalAutopilotLive, syncInflight } from '../src/mcp-reconcile.ts';
 import { openCtx, probeIdentityOf, setCampaign, setKickPending, snapshot } from '../src/mcp-snapshot.ts';
 import { HufuStore } from '../src/store.ts';
 
+// 端到端用例跑的是打包产物 dist/hooks.mjs 与 dist/mcp-server.mjs；净室裁判工作树（基于 base 的 detached 检出）里没有 dist（被 gitignore），
+// 缺失时先按项目构建脚本自建一次（产物同样落在被忽略的 dist/），否则 spawn 直接 MODULE_NOT_FOUND。
+if (!fs.existsSync(path.join(process.cwd(), 'dist', 'hooks.mjs')) || !fs.existsSync(path.join(process.cwd(), 'dist', 'mcp-server.mjs'))) {
+  execFileSync(process.execPath, [path.join(process.cwd(), 'scripts', 'build.ts')], { stdio: 'ignore', shell: false, windowsHide: true });
+}
+
 const git = (cwd: string, args: string[]): string =>
   execFileSync('git', args, { cwd, encoding: 'utf8', shell: false, windowsHide: true }).trim();
 
