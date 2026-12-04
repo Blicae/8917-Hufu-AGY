@@ -27,7 +27,7 @@ flowchart LR
 
 ## 三层运行边界（core / sandbox-ui / agy-bridge）
 
-`0.2.16` 把运行边界从文档约定变成静态契约：`tests/arch-boundary.test.ts` 只扫 `src` 下全部 `.ts` 的真实运行时导入，正确区分 `import type`、全 `type` 具名导入与类型位置的 `typeof import(...)` 这三类编译期擦除边，再按四条规则验收。
+`0.2.16` 把运行边界从文档约定变成静态契约：`tests/arch-boundary.test.ts` 用 TypeScript 编译器 AST（不用正则）解析 `src` 下全部 `.ts` 的导入边，只把编译后仍然存在的边计入运行时闭包，正确区分 `import type`、全 `type` 具名导入与类型位置的 `typeof import(...)` 这三类编译期擦除边，再按四条规则验收。带插值的动态导入、`createRequire` / `getBuiltinModule` 这类无法静态证明的加载方式一律 fail-closed 判违规；注释与字符串里的导入文本不会被误判成边。
 
 | 层 | 职责 | 允许的依赖方向 |
 |---|---|---|
@@ -44,11 +44,11 @@ flowchart LR
 - 控制面业务（不含宿主协议胶水）：`mcp-submit.ts`、`mcp-cards.ts`、`mcp-reconcile.ts`、`mcp-snapshot.ts`、`mcp-bulletin.ts`、`snapshot-views.ts`、`mcp-drift.ts`、`tracker-sync.ts`、`mr-autopublish.ts`、`orca-telemetry.ts`；
 - 会话、交接与值守：`handoff.ts`、`session-health.ts`（W1 新拆）、`transcript-scan.ts`（W1 新拆）、`hooks-notify.ts`、`watch.ts`、`init-scaffold.ts`。
 
-**sandbox-ui** 由 `src/ui/panel.ts`（打包入口）、`panel-actions.ts`（W1 新拆）、`views.ts`、`views-board.ts`（W1 新拆）、`views-tabs.ts`、`panorama.ts`、`wizard.ts` 与 `panel.css` 组成。面板入口的运行时闭包恰好等于 `src/ui/**`：零 `node:*` 运行时导入、零 `require(`、零 `process.`；对服务端只有 `src/types.ts` 与 `src/mcp-bulletin.ts` 的纯类型导入；唯一裸包 `@modelcontextprotocol/ext-apps` 来自 devDependencies，与 `scripts/build.ts` 的 `platform: 'browser'` + `format: 'iife'` 单文件打包契约一致。
+**sandbox-ui** 由 `src/ui/panel.ts`（打包入口）、`panel-actions.ts`（W1 新拆）、`views.ts`、`views-board.ts`（W1 新拆）、`views-tabs.ts`、`panorama.ts`、`wizard.ts` 与 `panel.css` 组成。面板入口的运行时闭包恰好等于 `src/ui/**`：零 `node:*` 运行时导入，零 `require` / `createRequire` / `getBuiltinModule` / `process` 值引用（按 AST 值位置判定，注释与字符串不算）；对服务端只有 `src/types.ts` 与 `src/mcp-bulletin.ts` 的纯类型导入；唯一裸包 `@modelcontextprotocol/ext-apps` 来自 devDependencies，与 `scripts/build.ts` 的 `platform: 'browser'` + `format: 'iife'` 单文件打包契约一致。
 
 **agy-bridge** 只有三个薄接线入口：`mcp-server.ts`（MCP stdio 入口）、`hooks.ts`（`SessionStart` / `PreInvocation` / `Stop` 生命周期，以及 `watch` / `autopilot` / `init` / `doctor` 一次性命令）、`autopilot.ts`（无人值守驱动）。入口之间可以互相聚合（如 `mcp-server.ts` 拉起 `autopilot.ts`），但 core 永不反向导入这三者。
 
-远端执行面是 core 内部的第二道边界：从 `src/remote-worker.ts` 出发的传递运行时闭包零 `node:sqlite`、零 `src/store.ts`、零 `src/ui/**`、零 `src/mcp-*`，也不把 `src/` 之外的宿主脚本拖进远端包，因此远端仍只需 Node >= 20 的单文件 ESM。
+远端执行面是 core 内部的第二道边界：从 `src/remote-worker.ts` 出发的传递运行时闭包零 `node:sqlite` 运行时导入、零 `src/store.ts`、零 `src/ui/**`、零 `src/mcp-*`、零裸包（远端没有 `node_modules`），也不把 `src/` 之外的宿主脚本拖进远端包，因此远端仍只需 Node >= 20 的单文件 ESM。类型位置的 `node:sqlite`（`import type` / `typeof import`）编译后被擦除，不计入违规；无替换模板字面量的动态导入照样计入闭包，无法静态解析的动态导入与模块加载器绕行按 fail-closed 判违规。
 
 ### 为 `hufud` / `npx hufu` 预留的解耦面
 
@@ -108,7 +108,9 @@ flowchart LR
 3. `ensureColumn()` 只做 `ALTER TABLE ... ADD COLUMN`，列名与声明只来自本文件字面量（拒绝外部字符串），且不改 `schema_version`；`tickets.stream_id` 缺失时从既有 `tags_json` 幂等回填；
 4. 全部补列完成后才把 `meta.schema_version` 置为 `5`，而 `setMetaJson()` 对 `schema_version` 直接抛 `schema_version is immutable`。
 
-读写两侧都为跨版本共存留了余地：写入用 `bindCols()` 只绑定语句声明的列，`SELECT *` 读到的未来新增列不会传给旧语句（否则 `node:sqlite` 会抛 `Unknown named parameter`）；新增列与新增表对旧语句不可见，旧进程与回滚后的旧版本都能继续打开同一个库，无需删库重建。多战役扩展沿用同一策略增量落地，保持旧进程只读可用与回滚兼容。
+读写两侧都为跨版本共存留了余地：写入用 `bindCols()` 只绑定语句声明的列，`SELECT *` 读到的未来新增列不会传给旧语句（否则 `node:sqlite` 会抛 `Unknown named parameter`）；新增列与新增表对旧语句不可见，旧语句在新库上仍能跑，无需删库重建。
+
+**兼容范围与读写权限（已核实）**：`0.2.15`（发布提交 `e822761`）与当前 `0.2.16` 工作分支的 `src/store.ts` 逐字节一致（`git diff e822761 HEAD -- src/store.ts` 为空），且 `0.2.15` 已接受 `schema_version = 5`；因此「旧进程继续打开同一个库」只在这条 `0.2.15 → 0.2.16` 路径上核验过，更早版本不在本轮承诺内。这不是只读兼容：`HufuStore` 构造即 `new DatabaseSync(dbPath)` 并设置 WAL，构造体内进入 `BEGIN IMMEDIATE`，会幂等建表、按需 `ALTER TABLE ... ADD COLUMN`、回填 `tickets.stream_id`，并在事务末尾 `UPDATE meta SET value='5'`。所以旧进程或回滚后的版本打开同一个库**需要写权限**，不能把这份兼容表述成「数据库可按只读权限重新打开」。多战役扩展沿用同一策略增量落地。
 
 ### 审前净室与两轮封顶
 
