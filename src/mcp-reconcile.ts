@@ -4,7 +4,7 @@ import path from 'node:path';
 import { commandMarksFor, defaultProbePid, judgeMarkedLiveness, toObs, type PidMarkProbe } from './adapter.ts';
 import { closeGcBlocked, isDecommissionedHost, trackerMergedTicket } from './adapter-tracker.ts';
 import { readProcessCommand } from './runner-shared.ts';
-import { redactSecrets } from './hooks.ts';
+import { redactSecrets } from './env.ts';
 import type { HufuStore } from './store.ts';
 import { buildTicketSummaryLedger, classifyFailureKind, parseGitShortstat, type LedgerEntry } from './token-ledger.ts';
 import { appendLedgerOnce, dispatchLedgerEntry, ledgerMetaKey, readBackedLedgerMarkers } from './ledger-tiering.ts';

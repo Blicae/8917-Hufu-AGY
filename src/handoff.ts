@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { DEFAULT_HANDOFF, loadConfig } from './config.ts';
 import { redactSecrets } from './env.ts';
-import type { SessionHealth } from './hooks.ts';
+import type { SessionHealth } from './session-health.ts';
 import type { HandoffCompass, HandoffConfig, HandoffDiagnostic, HandoffSlotSummary, HufuConfig } from './types.ts';
 import { clipUtf8, inspectSafeFile, isInsideReal, resolveWorkspace } from './workspace.ts';
 

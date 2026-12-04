@@ -1,8 +1,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { redactInlineDiff, redactTicketForView } from './env.ts';
-import { redactSecrets } from './hooks.ts';
+import { redactInlineDiff, redactSecrets, redactTicketForView } from './env.ts';
 import { FACTS_FILE, openFailureScope, type BoardFacts } from './hooks-notify.ts';
 import type { Ctx, snapshot } from './mcp-snapshot.ts';
 import type { HufuStore } from './store.ts';
