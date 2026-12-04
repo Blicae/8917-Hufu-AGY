@@ -9,7 +9,8 @@ import { configSignature, isSha40, loadConfigWithSig, normalizeFamilyName, resol
 import { HufuStore, resolveDbPath } from './store.ts';
 import { HufuEngine } from './engine.ts';
 import { createAdapter } from './adapter.ts';
-import { inspectHandoff, readSessionHealth } from './hooks.ts';
+import { inspectHandoff } from './handoff.ts';
+import { readSessionHealth } from './session-health.ts';
 import { isInsideReal, normFsPath, normWtKey, pathHash, resolveWorkspace } from './workspace.ts';
 import { NOISE_LIST, REASON_CN, boardPresentation, bulletinOf, computeTodayWorkload, okRes, redactEvents, redactViewText, writeStateDocument } from './mcp-bulletin.ts';
 import { detectRepoTracker, syncBoundTrackerIssuesBestEffort, trackerProjectForAdapter } from './tracker-sync.ts';

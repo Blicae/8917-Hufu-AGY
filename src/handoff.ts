@@ -3,19 +3,16 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { DEFAULT_HANDOFF, loadConfig } from './config.ts';
 import { redactSecrets } from './env.ts';
-import type { SessionHealth } from './hooks.ts';
+import { readSessionHealth, type SessionHealth } from './session-health.ts';
 import type { HandoffCompass, HandoffConfig, HandoffDiagnostic, HandoffSlotSummary, HufuConfig } from './types.ts';
 import { clipUtf8, inspectSafeFile, isInsideReal, resolveWorkspace } from './workspace.ts';
 
 const H_NOTE = '\n…[已截断：HANDOFF.md 超过上限]';
 const H_OWNER = /^<!--\s*hufu-handoff:v=\d+\s+owner=([0-9a-f]{6,24})\s*-->$/i, SAFE_OWNER_RE = /^[0-9a-f]{6,24}$/i, H_SEC = /^##\s*([1-5])(?:[.\s、:]|$)/gm;
 type HealthReader = (cwd: string) => SessionHealth;
-let readHealth: HealthReader | undefined;
+let readHealth: HealthReader = readSessionHealth;
 export const bindSessionHealthReader = (read: HealthReader): void => { readHealth = read; };
-const sessionHealthOf = (cwd: string): SessionHealth => readHealth?.(cwd) ?? {
-  compactions: 0, reanchors: 0, transcript_bytes: 0, tx_bytes_since_compaction: 0, last_reanchor_at: null,
-  observed_compact_tokens: null, compact_threshold_source: 'default', context_level: 'ok', context_ceiling: 512000,
-};
+const sessionHealthOf = (cwd: string): SessionHealth => readHealth(cwd);
 type HandoffCursor = {
   pending_reanchor?: boolean; last_checkpoint_turn?: number; user_turns?: number; tx_bytes?: number; handoff_mtime_ms?: number;
   last_handoff_turn?: number; last_handoff_tx_bytes?: number; last_prompt_turn?: number; last_prompt_tx_bytes?: number; consecutive_unwritten?: number;
