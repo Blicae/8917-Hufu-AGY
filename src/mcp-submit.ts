@@ -9,7 +9,7 @@ import { isTrackerBinding, syncBoundTrackerIssuesBestEffort, syncPlanTracker } f
 import { assertSha40, isSha40, isStreamId, streamIdFromTags, type CampaignPlan, type CampaignStatus, type SessionPolicy, type TicketRecord, type TrackerSnapshot } from './types.ts';
 import { isInsideReal, isSelfPluginDir, normFsPath, resolveWorkspace } from './workspace.ts';
 import { type Ctx, DONE, admissionCfgFor, admissionFor, asObj, clearKickPending, isAutoMergeActive, ensureFreshHostHealth, errRes, getKickPending, isExternalAutopilotLive, maybeReloadConfig, okRes, presentTicket, redactWorkflowForView, setKickPending, setKickPendingDirect, strArr } from './mcp-snapshot.ts';
-import { BAD_BRANCH_RE, allowedFilesCollisionError, exceptionBudgetReached, explainAllowed, hasWaveCycle, parseSubmitSpec, submitWarnings } from './submit-validate.ts';
+import { BAD_BRANCH_RE, allowedFilesCollisionError, campaignMembers, exceptionBudgetReached, explainAllowed, hasWaveCycle, openTicketsOf, parseSubmitSpec, submitWarnings, writeCampaignTx } from './submit-validate.ts';
 export { submitWarnings };
 
 const submitRes = (data: unknown) => okRes(data, `【虎符 · 派单】\n${JSON.stringify(data)}`);
@@ -194,11 +194,6 @@ function schedulePacedKick(c: Ctx, ids: string[], paceMs: number): void {
 
 type SubmitKind = 'ticket' | 'wave';
 
-/** 归档前必须确认该战役下没有未终态（!DONE）票；否则列票号拒绝，绝不静默归档在飞战役。 */
-function openTicketsOf(store: HufuStore, campaignId: string): string[] {
-  return (store.db.prepare(`SELECT id,state FROM tickets WHERE campaign_id=? ORDER BY id`).all(campaignId) as Array<{ id: string; state: string }>)
-    .filter((row) => !DONE.has(row.state)).map((row) => row.id);
-}
 /**
  * 派单战役归属：显式 id 必须存在且仍 active；省略时单活跃战役自动归属，
  * 多活跃战役必须显式指定（否则报错），无活跃战役保持历史行为（不划入战役）。
@@ -546,6 +541,30 @@ export function setCampaign(c: Ctx, args: Record<string, any>, flag: { mutated: 
   if (args.sync_remote !== undefined && typeof args.sync_remote !== 'boolean') return errRes('invalid_sync_remote');
   const binding = plan?.tracker_binding;
   if (binding != null && !isTrackerBinding(binding)) return errRes('invalid_tracker_binding');
+  // —— 多战役写路径：先确认目标战役与请求有效，再谈远端 Milestone（绝不先建远端再报歧义）——
+  const cs = new CampaignStore(c.store, { cwd: c.cwd });
+  const CAMPAIGN_STATUSES: readonly CampaignStatus[] = ['active', 'completed', 'archived'];
+  const rawStatus = args.status === undefined || args.status === null ? undefined : String(args.status);
+  if (rawStatus !== undefined && !CAMPAIGN_STATUSES.includes(rawStatus as CampaignStatus)) return errRes(`invalid_campaign_status: ${rawStatus}`);
+  const wantStatus = rawStatus as CampaignStatus | undefined;
+  const trimmed = (v: unknown): string | undefined => typeof v === 'string' && v.trim() ? v.trim() : undefined;
+  const argCampaignId = trimmed(args.campaign_id), planCampaignId = trimmed(plan?.campaign_id);
+  if ((args.campaign_id !== undefined && args.campaign_id !== null && !argCampaignId) || (plan?.campaign_id !== undefined && plan.campaign_id !== null && !planCampaignId)) return errRes('invalid_campaign_id: expected a non-empty string');
+  const explicitId = argCampaignId ?? planCampaignId;
+  if (explicitId !== undefined && !isValidCampaignId(explicitId, cs.mainRoot)) return errRes(`invalid_campaign_id: ${explicitId}`);
+  const docText = typeof args.plan_markdown === 'string' ? args.plan_markdown : typeof plan?.doc_markdown === 'string' ? plan.doc_markdown : undefined;
+  const actives = cs.activeCampaigns();
+  const ambiguous = `ambiguous_campaign: 存在多个活跃战役（${actives.map((x) => x.id).join(', ')}），请显式传入 campaign_id`;
+  let targetId: string | undefined, docPath: string | undefined;
+  if (explicitId !== undefined) targetId = explicitId;
+  else if (actives.length > 1) {
+    // 多活跃战役下绝不隐式覆写：新计划、清空、状态流转与计划书都必须点名战役。
+    if (plan !== undefined || wantStatus !== undefined || docText !== undefined) return errRes(ambiguous);
+  } else if (actives.length === 1) {
+    if (wantStatus !== undefined || docText !== undefined) targetId = actives[0]!.id;
+  } else if (wantStatus !== undefined || docText !== undefined) {
+    return errRes('unknown_campaign: 首次立项请显式传入 campaign_id');
+  }
   let binding_prompt_hint: string | undefined;
   if (plan) {
     maybeReloadConfig(c);
@@ -557,47 +576,29 @@ export function setCampaign(c: Ctx, args: Record<string, any>, flag: { mutated: 
       binding_prompt_hint = `检测到远端仓库 ${detected.kind}:${detected.project}，开跑前请向用户显性确认绑定模式（bound_plan / bound_mr / local_only）`;
     }
   }
-  // —— 多战役写路径：显式 campaign_id / status / plan_markdown 走 campaign-store（保留其他活跃战役），其余保持旧入口兼容 ——
-  const cs = new CampaignStore(c.store, { cwd: c.cwd });
-  const CAMPAIGN_STATUSES: readonly CampaignStatus[] = ['active', 'completed', 'archived'];
-  const rawStatus = args.status === undefined || args.status === null ? undefined : String(args.status);
-  if (rawStatus !== undefined && !CAMPAIGN_STATUSES.includes(rawStatus as CampaignStatus)) return errRes(`invalid_campaign_status: ${rawStatus}`);
-  const wantStatus = rawStatus as CampaignStatus | undefined;
-  const trimmed = (v: unknown): string | undefined => typeof v === 'string' && v.trim() ? v.trim() : undefined;
-  const argCampaignId = trimmed(args.campaign_id), planCampaignId = trimmed(plan?.campaign_id);
-  if ((args.campaign_id !== undefined && args.campaign_id !== null && !argCampaignId) || (plan?.campaign_id !== undefined && plan.campaign_id !== null && !planCampaignId)) return errRes('invalid_campaign_id: expected a non-empty string');
-  const explicitId = argCampaignId ?? planCampaignId;
-  const docText = typeof args.plan_markdown === 'string' ? args.plan_markdown : typeof plan?.doc_markdown === 'string' ? plan.doc_markdown : undefined;
-  const actives = cs.activeCampaigns();
-  const ambiguous = `ambiguous_campaign: 存在多个活跃战役（${actives.map((x) => x.id).join(', ')}），请显式传入 campaign_id`;
-  let targetId: string | undefined, docPath: string | undefined;
-  if (explicitId !== undefined) {
-    if (!isValidCampaignId(explicitId, cs.mainRoot)) return errRes(`invalid_campaign_id: ${explicitId}`);
-    targetId = explicitId;
-  } else if (actives.length > 1) {
-    // 多活跃战役下绝不隐式覆写：新计划、状态流转与计划书都必须点名战役。
-    if (plan !== undefined && plan !== null) return errRes(ambiguous);
-    if (wantStatus !== undefined || docText !== undefined) return errRes(ambiguous);
-  } else if (actives.length === 1) {
-    if (wantStatus !== undefined || docText !== undefined) targetId = actives[0]!.id;
-  } else if (wantStatus !== undefined || docText !== undefined) {
-    return errRes('unknown_campaign: 首次立项请显式传入 campaign_id');
-  }
   if (targetId === undefined) {
-    if (plan !== undefined) c.store.setMetaJson('campaign_plan', plan);
+    // 旧入口桥接：清空计划书会归档主活跃战役，必须与未终态票校验同事务。
+    const legacyErr = c.store.tx(() => {
+      const primary = plan === null ? c.store.primaryActiveCampaignRow() : undefined;
+      if (primary) {
+        const pid = String(primary.id), open = openTicketsOf(c.store, pid);
+        if (open.length) return `campaign_has_open_tickets: ${pid} 仍有未终态票（${open.join(', ')}），不能归档`;
+      }
+      if (plan !== undefined) c.store.setMetaJson('campaign_plan', plan);
+      return '';
+    });
+    if (legacyErr) return errRes(legacyErr);
   } else {
     const status: CampaignStatus = plan === null ? 'archived' : (wantStatus ?? 'active');
-    if (status === 'archived') {
-      const open = openTicketsOf(c.store, targetId);
-      if (open.length) return errRes(`campaign_has_open_tickets: ${targetId} 仍有未终态票（${open.join(', ')}），不能归档`);
-    }
-    const prev = cs.getCampaign(targetId);
-    if (plan === undefined && !prev) return errRes(`unknown_campaign: ${targetId}`);
+    if ((plan === undefined || plan === null) && !cs.getCampaign(targetId)) return errRes(`unknown_campaign: ${targetId}`);
     if (docText !== undefined) docPath = cs.writePlanDoc(targetId, docText);
-    try { cs.upsertCampaign({ id: targetId, plan: plan ? plan as unknown as CampaignPlan : (prev?.plan ?? { goal: '' }), status, ...(docPath ? { doc_path: docPath } : {}) }); }
-    catch (e) { if (docPath) { try { fs.rmSync(docPath, { force: true }); } catch {} } return errRes((e as Error).message); }
+    const writeErr = writeCampaignTx(c, { id: targetId, plan: plan ?? undefined, status, docPath });
+    if (writeErr) { if (docPath) { try { fs.rmSync(docPath, { force: true }); } catch {} } return errRes(writeErr); }
   }
-  if (args.sync_remote === true && plan?.tracker_binding) syncBoundTrackerIssuesBestEffort(c.store, c.cwd, c.cfg, 'upsert');
+  if (args.sync_remote === true && plan?.tracker_binding) {
+    const syncId = targetId ?? String(c.store.primaryActiveCampaignRow()?.id ?? '');
+    if (syncId) syncBoundTrackerIssuesBestEffort(c.store, c.cwd, c.cfg, 'upsert', campaignMembers(c.store, syncId));
+  }
   if (release !== undefined) c.store.setMetaJson('release_state', release);
   if (policy !== undefined) { c.store.setMetaJson(`session_policy:${c.sessionId}`, policy); c.store.setMetaJson('session_policy:active', policy); }
   if (args.enabled_skills !== undefined) {

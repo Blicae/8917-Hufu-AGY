@@ -1,20 +1,22 @@
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test, { type TestContext } from 'node:test';
 import { CampaignStore } from '../src/campaign-store.ts';
-import { openCtx } from '../src/mcp-snapshot.ts';
+import { openCtx, snapshot, writeStateMd } from '../src/mcp-snapshot.ts';
 import { runSubmitTicket, runSubmitWave, setCampaign } from '../src/mcp-submit.ts';
-import { assertSha40, type TicketRecord } from '../src/types.ts';
+import { HufuStore } from '../src/store.ts';
+import * as trackerSync from '../src/tracker-sync.ts';
+import { assertSha40, type CampaignPlan, type DetectedTracker, type HufuConfig, type TicketRecord } from '../src/types.ts';
 
 type Res = { isError?: boolean; content: Array<{ text?: string }> };
 const text = (res: unknown): string => String((res as Res).content?.[0]?.text ?? '');
 const isErr = (res: unknown): boolean => (res as Res).isError === true;
 
 /** 真实 git 仓库 + 隔离配置：派单路径走真实 store / adapter，worktree 落点固定在夹具目录内。 */
-function repoFixture(t: TestContext) {
+function repoFixture(t: TestContext, opts: { userConfig?: Record<string, unknown>; keepEnv?: boolean; origin?: string } = {}) {
   const repo = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'hufu-mcamp-')));
   const git = (...args: string[]) => {
     const run = spawnSync('git', ['-c', 'commit.gpgsign=false', '-c', 'core.hooksPath=', ...args], { cwd: repo, encoding: 'utf8', shell: false, windowsHide: true });
@@ -27,20 +29,20 @@ function repoFixture(t: TestContext) {
   fs.writeFileSync(path.join(repo, 'README.md'), 'base\n');
   git('add', '-A');
   git('commit', '-m', 'base');
+  if (opts.origin) git('remote', 'add', 'origin', opts.origin);
   const base_sha = assertSha40(git('rev-parse', 'HEAD'), 'fixture commit');
   fs.mkdirSync(path.join(repo, '.hufu'));
   fs.writeFileSync(path.join(repo, '.hufu', 'config.json'), JSON.stringify({ tracker: { kind: 'local' } }));
   const saved = { HUFU_USER_CONFIG: process.env.HUFU_USER_CONFIG, HUFU_DB_PATH: process.env.HUFU_DB_PATH };
-  process.env.HUFU_USER_CONFIG = path.join(repo, 'no-user-config.json');
+  const restoreEnv = () => { for (const [key, value] of Object.entries(saved)) { if (value === undefined) delete process.env[key]; else process.env[key] = value; } };
+  const userFile = path.join(repo, 'user-config.json');
+  if (opts.userConfig) fs.writeFileSync(userFile, JSON.stringify(opts.userConfig));
+  process.env.HUFU_USER_CONFIG = opts.userConfig ? userFile : path.join(repo, 'no-user-config.json');
   delete process.env.HUFU_DB_PATH;
   let ctx: ReturnType<typeof openCtx>;
   try { ctx = openCtx(repo, ''); }
-  finally {
-    for (const [key, value] of Object.entries(saved)) {
-      if (value === undefined) delete process.env[key];
-      else process.env[key] = value;
-    }
-  }
+  finally { if (!opts.keepEnv) restoreEnv(); }
+  t.after(() => { if (opts.keepEnv) restoreEnv(); });
   t.after(() => {
     try { ctx.store.db.close(); } catch { /* 已关闭 */ }
     fs.rmSync(repo, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
@@ -198,4 +200,218 @@ test('建树后的最终 persist 事务重验：并发归档与并发写集碰�
   assert.match(text(collide), /^allowed_files_collision: T-RACE-2 x T-INTRUDER /);
   assert.equal(ctx.store.getTicket('T-RACE-2'), undefined, '最终事务内的写集重验必须拦住并发撞车');
   assert.equal(ctx.store.getTicket('T-INTRUDER')?.campaign_id, 'camp-a');
+});
+
+test('同战役存量票同样进写集判定：单票与批票都拒，依赖豁免与终态放行不变', async (t) => {
+  const { ctx, item } = repoFixture(t);
+  const flag = { mutated: false };
+  setCampaign(ctx, { campaign_id: 'camp-a', plan: { goal: 'A' } }, flag);
+  const first = await runSubmitTicket(ctx, { ...item('T-S1', { campaign_id: 'camp-a', allowed_files: ['src/a.ts'] }) }, flag);
+  assert.equal(isErr(first), false, text(first));
+
+  const single = await runSubmitTicket(ctx, { ...item('T-S2', { campaign_id: 'camp-a', allowed_files: ['src/a.ts'] }) }, flag);
+  assert.match(text(single), /^allowed_files_collision: T-S2 x T-S1 \[src\/a\.ts\]$/);
+  assert.equal(ctx.store.getTicket('T-S2'), undefined, '被拒的票绝不落库');
+
+  const wave = await runSubmitWave(ctx, { kick: false, campaign_id: 'camp-a', tickets: [item('T-S3', { allowed_files: ['src/**'] }), item('T-S4', { allowed_files: ['docs/x.md'] })] }, flag);
+  assert.match(text(wave), /^allowed_files_collision: T-S3 x T-S1 /);
+  assert.equal(ctx.store.getTicket('T-S3'), undefined);
+  assert.equal(ctx.store.getTicket('T-S4'), undefined, '整批原子拒绝');
+
+  const dep = await runSubmitTicket(ctx, { ...item('T-S5', { campaign_id: 'camp-a', depends_on: ['T-S1'], allowed_files: ['src/a.ts'] }) }, flag);
+  assert.equal(isErr(dep), false, `传递 depends_on 依赖豁免必须保留: ${text(dep)}`);
+  const empty = await runSubmitTicket(ctx, { ...item('T-S6', { campaign_id: 'camp-a' }) }, flag);
+  assert.equal(isErr(empty), false, `同战役空写集契约不破: ${text(empty)}`);
+
+  ctx.store.saveTicket({ ...ctx.store.getTicket('T-S1')!, state: 'merged' });
+  const stillBlocked = await runSubmitTicket(ctx, { ...item('T-S7', { campaign_id: 'camp-a', allowed_files: ['src/a.ts'] }) }, flag);
+  assert.match(text(stillBlocked), /^allowed_files_collision: T-S7 x T-S5 /, '终态票不再参与判定，仍在飞的同战役票照拦');
+  ctx.store.saveTicket({ ...ctx.store.getTicket('T-S5')!, state: 'merged' });
+  const freed = await runSubmitTicket(ctx, { ...item('T-S8', { campaign_id: 'camp-a', allowed_files: ['src/a.ts'] }) }, flag);
+  assert.equal(isErr(freed), false, `全部终态后放行: ${text(freed)}`);
+});
+
+test('所有归档入口都在状态写入的同一事务内校验最终成员：旧槽清空、显式归档与 ticket_ids 绑定都拦在飞票', async (t) => {
+  const { ctx, item, record, campaigns } = repoFixture(t);
+  const flag = { mutated: false };
+  setCampaign(ctx, { campaign_id: 'camp-a', plan: { goal: 'A' } }, flag);
+  const open = await runSubmitTicket(ctx, { ...item('T-KEEP', { campaign_id: 'camp-a', allowed_files: ['src/a.ts'] }) }, flag);
+  assert.equal(isErr(open), false, text(open));
+  ctx.store.putTicket(record('T-LOOSE'));
+
+  const legacyClear = setCampaign(ctx, { plan: null }, flag);
+  assert.match(text(legacyClear), /^campaign_has_open_tickets: camp-a 仍有未终态票（T-KEEP），不能归档$/);
+  const explicitClear = setCampaign(ctx, { campaign_id: 'camp-a', plan: null }, flag);
+  assert.match(text(explicitClear), /^campaign_has_open_tickets: camp-a 仍有未终态票（T-KEEP），不能归档$/);
+  const bindArchive = setCampaign(ctx, { campaign_id: 'camp-a', status: 'archived', plan: { goal: 'A', ticket_ids: ['T-LOOSE'] } }, flag);
+  assert.match(text(bindArchive), /^campaign_has_open_tickets: camp-a 仍有未终态票（T-KEEP, T-LOOSE），不能归档$/);
+  assert.equal(ctx.store.getTicket('T-LOOSE')?.campaign_id, null, '被拒的归档绝不能留下票绑定');
+  assert.equal(campaigns.getCampaign('camp-a')?.status, 'active', '被拒的归档绝不能改状态');
+
+  ctx.store.saveTicket({ ...ctx.store.getTicket('T-KEEP')!, state: 'merged' });
+  ctx.store.saveTicket({ ...ctx.store.getTicket('T-LOOSE')!, state: 'merged' });
+  const archived = setCampaign(ctx, { campaign_id: 'camp-a', status: 'archived', plan: { goal: 'A', ticket_ids: ['T-LOOSE'] } }, flag);
+  assert.equal(isErr(archived), false, text(archived));
+  assert.equal(campaigns.getCampaign('camp-a')?.status, 'archived');
+  assert.equal(ctx.store.getTicket('T-LOOSE')?.campaign_id, 'camp-a', '通过的归档才落最终成员');
+});
+
+const FAKE_API = `const fs = require('node:fs');
+const args = process.argv.slice(2);
+fs.appendFileSync(process.env.HUFU_FAKE_CLI_LOG, args.join(' ') + '\\n');
+const post = args.includes('POST');
+process.stdout.write(args.some((a) => a.includes('/milestones')) ? (post ? '{"title":"M","number":7,"html_url":"https://example.com/milestone/7"}' : '[[]]') : (post ? '{"number":11,"state":"open"}' : '[]'));
+`;
+const FAKE_LABEL = `require('node:fs').appendFileSync(process.env.HUFU_FAKE_CLI_LOG, process.argv.slice(2).join(' ') + '\\n');
+`;
+
+test('sync_remote 只同步目标战役自己的票，且歧义检查先于任何远端写', (t) => {
+  const { ctx, repo, record, campaigns } = repoFixture(t, { userConfig: { tracker: { kind: 'github', project: 'example/Hufu', cli: process.execPath } }, keepEnv: true });
+  const log = path.join(repo, 'fake-cli.log');
+  const savedLog = process.env.HUFU_FAKE_CLI_LOG;
+  process.env.HUFU_FAKE_CLI_LOG = log;
+  t.after(() => { if (savedLog === undefined) delete process.env.HUFU_FAKE_CLI_LOG; else process.env.HUFU_FAKE_CLI_LOG = savedLog; });
+  fs.writeFileSync(path.join(repo, 'api'), FAKE_API);
+  fs.writeFileSync(path.join(repo, 'label'), FAKE_LABEL);
+  const flag = { mutated: false };
+  const remotePlan = { goal: 'A', milestone: 'M7', tracker_binding: { mode: 'bound_plan' as const, kind: 'github' as const, project: 'example/Hufu' } };
+  campaigns.upsertCampaign({ id: 'camp-b', plan: { goal: 'B', tracker_binding: { mode: 'bound_plan', kind: 'github', project: 'example/Hufu', milestone_number: 9 } }, status: 'active' });
+  ctx.store.putTicket(record('T-B', { campaign_id: 'camp-b' }));
+  ctx.store.putTicket(record('T-A', { campaign_id: 'camp-a' }));
+
+  const bound = setCampaign(ctx, { campaign_id: 'camp-a', plan: remotePlan, sync_remote: true }, flag);
+  assert.equal(isErr(bound), false, text(bound));
+  const calls = fs.readFileSync(log, 'utf8').split('\n').filter(Boolean);
+  assert.ok(calls.some((line) => line.includes('milestone=7') && line.includes('[T-A]')), `目标战役自己的票必须同步: ${calls.join(' | ')}`);
+  assert.equal(calls.some((line) => line.includes('milestone=9') || line.includes('[T-B]')), false, `绝不能碰别的战役的 Milestone 与票: ${calls.join(' | ')}`);
+
+  const mark = calls.length;
+  const ambiguous = setCampaign(ctx, { plan: { ...remotePlan, goal: 'C' }, sync_remote: true }, flag);
+  assert.match(text(ambiguous), /^ambiguous_campaign: /);
+  assert.equal(fs.readFileSync(log, 'utf8').split('\n').filter(Boolean).length, mark, '歧义必须先于任何远端 Milestone / Issue 写入');
+});
+
+type CliCall = [file: string, args: string[]];
+const trackerCfg = (tracker: Partial<HufuConfig['tracker']> = {}): HufuConfig => ({ tracker: { kind: 'auto', cli: 'auto', project: '', target_branch: 'main', ...tracker } } as HufuConfig);
+function cliFixture(steps: Array<[CliCall, string | Error]>) {
+  const exec = (file: string, args: string[], options: { shell: boolean; windowsHide: boolean; timeout: number }) => {
+    assert.equal(options.shell, false);
+    assert.equal(options.windowsHide, true);
+    if (args[0] === '--version') assert.equal(options.timeout, 4000);
+    const step = steps.shift();
+    assert.ok(step, `unexpected command: ${file} ${args.join(' ')}`);
+    assert.deepEqual([file, args], step[0]);
+    if (step[1] instanceof Error) throw step[1];
+    return step[1];
+  };
+  return { exec, done: () => assert.deepEqual(steps, []) };
+}
+const github: DetectedTracker = { kind: 'github', project: 'example/Hufu', cli: 'gh', cli_ready: true };
+const boundPlan: CampaignPlan = { campaign_id: 'C1', goal: 'Ship C1', streams: [{ id: 'core', label: 'Core' }], tracker_binding: { mode: 'bound_plan' } };
+function trackerTicket(id: string, state: TicketRecord['state'], extra: Partial<TicketRecord> = {}): TicketRecord {
+  return {
+    id, state, title: 'Ship change', revision: 1, host: 'local', worktree: 'fixture-worktree', branch: `hufu/${id}`,
+    target_branch: 'main', base_sha: 'b'.repeat(40), head_sha: 'a'.repeat(40), reviewed_sha: 'a'.repeat(40), author_family: 'coder',
+    mr_iid: null, mr_url: null, start_fails: 0, review_fails: 0, hops: 1, pending_input_json: '[]',
+    updated_at: '2026-01-01T00:00:00Z', ...extra,
+  };
+}
+
+test('bound Issue observations avoid repeated CLI calls for open and closed tickets', (t) => {
+  const store = new HufuStore(':memory:');
+  t.after(() => store.db.close());
+  const binding = { mode: 'bound_plan', kind: 'github', project: github.project, milestone_number: 7 };
+  store.setMetaJson('campaign_plan', { ...boundPlan, tracker_binding: binding });
+  const cfg = trackerCfg({ kind: 'github', project: github.project });
+  const endpoint = 'repos/example/Hufu/issues';
+  const origin: CliCall = ['git', ['-C', '/gh', 'remote', 'get-url', 'origin']];
+  const list: CliCall = ['gh', ['api', `${endpoint}?milestone=7&state=all&per_page=100`, '--paginate', '--slurp', '--hostname', 'github.com']];
+  const { exec, done } = cliFixture([
+    [['gh', ['--version']], 'gh version 2.105.0\n'],
+    [origin, 'https://github.com/example/Hufu.git\n'],
+    [list, '[[{"title":"[T-1] Ship change","number":5,"state":"open"}]]'],
+    [origin, 'https://github.com/example/Hufu.git\n'],
+    [list, '[[{"title":"[T-1] Ship change","number":5,"state":"open"}]]'],
+    [['gh', ['api', '-X', 'PATCH', `${endpoint}/5`, '-f', 'state=closed', '--hostname', 'github.com']], '{"number":5,"state":"closed"}'],
+  ]);
+  let calls = 0;
+  const outsideTx: typeof exec = (file, args, opts) => {
+    calls++;
+    assert.equal(store.db.isTransaction, false);
+    return exec(file, args, opts);
+  };
+  // 票必须先划入战役：未划入战役的票没有自己的绑定，绝不借用别的战役的 Milestone。
+  const row = trackerTicket('T-1', 'queued', { campaign_id: 'C1' });
+  store.putTicket(row);
+  trackerSync.syncBoundTrackerIssuesBestEffort(store, '/gh', cfg, 'upsert', undefined, outsideTx);
+  trackerSync.syncBoundTrackerIssuesBestEffort(store, '/gh', cfg, 'upsert', undefined, outsideTx);
+  assert.equal(calls, 3);
+  store.saveTicket({ ...row, state: 'merged' });
+  trackerSync.syncBoundTrackerIssuesBestEffort(store, '/gh', cfg, 'close_merged', undefined, outsideTx);
+  trackerSync.syncBoundTrackerIssuesBestEffort(store, '/gh', cfg, 'close_merged', undefined, outsideTx);
+  assert.equal(calls, 6);
+  assert.deepEqual(store.getMetaJson('tracker_issue_sync:github:example/Hufu:7'), { 'T-1': 'closed' });
+  done();
+});
+
+test('issue sync stays inside each campaign own milestone: no cross-campaign writes and no full-store fallback', (t) => {
+  const store = new HufuStore(':memory:');
+  t.after(() => store.db.close());
+  const cfg = trackerCfg({ kind: 'github', project: github.project });
+  const bind = (id: string, milestone: number | null) => ({ campaign_id: id, goal: id, ...(milestone === null ? {} : { tracker_binding: { mode: 'bound_plan' as const, kind: 'github' as const, project: github.project, milestone_number: milestone } }) });
+  store.setMetaJson('campaign_plan', bind('C-A', 7));
+  store.setMetaJson('campaign_plan', bind('C-B', 9));
+  store.setMetaJson('campaign_plan', bind('C-LOCAL', null));
+  for (const [id, cid] of [['T-A', 'C-A'], ['T-B', 'C-B'], ['T-LOCAL', 'C-LOCAL'], ['T-LOOSE', undefined]] as const) store.putTicket(trackerTicket(id, 'queued', cid ? { campaign_id: cid } : {}));
+  const calls: string[] = [];
+  const exec = ((file: string, args: string[]) => {
+    calls.push(`${file} ${args.join(' ')}`);
+    if (args[0] === '--version') return 'gh version 2.105.0\n';
+    if (file === 'git') return 'https://github.com/example/Hufu.git\n';
+    return args.includes('POST') ? '{"number":11,"state":"open"}' : '[]';
+  }) as unknown as typeof execFileSync;
+  trackerSync.syncBoundTrackerIssuesBestEffort(store, '/gh', cfg, 'upsert', undefined, exec);
+  const posts = calls.filter((c) => c.includes('POST'));
+  assert.equal(posts.length, 2, `每个绑定战役只建自己的 Issue: ${posts.join(' | ')}`);
+  assert.ok(posts.some((c) => c.includes('milestone=7') && c.includes('[T-A]')), posts.join(' | '));
+  assert.ok(posts.some((c) => c.includes('milestone=9') && c.includes('[T-B]')), posts.join(' | '));
+  for (const stray of ['T-LOOSE', 'T-LOCAL']) assert.equal(calls.some((c) => c.includes(stray)), false, `${stray} 不得被写进任何 Milestone`);
+  const mark = calls.length;
+  trackerSync.syncBoundTrackerIssuesBestEffort(store, '/gh', cfg, 'upsert', [], exec);
+  assert.equal(calls.length, mark, '空成员列表必须零次远端写');
+  store.putTicket(trackerTicket('T-A2', 'queued', { campaign_id: 'C-A' }));
+  trackerSync.syncBoundTrackerIssuesBestEffort(store, '/gh', cfg, 'upsert', [store.getTicket('T-A2')!], exec);
+  const fresh = calls.slice(mark);
+  assert.ok(fresh.some((c) => c.includes('POST') && c.includes('milestone=7') && c.includes('[T-A2]')), fresh.join(' | '));
+  assert.equal(fresh.some((c) => c.includes('milestone=9') || c.includes('T-B')), false, 'A 战役的票绝不能写进 B 战役的 Milestone');
+});
+
+test('campaign prompts for remote binding and still uses local merge semantics', (t) => {
+  const { ctx, repo } = repoFixture(t, { userConfig: { tracker: { kind: 'local' } }, keepEnv: true, origin: 'https://github.com/example/Hufu.git' });
+  const git = (...args: string[]) => {
+    const run = spawnSync('git', ['-c', 'commit.gpgsign=false', '-c', 'core.hooksPath=', ...args], { cwd: repo, encoding: 'utf8', shell: false, windowsHide: true });
+    assert.equal(run.status, 0, `${args.join(' ')}: ${run.stderr}`);
+  };
+  const flag = { mutated: false };
+  const data = JSON.parse(setCampaign(ctx, { plan: { goal: 'Ship C1' } }, flag).content[0]!.text);
+  assert.equal(data.binding_prompt_hint, '检测到远端仓库 github:example/Hufu，开跑前请向用户显性确认绑定模式（bound_plan / bound_mr / local_only）');
+  const board = snapshot(ctx);
+  assert.equal(board.detected_tracker.kind, 'github');
+  assert.equal(ctx.project, 'example/Hufu');
+  assert.equal(board.tracker_kind, 'local');
+  assert.deepEqual(board.today_workload, { merged_tickets: 0, dispatches: 0, input_tokens: 0, output_tokens: 0 });
+  const invalid = setCampaign(ctx, { plan: { ...boundPlan, tracker_binding: { mode: 'other' } }, sync_remote: true }, { mutated: false });
+  assert.equal(invalid.content[0]!.text, 'invalid_tracker_binding');
+  const mismatch = setCampaign(ctx, { plan: { ...boundPlan, tracker_binding: { mode: 'bound_plan', kind: 'gitlab' } }, sync_remote: true }, { mutated: false });
+  assert.equal(mismatch.content[0]!.text, 'tracker_binding_target_mismatch');
+  assert.deepEqual(ctx.store.getMetaJson('campaign_plan'), { goal: 'Ship C1' });
+  const local = setCampaign(ctx, { plan: { ...boundPlan, tracker_binding: { mode: 'local_only' } }, sync_remote: true }, flag);
+  assert.equal(JSON.parse(local.content[0]!.text).binding_prompt_hint, undefined);
+  assert.equal(flag.mutated, true);
+  writeStateMd(ctx);
+  assert.match(fs.readFileSync(path.join(repo, '.hufu', 'STATE.md'), 'utf8'), /- 远端绑定: local_only/);
+  git('remote', 'set-url', 'origin', '../local.git');
+  const fallback = setCampaign(ctx, { plan: boundPlan, sync_remote: true }, flag);
+  assert.equal(JSON.parse(fallback.content[0]!.text).plan.tracker_binding.mode, 'local_only');
+  assert.equal(ctx.store.getMetaJson<CampaignPlan>('campaign_plan')?.tracker_binding?.kind, 'local');
 });

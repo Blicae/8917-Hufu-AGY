@@ -50,11 +50,13 @@ const driftNoticeText = (info: McpDriftInfo): string => `⚠️ MCP 版本漂移
 
 /** 只读透传本地更新缓存：0ms 同步读盘，绝不在看板轮询路径上发起任何网络请求。 */
 const updateInfoOf = () => buildUpdateInfo(SERVER_VERSION, readUpdateCache(resolveUpdateCachePath()));
+/** 漂移门禁一律读最新磁盘状态：5s 缓存会把「启动后立刻发生的入口脚本重建」掩盖在启动那次检查里。 */
+const freshDrift = () => detectMcpDrift({ cache_ms: 0 });
 /**
  * 漂移期后台逃逸堵洞：除 HUFU_ALLOW_STALE_MCP=1 显式放行外，漂移时一律不跑 syncInflight，
  * 后台派发 / 合入 / 远端写全部停摆，只读看板继续可用。
  */
-export function driftBlocksBackground(info: McpDriftInfo = detectMcpDrift()): boolean {
+export function driftBlocksBackground(info: McpDriftInfo = freshDrift()): boolean {
   return info.stale && process.env.HUFU_ALLOW_STALE_MCP !== '1';
 }
 
@@ -163,7 +165,8 @@ async function main(): Promise<void> {
         next = guardRepoDispatch(openCtx(norm, uiToken));
         ctxPool.set(norm, next);
         idToRoot.set(pathHash(norm), norm);
-        if (process.env.HUFU_SKIP_BOOT_RECONCILE !== '1' && !next.managedTicketWorktree && !isSelfPluginDir(norm) && !isExternalAutopilotLive(next.store) && !isDispatchFrozen(next.store)) {
+        // 漂移期首开工作区也必须零写入：boot reconcile 与 STATE.md 一律跳过，只读看板照常可用。
+        if (process.env.HUFU_SKIP_BOOT_RECONCILE !== '1' && !driftBlocksBackground() && !next.managedTicketWorktree && !isSelfPluginDir(norm) && !isExternalAutopilotLive(next.store) && !isDispatchFrozen(next.store)) {
           enter(next);
           try { await next.engine.reconcileOnBoot(); writeStateMd(next); } catch (e) { process.stderr.write(`[hufu] boot reconcile err: ${(e as Error).message}\n`); } finally { leave(next); }
         }
@@ -251,7 +254,7 @@ async function main(): Promise<void> {
     if (hits.length > 1) throw new Error('ambiguous_workspace: multiple active workspaces contain this card_id; pass cwd explicitly');
     return hits[0];
   };
-  if (process.env.HUFU_SKIP_BOOT_RECONCILE !== '1' && !holder.cur.managedTicketWorktree && !isSelfPluginDir(holder.cur.cwd) && !isExternalAutopilotLive(holder.cur.store) && !isDispatchFrozen(holder.cur.store)) {
+  if (process.env.HUFU_SKIP_BOOT_RECONCILE !== '1' && !driftBlocksBackground() && !holder.cur.managedTicketWorktree && !isSelfPluginDir(holder.cur.cwd) && !isExternalAutopilotLive(holder.cur.store) && !isDispatchFrozen(holder.cur.store)) {
     const c0 = enter(holder.cur);
     try { await c0.engine.reconcileOnBoot(); writeStateMd(c0); } catch (e) { process.stderr.write(`[hufu] boot reconcile err: ${(e as Error).message}\n`); } finally { leave(c0); }
   }
@@ -286,7 +289,7 @@ async function main(): Promise<void> {
       }
     }
     // 三方漂移自检：变更类工具在漂移期间刹车，只读工具继续放行。
-    const drift = detectMcpDrift();
+    const drift = freshDrift();
     const driftBlock = mcpDriftGate(name, drift);
     if (driftBlock) return { isError: true, content: [{ type: 'text', text: driftBlock }], structuredContent: { error: 'reload_required', mcp_drift: drift } };
     let bound: Ctx | undefined;

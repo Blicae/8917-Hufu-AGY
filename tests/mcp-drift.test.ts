@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { pathToFileURL } from 'node:url';
 import test from 'node:test';
 import { detectMcpDrift, MCP_WRITE_TOOLS, mcpDriftGate, mcpDriftReloadText } from '../src/mcp-drift.ts';
 import { SERVER_VERSION } from '../src/mcp-snapshot.ts';
@@ -284,7 +285,7 @@ class McpTestClient {
 }
 
 /** 在隔离目录里复制一份插件源码并拉起常驻 MCP 进程，再模拟磁盘侧升级。 */
-async function startResidentServer(mutate: (dir: string) => void, cwdOverride?: string): Promise<{ client: McpTestClient; dir: string }> {
+async function startResidentServer(mutate: (dir: string) => void, cwdOverride?: string): Promise<{ client: McpTestClient; dir: string; dbPath: string }> {
   const dir = tmpDir('hufu-drift-e2e-');
   fs.cpSync(path.join(repoRoot, 'src'), path.join(dir, 'src'), { recursive: true, preserveTimestamps: true });
   fs.writeFileSync(path.join(dir, 'package.json'), JSON.stringify({ name: 'hufu-agy', version: '9.9.9' }, null, 2));
@@ -303,7 +304,7 @@ async function startResidentServer(mutate: (dir: string) => void, cwdOverride?: 
   const client = new McpTestClient(path.join(dir, 'src', 'mcp-server.ts'), cwdOverride ?? dir, env);
   await client.request('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'hufu-drift-test', version: '1.0.0' } });
   mutate(dir);
-  return { client, dir };
+  return { client, dir, dbPath: path.join(dbDir, 'hufu.sqlite') };
 }
 
 test('mcp drift: resident MCP server brakes write tools after an on-disk upgrade but still serves the read-only board', async () => {
@@ -375,7 +376,7 @@ function readMetaValue(dbPath: string, key: string): string | null {
 }
 
 /** 绑定真实工作区并预置一张已合入票：syncInflight 一旦跑起来就会补写账本标记（可观测副作用）。 */
-async function startBoundServer(mutate: (dir: string) => void): Promise<{ client: McpTestClient; dbPath: string }> {
+async function startBoundServer(mutate: (dir: string) => void, opts: { preSpawn?: (dir: string) => void; bootReconcile?: boolean } = {}): Promise<{ client: McpTestClient; dbPath: string; repo: string }> {
   const dir = tmpDir('hufu-drift-bound-');
   const repo = path.join(dir, 'repo');
   fs.mkdirSync(repo, { recursive: true });
@@ -406,19 +407,20 @@ async function startBoundServer(mutate: (dir: string) => void): Promise<{ client
   fs.writeFileSync(path.join(dir, 'package.json'), JSON.stringify({ name: 'hufu-agy', version: '9.9.9' }, null, 2));
   writeManifest(dir, '9.9.9');
   fs.writeFileSync(path.join(dir, 'app.html'), '<!doctype html><html><head></head><body>stub</body></html>');
+  opts.preSpawn?.(dir);
   const env: NodeJS.ProcessEnv = {
     ...process.env,
     HUFU_USER_CONFIG: path.join(dir, 'user-config.json'),
     HUFU_DB_PATH: dbPath,
     HUFU_APP_HTML: path.join(dir, 'app.html'),
     HUFU_CWD: repo,
-    HUFU_SKIP_BOOT_RECONCILE: '1',
+    ...(opts.bootReconcile ? {} : { HUFU_SKIP_BOOT_RECONCILE: '1' }),
   };
   delete env.HUFU_ALLOW_STALE_MCP;
   const client = new McpTestClient(path.join(dir, 'src', 'mcp-server.ts'), dir, env);
   await client.request('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'hufu-drift-bound', version: '1.0.0' } });
   mutate(dir);
-  return { client, dbPath };
+  return { client, dbPath, repo };
 }
 
 test('mcp drift: a stale resident server runs zero background sync side effects yet keeps serving the read-only board and update_info', async () => {
@@ -458,4 +460,106 @@ test('mcp drift: an unstale resident server still runs background sync, and stdi
     await client.close();
   }
   assert.equal(client.killedByTimeout, false, 'stdin 结束后进程必须自行退出，更新检查绝不挂起退出');
+});
+
+/** 尚未被常驻进程缓存的真实 git 工作区：boot reconcile 与 writeStateMd 都会在它里面落 .hufu/STATE.md。 */
+function uncachedRepo(prefix: string): { repo: string; baseSha: string } {
+  const repo = path.join(tmpDir(prefix), 'repo');
+  fs.mkdirSync(repo, { recursive: true });
+  const git = (...args: string[]) => {
+    const run = spawnSync('git', ['-c', 'commit.gpgsign=false', '-c', 'core.hooksPath=', ...args], { cwd: repo, encoding: 'utf8', shell: false, windowsHide: true });
+    assert.equal(run.status, 0, `${args.join(' ')}: ${run.stderr}`);
+    return run.stdout.trim();
+  };
+  git('init', '-b', 'main');
+  git('config', 'user.name', 'Drift Fixture');
+  git('config', 'user.email', 'drift-fixture@example.com');
+  fs.writeFileSync(path.join(repo, 'README.md'), 'base\n');
+  git('add', '-A');
+  git('commit', '-m', 'base');
+  const baseSha = assertSha40(git('rev-parse', 'HEAD'), 'fixture commit');
+  fs.mkdirSync(path.join(repo, '.hufu'));
+  fs.writeFileSync(path.join(repo, '.hufu', 'config.json'), JSON.stringify({ tracker: { kind: 'local' } }));
+  return { repo, baseSha };
+}
+
+/** 空工作区不会落 STATE.md：预置一张在飞票，让 boot reconcile 的写入副作用可观测。 */
+function seedOpenTicket(dbPath: string, repo: string, baseSha: string): void {
+  const seed = new HufuStore(dbPath);
+  try {
+    seed.putTicket({
+      id: 'T-OPEN', title: 'open', state: 'queued', revision: 1, host: 'local', worktree: path.join(repo, 'wt-open'), branch: 'feat/open',
+      target_branch: 'main', base_sha: baseSha, head_sha: null, reviewed_sha: null, author_family: null, mr_iid: null, mr_url: null,
+      start_fails: 0, review_fails: 0, hops: 0, pending_input_json: '[]', updated_at: seed.now(),
+    });
+  } finally { seed.db.close(); }
+}
+
+test('mcp drift: binding an uncached workspace boots reconcile normally but writes nothing while stale', async () => {
+  const staleRepo = uncachedRepo('hufu-drift-open-stale-'), freshRepo = uncachedRepo('hufu-drift-open-fresh-');
+  const stale = await startResidentServer((dir) => writeManifest(dir, '9.9.10'));
+  seedOpenTicket(stale.dbPath, staleRepo.repo, staleRepo.baseSha);
+  try {
+    const board = await stale.client.callTool('hufu_board_summary', { cwd: staleRepo.repo, compact: true });
+    assert.notEqual(board.result.isError, true);
+    assert.equal(board.result.structuredContent.mcp_drift.stale, true);
+    assert.equal(fs.existsSync(path.join(staleRepo.repo, '.hufu', 'STATE.md')), false, '漂移期首开工作区必须零 boot reconcile 与零 STATE.md 写入');
+  } finally { await stale.client.close(); }
+  const fresh = await startResidentServer(() => {});
+  seedOpenTicket(fresh.dbPath, freshRepo.repo, freshRepo.baseSha);
+  try {
+    const board = await fresh.client.callTool('hufu_board_summary', { cwd: freshRepo.repo, compact: true });
+    assert.notEqual(board.result.isError, true);
+    assert.equal(fs.existsSync(path.join(freshRepo.repo, '.hufu', 'STATE.md')), true, '未漂移时首开工作区照常 boot reconcile 并落 STATE.md');
+  } finally { await fresh.client.close(); }
+});
+
+test('mcp drift: a resident server that boots already stale performs zero boot reconcile writes yet serves the board', async () => {
+  const { client, repo } = await startBoundServer(() => {}, { preSpawn: (dir) => writeManifest(dir, '9.9.10'), bootReconcile: true });
+  try {
+    const board = await client.callTool('hufu_board_summary', { compact: true });
+    assert.notEqual(board.result.isError, true);
+    assert.equal(board.result.structuredContent.mcp_drift.stale, true);
+    assert.equal(fs.existsSync(path.join(repo, '.hufu', 'STATE.md')), false, '启动即漂移时 boot reconcile 与 STATE.md 必须零写入');
+  } finally { await client.close(); }
+});
+
+test('mcp drift: an in-flight update refresh is cancelled by stdin EOF and the process still exits', async () => {
+  const dir = tmpDir('hufu-drift-update-');
+  const marker = path.join(dir, 'fetch-abort.txt'), stub = path.join(dir, 'fetch-stub.mjs');
+  fs.writeFileSync(stub, `import fs from 'node:fs';
+const real = globalThis.fetch;
+globalThis.fetch = (url, init) => {
+  if (!String(url).includes('latest.json')) return real(url, init);
+  return new Promise((_, reject) => {
+    init.signal.addEventListener('abort', () => { fs.writeFileSync(process.env.HUFU_FETCH_ABORT_MARKER, String(init.signal.reason?.name ?? 'aborted')); reject(new Error('aborted')); });
+  });
+};
+`);
+  fs.cpSync(path.join(repoRoot, 'src'), path.join(dir, 'src'), { recursive: true, preserveTimestamps: true });
+  fs.writeFileSync(path.join(dir, 'package.json'), JSON.stringify({ name: 'hufu-agy', version: '9.9.9' }, null, 2));
+  writeManifest(dir, '9.9.9');
+  fs.writeFileSync(path.join(dir, 'app.html'), '<!doctype html><html><head></head><body>stub</body></html>');
+  // 刻意不设 HUFU_USER_CONFIG：更新刷新必须真的发起请求（设了就走零外联分支，测不到在飞取消）。
+  const env: NodeJS.ProcessEnv = {
+    ...process.env,
+    HUFU_UI_TOKEN: 'a'.repeat(32),
+    HUFU_DB_PATH: path.join(tmpDir('hufu-drift-update-db-'), 'hufu.sqlite'),
+    HUFU_APP_HTML: path.join(dir, 'app.html'),
+    HUFU_UPDATE_CACHE_PATH: path.join(dir, 'update-check.json'),
+    HUFU_FETCH_ABORT_MARKER: marker,
+    NODE_OPTIONS: `--import=${pathToFileURL(stub).href}`,
+  };
+  delete env.HUFU_USER_CONFIG;
+  delete env.HUFU_NO_UPDATE_CHECK;
+  delete env.HUFU_ALLOW_STALE_MCP;
+  delete env.HUFU_CWD;
+  const client = new McpTestClient(path.join(dir, 'src', 'mcp-server.ts'), dir, env);
+  try {
+    await client.request('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'hufu-drift-update', version: '1.0.0' } });
+    await new Promise((r) => setTimeout(r, 4000));
+    assert.equal(fs.existsSync(marker), false, '更新请求必须已经在飞（启动 3s 后触发）');
+  } finally { await client.close(); }
+  assert.equal(client.killedByTimeout, false, 'stdin EOF 后进程必须自行退出');
+  assert.equal(fs.existsSync(marker) ? fs.readFileSync(marker, 'utf8') : '', 'AbortError', 'stdin EOF 必须取消在飞的更新请求，而不是等 2.5s 超时');
 });

@@ -30,11 +30,7 @@ function trackerRepo(t: TestContext) {
     if (value === undefined) delete process.env[key]; else process.env[key] = value;
     t.after(() => { if (previous === undefined) delete process.env[key]; else process.env[key] = previous; });
   }
-  const write = (file: string, config: object) => {
-    const abs = path.join(dir, file);
-    fs.mkdirSync(path.dirname(abs), { recursive: true });
-    fs.writeFileSync(abs, JSON.stringify(config));
-  };
+  const write = (file: string, config: object) => { const abs = path.join(dir, file); fs.mkdirSync(path.dirname(abs), { recursive: true }); fs.writeFileSync(abs, JSON.stringify(config)); };
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   return { dir, git, write };
 }
@@ -113,22 +109,15 @@ test('a managed ticket worktree shares SQLite without driving other tickets', as
     assert.equal(nested.store.getTicket('T-other')?.state, 'ready_to_merge');
     nested.store.listTickets = () => assert.fail('managed ticket worktree must not scan shared tickets');
     await syncInflight(nested);
-  } finally {
-    nested.store.db.close();
-    main.store.db.close();
-  }
+  } finally { nested.store.db.close(); main.store.db.close(); }
 });
 
-function config(tracker: Partial<HufuConfig['tracker']> = {}): HufuConfig {
-  return { tracker: { kind: 'auto', cli: 'auto', project: '', target_branch: 'main', ...tracker } } as HufuConfig;
-}
+const config = (tracker: Partial<HufuConfig['tracker']> = {}): HufuConfig => ({ tracker: { kind: 'auto', cli: 'auto', project: '', target_branch: 'main', ...tracker } } as HufuConfig);
 
 type Call = [file: string, args: string[]];
 function cliFixture(steps: Array<[Call, string | Error]>) {
   const exec = (file: string, args: string[], options: { shell: boolean; windowsHide: boolean; timeout: number }) => {
-    assert.equal(options.shell, false);
-    assert.equal(options.windowsHide, true);
-    if (args[0] === '--version') assert.equal(options.timeout, 4000);
+    assert.deepEqual([options.shell, options.windowsHide, args[0] === '--version' ? options.timeout : 4000], [false, true, 4000]);
     const step = steps.shift();
     assert.ok(step, `unexpected command: ${file} ${args.join(' ')}`);
     assert.deepEqual([file, args], step[0]);
@@ -166,10 +155,8 @@ const plan: CampaignPlan = { campaign_id: 'C1', goal: 'Ship C1', streams: [{ id:
 const reviewedSha = 'a'.repeat(40);
 function ticket(id: string, state: TicketRecord['state'], extra: Partial<TicketRecord> = {}): TicketRecord {
   return {
-    id, state, title: 'Ship change', revision: 1, host: 'local', worktree: 'fixture-worktree', branch: `hufu/${id}`,
-    target_branch: 'main', base_sha: 'b'.repeat(40), head_sha: reviewedSha, reviewed_sha: reviewedSha, author_family: 'coder',
-    mr_iid: null, mr_url: null, start_fails: 0, review_fails: 0, hops: 1, pending_input_json: '[]',
-    updated_at: '2026-01-01T00:00:00Z', ...extra,
+    id, state, title: 'Ship change', revision: 1, host: 'local', worktree: 'fixture-worktree', branch: `hufu/${id}`, target_branch: 'main', base_sha: 'b'.repeat(40), head_sha: reviewedSha, reviewed_sha: reviewedSha,
+    author_family: 'coder', mr_iid: null, mr_url: null, start_fails: 0, review_fails: 0, hops: 1, pending_input_json: '[]', updated_at: '2026-01-01T00:00:00Z', ...extra,
   };
 }
 
@@ -200,75 +187,6 @@ test('GitLab creates a missing Issue once and only closes merged tickets with an
   assert.deepEqual(trackerSync.syncTrackerTickets(gitlab, bound, [row], exec), { created: ['T-1'], closed: [] });
   assert.deepEqual(trackerSync.syncTrackerTickets(gitlab, bound, [{ ...row, state: 'merged' }, ticket('T-unregistered', 'merged')], exec, { createMissing: false }), { created: [], closed: ['T-1'] });
   done();
-});
-
-test('bound Issue observations avoid repeated CLI calls for open and closed tickets', (t) => {
-  const store = new HufuStore(':memory:');
-  t.after(() => store.db.close());
-  const binding = { mode: 'bound_plan', kind: 'github', project: github.project, milestone_number: 7 };
-  store.setMetaJson('campaign_plan', { ...plan, tracker_binding: binding });
-  const cfg = config({ kind: 'github', project: github.project });
-  const endpoint = 'repos/example/Hufu/issues';
-  const origin: Call = ['git', ['-C', '/gh', 'remote', 'get-url', 'origin']];
-  const list: Call = ['gh', ['api', `${endpoint}?milestone=7&state=all&per_page=100`, '--paginate', '--slurp', '--hostname', 'github.com']];
-  const { exec, done } = cliFixture([
-    [['gh', ['--version']], 'gh version 2.105.0\n'],
-    [origin, 'https://github.com/example/Hufu.git\n'],
-    [list, '[[{"title":"[T-1] Ship change","number":5,"state":"open"}]]'],
-    [origin, 'https://github.com/example/Hufu.git\n'],
-    [list, '[[{"title":"[T-1] Ship change","number":5,"state":"open"}]]'],
-    [['gh', ['api', '-X', 'PATCH', `${endpoint}/5`, '-f', 'state=closed', '--hostname', 'github.com']], '{"number":5,"state":"closed"}'],
-  ]);
-  let calls = 0;
-  const outsideTx: typeof exec = (file, args, opts) => {
-    calls++;
-    assert.equal(store.db.isTransaction, false);
-    return exec(file, args, opts);
-  };
-  // 票必须先划入战役：未划入战役的票没有自己的绑定，绝不借用别的战役的 Milestone。
-  const row = ticket('T-1', 'queued', { campaign_id: 'C1' });
-  store.putTicket(row);
-  trackerSync.syncBoundTrackerIssuesBestEffort(store, '/gh', cfg, 'upsert', undefined, outsideTx);
-  trackerSync.syncBoundTrackerIssuesBestEffort(store, '/gh', cfg, 'upsert', undefined, outsideTx);
-  assert.equal(calls, 3);
-  store.saveTicket({ ...row, state: 'merged' });
-  trackerSync.syncBoundTrackerIssuesBestEffort(store, '/gh', cfg, 'close_merged', undefined, outsideTx);
-  trackerSync.syncBoundTrackerIssuesBestEffort(store, '/gh', cfg, 'close_merged', undefined, outsideTx);
-  assert.equal(calls, 6);
-  assert.deepEqual(store.getMetaJson('tracker_issue_sync:github:example/Hufu:7'), { 'T-1': 'closed' });
-  done();
-});
-
-test('issue sync stays inside each campaign own milestone: no cross-campaign writes and no full-store fallback', (t) => {
-  const store = new HufuStore(':memory:');
-  t.after(() => store.db.close());
-  const cfg = config({ kind: 'github', project: github.project });
-  const bind = (id: string, milestone: number | null) => ({ campaign_id: id, goal: id, ...(milestone === null ? {} : { tracker_binding: { mode: 'bound_plan' as const, kind: 'github' as const, project: github.project, milestone_number: milestone } }) });
-  store.setMetaJson('campaign_plan', bind('C-A', 7));
-  store.setMetaJson('campaign_plan', bind('C-B', 9));
-  store.setMetaJson('campaign_plan', bind('C-LOCAL', null));
-  for (const [id, cid] of [['T-A', 'C-A'], ['T-B', 'C-B'], ['T-LOCAL', 'C-LOCAL'], ['T-LOOSE', undefined]] as const) store.putTicket(ticket(id, 'queued', cid ? { campaign_id: cid } : {}));
-  const calls: string[] = [];
-  const exec = ((file: string, args: string[]) => {
-    calls.push(`${file} ${args.join(' ')}`);
-    if (args[0] === '--version') return 'gh version 2.105.0\n';
-    if (file === 'git') return 'https://github.com/example/Hufu.git\n';
-    return args.includes('POST') ? '{"number":11,"state":"open"}' : '[]';
-  }) as unknown as typeof execFileSync;
-  trackerSync.syncBoundTrackerIssuesBestEffort(store, '/gh', cfg, 'upsert', undefined, exec);
-  const posts = calls.filter((c) => c.includes('POST'));
-  assert.equal(posts.length, 2, `每个绑定战役只建自己的 Issue: ${posts.join(' | ')}`);
-  assert.ok(posts.some((c) => c.includes('milestone=7') && c.includes('[T-A]')), posts.join(' | '));
-  assert.ok(posts.some((c) => c.includes('milestone=9') && c.includes('[T-B]')), posts.join(' | '));
-  for (const stray of ['T-LOOSE', 'T-LOCAL']) assert.equal(calls.some((c) => c.includes(stray)), false, `${stray} 不得被写进任何 Milestone`);
-  const mark = calls.length;
-  trackerSync.syncBoundTrackerIssuesBestEffort(store, '/gh', cfg, 'upsert', [], exec);
-  assert.equal(calls.length, mark, '空成员列表必须零次远端写');
-  store.putTicket(ticket('T-A2', 'queued', { campaign_id: 'C-A' }));
-  trackerSync.syncBoundTrackerIssuesBestEffort(store, '/gh', cfg, 'upsert', [store.getTicket('T-A2')!], exec);
-  const fresh = calls.slice(mark);
-  assert.ok(fresh.some((c) => c.includes('POST') && c.includes('milestone=7') && c.includes('[T-A2]')), fresh.join(' | '));
-  assert.equal(fresh.some((c) => c.includes('milestone=9') || c.includes('T-B')), false, 'A 战役的票绝不能写进 B 战役的 Milestone');
 });
 
 test('ready tickets check immediately, claim successful publication and retry transient failures after authorization fallback', async (t) => {
@@ -332,32 +250,20 @@ test('an explicit backend cannot publish to a project inferred from the opposite
   } finally { c.store.db.close(); }
 });
 
-test('a configured project keeps its path while origin resolves the auto backend and API host', () => {
+test('a configured project keeps its path while origin resolves the auto backend, and an explicit backend still pins the origin host', () => {
   const host = 'github.example.com', endpoint = 'repos/example/Hufu/milestones?state=all';
-  const { exec, done } = cliFixture([
-    [['git', ['-C', '/enterprise', 'remote', 'get-url', 'origin']], `git@${host}:example/Other.git\n`],
-    [['gh', ['--version']], 'gh version 2.105.0\n'],
-    [['gh', ['api', endpoint, '--paginate', '--slurp', '--hostname', host]], '[[{"title":"C1","number":4}]]'],
-    [['gh', ['label', 'create', 'stream:core', '--repo', `${host}/example/Hufu`, '--color', '1D76DB', '--description', 'Core', '--force']], ''],
-  ]);
-  const detected = detectRepoTracker('/enterprise', config({ project: 'example/Hufu' }), exec);
-  assert.deepEqual(detected, github);
-  assert.equal(syncPlanTracker(detected, plan, exec).milestone_number, 4);
-  done();
-});
-
-test('an explicit GitHub project and backend still pin the API and labels to the origin host', () => {
-  const host = 'github.example.com';
-  const { exec, done } = cliFixture([
-    [['gh', ['--version']], 'gh version 2.105.0\n'],
-    [['git', ['-C', '/enterprise', 'remote', 'get-url', 'origin']], `git@${host}:example/Hufu.git\n`],
-    [['gh', ['api', 'repos/example/Hufu/milestones?state=all', '--paginate', '--slurp', '--hostname', host]], '[[{"title":"C1","number":4}]]'],
-    [['gh', ['label', 'create', 'stream:core', '--repo', `${host}/example/Hufu`, '--color', '1D76DB', '--description', 'Core', '--force']], ''],
-  ]);
-  const detected = detectRepoTracker('/enterprise', config({ project: 'example/Hufu', kind: 'github' }), exec);
-  assert.deepEqual(detected, github);
-  assert.equal(syncPlanTracker(detected, plan, exec).milestone_number, 4);
-  done();
+  const version: Call = ['gh', ['--version']], api: Call = ['gh', ['api', endpoint, '--paginate', '--slurp', '--hostname', host]];
+  const label: Call = ['gh', ['label', 'create', 'stream:core', '--repo', `${host}/example/Hufu`, '--color', '1D76DB', '--description', 'Core', '--force']];
+  // auto 后端在 detect 阶段先读 origin；显式 github 后端把 origin 留给 trackerCommands，命令顺序不同。
+  for (const [cfg, url, auto] of [[config({ project: 'example/Hufu' }), 'example/Other.git', true], [config({ project: 'example/Hufu', kind: 'github' }), 'example/Hufu.git', false]] as const) {
+    const origin: Call = ['git', ['-C', '/enterprise', 'remote', 'get-url', 'origin']];
+    const ready: Array<[Call, string]> = auto ? [[origin, `git@${host}:${url}\n`], [version, 'gh version 2.105.0\n']] : [[version, 'gh version 2.105.0\n'], [origin, `git@${host}:${url}\n`]];
+    const { exec, done } = cliFixture([...ready, [api, '[[{"title":"C1","number":4}]]'], [label, '']]);
+    const detected = detectRepoTracker('/enterprise', cfg, exec);
+    assert.deepEqual(detected, github);
+    assert.equal(syncPlanTracker(detected, plan, exec).milestone_number, 4);
+    done();
+  }
 });
 
 test('self-hosted GitLab Issue sync preserves the web origin protocol and port', () => {
@@ -441,14 +347,10 @@ test('today counts local midnight, includes either dispatch timestamp once and s
   t.mock.timers.enable({ apis: ['Date'], now: new Date(2026, 2, 8, 12) });
   const start = midnight.toISOString(), yesterday = new Date(midnight.getTime() - 1).toISOString(), end = tomorrow.toISOString();
   const dispatch = (id: string, created_at: string, finished_at: string | null, input_tokens: number | null, output_tokens: number | null): DispatchRecord => ({
-    dispatch_id: id, ticket_id: 'T1', revision: 1, role: 'impl', executor: 'coder', family: 'coder', host: 'local',
-    state: finished_at ? 'pass' : 'running', remote_handle: null, exit_code: null, error_code: null, retry_after_at: null,
-    receipt_path: 'fixture.json', created_at, finished_at, input_tokens, output_tokens,
+    dispatch_id: id, ticket_id: 'T1', revision: 1, role: 'impl', executor: 'coder', family: 'coder', host: 'local', state: finished_at ? 'pass' : 'running',
+    remote_handle: null, exit_code: null, error_code: null, retry_after_at: null, receipt_path: 'fixture.json', created_at, finished_at, input_tokens, output_tokens,
   });
-  const tickets = [
-    { state: 'merged', updated_at: start }, { state: 'merged', updated_at: yesterday },
-    { state: 'merged', updated_at: end }, { state: 'ready_to_merge', updated_at: start },
-  ] as TicketRecord[];
+  const tickets = [{ state: 'merged', updated_at: start }, { state: 'merged', updated_at: yesterday }, { state: 'merged', updated_at: end }, { state: 'ready_to_merge', updated_at: start }] as TicketRecord[];
   store.insertDispatch(dispatch('both-today', start, start, 20, 8));
   store.insertDispatch(dispatch('finished-today', yesterday, start, 3, 12));
   store.insertDispatch(dispatch('created-today', start, null, null, null));
@@ -457,63 +359,16 @@ test('today counts local midnight, includes either dispatch timestamp once and s
   assert.deepEqual(bulletin.computeTodayWorkload(store, tickets), { merged_tickets: 1, dispatches: 3, input_tokens: 23, output_tokens: 20 });
 });
 
-test('campaign prompts for remote binding and still uses local merge semantics', (t) => {
-  const dir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'hufu-tracker-')));
-  const allowedDir = fs.realpathSync.native(os.tmpdir()) + path.sep;
-  assert.ok(path.resolve(dir).startsWith(allowedDir));
-  let ctx: ReturnType<typeof openCtx> | undefined;
-  t.after(() => {
-    ctx?.store.db.close();
-    fs.rmSync(dir, { recursive: true, force: true });
-  });
-  const env = { HUFU_DB_PATH: '', HUFU_TRACKER_PROJECT: '', HUFU_USER_CONFIG: path.join(dir, 'user.json') };
-  for (const [key, value] of Object.entries(env)) {
-    const previous = process.env[key];
-    process.env[key] = value;
-    t.after(() => { if (previous === undefined) delete process.env[key]; else process.env[key] = previous; });
-  }
-  fs.writeFileSync(env.HUFU_USER_CONFIG, JSON.stringify({ tracker: { kind: 'local' } }));
-  const git = (...args: string[]) => execFileSync('git', ['-C', dir, ...args], { shell: false, windowsHide: true, stdio: 'pipe' });
-  git('init', '--quiet');
-  git('remote', 'add', 'origin', 'https://github.com/example/Hufu.git');
-  const c = ctx = openCtx(dir, 'test');
-  const flag = { mutated: false };
-  const result = setCampaign(c, { plan: { goal: 'Ship C1' } }, flag);
-  const data = JSON.parse(result.content[0]!.text);
-  assert.equal(data.binding_prompt_hint, '检测到远端仓库 github:example/Hufu，开跑前请向用户显性确认绑定模式（bound_plan / bound_mr / local_only）');
-  const board = snapshot(c);
-  assert.equal(board.detected_tracker.kind, 'github');
-  assert.equal(c.project, 'example/Hufu');
-  assert.equal(board.tracker_kind, 'local');
-  assert.deepEqual(board.today_workload, { merged_tickets: 0, dispatches: 0, input_tokens: 0, output_tokens: 0 });
-  const invalid = setCampaign(c, { plan: { ...plan, tracker_binding: { mode: 'other' } }, sync_remote: true }, { mutated: false });
-  assert.equal(invalid.content[0]!.text, 'invalid_tracker_binding');
-  const mismatch = setCampaign(c, { plan: { ...plan, tracker_binding: { mode: 'bound_plan', kind: 'gitlab' } }, sync_remote: true }, { mutated: false });
-  assert.equal(mismatch.content[0]!.text, 'tracker_binding_target_mismatch');
-  assert.deepEqual(c.store.getMetaJson('campaign_plan'), { goal: 'Ship C1' });
-  const local = setCampaign(c, { plan: { ...plan, tracker_binding: { mode: 'local_only' } }, sync_remote: true }, flag);
-  assert.equal(JSON.parse(local.content[0]!.text).binding_prompt_hint, undefined);
-  assert.equal(flag.mutated, true);
-  writeStateMd(c);
-  assert.match(fs.readFileSync(path.join(dir, '.hufu', 'STATE.md'), 'utf8'), /- 远端绑定: local_only/);
-  git('remote', 'set-url', 'origin', '../local.git');
-  const fallback = setCampaign(c, { plan, sync_remote: true }, flag);
-  assert.equal(JSON.parse(fallback.content[0]!.text).plan.tracker_binding.mode, 'local_only');
-  assert.equal(c.store.getMetaJson<CampaignPlan>('campaign_plan')?.tracker_binding?.kind, 'local');
-});
-
 const behindSha = 'c'.repeat(40);
 const boundTicket = (id: string, iid: number) => ticket(id, 'ready_to_merge', { mr_iid: iid, mr_url: `https://github.com/example/Hufu/pull/${iid}` });
 /** 与 mcp-reconcile 同义的审计钩子：同 (事件, 原因, 版本) 只落一次。 */
 function auditingHooks(c: ReturnType<typeof openCtx>) {
-  return {
-    bindMr: mrAutopublish.bindMr, expired: () => false,
-    skipAuditDedup: (_c: unknown, id: string, revision: number, event: string, reason: string) => {
-      const seen = c.store.why(id).some((e) => e.event_type === event && e.summary === reason && (JSON.parse(e.payload_json) as { rev?: number }).rev === revision);
-      if (!seen) c.store.audit(id, event, reason, null, { rev: revision });
-      return true;
-    },
+  const skipAuditDedup = (_c: unknown, id: string, revision: number, event: string, reason: string) => {
+    const seen = c.store.why(id).some((e) => e.event_type === event && e.summary === reason && (JSON.parse(e.payload_json) as { rev?: number }).rev === revision);
+    if (!seen) c.store.audit(id, event, reason, null, { rev: revision });
+    return true;
   };
+  return { bindMr: mrAutopublish.bindMr, expired: () => false, skipAuditDedup };
 }
 async function catchUpFixture(t: TestContext, workflow: Record<string, unknown>, run: (f: { c: ReturnType<typeof openCtx>; pushes: string[]; hooks: ReturnType<typeof auditingHooks>; setOutcome: (next: { ok: true; sync: 'fast_forward' } | { ok: false; code: string; error?: string }) => void; remoteHeads: Map<number, string>; sourceOf: Map<number, Partial<TrackerProbe>>; pushed: Set<string> }) => Promise<void>, config: object = {}) {
   const { dir, git, write } = trackerRepo(t);
@@ -529,9 +384,8 @@ async function catchUpFixture(t: TestContext, workflow: Record<string, unknown>,
     const sourceOf = new Map<number, Partial<TrackerProbe>>([7, 8, 9].map((iid) => { const name = { 7: 'behind', 8: 'aligned', 9: 'diverged' }[iid]!; return [iid, { source_branch: `hufu/T-${name}` }]; }));
     const pushed = new Set<string>();
     c.adapter.probeTracker = async (_project: string, iid: number) => ({
-      schema_version: 1, project: github.project, kind: 'github', iid, url: `https://github.com/${github.project}/pull/${iid}`, forked: false,
+      schema_version: 1, project: github.project, kind: 'github', iid, url: `https://github.com/${github.project}/pull/${iid}`, forked: false, target_branch: 'main', ...sourceOf.get(iid),
       state: 'opened', source_sha: [...pushed].includes(sourceOf.get(iid)?.source_branch ?? '') ? reviewedSha : (remoteHeads.get(iid) ?? behindSha), result_sha: null, target_tip: null, ci_state: 'unknown', ci_head_sha: null,
-      target_branch: 'main', ...sourceOf.get(iid),
     });
     // pushMrBranch 由 TrackerOps 提供（RunnerAdapter 接口之外），这里只替换实现。
     Object.assign(c.adapter, { pushMrBranch: async (_host: string, _worktree: string, branch: string, sha: string, guard?: () => boolean) => { pushes.push(`${branch}@${sha.slice(0, 8)}:${guard?.()}`); if (outcome.ok) pushed.add(branch); return outcome; } });
@@ -727,11 +581,8 @@ test('the snapshot carries golden slots, read-only capsule digests and the folde
     fs.mkdirSync(capsules, { recursive: true });
     fs.writeFileSync(path.join(capsules, 'attestation-key.json'), JSON.stringify({ key_id: 'secret-key', private_key: 'pem' }));
     fs.writeFileSync(path.join(capsules, 'cap-a.json'), JSON.stringify({
-      schema_version: 1, capsule_id: 'cap-a', scope: 'orchestrator', status: 'active', stack_bucket: 'orchestrator',
-      match: { engines: [], platforms: [], file_globs: [], error_regex: '', excludes: [] },
-      patch: { coder_hint: 'keep waves small ghp_' + 'x'.repeat(36), reviewer_rule: '', verify_guard_regex: '' },
-      fitness: { confidence: 0.9, verified_saves: 2, false_alarms: 0, last_verified_at: new Date().toISOString(), dep_major: null },
-      provenance_chain: [],
+      schema_version: 1, capsule_id: 'cap-a', scope: 'orchestrator', status: 'active', stack_bucket: 'orchestrator', match: { engines: [], platforms: [], file_globs: [], error_regex: '', excludes: [] },
+      patch: { coder_hint: 'keep waves small ghp_' + 'x'.repeat(36), reviewer_rule: '', verify_guard_regex: '' }, fitness: { confidence: 0.9, verified_saves: 2, false_alarms: 0, last_verified_at: new Date().toISOString(), dep_major: null }, provenance_chain: [],
     }));
     fs.writeFileSync(path.join(capsules, 'broken.json'), '{not json');
     fs.writeFileSync(path.join(capsules, 'notes.txt'), 'ignored');

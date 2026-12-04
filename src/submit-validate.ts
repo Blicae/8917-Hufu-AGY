@@ -5,7 +5,7 @@ import { pathToFileURL } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
 import { allowedPatternsOverlap } from './slots.ts';
 import type { HufuStore } from './store.ts';
-import { fileMatchesAllowed, hasUnsupportedAllowedGlob, normalizeRepoPath, normalizeReviewGroup, normalizeTicketSpec, normalizeTimeoutSeconds, type TicketRecord, type TicketSpec } from './types.ts';
+import { fileMatchesAllowed, hasUnsupportedAllowedGlob, normalizeRepoPath, normalizeReviewGroup, normalizeTicketSpec, normalizeTimeoutSeconds, type CampaignPlan, type CampaignStatus, type TicketRecord, type TicketSpec } from './types.ts';
 import { normFsPath, readRecentWorkspaces, resolveWorkspace } from './workspace.ts';
 import { depsOf, DONE, type Ctx } from './mcp-snapshot.ts';
 import type { PreparedTicket } from './mcp-submit.ts';
@@ -110,8 +110,9 @@ const crossCampaign = (a: string | null | undefined, b: string | null | undefine
 /** 跨战役空写集＝全仓重叠：不同战役的两张票同时在飞且有一张不限写集，等于整仓互踩。 */
 const EMPTY_WRITE_SET_LABEL = '全仓（空 allowed_files）';
 /**
- * 单票与批票共用的写集防撞：本批新票 × (本批新票 ∪ 库内其他战役的未终态票)。
- * 同战役（含未划入战役的历史票）保持既有契约——空写集不视为重叠；跨战役一律按全量比对。
+ * 单票与批票共用的写集防撞：本批新票 × (本批新票 ∪ 库内所有未终态票)。
+ * 只要任一侧已划入战役（多战役写路径），新票就与全部 !DONE 存量票比对——同战役存量票同样互踩；
+ * 两侧都未划入战役的历史派单保持旧契约（只查本批内部），空写集仍只在跨战役时视为全仓重叠。
  * 传递 depends_on 依赖豁免与原生 Glob 语义不变。
  */
 export function allowedFilesCollisionError(store: HufuStore, items: Array<{ record: TicketRecord; deps: string[] }>): string {
@@ -133,10 +134,50 @@ export function allowedFilesCollisionError(store: HufuStore, items: Array<{ reco
   for (let i = 0; i < items.length; i += 1) {
     const mine = items[i]!.record;
     for (let j = i + 1; j < items.length; j += 1) check(mine, items[j]!.record);
-    for (const t of existing) if (!DONE.has(t.state) && crossCampaign(mine.campaign_id, t.campaign_id)) check(mine, t);
+    for (const t of existing) if (!DONE.has(t.state) && (mine.campaign_id || t.campaign_id)) check(mine, t);
   }
   return parts.length ? `allowed_files_collision: ${parts.join('; ')}` : '';
 }
+/** 归档校验的最终成员：现有成员 ∪ 本次 plan.ticket_ids 里可绑定的票（未归属或已属本战役）；有未终态票即拒绝。 */
+export function openTicketsOf(store: HufuStore, campaignId: string, extraIds: readonly string[] = []): string[] {
+  const rows = new Map<string, { id: string; state: string }>();
+  for (const row of store.db.prepare(`SELECT id,state FROM tickets WHERE campaign_id=?`).all(campaignId) as Array<{ id: string; state: string }>) rows.set(row.id, row);
+  if (extraIds.length) {
+    const q = store.db.prepare(`SELECT id,state FROM tickets WHERE id=? AND (campaign_id IS NULL OR campaign_id=?)`);
+    for (const id of extraIds) if (!rows.has(id)) { const row = q.get(id, campaignId) as { id: string; state: string } | undefined; if (row) rows.set(row.id, row); }
+  }
+  return [...rows.values()].filter((row) => !DONE.has(row.state)).map((row) => row.id).sort();
+}
+/**
+ * 战役状态写入与归档校验必须同事务：先按最终成员校验未终态票，通过后才落状态与绑定。
+ * CampaignStore.upsertCampaign 拒绝在事务内运行，这里内联同一份写入语义，并发归档/派单无法插队。
+ */
+export function writeCampaignTx(c: Ctx, w: { id: string; plan?: Record<string, unknown>; status: CampaignStatus; docPath?: string }): string {
+  return c.store.tx(() => {
+    const db = c.store.db;
+    c.store.assertCampaignIdCase(w.id);
+    const prev = db.prepare(`SELECT plan_json,doc_path,created_at FROM campaigns WHERE id=?`).get(w.id) as { plan_json: string; doc_path: string | null; created_at: string } | undefined;
+    let plan: CampaignPlan = { goal: '' };
+    if (w.plan) plan = { ...(w.plan as unknown as CampaignPlan), campaign_id: w.id };
+    else if (prev) { try { const parsed = JSON.parse(prev.plan_json) as unknown; if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) plan = parsed as CampaignPlan; } catch { /* 坏 plan_json 退化为空计划 */ } }
+    const ticketIds = Array.isArray(plan.ticket_ids) ? plan.ticket_ids.filter((t): t is string => typeof t === 'string' && t.length > 0) : [];
+    if (w.status === 'archived') {
+      const open = openTicketsOf(c.store, w.id, ticketIds);
+      if (open.length) return `campaign_has_open_tickets: ${w.id} 仍有未终态票（${open.join(', ')}），不能归档`;
+    }
+    const now = c.store.campaignStamp();
+    db.prepare(`INSERT INTO campaigns(id,status,plan_json,doc_path,created_at,updated_at) VALUES(?,?,?,?,?,?)
+      ON CONFLICT(id) DO UPDATE SET status=excluded.status, plan_json=excluded.plan_json, doc_path=excluded.doc_path, updated_at=excluded.updated_at`)
+      .run(w.id, w.status, JSON.stringify(plan), w.docPath ?? prev?.doc_path ?? null, prev?.created_at ?? now, now);
+    const bind = db.prepare(`UPDATE tickets SET campaign_id=? WHERE id=? AND (campaign_id IS NULL OR campaign_id=?)`);
+    for (const tid of ticketIds) bind.run(w.id, tid, w.id);
+    if (w.status === 'active') c.store.clearLegacyPlanTombstone();
+    c.store.refreshCampaignMeta();
+    return '';
+  });
+}
+/** 只取目标战役自己的票：sync_remote 绝不把别的战役的票写进本战役的 Milestone。 */
+export const campaignMembers = (store: HufuStore, campaignId: string) => store.db.prepare(`SELECT id,title,state,stream_id FROM tickets WHERE campaign_id=?`).all(campaignId) as Array<Pick<TicketRecord, 'id' | 'title' | 'state' | 'stream_id'>>;
 export function hasWaveCycle(store: HufuStore, items: Array<{ id: string; deps: string[] }>): boolean {
   const existing = store.listTickets();
   const seenIds = new Set(existing.map((t) => t.id));
