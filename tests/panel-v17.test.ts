@@ -5,8 +5,9 @@ import { test } from 'node:test';
 import { runInNewContext } from 'node:vm';
 import { overviewControls, panoramaHTML, streamsOf } from '../src/ui/panorama.ts';
 import {
-  boardHTML, bulletinTodayOf, canvasRows, historyTicketCount, overviewHTML, progressRows, rowsOf, scopeRows, translate, uiTerms, visibleBulletinsOf, type Snap,
+  boardHTML, bulletinTodayOf, canvasRows, historyTicketCount, isReleaseUrl, overviewHTML, progressRows, rowsOf, scopeRows, translate, uiTerms, visibleBulletinsOf, type Snap,
 } from '../src/ui/views.ts';
+import { updateCapsuleHTML, type PanelSnap } from '../src/ui/panel-actions.ts';
 import { guardDockHTML, planHTML, policyHTML, routeStagesHTML, runtimeHTML, scoreHTML } from '../src/ui/views-tabs.ts';
 
 const t = (key: string) => translate('zh', key);
@@ -423,6 +424,39 @@ test('the today badge uses today’s count and the stylesheet stays inside the l
     assert.ok(lines <= 800, `${file} lines ${lines}`);
   }
   for (const color of ['#131210', '#F4F1EA', '#62A8CE', '#E58E3C', '#A280E0']) assert.match(css, new RegExp(color, 'i'));
+});
+
+test('the read-only update capsule yields to drift, and the vertical sidebar header never overflows', () => {
+  const info = { current_version: '0.2.15', latest_version: '0.2.16', update_available: true };
+  assert.equal(updateCapsuleHTML({ update_info: info } as PanelSnap, true, false), '', '断线/漂移/版本不一致时必须隐藏远端更新胶囊');
+  const closed = updateCapsuleHTML({ update_info: info } as PanelSnap, false, true);
+  assert.match(closed, /data-act="upd-toggle"/);
+  assert.doesNotMatch(closed, /data-act="link"/);
+  const open = updateCapsuleHTML({ update_info: info } as PanelSnap, true, true);
+  assert.match(open, /远端 v0\.2\.16 · 本地 v0\.2\.15/);
+  assert.match(open, /npm run install:plugin/);
+  assert.match(open, /<button type="button" class="text-link" data-act="link" data-url="https:\/\/github\.com\/Blicae\/hufu-AGY\/releases\/tag\/0\.2\.16">Release ↗<\/button>/);
+  assert.equal(/<a\s[^>]*href=/i.test(open), false, 'Release 跳转严禁锚点直链');
+  assert.equal(updateCapsuleHTML({ update_info: { ...info, latest_version: '0.2.16-evil' } } as PanelSnap, true, true), '', '非严格三段版本号不展示');
+  assert.equal(updateCapsuleHTML({ update_info: { ...info, update_available: false } } as PanelSnap, true, true), '');
+  assert.equal(updateCapsuleHTML({} as PanelSnap, true, true), '');
+  assert.equal(isReleaseUrl('https://github.com/Blicae/hufu-AGY/releases/tag/0.2.16'), true);
+  assert.equal(isReleaseUrl('https://evil.example/releases/tag/0.2.16'), false);
+  assert.equal(isReleaseUrl('http://github.com/Blicae/hufu-AGY/releases/tag/0.2.16'), false);
+  const src = ui('panel.ts'), actions = ui('panel-actions.ts'), css = ui('panel.css');
+  assert.match(src, /const updHtml = updateCapsuleHTML\(last, updateOpen, connState === 'ok' && !last\.mcp_drift\?\.stale && !verMismatch\)/, '优先级锁死：断线 > 漂移 > 版本不一致 > 远端更新');
+  assert.match(actions, /if \(btn\.closest\('\.upd-pill'\) && !isReleaseUrl\(url\)\) return;/);
+  assert.equal(/(?:src|href)=["']https?:/i.test([src, actions, css].join('\n')), false);
+  assert.match(routeStagesHTML([], null), /<span class="stage-hover-hint"> · 悬停高亮画板<\/span>/);
+  assert.match(css, /\.surface-narrow \.hdr \{[^}]*overflow: hidden;/);
+  assert.match(css, /\.surface-narrow \.brand \{[^}]*overflow: hidden;/);
+  assert.match(css, /\.surface-narrow \.hdr-right \{[^}]*flex: 1 1 100%;/);
+  assert.match(css, /\.surface-narrow \.ov-controls > \.ov-routes \{[^}]*flex-wrap: wrap;/);
+  assert.match(css, /\.surface-narrow \.stage-hover-hint \{ display: none; \}/);
+  assert.equal(/\.surface-narrow[^{]*#now-clock[^{]*\{[^}]*display: none/.test(css), false, '宽视口竖版不得隐藏当前时钟 #now-clock');
+  assert.equal(/\.surface-narrow[^{]*#surface-btn[^{]*\{[^}]*display: none/.test(css), false, '宽视口竖版必须保留切回宽屏按钮');
+  const narrowMedia = css.match(/@media \(max-width: 520px\) \{[^]*?\n\}/)?.[0] ?? '';
+  assert.match(narrowMedia, /\.hdr \.launch-btn, \.surface-btn/, '真实窄宿主仍隐藏切屏按钮');
 });
 
 test('readonly UI sources keep sendMessage and form controls out of every panel module', () => {

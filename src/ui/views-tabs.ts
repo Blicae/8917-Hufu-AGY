@@ -1,6 +1,6 @@
 import type { ModelScoreDay as Day, ModelScoreItem as Model } from '../types.ts';
 import {
-  ACTIVE, HOLD, HOT, MODE, TRACK, bulletinTodayOf, clamp, clean, contextBand, dur, elapsedHtml, esc, execPill,
+  ACTIVE, HOLD, HOT, MODE, TRACK, bulletinTodayOf, campaignPlanOf, campaignsOf, clamp, clean, contextBand, dur, elapsedHtml, esc, execPill,
   historyTicketCount, hostTxt, mark, num, num0, planMemberIds, poolFor, rawTitle, resetTxt, stLabel, taskEffectsHTML, taskVisualClass, todayWorkloadHTML, uiTerms,
   type Lang, type Row, type Snap, type Stream, type Translate,
 } from './views.ts';
@@ -62,7 +62,8 @@ export function routeStagesHTML(rows: Row[], selected: string | null, planStream
     const crest = completeAll ? `${stream.id} · 已通关` : active ? `${stream.id} · 推进中` : stream.id;
     return `<button type="button" class="camp-stage-card ${stCls} ${selected === stream.id ? 'on' : ''}" data-act="ov-stream" data-stream="${esc(stream.id)}" data-hover-stream="${esc(stream.id)}">${active ? '<span class="csc-scan" aria-hidden="true"></span>' : ''}<span class="csc-top"><i class="stage-crest">${esc(crest)}</i><b>${esc(stream.label)}</b><em>${done}/${list.length}</em></span>${stream.summary ? `<span class="csc-goal">${clean(stream.summary)}</span>` : ''}<span class="stage-wave-nodes">${nodes || '<span class="sw-node-pill">等待工单</span>'}</span><span class="stage-energy-bar"><i class="seb-fill ${fillCls}" style="width:${pct}%"></i></span>${completeAll ? '<span class="stage-mini-seal" aria-hidden="true">合</span>' : ''}</button>`;
   }).join('');
-  return `<section class="rt-box route-stages">${sectionHead('STAGE HUD · 悬停高亮画板', '路线推进')}<div class="stage-grid">${cards}</div></section>`;
+  // 竖版隐藏「悬停高亮画板」提示（.surface-narrow .stage-hover-hint），宽屏保留整链悬停引导。
+  return `<section class="rt-box route-stages"><div class="rt-box-hd"><span><small>STAGE HUD<span class="stage-hover-hint"> · 悬停高亮画板</span></small><b>路线推进</b></span></div><div class="stage-grid">${cards}</div></section>`;
 }
 
 export function runtimeHTML(s: Snap, rows: Row[], opts: RuntimeOptions): string {
@@ -81,28 +82,35 @@ export function guardDockHTML(s: Snap, docButtons: string, open: boolean): strin
   return `<section class="guard-anchor-box guard-slim ${open ? 'open' : ''}"><div class="guard-slim-row"><button type="button" class="guard-anchor-head" data-act="guard-toggle" aria-expanded="${open}"><span class="green-dot"></span><span><small>会话状态</small><b>${status} · 重锚 ${reanchors} · 待收口 ${debt}</b></span><i>${open ? '▴' : '▾'}</i></button><span class="guard-doc-actions">${docButtons}</span></div>${open ? `<div class="acc open"><div class="acc-in"><div class="guard-drawer-wrap"><pre class="state-doc-glance">${esc(state)}</pre></div></div></div>` : ''}</section>`;
 }
 
-function streamBar(s: Snap, id: string, label: string, rows: Row[]): string {
-  const found = (s.streams ?? []).find((stream) => stream.id === id);
+function streamBar(s: Snap, id: string, label: string, rows: Row[], scoped = false): string {
+  const found = scoped ? undefined : (s.streams ?? []).find((stream) => stream.id === id);
   const own = rows.filter((r) => r.streamId === id);
   const total = num0(found?.total, own.length), merged = num0(found?.merged, own.filter((r) => r.state === 'merged').length);
   const pct = total ? Math.round(merged * 100 / total) : 0;
   return `<button type="button" class="plan-stream-row" data-act="ov-stream" data-stream="${esc(id)}" data-hover-stream="${esc(id)}"><span class="psr-top"><b>${esc(label)}</b><em>${merged}/${total} · ${pct}%</em></span><span class="stage-energy-bar stream-bar"><i class="seb-fill ${total && merged === total ? 'col-done' : 'col-exec'}" style="width:${pct}%"></i></span></button>`;
 }
 
-export function planHTML(s: Snap, allRows: Row[] = [], closedWaves: ReadonlySet<string> = new Set()): string {
-  const plan = s.plan, waves = Object.entries(plan?.wave_slots ?? {});
-  const members = planMemberIds(s);
-  const planRows = members ? allRows.filter((r) => members.has(r.id)) : allRows;
+export function planHTML(s: Snap, allRows: Row[] = [], closedWaves: ReadonlySet<string> = new Set(), campaignId: string | null = null): string {
+  const campPlan = campaignPlanOf(s, campaignId);
+  const plan = campaignId ? campPlan : (campPlan ?? s.plan), waves = Object.entries(plan?.wave_slots ?? {});
+  const listed = (campPlan?.ticket_ids ?? []).map((id) => String(id).trim()).filter(Boolean);
+  const members = listed.length ? new Set(listed) : campaignId ? null : planMemberIds(s);
+  const camps = campaignsOf(s);
+  const campBar = camps.length > 1
+    ? `<div class="plan-camp-bar" role="group" aria-label="切换战役"><button type="button" class="ov-chip" data-act="camp-all" aria-pressed="${campaignId === null}">全部战役</button>${camps.map((c) => `<button type="button" class="ov-chip" data-act="camp-pick" data-cid="${esc(c.id)}" aria-pressed="${c.id === campaignId}">${esc(c.id)}</button>`).join('')}</div>`
+    : '';
+  const planRows = members ? allRows.filter((r) => members.has(r.id)) : campaignId ? allRows.filter((r) => r.campaignId === campaignId) : allRows;
   const planDone = planRows.filter((r) => r.state === 'merged').length;
   const planPct = planRows.length ? Math.round(planDone * 100 / planRows.length) : 0;
   const historyN = historyTicketCount(s);
   const rules = (s.capsules ?? []).filter((capsule) => capsule.status !== 'draft' || num0(capsule.verified_saves) > 0).length;
   const drafts = (s.capsules ?? []).length - rules;
   const bind = plan?.tracker_binding;
-  const metaBadge = [plan?.campaign_id ? `战役 ${plan.campaign_id}` : '', bind?.mode, plan?.milestone ? `Milestone ${plan.milestone}` : ''].filter(Boolean).join(' · ');
+  const metaBadge = [plan?.campaign_id || campaignId ? `战役 ${plan?.campaign_id || campaignId}` : '', bind?.mode, plan?.milestone ? `Milestone ${plan.milestone}` : ''].filter(Boolean).join(' · ');
   const allClosed = waves.length > 0 && waves.every(([w]) => closedWaves.has(w));
 
-  const streamBars = (plan?.streams?.length ? plan.streams : (s.streams ?? [])).map((st) => streamBar(s, st.id, st.label || st.id, planRows)).join('') || '<p class="empty">暂无分路线资料。</p>';
+  const rawStreams = plan?.streams?.length ? plan.streams : campaignId ? [...new Set(planRows.map((r) => r.streamId).filter(Boolean))].map((id) => ({ id, label: id })) : (s.streams ?? []);
+  const streamBars = rawStreams.map((st) => streamBar(s, st.id, st.label || st.id, planRows, Boolean(campaignId))).join('') || '<p class="empty">暂无分路线资料。</p>';
   const waveBlocks = waves.map(([wave, raw]) => {
     const slot = typeof raw === 'string' ? { label: raw, summary: '', slot_id: '' } : raw;
     const wNum = Number(wave);
@@ -123,7 +131,7 @@ export function planHTML(s: Snap, allRows: Row[] = [], closedWaves: ReadonlySet<
   const historyCard = historyN > 0
     ? `<section class="rt-box">${sectionHead('', '历史归档批次', `<button type="button" class="text-link" data-act="pan-history">在沙盘切换查看 (+${historyN}) ↗</button>`)}<p class="psc-sum">当前计划外另有 ${historyN} 条历史工单，默认折叠保持画板清爽。</p></section>`
     : '';
-  return `<div class="plan-page"><div class="plan-hero"><small>${esc(metaBadge || '独立计划书 · 只读')}</small><h2>${esc(plan?.goal || '尚未登记当前计划')}</h2>${planRows.length ? `<div class="plan-hero-prog"><span>当前计划总进度 ${planDone}/${planRows.length} (${planPct}%)</span><span class="stage-energy-bar"><i class="seb-fill ${planDone === planRows.length ? 'col-done' : 'col-exec'}" style="width:${planPct}%"></i></span></div>` : ''}<div class="plan-actions"><button type="button" class="launch-btn" data-act="wizard-open">30 秒发车向导</button><button type="button" class="plan-md-chip" data-act="plan-preview">📄 计划书原文（可缩放）</button></div></div><section class="rt-box">${sectionHead('按业务模块 · 悬停高亮画板', '路线进度')}<div class="plan-stream-list">${streamBars}</div></section><section class="order-doc">${sectionHead('按依赖节拍 · 点击波次可折叠', '波次安排', waveAllBtn)}${waveBlocks}</section>${historyCard}<p class="empty">经验规则 ${rules} 条${drafts ? ` · 零样本草稿 ${drafts} 条已折叠，见策略页` : ''}</p></div>`;
+  return `<div class="plan-page"><div class="plan-hero"><small>${esc(metaBadge || '独立计划书 · 只读')}</small><h2>${esc(plan?.goal || '尚未登记当前计划')}</h2>${planRows.length ? `<div class="plan-hero-prog"><span>当前计划总进度 ${planDone}/${planRows.length} (${planPct}%)</span><span class="stage-energy-bar"><i class="seb-fill ${planDone === planRows.length ? 'col-done' : 'col-exec'}" style="width:${planPct}%"></i></span></div>` : ''}<div class="plan-actions"><button type="button" class="launch-btn" data-act="wizard-open">30 秒发车向导</button><button type="button" class="plan-md-chip" data-act="plan-doc" data-cid="${esc(campaignId ?? '')}">📄 计划书原文</button><button type="button" class="plan-md-chip" data-act="plan-preview">合成预览（可缩放）</button></div></div>${campBar}<section class="rt-box">${sectionHead('按业务模块 · 悬停高亮画板', '路线进度')}<div class="plan-stream-list">${streamBars}</div></section><section class="order-doc">${sectionHead('按依赖节拍 · 点击波次可折叠', '波次安排', waveAllBtn)}${waveBlocks}</section>${historyCard}<p class="empty">经验规则 ${rules} 条${drafts ? ` · 零样本草稿 ${drafts} 条已折叠，见策略页` : ''}</p></div>`;
 }
 
 const daysOf = (s: Snap, host: string): Day[] => {

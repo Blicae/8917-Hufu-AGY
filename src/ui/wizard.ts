@@ -1,13 +1,13 @@
-import { clean, esc, hostTxt, num0, type Row, type Snap } from './views.ts';
+import { campaignPlanOf, clean, esc, hostTxt, num0, type Row, type Snap } from './views.ts';
 
 export type WizardState = {
   open: boolean; planOpen: boolean; step: 1 | 2 | 3;
   slotId: string; capsuleIds: string[]; pool: string; notice: string;
-  planScale?: number;
+  planScale?: number; campaignId?: string | null;
 };
 
 export function createWizardState(): WizardState {
-  return { open: false, planOpen: false, step: 1, slotId: '', capsuleIds: [], pool: '', notice: '', planScale: 100 };
+  return { open: false, planOpen: false, step: 1, slotId: '', capsuleIds: [], pool: '', notice: '', planScale: 100, campaignId: null };
 }
 
 export function poolOptions(s: Snap, rows: Row[]): Array<{ id: string; label: string; detail: string }> {
@@ -23,11 +23,11 @@ export function poolOptions(s: Snap, rows: Row[]): Array<{ id: string; label: st
   ];
 }
 
-export function planDocumentText(s: Snap, rows: Row[] = []): string {
-  const plan = s.plan;
+export function planDocumentText(s: Snap, rows: Row[] = [], campaignId: string | null = null): string {
+  const plan = campaignPlanOf(s, campaignId) ?? s.plan;
   if (!plan) return '尚未登记计划书。可先在主会话明确目标、路线、波次与验收标准。';
   const lines = [`# ${plan.goal || '当前计划'}`, ''];
-  if (plan.campaign_id) lines.push(`计划编号：${plan.campaign_id}`);
+  if (plan.campaign_id || campaignId) lines.push(`计划编号：${plan.campaign_id || campaignId}`);
   if (plan.doc) lines.push(`计划文件：${plan.doc}`);
   if (plan.milestone) lines.push(`里程碑：${plan.milestone}`);
   if (plan.tracker_binding?.mode) lines.push(`同步模式：${plan.tracker_binding.mode}${plan.tracker_binding.project ? ` (${plan.tracker_binding.project})` : ''}`);
@@ -72,7 +72,7 @@ export function launchCommand(s: Snap, state: WizardState): string {
 
 export function reduceWizard(state: WizardState, act: string, value: string, s: Snap, rows: Row[]): WizardState {
   const next = { ...state, capsuleIds: [...state.capsuleIds], notice: '' };
-  if (act === 'wizard-open') return { ...createWizardState(), open: true, slotId: s.slots?.[0]?.id ?? '', pool: poolOptions(s, rows)[0]?.id ?? 'local' };
+  if (act === 'wizard-open') return { ...createWizardState(), open: true, slotId: s.slots?.[0]?.id ?? '', pool: poolOptions(s, rows)[0]?.id ?? 'local', campaignId: state.campaignId ?? null };
   if (act === 'wizard-close') return { ...next, open: false, planOpen: false };
   if (act === 'plan-preview') return { ...next, planOpen: !state.planOpen };
   if (act === 'plan-close') return { ...next, planOpen: false };
@@ -97,13 +97,14 @@ export function reduceWizard(state: WizardState, act: string, value: string, s: 
   return next;
 }
 
-function previewHTML(s: Snap, rows: Row[] = [], scale = 100): string {
+function previewHTML(s: Snap, rows: Row[] = [], scale = 100, campaignId: string | null = null): string {
   const px = (12 * scale / 100).toFixed(1);
-  return `<div class="modal-veil"><section class="plan-modal" role="dialog" aria-modal="true" aria-label="计划书只读预览"><header><div><small>计划书 · 只读预览</small><h2>${esc(s.plan?.goal || '计划书')}</h2></div><div class="doc-zoom"><button type="button" data-act="plan-zoom" data-id="-15" aria-label="缩小字号">A-</button><button type="button" data-act="plan-zoom" data-id="reset" title="重置字号">${scale}%</button><button type="button" data-act="plan-zoom" data-id="15" aria-label="放大字号">A+</button><button type="button" data-act="plan-close">关闭</button></div></header><pre style="font-size:${px}px">${esc(planDocumentText(s, rows))}</pre><footer>仅展示快照中的计划资料，不写入仓库。</footer></section></div>`;
+  const plan = campaignPlanOf(s, campaignId) ?? s.plan;
+  return `<div class="modal-veil"><section class="plan-modal" role="dialog" aria-modal="true" aria-label="计划书只读预览"><header><div><small>计划书 · 只读预览${campaignId ? ` · ${esc(campaignId)}` : ''}</small><h2>${esc(plan?.goal || '计划书')}</h2></div><div class="doc-zoom"><button type="button" data-act="plan-zoom" data-id="-15" aria-label="缩小字号">A-</button><button type="button" data-act="plan-zoom" data-id="reset" title="重置字号">${scale}%</button><button type="button" data-act="plan-zoom" data-id="15" aria-label="放大字号">A+</button><button type="button" data-act="plan-close">关闭</button></div></header><pre style="font-size:${px}px">${esc(planDocumentText(s, rows, campaignId))}</pre><footer>仅展示快照中的计划资料，不写入仓库。</footer></section></div>`;
 }
 
 export function wizardHTML(s: Snap, state: WizardState, rows: Row[] = []): string {
-  if (state.planOpen) return previewHTML(s, rows, state.planScale ?? 100);
+  if (state.planOpen) return previewHTML(s, rows, state.planScale ?? 100, state.campaignId ?? null);
   if (!state.open) return '';
   const slots = s.slots ?? [], capsules = s.capsules ?? [], pools = poolOptions(s, rows);
   const steps = ['① 选编排模板', '② 经验规则摘要', '③ 选本机或远端算力池'];

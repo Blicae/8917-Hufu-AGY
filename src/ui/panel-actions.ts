@@ -1,8 +1,8 @@
 /// <reference lib="dom" />
 import type { MergeGateView, MrDetail } from '../types.ts';
 import {
-  HOLD, HOT, canvasRows, clean, durMs, elapsedHtml, esc, execPill, fmtAgo, gateBannerHTML, hostTxt,
-  isArchivedRow, mrPreviewHTML, rowsOf, safeHttpUrl, stLabel, tokenPair, num0, type Lang, type Row, type Snap, type Ticket,
+  HOLD, HOT, activeCampaignId, campaignsOf, canvasRows, clean, durMs, elapsedHtml, esc, execPill, fmtAgo, gateBannerHTML, hostTxt,
+  isArchivedRow, isReleaseUrl, mrPreviewHTML, releaseUrlOf, rowsOf, safeHttpUrl, stLabel, tokenPair, num0, type Lang, type Row, type Snap, type Ticket,
 } from './views.ts';
 import type { createPanorama } from './panorama.ts';
 import { copyLaunchCommand, launchCommand, reduceWizard, type WizardState } from './wizard.ts';
@@ -92,6 +92,7 @@ export type PanelActionContext = {
   selectedStream: string | null; panoramaTicket: string | null; progressTicket: string | null; showHistory: boolean;
   workloadOpen: boolean; parkedOpen: boolean; showDrafts: boolean; debtOpen: boolean; briefOpen: boolean; showRel: boolean;
   rawCfgOpen: boolean; showLegacy: boolean; showDone: boolean; boardLimit: number; boardTicket: string | null; tab: number;
+  selectedCampaign: string | null; updateOpen: boolean;
   boardView: 'stream' | 'digest'; boardFilter: 'all' | 'active' | 'warn' | 'done'; scoreKey: string | null;
   scoreMode: 'version' | 'executor'; scoreHost: string; canLink: boolean;
   closedPlanWaves: Set<string>; openGates: Set<string>; openMrFiles: Set<string>; openTasks: Set<string>;
@@ -100,7 +101,37 @@ export type PanelActionContext = {
   render(): void; applyTheme(): void; applyLang(): void; guardIsOpen(): boolean; syncChrome(rows: Row[]): void;
   openDoc(doc: string, owner?: string): Promise<void>; poll(force?: boolean): Promise<void>;
   openMr(url: string): Promise<void>; loadDetail(id: string): Promise<void>; wideSurface(): boolean;
+  activeWorkspace(): string; callUiTool(name: string, args: Record<string, unknown>): Promise<ToolBody>;
 };
+/** 顶栏只读更新胶囊：零自动安装、零写按钮；Release 只走 data-act="link" 外链通道（绝不用锚点标签直链），且仅认官方 tag 前缀。 */
+export function updateCapsuleHTML(s: PanelSnap, open: boolean, show: boolean): string {
+  const info = s.update_info ?? null, latest = typeof info?.latest_version === 'string' ? info.latest_version : null;
+  const url = releaseUrlOf(latest);
+  if (!show || !url || !(info?.update_available ?? info?.available)) return '';
+  const guide = open
+    ? `<span class="upd-guide">远端 v${esc(latest)} · 本地 v${esc(info?.current_version ?? '')} · 手动升级：<code>git pull &amp;&amp; npm ci &amp;&amp; npm run install:plugin</code> 后在 Customizations 重载 hufu-agy（看板不会自动安装或覆盖任何文件）<button type="button" class="text-link" data-act="link" data-url="${esc(url)}">Release ↗</button></span>`
+    : '';
+  return `<button type="button" class="upd-capsule" data-act="upd-toggle" aria-expanded="${open}">⬆ v${esc(latest)} 可升级</button>${guide}`;
+}
+/** 计划书单源原文：登记 doc_path 或旧快照 plan.doc 均走 hufu_ui_doc_preview；未登记或 missing_doc 回退内存合成；所有分支先递增 token 防迟到响应覆盖。 */
+async function openPlanDoc(ctx: PanelActionContext, cid: string | null): Promise<void> {
+  const target = cid || ctx.selectedCampaign || activeCampaignId(ctx.last, null);
+  const camp = campaignsOf(ctx.last).find((c) => c.id === target) ?? null;
+  const legacyDoc = !camp && typeof ctx.last.plan?.doc === 'string' && ctx.last.plan.doc.trim() ? ctx.last.plan.doc.trim() : '';
+  const seq = ++ctx.docSeq;
+  const fallback = (): void => { ctx.docPreview = null; ctx.wizard = { ...ctx.wizard, planOpen: true, campaignId: target }; ctx.render(); };
+  if (!camp?.doc_path && !legacyDoc) { fallback(); return; }
+  const ws = ctx.activeWorkspace(), title = target ? `计划书原文 · ${target}` : '计划书原文';
+  ctx.docPreview = { title, text: '读取中…' }; ctx.render();
+  try {
+    const res = await ctx.callUiTool('hufu_ui_doc_preview', { doc: 'plan', ...(target ? { campaign_id: target } : {}), ...(ws ? { workspace: ws } : {}) });
+    if (seq !== ctx.docSeq || ws !== ctx.activeWorkspace()) return;
+    const sc = res.isError ? null : (res.structuredContent as { text?: string; truncated?: boolean } | null);
+    if (typeof sc?.text !== 'string') { fallback(); return; }
+    ctx.docPreview = { title, text: sc.truncated ? `${sc.text}\n（已截断至 16KB）` : sc.text };
+  } catch { if (seq === ctx.docSeq) fallback(); return; }
+  ctx.render();
+}
 export function dispatchPanelAction(act: string, btn: HTMLElement, ctx: PanelActionContext): void {
   if (act === 'surface-toggle') { ctx.surfacePreference = ctx.wideSurface() ? 'narrow' : 'wide'; ctx.drawerOpen = true; ctx.render(); return; }
   if (act === 'drawer-toggle') { ctx.drawerOpen = !ctx.drawerOpen; ctx.render(); return; }
@@ -152,7 +183,23 @@ export function dispatchPanelAction(act: string, btn: HTMLElement, ctx: PanelAct
     } else ctx.syncChrome(rowsOf(ctx.last));
     return;
   }
-  if (act === 'link') { const url = btn.dataset.url; if (ctx.canLink && url) void ctx.openMr(url); return; }
+  if (act === 'link') {
+    const url = btn.dataset.url;
+    if (!ctx.canLink || !url) return;
+    if (btn.closest('.upd-pill') && !isReleaseUrl(url)) return;
+    void ctx.openMr(url); return;
+  }
+  if (act === 'upd-toggle') { ctx.updateOpen = !ctx.updateOpen; ctx.render(); return; }
+  if (act === 'plan-doc') { void openPlanDoc(ctx, btn.dataset.cid || null); return; }
+  if (act === 'camp-pick' || act === 'camp-all') {
+    const cid = act === 'camp-all' ? null : (btn.dataset.cid || null);
+    if (cid !== ctx.selectedCampaign) { ctx.docPreview = null; ctx.docSeq += 1; }
+    ctx.selectedCampaign = cid;
+    ctx.wizard = { ...ctx.wizard, campaignId: cid };
+    ctx.render();
+    ctx.panCtrl.focusCampaign(cid);
+    return;
+  }
   if (act === 'ov-stream') { ctx.selectedStream = btn.dataset.stream ?? null; ctx.panoramaTicket = null; ctx.panCtrl.reset(); ctx.render(); return; }
   if (act === 'pan-history') { ctx.showHistory = !ctx.showHistory; if (!ctx.showHistory) ctx.progressTicket = null; ctx.panCtrl.reset(); ctx.render(); return; }
   if (act === 'pan-fit') { ctx.panCtrl.fit(true); return; }

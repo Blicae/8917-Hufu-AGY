@@ -9,14 +9,19 @@ export type Ticket = {
   id?: string; title?: string; state?: string; wave?: number; host?: string | null; executor?: string | null; model_version?: string | null; thinking?: string | null;
   live_activity?: string | null; elapsed_s?: number | null; progress_pct?: number | null; branch?: string; target_branch?: string; mr_url?: string | null; mr_iid?: number | null;
   stream_id?: string | null; depends_on?: string[]; blocked_by?: string[];
-  events?: Ev[]; updated_at?: string; merge_gate?: MergeGateView | null; reviewed_sha?: string | null;
+  events?: Ev[]; updated_at?: string; merge_gate?: MergeGateView | null; reviewed_sha?: string | null; campaign_id?: string | null;
 };
+type PlanView = (Plan & { streams?: Stream[]; tracker_binding?: { mode?: string; kind?: string; project?: string; milestone?: string; milestone_url?: string | null } | null });
+/** 战役只读视图（对齐后端 CampaignView）；缺字段一律按未知处理，绝不猜。 */
+export type CampaignViewLike = { id: string; status?: string; plan?: PlanView | null; doc_path?: string | null; active?: number; merged?: number; total?: number };
+export type UpdateInfoView = { current_version?: string; latest_version?: string | null; update_available?: boolean; available?: boolean; published_at?: string | null; release_url?: string | null };
 export type Snap = {
   unbound?: boolean;
   workspace_id?: string; workspaces?: WorkspaceSummary[]; synced_at?: string; server_version?: string;
   repo?: string; target_branch?: string; tracker_kind?: TrackerKind; workflow?: WorkflowConfig; routing?: RoutingConfig; config_meta?: ConfigMeta; capabilities?: Capability[]; bulletin?: Bulletin[];
   cards?: Card[]; ready?: Ticket[]; flying?: Ticket[]; gc_queue?: Gc[]; done?: Ticket[]; waves?: WaveSummary[]; tracks?: TrackSummary[]; autopilot?: AutopilotView | null; streams?: Stream[]; release?: Release | null;
-  plan?: (Plan & { streams?: Stream[]; tracker_binding?: { mode?: string; kind?: string; project?: string; milestone?: string; milestone_url?: string | null } | null }) | null;
+  plan?: PlanView | null;
+  campaigns?: CampaignViewLike[]; update_info?: UpdateInfoView | null;
   today_workload?: { merged_tickets?: number; dispatches?: number; input_tokens?: number; output_tokens?: number };
   detected_tracker?: { kind?: string; project?: string };
   policy?: Policy | null; executors?: { coding?: string[]; review?: string[]; pools?: Record<string, string>; coding_tiers?: { tier1?: string[]; tier2?: string[]; escalation?: string[] } | null; review_tiers?: { tier1?: string[]; tier2?: string[] } | null }; busy_executors?: Record<string, BusyExec>; host_health?: HostHealthSnapshot | null; guard?: Guard | null; scorecard?: Day[]; telemetry?: Telemetry | null;
@@ -35,7 +40,7 @@ export type Row = {
   id: string; title: string; state: string; wave: number; host: string; executor: string; mv: string | null; th: string | null; liveActivity: string;
   pct: number; branch: string; target: string; mr: string | null; iid: number | null; elapsed: number | null;
   streamId: string; dependsOn: string[]; blockedBy: string[];
-  events: string; updatedAt: string | null; gate: MergeGateView | null;
+  events: string; updatedAt: string | null; gate: MergeGateView | null; campaignId: string;
 };
 
 export const LOGOS: Record<Brand, string> = {
@@ -184,6 +189,7 @@ function rowOf(t: Ticket, fallbackTarget: string): Row | null {
     dependsOn: Array.isArray(t.depends_on) ? t.depends_on.filter((id) => typeof id === 'string') : [],
     blockedBy: Array.isArray(t.blocked_by) ? t.blocked_by.filter((id) => typeof id === 'string') : [],
     events: evsOf(t.events), updatedAt: t.updated_at ?? null, gate: t.merge_gate ?? null,
+    campaignId: typeof t.campaign_id === 'string' ? t.campaign_id.trim() : '',
   };
 }
 export function rowsOf(s: Snap, includeHistory = false): Row[] {
@@ -204,6 +210,26 @@ export function planMemberIds(s: Snap): Set<string> | null {
   if (s.plan_scope?.scoped && s.plan_scope.member_ids?.length) return new Set(s.plan_scope.member_ids);
   return null;
 }
+/** 看板侧 Release 链接白名单：只认官方 tag 前缀 + 严格三段版本号，前后端同源校验。 */
+export const RELEASE_TAG_BASE = 'https://github.com/Blicae/hufu-AGY/releases/tag/';
+const RELEASE_URL_RE = /^https:\/\/github\.com\/Blicae\/hufu-AGY\/releases\/tag\/\d+\.\d+\.\d+$/;
+export const releaseUrlOf = (version: unknown): string | null => (typeof version === 'string' && /^\d+\.\d+\.\d+$/.test(version) ? `${RELEASE_TAG_BASE}${version}` : null);
+export const isReleaseUrl = (url: unknown): url is string => typeof url === 'string' && RELEASE_URL_RE.test(url);
+export function campaignsOf(s: Snap): CampaignViewLike[] {
+  return (Array.isArray(s.campaigns) ? s.campaigns : []).filter((c): c is CampaignViewLike => Boolean(c && typeof c.id === 'string' && c.id));
+}
+export function campaignPlanOf(s: Snap, campaignId: string | null | undefined): PlanView | null {
+  if (!campaignId) return null;
+  return campaignsOf(s).find((c) => c.id === campaignId)?.plan ?? null;
+}
+/** 当前选定战役：显式选择优先，否则主活跃战役，最后回退过渡期镜像 plan。 */
+export function activeCampaignId(s: Snap, selected: string | null): string | null {
+  const list = campaignsOf(s);
+  if (selected && list.some((c) => c.id === selected)) return selected;
+  return list.find((c) => c.status === 'active')?.id ?? list[0]?.id ?? s.plan?.campaign_id ?? null;
+}
+/** 波次机箱键必须带战役前缀，杜绝多战役都有 W1 时的折叠/高亮串扰；无归属票保持旧键。 */
+export const waveKeyOf = (campaignId: string, wave: number): string => (campaignId ? `${campaignId}:W${wave}` : `W${wave}`);
 export function scopeRows(s: Snap, showHistory: boolean): Row[] {
   const rows = rowsOf(s, showHistory);
   const ids = planMemberIds(s);

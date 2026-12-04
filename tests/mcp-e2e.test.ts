@@ -4260,3 +4260,32 @@ test('hufu_answer_card lands retry_impl with note / append_text atomically and s
     } finally { read.db.close(); }
   } finally { await client.close(); }
 });
+
+test('panel update capsule, multi-campaign sandbox and campaign plan doc stay read-only with zero external anchors', () => {
+  const root = process.cwd();
+  const read = (name: string) => fs.readFileSync(path.join(root, 'src', 'ui', name), 'utf8');
+  const panel = read('panel.ts'), actions = read('panel-actions.ts'), views = read('views.ts');
+  const panorama = read('panorama.ts'), wizard = read('wizard.ts'), tabs = read('views-tabs.ts'), board = read('views-board.ts');
+  const uiSrc = [panel, actions, views, panorama, wizard, tabs, board].join('\n');
+  assert.equal(/<a\s[^>]*href=/i.test(uiSrc), false, 'Release 跳转严禁锚点直链（app.html 禁外链 href）');
+  assert.equal(/(?:src|href)=["']https?:/i.test(uiSrc), false);
+  assert.match(views, /export const RELEASE_TAG_BASE = 'https:\/\/github\.com\/Blicae\/hufu-AGY\/releases\/tag\/'/);
+  assert.match(views, /export const isReleaseUrl = /);
+  assert.match(views, /export const releaseUrlOf = /);
+  assert.match(actions, /const url = releaseUrlOf\(latest\)/, '胶囊只用本地模板拼 Release 链接，绝不采信远端 release_url');
+  assert.match(actions, /data-act="link" data-url="\$\{esc\(url\)\}">Release ↗<\/button>/);
+  assert.match(actions, /if \(btn\.closest\('\.upd-pill'\) && !isReleaseUrl\(url\)\) return;/);
+  assert.match(panel, /updateCapsuleHTML\(last, updateOpen, connState === 'ok' && !last\.mcp_drift\?\.stale && !verMismatch\)/, '断线 > 漂移 > 版本不一致 > 远端更新');
+  assert.match(panel, /class="doc-pre">\$\{esc\(docPreview\.text\)\}/);
+  assert.match(actions, /hufu_ui_doc_preview', \{ doc: 'plan', \.\.\.\(target \? \{ campaign_id: target \}/);
+  assert.match(panorama, /stage\.querySelectorAll<HTMLElement>\('\.camp-zone-box'\)/, '必须遍历全部战役外框');
+  assert.equal(/querySelector<HTMLElement>\('\.camp-zone-box'\)/.test(panorama), false, '绝不再用单数 querySelector');
+  assert.match(panorama, /const key = waveKeyOf\(b\.cid, wave\)/, '波次机箱键必须带战役前缀');
+  assert.match(panorama, /tile\.offsetParent === ch \? tile\.offsetTop/, '坐标公式防偏移');
+  assert.equal(uiSrc.includes('sendMessage'), false);
+  for (const banned of ['hufu_ui_approve_merge', 'hufu_ui_gc_worktree', 'hufu_ui_decide_card', 'hufu_ui_set_config']) assert.equal(uiSrc.includes(banned), false, banned);
+  for (const file of ['panel.ts', 'panel-actions.ts', 'views.ts', 'views-tabs.ts', 'panorama.ts', 'wizard.ts', 'views-board.ts']) {
+    const lines = read(file).split(/\r?\n/).length;
+    assert.ok(lines <= 650, `${file} lines ${lines}`);
+  }
+});

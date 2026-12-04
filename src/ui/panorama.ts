@@ -1,4 +1,4 @@
-import { ACTIVE, HOLD, HOT, clamp, clean, esc, hostTxt, mark, num0, planMemberIds, rawTitle, stLabel, taskEffectsHTML, taskVisualClass, type Lang, type Row, type Snap, type Stream } from './views.ts';
+import { ACTIVE, HOLD, HOT, campaignsOf, clamp, clean, esc, hostTxt, mark, num0, planMemberIds, rawTitle, stLabel, taskEffectsHTML, taskVisualClass, waveKeyOf, type Lang, type Row, type Snap, type Stream } from './views.ts';
 
 export function streamsOf(s: Snap, rows: Row[]): Stream[] {
   const streams = new Map<string, Stream>();
@@ -35,7 +35,7 @@ export function overviewControls(streams: Stream[], selected: string | null, lan
 
 const CN_NUM = ['零', '一', '二', '三', '四', '五', '六', '七', '八', '九', '十'];
 const waveTitleCn = (w: number, lang: Lang) => (lang === 'zh' ? `第${CN_NUM[w] ?? w}波` : `W${w}`);
-const CHASSIS_W = 296, X_WAVE_STEP = 348, BASE_X = 36, BASE_Y = 74;
+const CHASSIS_W = 296, X_WAVE_STEP = 348, BASE_X = 36, BASE_Y = 74, ZONE_HEAD = 52, ZONE_PAD = 74, ZONE_GAP = 36, COL_GAP = 64;
 
 const SLOT_SHORT: Record<string, string> = {
   'std-feature-dual': '标准特性双审',
@@ -59,11 +59,31 @@ export type PanoramaRenderOpts = {
   expanded?: ReadonlySet<string>;
   flashId?: string | null;
   detailOf?: (row: Row) => string;
+  campaignId?: string | null;
 };
+type CampBox = { cid: string; title: string; goal: string; plan: Snap['plan']; rows: Row[]; byWave: Map<number, Row[]>; waves: number[]; col: number; x: number; y: number; zoneW: number; maxH: number; status: string; merged: number; activeWave: number };
+/** 战役间跨框依赖 → 最长上游路径深度（无上游 col=0）；成环时按稳定顺序回退到 0，零第三方图布局库。 */
+function campaignColumns(order: string[], ups: Map<string, Set<string>>): Map<string, number> {
+  const col = new Map<string, number>();
+  const visiting = new Set<string>();
+  const depth = (cid: string): number => {
+    const known = col.get(cid);
+    if (known !== undefined) return known;
+    if (visiting.has(cid)) return 0;
+    visiting.add(cid);
+    let d = 0;
+    for (const up of [...(ups.get(cid) ?? [])].sort()) d = Math.max(d, depth(up) + 1);
+    visiting.delete(cid);
+    col.set(cid, d);
+    return d;
+  };
+  for (const cid of order) depth(cid);
+  return col;
+}
 
 function warTileHTML(
   r: Row, streamLabel: string, streamIdx: number, downstream: string[], lang: Lang,
-  isOpen: boolean, isFlash: boolean, detailHtml: string,
+  isOpen: boolean, isFlash: boolean, detailHtml: string, waveKey: string,
 ): string {
   const title = rawTitle(r.title);
   const hostCls = r.host === 'local' ? 'local' : 'compute';
@@ -74,7 +94,7 @@ function warTileHTML(
   const inlineBody = isOpen
     ? `<div class="wt-detail" data-detail-inner="${esc(r.id)}"><div class="wtd-title">${clean(title)}</div>${blocked}<div class="wtd-kv"><span class="wtd-k">前后依赖</span><span class="wtd-v">${esc(depsLine)}</span><span class="wtd-k">执勤通道</span><span class="wtd-v">${esc(hostTxt(r.host))} · ${esc(execText)}${r.th ? ` (${esc(r.th)})` : ''}</span>${r.branch ? `<span class="wtd-k">作业分支</span><span class="wtd-v">${esc(r.branch)}</span>` : ''}${r.liveActivity ? `<span class="wtd-k">实时动态</span><span class="wtd-v">${clean(r.liveActivity)}</span>` : ''}</div>${detailHtml || `<div class="wtd-actions"><button type="button" class="plan-md-chip" data-act="jump-ticket" data-id="${esc(r.id)}">查看战报流水 ↗</button></div>`}</div>`
     : '';
-  return `<article class="war-tile ${taskVisualClass(r)}${isFlash ? ' flash-target' : ''}${isOpen ? ' is-open' : ''}" data-card-id="${esc(r.id)}" data-deps="${esc(r.dependsOn.join(','))}" data-stream="${esc(r.streamId)}" data-wave="W${esc(r.wave)}" data-act="pan-ticket" data-id="${esc(r.id)}" role="button" tabindex="0" aria-expanded="${isOpen}" title="${esc(title)}">${taskEffectsHTML(r)}<div class="wt-r1"><span class="wt-id">${esc(r.id)}</span><span class="wt-name">${clean(title)}</span>${cardStatusBadge(r, lang)}</div><div class="wt-r2"><div class="wt-exec">${mark(r.executor)}<span class="host-tag ${hostCls}">${esc(hostTxt(r.host))}</span><span class="wt-model">${esc(execText)}</span></div><span class="wt-stream-pill st-col-${streamIdx % 6}" title="Stream: ${esc(streamLabel)}">${esc(shortStream)}</span></div><div class="acc ${isOpen ? 'open' : ''}"><div class="acc-in">${inlineBody}</div></div></article>`;
+  return `<article class="war-tile ${taskVisualClass(r)}${isFlash ? ' flash-target' : ''}${isOpen ? ' is-open' : ''}" data-card-id="${esc(r.id)}" data-deps="${esc(r.dependsOn.join(','))}" data-stream="${esc(r.streamId)}" data-wave="${esc(waveKey)}" data-act="pan-ticket" data-id="${esc(r.id)}" role="button" tabindex="0" aria-expanded="${isOpen}" title="${esc(title)}">${taskEffectsHTML(r)}<div class="wt-r1"><span class="wt-id">${esc(r.id)}</span><span class="wt-name">${clean(title)}</span>${cardStatusBadge(r, lang)}</div><div class="wt-r2"><div class="wt-exec">${mark(r.executor)}<span class="host-tag ${hostCls}">${esc(hostTxt(r.host))}</span><span class="wt-model">${esc(execText)}</span></div><span class="wt-stream-pill st-col-${streamIdx % 6}" title="Stream: ${esc(streamLabel)}">${esc(shortStream)}</span></div><div class="acc ${isOpen ? 'open' : ''}"><div class="acc-in">${inlineBody}</div></div></article>`;
 }
 
 export function panoramaHTML(
@@ -83,19 +103,16 @@ export function panoramaHTML(
   showHistory = false, opts: PanoramaRenderOpts = {},
 ): string {
   const expanded = opts.expanded ?? (typeof selectedOrExpanded === 'string' ? new Set([selectedOrExpanded]) : (selectedOrExpanded ?? new Set<string>()));
-  const members = showHistory ? null : planMemberIds(s);
+  const camps = campaignsOf(s), multi = camps.length > 0;
+  // 多战役快照按票归属分框，不再用单 plan 成员表过滤；旧快照保持逐字节兼容。
+  const members = multi || showHistory ? null : planMemberIds(s);
   const kept: Row[] = [];
-  const byWave = new Map<number, Row[]>();
   for (const row of rows) {
     if ((members && !members.has(row.id)) || (streamId !== null && streamId !== row.streamId)) continue;
     kept.push(row);
-    const list = byWave.get(row.wave) ?? [];
-    list.push(row);
-    byWave.set(row.wave, list);
   }
   const streamOrder = new Map(streams.map((st, idx) => [st.id, idx]));
   const streamName = new Map(streams.map((st) => [st.id, st.label || st.id]));
-  const waves = [...byWave.keys()].sort((a, b) => a - b);
   const downstreamOf = new Map<string, string[]>();
   const keptIds = new Set(kept.map((r) => r.id));
   for (const r of kept) {
@@ -107,44 +124,81 @@ export function panoramaHTML(
     }
   }
 
-  const activeWave = kept.find((r) => r.state !== 'merged' && r.state !== 'stopped')?.wave ?? waves[waves.length - 1];
-  const mergedAll = kept.filter((r) => r.state === 'merged').length;
-  const anyHot = kept.some((r) => HOT.has(r.state));
-  const campStatus = kept.length > 0 && mergedAll === kept.length ? 'completed' : anyHot ? 'executing' : 'planning';
-  const zoneW = Math.max(460, waves.length * X_WAVE_STEP - (X_WAVE_STEP - CHASSIS_W) + 40);
-  const worldW = BASE_X + zoneW + 48;
+  const known = new Set(camps.map((c) => c.id));
+  const campOf = new Map(kept.map((r) => [r.id, multi && known.has(r.campaignId) ? r.campaignId : '']));
+  const groups = new Map<string, Row[]>();
+  for (const r of kept) { const cid = campOf.get(r.id) ?? '', list = groups.get(cid); if (list) list.push(r); else groups.set(cid, [r]); }
+  const order = [...groups.keys()].sort((a, b) => (a === '' ? 1 : b === '' ? -1 : a.localeCompare(b)));
+  const ups = new Map<string, Set<string>>();
+  for (const r of kept) {
+    const to = campOf.get(r.id) ?? '';
+    for (const dep of new Set(r.dependsOn)) {
+      const from = campOf.get(dep);
+      if (from === undefined || dep === r.id || from === to) continue;
+      const set = ups.get(to);
+      if (set) set.add(from); else ups.set(to, new Set([from]));
+    }
+  }
+  const colOf = campaignColumns(order, ups);
+  const boxes: CampBox[] = order.map((cid) => {
+    const list = groups.get(cid) ?? [], byWave = new Map<number, Row[]>();
+    for (const r of list) { const w = byWave.get(r.wave); if (w) w.push(r); else byWave.set(r.wave, [r]); }
+    const waves = [...byWave.keys()].sort((a, b) => a - b);
+    const merged = list.filter((r) => r.state === 'merged').length;
+    const matched = cid ? camps.find((c) => c.id === cid) : null;
+    const plan = cid ? (matched?.plan ?? null) : (s.plan ?? null);
+    const named = cid || s.plan?.campaign_id || '';
+    return {
+      cid, rows: list, byWave, waves, merged, plan,
+      status: list.length > 0 && merged === list.length ? 'completed' : list.some((r) => HOT.has(r.state)) ? 'executing' : 'planning',
+      activeWave: list.find((r) => r.state !== 'merged' && r.state !== 'stopped')?.wave ?? waves[waves.length - 1] ?? 1,
+      maxH: Math.max(260, ...waves.map((w) => 118 + (byWave.get(w)?.length ?? 0) * 90)),
+      zoneW: Math.max(460, waves.length * X_WAVE_STEP - (X_WAVE_STEP - CHASSIS_W) + 40),
+      title: named ? `战役 ${named}` : (lang === 'zh' ? '当前战役' : 'Active campaign'),
+      goal: plan?.goal || (lang === 'zh' ? '尚未登记战役目标' : 'No campaign goal'),
+      col: colOf.get(cid) ?? 0, x: BASE_X, y: BASE_Y,
+    };
+  });
+  const colOrder = [...new Set(boxes.map((b) => b.col))].sort((a, b) => a - b);
+  let colX = BASE_X, bottom = 0;
+  for (const col of colOrder) {
+    const inCol = boxes.filter((b) => b.col === col);
+    let y = BASE_Y;
+    for (const b of inCol) { b.x = colX; b.y = y; bottom = Math.max(bottom, y - ZONE_HEAD + b.maxH + ZONE_PAD); y += b.maxH + ZONE_PAD + ZONE_GAP; }
+    colX += Math.max(460, ...inCol.map((b) => b.zoneW)) + COL_GAP;
+  }
+  const worldW = colX - COL_GAP + 48, worldH = bottom + 52;
 
   // Approximate coordinates for static SSR fallback wires; live browser camera re-anchors precisely from DOM rects.
   const approxPos = new Map<string, { x: number; y: number; w: number; h: number }>();
-  let maxChassisH = 260;
-
-  const chassisEls = waves.map((wave, wIdx) => {
-    const x = BASE_X + wIdx * X_WAVE_STEP;
-    const list = (byWave.get(wave) ?? []).sort((a, b) => (streamOrder.get(a.streamId) ?? 99) - (streamOrder.get(b.streamId) ?? 99) || a.id.localeCompare(b.id));
-    const done = list.filter((r) => r.state === 'merged').length;
-    const rawSlot = s.plan?.wave_slots?.[String(wave)];
-    const slotObj = typeof rawSlot === 'string' ? { label: rawSlot, summary: '', slot_id: '' } : (rawSlot ?? {});
-    const titleText = (slotObj.label || `波次 ${wave}`).replace(/^W\d+\s*[·\-:]?\s*/i, '');
-    const slotName = slotObj.slot_id ? (SLOT_SHORT[slotObj.slot_id] ?? slotObj.slot_id) : '';
-    const cards = list.map((r, i) => {
-      const isOpen = expanded.has(r.id);
-      approxPos.set(r.id, { x: x + 11, y: BASE_Y + 96 + i * 86, w: CHASSIS_W - 22, h: 74 });
-      const detail = isOpen && opts.detailOf ? opts.detailOf(r) : '';
-      return warTileHTML(r, streamName.get(r.streamId) ?? r.streamId, streamOrder.get(r.streamId) ?? 0, downstreamOf.get(r.id) ?? [], lang, isOpen, opts.flashId === r.id, detail);
-    }).join('');
-    maxChassisH = Math.max(maxChassisH, 118 + list.length * 90);
-    const focusCls = campStatus === 'executing' && wave === activeWave ? ' wave-focus' : '';
-    return `<section class="wave-chassis${focusCls}" data-wave-key="W${esc(wave)}" data-wx="${x}" data-wy="${BASE_Y}" style="left:${x}px;top:${BASE_Y}px;width:${CHASSIS_W}px"><header class="chassis-cap" data-wave-key="W${esc(wave)}"><div class="cc-top"><span class="cc-wave-num">${esc(waveTitleCn(wave, lang))}</span><span class="cc-title" title="${esc(titleText)}">${esc(titleText)}</span><span class="cc-count">${done}/${list.length}</span></div>${slotObj.summary ? `<div class="cc-summary">${clean(slotObj.summary)}</div>` : ''}${slotName ? `<div class="cc-foot"><span class="tactic-pill">◆ ${esc(slotName)}</span></div>` : ''}</header><div class="chassis-well">${cards}</div></section>`;
-  }).join('');
-
-  const worldH = BASE_Y + maxChassisH + 72;
-  const stBadge = campStatus === 'completed'
-    ? '<span class="pill-tag ok">✓ 已通关</span>'
-    : campStatus === 'executing' ? '<span class="pill-tag warn">● 激战推进中</span>' : '<span class="pill-tag rev">◆ 编排待出征</span>';
-  const campTitle = s.plan?.campaign_id ? `战役 ${s.plan.campaign_id}` : (lang === 'zh' ? '当前战役' : 'Active campaign');
-  const campGoal = s.plan?.goal || (lang === 'zh' ? '尚未登记战役目标' : 'No campaign goal');
-  const zoneEl = kept.length
-    ? `<div class="camp-zone-box ${campStatus === 'executing' ? 'zone-exec' : campStatus === 'planning' ? 'zone-plan' : ''}" style="left:${BASE_X - 20}px;top:${BASE_Y - 52}px;width:${zoneW}px;height:${maxChassisH + 72}px"><div class="cz-hdr"><div class="cz-title"><span class="plan-layer-tag">PLAN</span>${stBadge}<span>${esc(campTitle)} (${mergedAll}/${kept.length})</span></div><span class="cz-goal" title="${esc(campGoal)}">${clean(campGoal)}</span><button type="button" class="plan-md-chip" data-act="plan-preview">📄 计划书</button></div></div>`
+  const chassisEls: string[] = [], zoneEls: string[] = [];
+  for (const b of boxes) {
+    b.waves.forEach((wave, wIdx) => {
+      const x = b.x + wIdx * X_WAVE_STEP;
+      const list = (b.byWave.get(wave) ?? []).sort((p, q) => (streamOrder.get(p.streamId) ?? 99) - (streamOrder.get(q.streamId) ?? 99) || p.id.localeCompare(q.id));
+      const done = list.filter((r) => r.state === 'merged').length;
+      const rawSlot = b.plan?.wave_slots?.[String(wave)];
+      const slotObj = typeof rawSlot === 'string' ? { label: rawSlot, summary: '', slot_id: '' } : (rawSlot ?? {});
+      const titleText = (slotObj.label || `波次 ${wave}`).replace(/^W\d+\s*[·\-:]?\s*/i, '');
+      const slotName = slotObj.slot_id ? (SLOT_SHORT[slotObj.slot_id] ?? slotObj.slot_id) : '';
+      const key = waveKeyOf(b.cid, wave);
+      const cards = list.map((r, i) => {
+        const isOpen = expanded.has(r.id);
+        approxPos.set(r.id, { x: x + 11, y: b.y + 96 + i * 86, w: CHASSIS_W - 22, h: 74 });
+        const detail = isOpen && opts.detailOf ? opts.detailOf(r) : '';
+        return warTileHTML(r, streamName.get(r.streamId) ?? r.streamId, streamOrder.get(r.streamId) ?? 0, downstreamOf.get(r.id) ?? [], lang, isOpen, opts.flashId === r.id, detail, key);
+      }).join('');
+      const focusCls = b.status === 'executing' && wave === b.activeWave ? ' wave-focus' : '';
+      chassisEls.push(`<section class="wave-chassis${focusCls}" data-wave-key="${esc(key)}" data-cid="${esc(b.cid)}" data-wx="${x}" data-wy="${b.y}" style="left:${x}px;top:${b.y}px;width:${CHASSIS_W}px"><header class="chassis-cap" data-wave-key="${esc(key)}"><div class="cc-top"><span class="cc-wave-num">${esc(waveTitleCn(wave, lang))}</span><span class="cc-title" title="${esc(titleText)}">${esc(titleText)}</span><span class="cc-count">${done}/${list.length}</span></div>${slotObj.summary ? `<div class="cc-summary">${clean(slotObj.summary)}</div>` : ''}${slotName ? `<div class="cc-foot"><span class="tactic-pill">◆ ${esc(slotName)}</span></div>` : ''}</header><div class="chassis-well">${cards}</div></section>`);
+    });
+    const stBadge = b.status === 'completed'
+      ? '<span class="pill-tag ok">✓ 已通关</span>'
+      : b.status === 'executing' ? '<span class="pill-tag warn">● 激战推进中</span>' : '<span class="pill-tag rev">◆ 编排待出征</span>';
+    zoneEls.push(`<div class="camp-zone-box ${b.status === 'executing' ? 'zone-exec' : b.status === 'planning' ? 'zone-plan' : ''}" data-cid="${esc(b.cid)}" data-col="${b.col}" data-zx="${b.x - 20}" data-zy="${b.y - ZONE_HEAD}" style="left:${b.x - 20}px;top:${b.y - ZONE_HEAD}px;width:${b.zoneW}px;height:${b.maxH + ZONE_PAD}px"><div class="cz-hdr"><div class="cz-title"><span class="plan-layer-tag">PLAN</span>${stBadge}<span>${esc(b.title)} (${b.merged}/${b.rows.length})</span></div><span class="cz-goal" title="${esc(b.goal)}">${clean(b.goal)}</span><button type="button" class="plan-md-chip" data-act="plan-doc" data-cid="${esc(b.cid)}">📄 计划书</button></div></div>`);
+  }
+  const selectedCamp = opts.campaignId ?? null;
+  const switchBar = multi
+    ? `<div class="camp-switch" role="group" aria-label="${lang === 'zh' ? '战役快切与悬停聚光' : 'Campaign focus'}"><button type="button" class="ov-chip camp-chip" data-act="camp-all" aria-pressed="${selectedCamp === null}">${lang === 'zh' ? '全部活跃战役' : 'All active'}</button>${boxes.map((b) => `<button type="button" class="ov-chip camp-chip" data-act="camp-pick" data-cid="${esc(b.cid)}" data-hover-campaign="${esc(b.cid)}" aria-pressed="${selectedCamp === b.cid}">${esc(b.cid || (lang === 'zh' ? '无归属在途' : 'Unassigned'))} ${b.merged}/${b.rows.length}</button>`).join('')}</div>`
     : '';
 
   const byId = new Map(kept.map((r) => [r.id, r]));
@@ -166,13 +220,13 @@ export function panoramaHTML(
   }
 
   const stage = kept.length
-    ? `<div class="pan-stage" data-w="${worldW}" data-h="${worldH}" style="width:${worldW}px;height:${worldH}px">${zoneEl}<svg class="conduit-svg pan-wires" width="${worldW}" height="${worldH}" viewBox="0 0 ${worldW} ${worldH}" aria-hidden="true">${ssrEdges.join('')}</svg><div class="lanes-layer">${chassisEls}</div></div>`
+    ? `<div class="pan-stage" data-w="${worldW}" data-h="${worldH}" style="width:${worldW}px;height:${worldH}px">${zoneEls.join('')}<svg class="conduit-svg pan-wires" width="${worldW}" height="${worldH}" viewBox="0 0 ${worldW} ${worldH}" aria-hidden="true">${ssrEdges.join('')}</svg><div class="lanes-layer">${chassisEls.join('')}</div></div>`
     : `<p class="empty pan-empty-msg">${lang === 'zh' ? '暂无票据，立项发波后将在此呈现 V16 波次沙盘。' : 'No tickets yet.'}</p>`;
 
   const hud = kept.length
     ? `<div class="cam-ctrl pan-hud" role="toolbar" aria-label="${lang === 'zh' ? '沙盘镜头控制' : 'Canvas controls'}"><button type="button" class="cam-b" data-act="pan-fit" title="${lang === 'zh' ? '全览全部波次' : 'Fit all'}">${lang === 'zh' ? '全览适应' : 'Fit'}</button><button type="button" class="cam-b" data-act="pan-focus-active" title="${lang === 'zh' ? '聚焦活跃波次' : 'Focus active wave'}">${lang === 'zh' ? '聚焦活跃波' : 'Active'}</button><button type="button" class="cam-b" data-act="pan-zoom-out" aria-label="缩小">－</button><button type="button" class="cam-b pan-zoom-pct" data-act="pan-zoom-100" title="恢复 100%">72%</button><button type="button" class="cam-b" data-act="pan-zoom-in" aria-label="放大">＋</button></div>`
     : '';
-  return `<section class="panorama"><div class="pan-viewport" tabindex="0" role="region" aria-label="${lang === 'zh' ? 'V16 自由波次沙盘' : 'V16 Wave Sandbox'}">${stage}</div>${hud}<footer class="pan-foot">${lang === 'zh' ? '自由拖拽平移 · 滚轮缩放 · 悬停高亮完整依赖链 · 点击卡片原地展开' : 'Drag to pan · Scroll to zoom · Hover highlights dependency chain · Click to expand'} · Plan → Stream → Wave → Ticket</footer></section>`;
+  return `<section class="panorama">${switchBar}<div class="pan-viewport" tabindex="0" role="region" aria-label="${lang === 'zh' ? 'V16 自由波次沙盘' : 'V16 Wave Sandbox'}">${stage}</div>${hud}<footer class="pan-foot">${lang === 'zh' ? '自由拖拽平移 · 滚轮缩放 · 悬停高亮完整依赖链 · 点击卡片原地展开' : 'Drag to pan · Scroll to zoom · Hover highlights dependency chain · Click to expand'} · Plan → Stream → Wave → Ticket</footer></section>`;
 }
 
 export function createPanorama() {
@@ -198,16 +252,32 @@ export function createPanorama() {
   const syncWires = () => {
     if (!stage || typeof stage.querySelector !== 'function') return;
     const svg = stage.querySelector<SVGSVGElement>('.conduit-svg');
-    const zone = stage.querySelector<HTMLElement>('.camp-zone-box');
+    // 必须遍历全部战役外框（绝不用单数 querySelector）：多框同列时按机箱实际高度自上而下累加并下推。
+    const zones = [...stage.querySelectorAll<HTMLElement>('.camp-zone-box')];
     const chassisList = [...stage.querySelectorAll<HTMLElement>('.wave-chassis')];
-    let maxH = 260;
     const coords = new Map<string, { leftX: number; rightX: number; centerY: number; state: string; wave: string; stream: string }>();
     const depsMap = new Map<string, string[]>();
+    const cols = new Map<number, HTMLElement[]>();
+    for (const z of zones) { const c = Number(z.dataset.col) || 0, list = cols.get(c); if (list) list.push(z); else cols.set(c, [z]); }
+    let bottom = 0;
+    for (const [, list] of [...cols.entries()].sort((a, b) => a[0] - b[0])) {
+      let y = BASE_Y;
+      for (const z of list) {
+        const cid = z.dataset.cid ?? '', boxes = chassisList.filter((ch) => (ch.dataset.cid ?? '') === cid);
+        const zoneTop = y - ZONE_HEAD;
+        z.style.top = `${zoneTop}px`;
+        z.dataset.zy = String(zoneTop);
+        let maxH = 260;
+        for (const ch of boxes) { ch.style.top = `${y}px`; ch.dataset.wy = String(y); maxH = Math.max(maxH, ch.offsetHeight || 260); }
+        z.style.height = `${maxH + ZONE_PAD}px`;
+        bottom = Math.max(bottom, zoneTop + maxH + ZONE_PAD);
+        y = zoneTop + maxH + ZONE_PAD + ZONE_GAP;
+      }
+    }
 
     for (const ch of chassisList) {
       const wx = Number(ch.dataset.wx) || ch.offsetLeft;
       const wy = Number(ch.dataset.wy) || ch.offsetTop;
-      maxH = Math.max(maxH, ch.offsetHeight || 260);
       for (const tile of ch.querySelectorAll<HTMLElement>('.war-tile[data-card-id]')) {
         const id = tile.dataset.cardId!;
         const well = tile.parentElement;
@@ -227,8 +297,7 @@ export function createPanorama() {
         depsMap.set(id, deps);
       }
     }
-    if (zone) zone.style.height = `${maxH + 74}px`;
-    const worldH = Math.max(Number(stage.dataset.h) || 320, BASE_Y + maxH + 74);
+    const worldH = Math.max(Number(stage.dataset.h) || 320, bottom + 52);
     stage.style.height = `${worldH}px`;
     if (!svg) return;
     svg.setAttribute('height', String(worldH));
@@ -367,6 +436,22 @@ export function createPanorama() {
     applyLineage(chain, targetWave);
   };
 
+  const highlightCampaign = (cid: string | null) => {
+    if (!cid || !stage) { applyLineage(new Set(), null); return; }
+    const ids = new Set<string>();
+    for (const tile of stage.querySelectorAll<HTMLElement>('.war-tile[data-card-id]')) {
+      if ((tile.closest<HTMLElement>('.wave-chassis')?.dataset.cid ?? '') === cid) ids.add(tile.dataset.cardId!);
+    }
+    applyLineage(ids, null);
+  };
+
+  const focusCampaign = (cid: string | null) => {
+    if (!stage) return;
+    const zone = cid ? stage.querySelector<HTMLElement>(`.camp-zone-box[data-cid="${CSS.escape(cid)}"]`) : null;
+    if (!zone) { fit(true); return; }
+    focusBox(Number(zone.dataset.zx) || zone.offsetLeft, Number(zone.dataset.zy) || zone.offsetTop, zone.offsetWidth || 620, zone.offsetHeight || 320, 0.8);
+  };
+
   const highlightStream = (streamId: string | null) => {
     if (!streamId || !stage) { applyLineage(new Set(), null); return; }
     const ids = new Set<string>();
@@ -436,6 +521,8 @@ export function createPanorama() {
     focusTicket,
     highlightDeps,
     highlightStream,
+    highlightCampaign,
+    focusCampaign,
     syncWires,
   };
 }

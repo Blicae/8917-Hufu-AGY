@@ -5,10 +5,10 @@ import path from 'node:path';
 import { test } from 'node:test';
 import { openCtx, snapshot } from '../src/mcp-snapshot.ts';
 import type { DispatchRecord, TicketRecord } from '../src/types.ts';
-import { createPanorama, overviewControls, panoramaHTML } from '../src/ui/panorama.ts';
+import { createPanorama, overviewControls, panoramaHTML, streamsOf } from '../src/ui/panorama.ts';
 import { boardHTML, canonExecBadge, isArchivedRow, overviewHTML, rowsOf, translate, visibleBulletinsOf, type Snap } from '../src/ui/views.ts';
 import { planHTML, policyHTML, routeStagesHTML, runtimeHTML, scoreHTML } from '../src/ui/views-tabs.ts';
-import { copyLaunchCommand, createWizardState, launchCommand, wizardHTML } from '../src/ui/wizard.ts';
+import { copyLaunchCommand, createWizardState, launchCommand, planDocumentText, wizardHTML } from '../src/ui/wizard.ts';
 
 const t = (key: string) => translate('zh', key);
 const renderOverview = (snap: Snap, streamId: string | null = null, canLink = false) => overviewHTML(snap, rowsOf(snap), {
@@ -467,6 +467,148 @@ test('ssh host executor telemetry pools reach the snapshot', (t) => {
   assert.equal(s.flying.find((row) => row.id === 'T-SSH')?.executor, EXEC);
   assert.equal(s.flying.find((row) => row.id === 'T-SSH')?.model_version, MODEL);
   assert.equal(s.flying.find((row) => row.id === 'T-SSH')?.thinking, 'high');
+});
+
+test('multi-campaign snapshots render one zone box per campaign with cid-prefixed wave keys and cross-box columns', () => {
+  const snap: Snap = {
+    campaigns: [
+      { id: 'A', status: 'active', plan: { goal: '甲战役目标' }, doc_path: '.hufu/plans/A.md' },
+      { id: 'B', status: 'active', plan: { goal: '乙战役目标' } },
+      { id: 'C', status: 'active', plan: { goal: '丙战役目标' } },
+    ],
+    flying: [
+      { id: 'A-1', title: '甲一', state: 'running', wave: 1, campaign_id: 'A', stream_id: 'alpha' },
+      { id: 'B-1', title: '乙一', state: 'queued', wave: 1, campaign_id: 'B', stream_id: 'beta' },
+      { id: 'C-1', title: '丙一', state: 'queued', wave: 1, campaign_id: 'C', stream_id: 'alpha', depends_on: ['A-1', 'B-1'] },
+      { id: 'ORPHAN', title: '无归属在途', state: 'running', wave: 2 },
+    ],
+  };
+  const rows = rowsOf(snap);
+  const html = panoramaHTML(snap, rows, streamsOf(snap, rows), null, undefined, 'zh');
+  assert.equal((html.match(/class="camp-zone-box/g) ?? []).length, 4, '三个战役 + 无归属在途各一个外框');
+  assert.match(html, /data-cid="A" data-col="0"/);
+  assert.match(html, /data-cid="B" data-col="0"/);
+  assert.match(html, /data-cid="C" data-col="1"/, '跨框合流战役必须右移一列');
+  assert.match(html, /data-wave-key="A:W1"/);
+  assert.match(html, /data-wave-key="B:W1"/);
+  assert.match(html, /data-wave-key="C:W1"/);
+  const keys = [...html.matchAll(/class="wave-chassis[^"]*" data-wave-key="([^"]+)"/g)].map((m) => m[1]);
+  assert.equal(keys.length, 4);
+  assert.equal(new Set(keys).size, keys.length, 'A/B/C 各有 W1 也互不串扰');
+  assert.match(html, /data-wave-key="W2" data-cid=""/, '无归属孤儿票保持旧键，向下兼容');
+  assert.match(html, /data-card-id="ORPHAN"/, '无归属在途孤儿票仍可见');
+  assert.match(html, /class="pan-wire dep [^"]*" data-from="A-1" data-to="C-1"/, '跨框依赖连线');
+  assert.match(html, /class="camp-switch"/);
+  assert.match(html, /data-act="camp-all"/);
+  assert.match(html, /data-act="camp-pick" data-cid="C" data-hover-campaign="C"/);
+  assert.match(html, /data-act="plan-doc" data-cid="A"/, '画板计划书按战役读盘');
+  assert.doesNotMatch(html, /<input\b|<select\b|<textarea\b|<form\b/);
+});
+
+test('campaign columns follow the longest upstream path and terminate on dependency cycles', () => {
+  const chain: Snap = {
+    campaigns: [{ id: 'A' }, { id: 'B' }, { id: 'C' }, { id: 'D' }],
+    flying: [
+      { id: 'A-1', state: 'queued', wave: 1, campaign_id: 'A' },
+      { id: 'B-1', state: 'queued', wave: 1, campaign_id: 'B', depends_on: ['A-1'] },
+      { id: 'C-1', state: 'queued', wave: 1, campaign_id: 'C', depends_on: ['B-1'] },
+      { id: 'D-1', state: 'queued', wave: 1, campaign_id: 'D', depends_on: ['C-1', 'A-1'] },
+    ],
+  };
+  const rows = rowsOf(chain);
+  const html = panoramaHTML(chain, rows, streamsOf(chain, rows), null, undefined, 'zh');
+  assert.match(html, /data-cid="A" data-col="0"/);
+  assert.match(html, /data-cid="B" data-col="1"/);
+  assert.match(html, /data-cid="C" data-col="2"/);
+  assert.match(html, /data-cid="D" data-col="3"/, '最长上游路径决定列深');
+  const cyclic: Snap = {
+    campaigns: [{ id: 'A' }, { id: 'B' }],
+    flying: [
+      { id: 'A-1', state: 'queued', wave: 1, campaign_id: 'A', depends_on: ['B-1'] },
+      { id: 'B-1', state: 'queued', wave: 1, campaign_id: 'B', depends_on: ['A-1'] },
+    ],
+  };
+  const cycRows = rowsOf(cyclic);
+  const cyc = panoramaHTML(cyclic, cycRows, streamsOf(cyclic, cycRows), null, undefined, 'zh');
+  assert.equal((cyc.match(/class="camp-zone-box/g) ?? []).length, 2, '成环时按稳定顺序回退，绝不死循环');
+});
+
+test('syncWires stacks every campaign box per column by measured chassis height and redraws cross-box wires', () => {
+  const tile = (id: string, deps: string, wave: string) => ({
+    dataset: { cardId: id, deps, wave, stream: 'alpha' },
+    offsetParent: null, offsetTop: 10, offsetLeft: 11, offsetWidth: 274, offsetHeight: 74,
+    parentElement: { offsetTop: 40, offsetLeft: 10 },
+    classList: { contains: () => false },
+  });
+  const chassis = (cid: string, wx: string, height: number, tiles: ReturnType<typeof tile>[]) => ({
+    dataset: { cid, wx, wy: '74' }, style: {} as Record<string, string>, offsetHeight: height, offsetLeft: Number(wx), offsetTop: 74,
+    querySelectorAll: (sel: string) => (sel === '.war-tile[data-card-id]' ? tiles : []),
+  });
+  const zone = (cid: string, col: string) => ({ dataset: { cid, col, zx: '16', zy: '22' }, style: {} as Record<string, string>, offsetWidth: 460, offsetHeight: 300 });
+  const zones = [zone('A', '0'), zone('B', '0'), zone('C', '1')];
+  const boxes = [
+    chassis('A', '36', 300, [tile('A-1', '', 'A:W1')]),
+    chassis('B', '36', 200, [tile('B-1', '', 'B:W1')]),
+    chassis('C', '560', 260, [tile('C-1', 'A-1,B-1', 'C:W1')]),
+  ];
+  const svg = { setAttribute: () => {}, innerHTML: '' };
+  const stage = {
+    dataset: { w: '1068', h: '900' }, offsetWidth: 1068, offsetHeight: 900,
+    style: { transform: '', height: '' } as Record<string, string>, classList: { toggle: () => {} },
+    querySelector: (sel: string) => (sel === '.conduit-svg' ? svg : null),
+    querySelectorAll: (sel: string) => (sel === '.camp-zone-box' ? zones : sel === '.wave-chassis' ? boxes : []),
+  };
+  const viewport = {
+    clientWidth: 900, clientHeight: 600, parentElement: null,
+    querySelector: (sel: string) => (sel === '.pan-stage' ? stage : null),
+    addEventListener: () => {},
+  } as unknown as HTMLElement;
+  const camera = createPanorama();
+  camera.mount(viewport);
+  camera.syncWires();
+  assert.equal(zones[0]!.style.top, '22px', '列首外框贴合基线');
+  assert.equal(boxes[0]!.dataset.wy, '74');
+  assert.equal(zones[1]!.style.top, '380px', '同列下方战役外框按上方机箱实测高度下推');
+  assert.equal(boxes[1]!.dataset.wy, '432', '同列下方机箱 top/dataset.wy 同步下推');
+  assert.equal(zones[2]!.style.top, '22px', '右列独立从基线开始');
+  assert.equal(boxes[2]!.dataset.wy, '74');
+  assert.match(svg.innerHTML, /data-from="A-1" data-to="C-1"/);
+  assert.match(svg.innerHTML, /data-from="B-1" data-to="C-1"/, '跨框连线全部重绘');
+});
+
+test('plan original text prefers the registered campaign doc and drops late responses after a switch', () => {
+  const actions = readFileSync(new URL('../src/ui/panel-actions.ts', import.meta.url), 'utf8');
+  const seqIdx = actions.indexOf('const seq = ++ctx.docSeq;');
+  const fbIdx = actions.indexOf('if (!camp?.doc_path && !legacyDoc) { fallback(); return; }');
+  assert.ok(seqIdx > 0 && fbIdx > seqIdx, '切到无原文战役前必须先递增 docSeq，防止前一场迟到响应覆盖');
+  assert.match(actions, /ctx\.last\.plan\?\.doc/, '旧快照登记 plan.doc 也必须走单源预览入口');
+  assert.match(actions, /hufu_ui_doc_preview', \{ doc: 'plan'/);
+  assert.match(actions, /if \(seq !== ctx\.docSeq \|\| ws !== ctx\.activeWorkspace\(\)\) return;/);
+  assert.match(actions, /ctx\.wizard = \{ \.\.\.ctx\.wizard, planOpen: true, campaignId: target \}/, 'missing_doc 平滑回退');
+  const snap: Snap = {
+    plan: { goal: '主战役目标', ticket_ids: ['A-1'] },
+    campaigns: [
+      { id: 'A', plan: { goal: '甲战役目标', ticket_ids: ['A-1'], wave_slots: { '1': { label: '首波' } } } },
+      { id: 'B' },
+    ],
+    flying: [
+      { id: 'A-1', title: '甲一', state: 'running', wave: 1, campaign_id: 'A', stream_id: 's-a' },
+      { id: 'B-1', title: '乙一', state: 'queued', wave: 1, campaign_id: 'B', stream_id: 's-b' },
+    ],
+  };
+  assert.match(planDocumentText(snap, [], 'A'), /# 甲战役目标/);
+  assert.match(planDocumentText(snap, [], 'A'), /计划编号：A/);
+  assert.match(planDocumentText(snap, [], 'A'), /波次 1：首波/);
+  assert.match(planDocumentText(snap, []), /# 主战役目标/, '未选战役时回退过渡期镜像 plan');
+  const rows = rowsOf(snap);
+  const panHtml = panoramaHTML(snap, rows, streamsOf(snap, rows), null, undefined, 'zh');
+  const bBox = panHtml.slice(panHtml.indexOf('data-cid="B"'));
+  assert.doesNotMatch(bBox, /主战役目标/, '缺少自身 plan 的战役不得借用全局 s.plan 目标');
+  const bPlan = planHTML(snap, rows, new Set(), 'B');
+  assert.doesNotMatch(bPlan, /主战役目标|甲一|s-a/, '缺 ticket_ids 的战役不得借用其他战役成员或路线');
+  assert.match(bPlan, /0\/1/, '仅按自身 campaignId 计入 B-1');
+  const panel = readFileSync(new URL('../src/ui/panel.ts', import.meta.url), 'utf8');
+  assert.match(panel, /<pre style="font-size:\$\{px\}px" class="doc-pre">\$\{esc\(docPreview\.text\)\}<\/pre>/);
 });
 
 test('in-place retried queued ticket keeps prior impl badge in both row and top summary bar', () => {
