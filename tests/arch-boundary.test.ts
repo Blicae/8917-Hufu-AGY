@@ -108,8 +108,8 @@ export function parseModuleEdges(text: string, fileName = 'module.ts'): ModuleEd
 }
 
 /**
- * 找值位置上的指定标识符（跳过类型位置、声明名与普通成员名）。
- * 注释与字符串不会产生命中；globalThis.process 这类全局成员名会命中；
+ * 找值位置上的指定标识符（跳过类型位置与声明名）。
+ * 全局成员名会命中；模块加载器的成员引用也会命中，防止经命名空间取出后再调用。
  * import { createRequire as cr } 按导入名命中，避免别名绕开检查。
  */
 export function findValueIdentifiers(text: string, names: readonly string[], fileName = 'module.ts'): Array<{ name: string; line: number }> {
@@ -125,13 +125,20 @@ export function findValueIdentifiers(text: string, names: readonly string[], fil
       return;
     }
     if (ts.isTypeNode(node)) return;
+    if (ts.isElementAccessExpression(node)) {
+      const name = literalText(node.argumentExpression);
+      if (name !== null && wanted.has(name) && OPAQUE_LOADERS.some((loader) => loader === name)) {
+        hits.push({ name, line: lineOf(sf, node.argumentExpression) });
+      }
+    }
     if (ts.isIdentifier(node) && wanted.has(node.text)) {
       const parent = node.parent;
       const isMember = !!parent && ts.isPropertyAccessExpression(parent) && parent.name === node;
       const isGlobalMember = isMember && !!parent && ts.isPropertyAccessExpression(parent) && ts.isIdentifier(parent.expression)
         && (parent.expression.text === 'globalThis' || parent.expression.text === 'global');
+      const isLoaderMember = isMember && OPAQUE_LOADERS.some((loader) => loader === node.text);
       const isDeclName = !!parent && 'name' in parent && (parent as { name?: ts.Node }).name === node;
-      if (isGlobalMember || (!isMember && !isDeclName)) hits.push({ name: node.text, line: lineOf(sf, node) });
+      if (isGlobalMember || isLoaderMember || (!isMember && !isDeclName)) hits.push({ name: node.text, line: lineOf(sf, node) });
     }
     ts.forEachChild(node, visit);
   };
@@ -326,7 +333,7 @@ test('parser：AST 精确区分类型边、运行时边与无法解析边，且�
   assert.equal(resolveSpecifier('src/ui/panel.ts', '../types.ts'), 'src/types.ts');
 });
 
-test('value identifier 扫描：只命中值位置，注释、字符串、类型位置与普通成员名都不误报', () => {
+test('value identifier 扫描：只命中值位置，跳过注释、普通字符串、类型位置与普通 process 成员名', () => {
   assert.deepEqual(findValueIdentifiers("const req = createRequire(import.meta.url);\nconst db = req('node:sqlite');", OPAQUE_LOADERS), [{ name: 'createRequire', line: 1 }]);
   assert.deepEqual(findValueIdentifiers("import type { DatabaseSync } from 'node:sqlite';\ntype T = typeof import('node:sqlite');", OPAQUE_LOADERS), []);
   assert.deepEqual(findValueIdentifiers("// createRequire(import.meta.url)\nconst s = 'createRequire';", OPAQUE_LOADERS), []);
@@ -387,6 +394,32 @@ test('规则 B：远端 Node 20 Worker 运行时闭包零 node:sqlite / store / 
   assert.equal(closure.members.some((m) => m.startsWith('src/ui/')), false);
   assert.equal(closure.members.some((m) => /^src\/mcp-/.test(m)), false);
   assert.deepEqual(closure.outsideSrc, []);
+});
+
+test('规则 B 拦截远端依赖中的成员加载器', () => {
+  const sources = new Map([
+    [REMOTE_ENTRY, "import './loader.ts';"],
+    ['src/loader.ts', [
+      "import * as mod from 'node:module';",
+      'const load = mod.createRequire(import.meta.url);',
+      "load('node:sqlite');",
+      "process.getBuiltinModule('node:sqlite');",
+      "const loadByKey = mod['createRequire'](import.meta.url);",
+      "loadByKey('node:sqlite');",
+      "process[`getBuiltinModule`]('node:sqlite');",
+      'type Factory = typeof mod.createRequire;',
+      'type BuiltinLoader = typeof process.getBuiltinModule;',
+      "// process.getBuiltinModule('node:sqlite');",
+      'const example = "mod.createRequire(import.meta.url)";',
+    ].join('\n')],
+  ]);
+  const graph = new Map([...sources].map(([rel, source]) => [rel, parseModuleEdges(source, rel)]));
+  assert.deepEqual(ruleBViolations(graph, sources), [
+    'src/loader.ts:2 远端 Worker 闭包引用 createRequire，可绕开静态导入图加载 node:sqlite',
+    'src/loader.ts:4 远端 Worker 闭包引用 getBuiltinModule，可绕开静态导入图加载 node:sqlite',
+    'src/loader.ts:5 远端 Worker 闭包引用 createRequire，可绕开静态导入图加载 node:sqlite',
+    'src/loader.ts:7 远端 Worker 闭包引用 getBuiltinModule，可绕开静态导入图加载 node:sqlite',
+  ]);
 });
 
 test('规则 B 检测器对合成违规必须报错（含模板字面量动态导入与 createRequire 绕行），且不误报被擦除的类型边', () => {
