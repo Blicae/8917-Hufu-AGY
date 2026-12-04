@@ -184,6 +184,16 @@ test('live tickets of a previous campaign stay on the canvas while history is hi
   assert.ok(s.waves.some((w) => w.wave === 6));
 });
 
+test('snapshot projects campaigns[] with full member counts and stamps every ticket row with its campaign', (t) => {
+  const c = isolate(t);
+  seedCurrent(c);
+  c.store.setMetaJson('campaign_plan', { goal: '新战役', ticket_ids: CURRENT, streams: STREAMS });
+  const s = snapshot(c);
+  assert.deepEqual(s.campaigns.map((x) => [x.id, x.status, x.total, x.merged, x.active]), [['legacy', 'active', 3, 1, 1]]);
+  assert.deepEqual(s.campaign_waves, [{ campaign_id: 'legacy', wave: 1, merged: 1, total: 1 }, { campaign_id: 'legacy', wave: 2, merged: 0, total: 2 }]);
+  assert.deepEqual([...s.ready, ...s.flying, ...s.done, ...s.history_done, ...s.tracks].map((x) => x.campaign_id), Array.from({ length: s.done.length + s.flying.length + s.tracks.length }, () => 'legacy'));
+});
+
 test('snapshot passes through mcp_drift, coding tiers, today events and empty remote scorecards', (t) => {
   const c = isolate(t);
   seedCurrent(c);

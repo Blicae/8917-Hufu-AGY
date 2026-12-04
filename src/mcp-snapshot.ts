@@ -5,8 +5,9 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { buildRemoteRunnerEnv, redactCommandText, redactTicketForView, redactWorkflowForView as redactWorkflowCommands } from './env.ts';
 import { evaluateAdmission, probeLocalHost, Recent429Tracker } from './admission.ts';
-import { configSignature, isSha40, loadConfigWithSig, normalizeFamilyName, resolveExecutorFamily, type AutopilotState, type AutopilotView, type CampaignPlan, type HostHealthSnapshot, type HufuConfig, type MergeGateCheck, type MergeGateView, type ModelScoreDay, type MrDetail, type RunnerAdapter, type SessionGuardSnapshot, type SessionPolicy, type StreamSummary, type TelemetryPool, type TelemetrySnapshot, type TicketRecord, type TicketState, type TrackerSnapshot, type WaveSummary, type WorkspaceSummary } from './types.ts';
+import { configSignature, isSha40, loadConfigWithSig, normalizeFamilyName, resolveExecutorFamily, type AutopilotState, type AutopilotView, type CampaignPlan, type CampaignView, type HostHealthSnapshot, type HufuConfig, type MergeGateCheck, type MergeGateView, type ModelScoreDay, type MrDetail, type RunnerAdapter, type SessionGuardSnapshot, type SessionPolicy, type StreamSummary, type TelemetryPool, type TelemetrySnapshot, type TicketRecord, type TicketState, type TrackerSnapshot, type WaveSummary, type WorkspaceSummary } from './types.ts';
 import { HufuStore, resolveDbPath } from './store.ts';
+import { CampaignStore } from './campaign-store.ts';
 import { HufuEngine } from './engine.ts';
 import { createAdapter } from './adapter.ts';
 import { inspectHandoff } from './handoff.ts';
@@ -18,7 +19,7 @@ import { collectBuiltinOrcaTelemetry, refreshTelemetry } from './orca-telemetry.
 export { detectCapabilities, readPanelHtml } from './snapshot-views.ts';
 import { listGoldenSlots } from './slots.ts';
 import { resolveDisplayTerms } from './runbook.ts';
-import { auditEventCounts, capsuleDigests, countTicket, detectCapabilities, emptyCounts, mcpDriftView, readPanelHtml, runbookStats, stateDocSummaryOf, type CapsuleDigest, type StateDocSummary, planProgress, resolvePlanScope, scoreBundle, summarizeStreams } from './snapshot-views.ts';
+import { auditEventCounts, campaignWaves, capsuleDigests, countTicket, detectCapabilities, emptyCounts, mcpDriftView, readPanelHtml, runbookStats, stateDocSummaryOf, type CampaignWave, type CapsuleDigest, type StateDocSummary, planProgress, resolvePlanScope, scoreBundle, summarizeStreams } from './snapshot-views.ts';
 export type { CapsuleDigest } from './snapshot-views.ts';
 
 export { docPreviewRel, formatWhy, okRes, oneLine, presentTicket, readDocPreview, redactEvents } from './mcp-bulletin.ts';
@@ -344,7 +345,8 @@ export function snapshot(c: Ctx, workspaces: WorkspaceSummary[] = []) {
   maybeReloadConfig(c);
   refreshTelemetry(c);
   refreshHostHealth(c, c.targetHost || 'local');
-  const plan = c.store.getMetaJson<CampaignPlan>('campaign_plan');
+  // 战役投影只读库：全部战役按 CampaignView 输出全量计数；plan 仍读过渡期镜像槽（主活跃战役），旧读路径逐字节兼容。
+  const campaignStore = new CampaignStore(c.store, { mainRoot: c.cwd }), campaigns = campaignStore.listViews(), plan = c.store.getMetaJson<CampaignPlan>('campaign_plan');
   const tickets = c.store.listTickets(), cards = c.store.listOpenCards(), gc_queue = c.store.listGc(), gcMap = new Map(gc_queue.map((g) => [g.ticket_id, g])), known = new Map(tickets.map((t) => [t.id, t.state]));
   // 画布默认隔离历史旧战役：名单内的票 + 仍在途的票（在途票不因换计划而从看板消失）。
   const scope = resolvePlanScope(plan, tickets), members = new Set(scope.member_ids), inPlan = (t: TicketRecord): boolean => scope.scoped && members.has(t.id);
@@ -370,7 +372,7 @@ export function snapshot(c: Ctx, workspaces: WorkspaceSummary[] = []) {
   for (const [key, list] of groups.entries()) {
     const sorted = [...list].sort((a, b) => (TRACK_RANK[b.state] ?? 0) - (TRACK_RANK[a.state] ?? 0) || b.updated_at.localeCompare(a.updated_at) || b.id.localeCompare(a.id));
     const best = sorted[0]!, ev = execView(best);
-    tracks.push({ key, wave: best.wave ?? 1, stream_id: best.stream_id ?? null, title: best.title, state: best.state, active_id: best.id, attempts: list.length, mr_iid: best.mr_iid, mr_url: best.mr_url, branch: best.branch, target_branch: best.target_branch, executor: ev.executor, model_version: ev.model_version, thinking: ev.thinking, progress_pct: PCT[best.state] ?? 0, merge_gate: best.state === 'ready_to_merge' ? computeMergeGate(c, best) : null, history: sorted.slice(1).map((x) => ({ id: x.id, state: x.state, title: x.title })) });
+    tracks.push({ key, wave: best.wave ?? 1, campaign_id: best.campaign_id ?? null, stream_id: best.stream_id ?? null, title: best.title, state: best.state, active_id: best.id, attempts: list.length, mr_iid: best.mr_iid, mr_url: best.mr_url, branch: best.branch, target_branch: best.target_branch, executor: ev.executor, model_version: ev.model_version, thinking: ev.thinking, progress_pct: PCT[best.state] ?? 0, merge_gate: best.state === 'ready_to_merge' ? computeMergeGate(c, best) : null, history: sorted.slice(1).map((x) => ({ id: x.id, state: x.state, title: x.title })) });
   }
   const waveMap = new Map<number, WaveSummary>();
   for (const tr of tracks) {
@@ -384,7 +386,7 @@ export function snapshot(c: Ctx, workspaces: WorkspaceSummary[] = []) {
     const d = c.store.db.prepare(`SELECT role, created_at, live_activity FROM dispatches WHERE ticket_id=? ORDER BY rowid DESC LIMIT 1`).get(t.id) as { role: string; created_at: string; live_activity: string | null } | undefined;
     const depends_on = depsOf(t), started_at = d?.created_at ?? null, ev = execView(t);
     const liveAct = redactActivity(d?.live_activity ?? null);
-    return { id: t.id, title: t.title, state: t.state, branch: t.branch, target_branch: t.target_branch, host: t.host, executor: ev.executor, model_version: ev.model_version, thinking: ev.thinking, role: d?.role ?? null, live_activity: liveAct, started_at, updated_at: t.updated_at, elapsed_s: started_at ? Math.max(0, Math.floor((Date.now() - Date.parse(started_at)) / 1000)) : null, wave: t.wave ?? 1, stream_id: t.stream_id ?? null, depends_on, blocked_by: depends_on.filter((id) => known.get(id) !== 'merged'), mr_iid: t.mr_iid, mr_url: t.mr_url, tracker_kind: c.cfg.tracker.kind, progress_pct: PCT[t.state] ?? 0, ...extra };
+    return { id: t.id, title: t.title, state: t.state, branch: t.branch, target_branch: t.target_branch, host: t.host, executor: ev.executor, model_version: ev.model_version, thinking: ev.thinking, role: d?.role ?? null, live_activity: liveAct, started_at, updated_at: t.updated_at, elapsed_s: started_at ? Math.max(0, Math.floor((Date.now() - Date.parse(started_at)) / 1000)) : null, wave: t.wave ?? 1, campaign_id: t.campaign_id ?? null, stream_id: t.stream_id ?? null, depends_on, blocked_by: depends_on.filter((id) => known.get(id) !== 'merged'), mr_iid: t.mr_iid, mr_url: t.mr_url, tracker_kind: c.cfg.tracker.kind, progress_pct: PCT[t.state] ?? 0, ...extra };
   };
   const ready = tickets.filter((t) => t.state === 'ready_to_merge').map((t) => row(t, { revision: t.revision, reviewed_sha: t.reviewed_sha, reviewers: revs(t).filter((r) => r.state === 'pass').map((r) => r.executor), merge_gate: computeMergeGate(c, t) }));
   const flying = tickets.filter((t) => FLYING.has(t.state)).map((t) => row(t, { hops: t.hops, reviewers: revs(t), events: c.store.why(t.id).slice(-4).map((e) => ({ event_type: e.event_type, summary: redactViewText(e.summary) })) }));
@@ -423,7 +425,7 @@ export function snapshot(c: Ctx, workspaces: WorkspaceSummary[] = []) {
     }
   }
   c.stateVersion = Math.max(c.stateVersion, Number(c.store.getMetaJson<number>('state_version') ?? 0));
-  return { workspace_id: pathHash(c.cwd), workspaces, state_version: c.stateVersion, synced_at: new Date().toISOString(), server_version: SERVER_VERSION, terms: resolveDisplayTerms(c.cfg.display?.terms, process.env.HUFU_LOCALE ?? 'zh'), runbook_stats: runbookStats(c), mcp_drift: mcpDriftView(), telemetry_source_label: c.telemetryCache?.source_label ?? '', events_total: events.events_total, today_events_count: events.today_events_count, repo: path.basename(c.cwd) || c.project || 'hufu', target_branch: c.targetBranch, tracker_kind: c.cfg.tracker.kind, detected_tracker: c.detectedTracker, today_workload: computeTodayWorkload(c.store, tickets), workflow: redactWorkflowForView(c.cfg.workflow), routing: c.cfg.routing, config_meta: c.cfg.config_meta, capabilities: detectCapabilities(c.cwd, c.cfg), bulletin: bulletins, bulletin_total: bulletinCounts.total, bulletin_today: bulletinCounts.today, cards, ready, flying, gc_queue, done, history_done, waves, streams: summarizeStreams(plan, scope.scoped ? tickets.filter(inPlan) : tickets), tracks, plan, plan_progress: planProgress(plan, tickets), plan_scope, autopilot, release: c.store.getMetaJson('release_state'), policy: c.store.getMetaJson(`session_policy:${c.sessionId}`) ?? c.store.getMetaJson('session_policy:active'), executors: { coding: c.cfg.runner.coding_executors, review: c.engine.reviewPool, pools: executor_pools, coding_tiers: c.cfg.runner.coding_tiers ?? null, review_tiers: c.cfg.runner.review_tiers ?? null }, busy_executors: busyExecutors, host_health: liveHostSnapshot(c, c.targetHost || 'local'), guard: computeGuard(c, canvas), scorecard: scored.days, scorecard_by_host: scored.byHost, telemetry: c.telemetryCache ?? null, auto_merge: isAutoMergeActive(c.cfg), gc_auto_delete: Boolean(c.cfg.gc.auto_delete), state_doc: stateDocSummaryOf(c), slots: listGoldenSlots().map(({ id, label, summary, review_mode, max_parallel, overflow_to_ssh }) => ({ id, label, summary, review_mode, max_parallel, overflow_to_ssh })), capsules: capsuleDigests(c) };
+  return { workspace_id: pathHash(c.cwd), workspaces, campaigns, campaign_waves: campaignWaves(tickets), state_version: c.stateVersion, synced_at: new Date().toISOString(), server_version: SERVER_VERSION, terms: resolveDisplayTerms(c.cfg.display?.terms, process.env.HUFU_LOCALE ?? 'zh'), runbook_stats: runbookStats(c), mcp_drift: mcpDriftView(), telemetry_source_label: c.telemetryCache?.source_label ?? '', events_total: events.events_total, today_events_count: events.today_events_count, repo: path.basename(c.cwd) || c.project || 'hufu', target_branch: c.targetBranch, tracker_kind: c.cfg.tracker.kind, detected_tracker: c.detectedTracker, today_workload: computeTodayWorkload(c.store, tickets), workflow: redactWorkflowForView(c.cfg.workflow), routing: c.cfg.routing, config_meta: c.cfg.config_meta, capabilities: detectCapabilities(c.cwd, c.cfg), bulletin: bulletins, bulletin_total: bulletinCounts.total, bulletin_today: bulletinCounts.today, cards, ready, flying, gc_queue, done, history_done, waves, streams: summarizeStreams(plan, scope.scoped ? tickets.filter(inPlan) : tickets), tracks, plan, plan_progress: planProgress(plan, tickets), plan_scope, autopilot, release: c.store.getMetaJson('release_state'), policy: c.store.getMetaJson(`session_policy:${c.sessionId}`) ?? c.store.getMetaJson('session_policy:active'), executors: { coding: c.cfg.runner.coding_executors, review: c.engine.reviewPool, pools: executor_pools, coding_tiers: c.cfg.runner.coding_tiers ?? null, review_tiers: c.cfg.runner.review_tiers ?? null }, busy_executors: busyExecutors, host_health: liveHostSnapshot(c, c.targetHost || 'local'), guard: computeGuard(c, canvas), scorecard: scored.days, scorecard_by_host: scored.byHost, telemetry: c.telemetryCache ?? null, auto_merge: isAutoMergeActive(c.cfg), gc_auto_delete: Boolean(c.cfg.gc.auto_delete), state_doc: stateDocSummaryOf(c), slots: listGoldenSlots().map(({ id, label, summary, review_mode, max_parallel, overflow_to_ssh }) => ({ id, label, summary, review_mode, max_parallel, overflow_to_ssh })), capsules: capsuleDigests(c) };
 }
 export function isExternalAutopilotLive(store: HufuStore): boolean {
   const st = store.getMetaJson<AutopilotState>('autopilot_state');
@@ -510,7 +512,7 @@ export function liveAuthorizedConfig(c: Ctx, field: 'auto_merge' | 'auto_delete'
 
 export function unboundSnapshot(workspaces: WorkspaceSummary[] = []) {
   return {
-    unbound: true, workspace_id: '', workspaces, state_version: 0, synced_at: new Date().toISOString(), server_version: SERVER_VERSION,
+    unbound: true, workspace_id: '', workspaces, campaigns: [] as CampaignView[], campaign_waves: [] as CampaignWave[], state_version: 0, synced_at: new Date().toISOString(), server_version: SERVER_VERSION,
     telemetry_source_label: '', events_total: 0, today_events_count: 0, plan_progress: null, plan_scope: null,
     repo: '未绑定工作区', target_branch: '', tracker_kind: 'local' as const, bulletin: [], bulletin_total: 0, bulletin_today: 0,
     cards: [], ready: [], flying: [], gc_queue: [], done: [], history_done: [], waves: [], streams: [] as StreamSummary[], tracks: [],

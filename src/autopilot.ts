@@ -7,7 +7,8 @@ import { redactCommandArgv, redactInlineDiff, redactSecrets } from './env.ts';
 import type { HufuStore } from './store.ts';
 import { implDispatchArmed, isExternalAutopilotLive, quotaFreezeUntilMs, reviewTriggerReady, syncInflight } from './mcp-reconcile.ts';
 import { type Ctx, DONE, admissionFor, autoMergeEvidenceOk, depsOf, getKickPending, liveAuthorizedConfig, maybeReloadConfig, oneLine, openCtx, probeCached, writeStateMd } from './mcp-snapshot.ts';
-import { isSha40, normalizeRepoPath, normalizeVerifyCommands, resolveExecutorFamily, type AutopilotState, type AutopilotStatus, type CampaignPlan, type SessionPolicy, type TicketRecord } from './types.ts';
+import { isSha40, normalizeRepoPath, normalizeVerifyCommands, resolveExecutorFamily, type AutopilotState, type AutopilotStatus, type CampaignPlan, type CampaignRecord, type SessionPolicy, type TicketRecord } from './types.ts';
+import { CampaignStore } from './campaign-store.ts';
 import { resolveNotifyMode } from './watch.ts';
 import { decideCardAction, verifyApproveOverride } from './mcp-cards.ts';
 import { buildEscalationChart, extractIncidentPaths, extractRoundFailurePaths, extractRunbookCandidates, formatRunbookCandidateSection, hasExplicitNonBlockerEvidence, isHardRedlineBlocked, matchRunbookRule, pendingEscalationArbitrations, readRunbookRules, resolveDisplayTerms, retainPendingRunbookCandidates, runbookAutoCounts, runbookTriggerForCard, syncEscalationArbitrations } from './runbook.ts';
@@ -215,6 +216,62 @@ export function classifyPlanScope(c: Ctx, ids: readonly string[], opts?: { deadl
   return { byId, dead, active, runnable, ciWaiting, merged, stopped, chainWaiting, maxNotBefore, pendingGc, gcIssues };
 }
 
+export type AutopilotScope = { ok: true; ticketIds: string[] } | { ok: false; reason: 'missing_autopilot_plan' | 'empty_autopilot_scope' | 'unknown_campaign'; detail?: string };
+/**
+ * 推进范围：`--tickets` 显式名单 > `--campaign <cid>` 单场 > `--all-campaigns` 全部活跃战役 > 默认主活跃战役 > 过渡期 meta 计划。
+ * 默认绝不静默扩大到全部战役，auto_merge 的授权范围只按显式请求放宽。
+ */
+export function resolveAutopilotScope(c: Ctx, opts: { tickets: string; campaign: string; allCampaigns: boolean }): AutopilotScope {
+  const cs = new CampaignStore(c.store, { mainRoot: c.cwd }), records = cs.listCampaigns(), primary = cs.primaryActiveCampaign();
+  const picked = opts.campaign ? records.filter((x) => x.id === opts.campaign) : opts.allCampaigns ? records.filter((x) => x.status === 'active') : primary ? [primary] : [];
+  if (opts.campaign && !picked.length) return { ok: false, reason: 'unknown_campaign', detail: opts.campaign };
+  const plan = picked.length ? null : c.store.getMetaJson<CampaignPlan>('campaign_plan');
+  if (!opts.tickets && !picked.length && !plan) return { ok: false, reason: 'missing_autopilot_plan' };
+  const streamSet = plan?.streams?.length ? new Set(plan.streams.map((s) => s.id)) : null;
+  const open = (t: TicketRecord): boolean => !DONE.has(t.state) && (!streamSet || Boolean(t.stream_id && streamSet.has(t.stream_id)));
+  const rosterOf = (rec: CampaignRecord): string[] => Array.isArray(rec.plan.ticket_ids)
+    ? rec.plan.ticket_ids.map((s) => String(s).trim()).filter(Boolean)
+    : c.store.listTickets().filter((t) => t.campaign_id === rec.id && open(t)).map((t) => t.id);
+  const candidateIds = opts.tickets
+    ? opts.tickets.split(',').map((s) => s.trim()).filter(Boolean)
+    : picked.length
+      ? picked.flatMap(rosterOf)
+      : plan?.ticket_ids !== undefined
+        ? plan.ticket_ids.map((s) => String(s).trim()).filter(Boolean)
+        : c.store.listTickets().filter(open).map((t) => t.id);
+  const ticketIds = [...new Set(candidateIds)].filter((id) => Boolean(c.store.getTicket(id)));
+  return ticketIds.length ? { ok: true, ticketIds } : { ok: false, reason: 'empty_autopilot_scope' };
+}
+/** 终验分组：(战役, 目标分支)。A 已全合入不必等 B 泊车，跨分支也不漏验。 */
+export function finalVerifyGroups(tickets: readonly TicketRecord[]): Array<{ label: string; branch: string; tickets: TicketRecord[] }> {
+  const groups = new Map<string, TicketRecord[]>();
+  for (const t of tickets) { const key = `${t.campaign_id ?? ''}\u0000${t.target_branch}`; groups.set(key, [...(groups.get(key) ?? []), t]); }
+  return [...groups].map(([key, list]) => { const [cid = '', branch = ''] = key.split('\u0000'); return { label: `${cid || 'unscoped'}@${branch}`, branch, tickets: list }; });
+}
+/** 仍在推进中的上游态：只有这些会因本轮占住唯一租约而被锁死，已泊车/已终止的上游不算。 */
+const LIVE_UPSTREAM = new Set(['queued', 'launching', 'running', 'reviewing', 'ready_to_merge', 'merging']);
+/**
+ * 拿租约前的上游体检：范围内票（含经由范围内票间接）依赖的、范围外且仍在推进中的上游票。
+ * 存在即拒绝占租约——否则下游战役会占住唯一租约，把上游战役锁死在自己手里。
+ */
+export function upstreamBlockers(c: Ctx, ticketIds: readonly string[]): string[] {
+  const scope = new Set(ticketIds), all = new Map(c.store.listTickets().map((t) => [t.id, t] as const)), blockers = new Set<string>();
+  const walk = (id: string, seen: Set<string>): void => {
+    const t = all.get(id);
+    if (!t) return;
+    for (const dep of depsOf(t)) {
+      if (seen.has(dep)) continue;
+      seen.add(dep);
+      const d = all.get(dep);
+      if (!d || d.state === 'merged') continue;
+      if (!scope.has(dep)) { if (LIVE_UPSTREAM.has(d.state)) blockers.add(dep); continue; }
+      walk(dep, seen);
+    }
+  };
+  for (const id of ticketIds) walk(id, new Set([id]));
+  return [...blockers].sort();
+}
+
 function dedupMergedVerify(tickets: TicketRecord[]): string[][] {
   const seen = new Set<string>(), out: string[][] = [];
   for (const t of tickets) for (const argv of normalizeVerifyCommands(t.verify_commands)) { const k = JSON.stringify(argv); if (!seen.has(k)) { seen.add(k); out.push(argv); } }
@@ -389,16 +446,13 @@ export async function runAutopilot(argv: string[]): Promise<number> {
   try {
     if (isExternalAutopilotLive(c.store)) { process.stderr.write('[hufu] autopilot already_running\n'); return 1; }
     if (isDispatchFrozen(c.store)) { process.stderr.write('[hufu] autopilot repo_frozen\n'); return 1; }
-    const plan = c.store.getMetaJson<CampaignPlan>('campaign_plan');
-    if (!rawTickets && !plan) { process.stderr.write('[hufu] missing_autopilot_plan\n'); return 1; }
-    const streamSet = plan?.streams?.length ? new Set(plan.streams.map((s) => s.id)) : null;
-    const candidateIds = rawTickets
-      ? rawTickets.split(',').map((s) => s.trim()).filter(Boolean)
-      : plan?.ticket_ids !== undefined
-        ? plan.ticket_ids.map((s) => String(s).trim()).filter(Boolean)
-        : c.store.listTickets().filter((t) => !DONE.has(t.state) && (!streamSet || Boolean(t.stream_id && streamSet.has(t.stream_id)))).map((t) => t.id);
-    const ticketIds = [...new Set(candidateIds)].filter((id) => Boolean(c.store.getTicket(id)));
-    if (!ticketIds.length) { process.stderr.write('[hufu] empty_autopilot_scope\n'); return 1; }
+    // 默认只推进主活跃战役；--campaign 指定单场；只有显式 --all-campaigns 才扩大到全部活跃战役，绝不静默放宽 auto_merge 范围。
+    const scope = resolveAutopilotScope(c, { tickets: rawTickets, campaign: argVal(argv, '--campaign', ''), allCampaigns: argv.includes('--all-campaigns') });
+    if (!scope.ok) { process.stderr.write(`[hufu] autopilot ${scope.reason}${scope.detail ? ` ${scope.detail}` : ''}\n`); return 1; }
+    const ticketIds = scope.ticketIds;
+    // 租约之前先体检上游：有范围外未合入的上游票就退出并点名，绝不先占锁再卡死自己。
+    const blocked = upstreamBlockers(c, ticketIds);
+    if (blocked.length) { process.stderr.write(`[hufu] autopilot upstream_blocked: ${blocked.join(',')}\n`); return 1; }
 
     const startedMs = Date.now(), startedAt = new Date(startedMs).toISOString();
     const deadline = startedMs + maxMin * 60_000, deadlineAt = new Date(deadline).toISOString();
@@ -479,41 +533,47 @@ export async function runAutopilot(argv: string[]): Promise<number> {
     if (outcome !== 'timeout' && mergedNow.length > 0 && c.cfg.config_meta?.repo_trusted === true) {
       const finalCmds = c.cfg.workflow?.final_verify_commands ?? [];
       const explicitFinalCmds = Boolean(finalCmds.length);
-      const skipInherited = c.targetHost !== 'local' || mergedNow.every((t) => t.mr_iid != null);
-      const cmds = explicitFinalCmds || skipInherited ? finalCmds : dedupMergedVerify(mergedNow);
-      if (cmds.length) {
-        const { dir: verifyDir, branch: verifyBr } = mainWorktreeOf(c.cwd);
-        const insp = await c.adapter.inspectWorktree('local', verifyDir).catch(() => null);
+      const { dir: verifyDir, branch: verifyBr } = mainWorktreeOf(c.cwd);
+      const insp = await c.adapter.inspectWorktree('local', verifyDir).catch(() => null);
+      // 终验按 (战役, 目标分支) 分组核验收口：A 已全合入不必等 B 泊车，跨分支也不漏验。
+      // 只有真的多于一组时才在结论里标注分组，单组保持旧消息逐字节不变。
+      const verifyGroups = finalVerifyGroups(mergedNow), multiGroup = verifyGroups.length > 1;
+      for (const { label, branch, tickets: list } of verifyGroups) {
+        if (outcome === 'verify_failed' || outcome === 'timeout') break;
+        const skipInherited = c.targetHost !== 'local' || list.every((t) => t.mr_iid != null);
+        const cmds = explicitFinalCmds || skipInherited ? finalCmds : dedupMergedVerify(list);
+        if (!cmds.length) continue;
         let ancOk = false;
-        if (insp?.clean && isSha40(insp.head_sha) && (!verifyBr || verifyBr === c.targetBranch) && c.adapter.isAncestor) {
+        if (insp?.clean && isSha40(insp.head_sha) && (!verifyBr || verifyBr === branch) && c.adapter.isAncestor) {
           ancOk = true;
-          for (const t of mergedNow) {
+          for (const t of list) {
             const tr = t.mr_iid != null ? probeCached(c, t.mr_iid) : null;
             const sha = (tr?.state === 'merged' ? tr.result_sha : null) || t.reviewed_sha || t.head_sha;
             if (!isSha40(sha) || !(await c.adapter.isAncestor('local', verifyDir, sha, insp.head_sha).catch(() => false))) { ancOk = false; break; }
           }
         }
         if (!ancOk) {
-          const remoteFinal = explicitFinalCmds && (c.targetHost !== 'local' || mergedNow.some((t) => t.mr_iid != null));
-          if (remoteFinal && await remoteMergesConfirmed(c, mergedNow, verifyDir)) {
-            detailNote = [detailNote, 'local_final_verify_skipped(remote_merged)'].filter(Boolean).join(' · ');
-          } else {
-            outcome = 'verify_failed';
-            detailNote = remoteFinal ? 'remote_merge_unconfirmed' : !insp?.clean ? 'dirty_main_worktree' : 'target_head_missing_merged_commits';
+          const remoteFinal = explicitFinalCmds && (c.targetHost !== 'local' || list.some((t) => t.mr_iid != null));
+          if (remoteFinal && await remoteMergesConfirmed(c, list, verifyDir)) {
+            detailNote = [detailNote, multiGroup ? `local_final_verify_skipped(remote_merged:${label})` : 'local_final_verify_skipped(remote_merged)'].filter(Boolean).join(' · ');
+            continue;
           }
+          outcome = 'verify_failed';
+          const reason = remoteFinal ? 'remote_merge_unconfirmed' : !insp?.clean ? 'dirty_main_worktree' : 'target_head_missing_merged_commits';
+          detailNote = multiGroup ? `${reason}(${label})` : reason;
+          break;
         }
-        else {
-          if (leaseLost || !saveState({ status: 'verifying', merged_count: finalCls.merged, parked_count: finalCls.dead.size, chain_waiting: 0 })) leaseLost = true;
-          if (!leaseLost) for (const argv of cmds) {
-            const rem = deadline - Date.now();
-            if (rem <= 0) { outcome = 'timeout'; detailNote = 'deadline_during_verify'; break; }
-            const r = await runVerifyCommand(verifyDir, argv, Math.min(300_000, rem));
-            if (leaseLost) break;
-            if (!r.ok) {
-              outcome = Date.now() >= deadline && /timed out/i.test(r.output) ? 'timeout' : 'verify_failed';
-              detailNote = maskVerifyFail(argv, r.output);
-              break;
-            }
+        if (leaseLost || !saveState({ status: 'verifying', merged_count: finalCls.merged, parked_count: finalCls.dead.size, chain_waiting: 0 })) leaseLost = true;
+        if (leaseLost) break;
+        for (const argv of cmds) {
+          const rem = deadline - Date.now();
+          if (rem <= 0) { outcome = 'timeout'; detailNote = 'deadline_during_verify'; break; }
+          const r = await runVerifyCommand(verifyDir, argv, Math.min(300_000, rem));
+          if (leaseLost) break;
+          if (!r.ok) {
+            outcome = Date.now() >= deadline && /timed out/i.test(r.output) ? 'timeout' : 'verify_failed';
+            detailNote = maskVerifyFail(argv, r.output);
+            break;
           }
         }
       }

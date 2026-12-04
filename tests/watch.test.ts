@@ -135,6 +135,40 @@ test('v0.2.14 a plan that names no known ticket, or a missing wave column, never
   }
 });
 
+test('v0.2.15 the campaigns table scopes the watcher read-only and isolates waves per campaign', () => {
+  const { dir, dbPath } = gitDb(), db = new DatabaseSync(dbPath);
+  db.exec(`CREATE TABLE campaigns (id TEXT PRIMARY KEY, status TEXT NOT NULL, plan_json TEXT NOT NULL, doc_path TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+    ALTER TABLE tickets ADD COLUMN campaign_id TEXT;`);
+  const ins = db.prepare('INSERT INTO tickets(id, state, wave, campaign_id) VALUES (?, ?, ?, ?)');
+  for (const [id, state, cid] of [['A-1', 'merged', 'camp-a'], ['A-2', 'merged', 'camp-a'], ['B-1', 'running', 'camp-b'], ['B-2', 'running', 'camp-b'], ['OLD', 'failed', null]] as const) ins.run(id, state, 1, cid);
+  const camp = db.prepare('INSERT INTO campaigns(id, status, plan_json, created_at, updated_at) VALUES (?, ?, ?, ?, ?)');
+  camp.run('camp-a', 'active', JSON.stringify({ goal: 'A', ticket_ids: ['A-1', 'A-2'] }), '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z');
+  camp.run('camp-b', 'active', JSON.stringify({ goal: 'B', ticket_ids: ['B-1', 'B-2'] }), '2026-12-01T00:00:00.000Z', '2026-12-02T00:00:00.000Z');
+  db.close();
+  try {
+    const milestone = { alertStates: new Set(['failed']), finalStates: true }, base = mustSnap(dbPath);
+    assert.equal(base.scoped, true);
+    assert.deepEqual([...base.tickets.keys()].sort(), ['A-1', 'A-2', 'B-1', 'B-2'], '未划入任何战役的历史票不进范围');
+    // 只读：不建表不迁表，读完库结构原样。
+    const after = new DatabaseSync(dbPath, { readOnly: true });
+    assert.deepEqual((after.prepare(`SELECT name FROM sqlite_master WHERE type='table' ORDER BY name`).all() as Array<{ name: string }>).map((r) => r.name), ['campaigns', 'cards', 'meta', 'tickets']);
+    after.close();
+    // B 的 W1 收口是 B 自己的里程碑；早已收口的 A 不重复报，也不被 B 冒充。
+    const writer = new DatabaseSync(dbPath);
+    writer.prepare('UPDATE tickets SET state=? WHERE id IN (?, ?)').run('merged', 'B-1', 'B-2');
+    writer.close();
+    const cur = mustSnap(dbPath);
+    assert.deepEqual(detectWatchEvents(base, cur, milestone), [
+      { type: 'all_idle', flying: 0 }, { type: 'wave_done', wave: 1, total: 2, campaign: 'camp-b' }, { type: 'campaign_done', total: 2, campaign: 'camp-b' },
+    ]);
+    const onlyA = readWatchSnapshot(dbPath, 'camp-a');
+    assert.deepEqual([...onlyA!.tickets.keys()].sort(), ['A-1', 'A-2'], '--campaign 只跟那一场');
+    assert.doesNotMatch(fs.readFileSync(path.join(root, 'src', 'watch.ts'), 'utf8'), /new HufuStore/, '值守绝不构造会写库迁表的 store');
+  } finally {
+    rm(dir);
+  }
+});
+
 function mustSnap(dbPath: string): WatchSnapshot {
   const snap = readWatchSnapshot(dbPath);
   assert.ok(snap, 'snapshot should read');

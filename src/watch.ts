@@ -19,18 +19,19 @@ export const NOTIFY_MODES = new Set<NotifyMode>(['quiet', 'milestone', 'verbose'
 
 export type WatchCard = { id: string; ticket_id: string; title: string };
 /** `waveOf` is filled from the `wave` column and `scoped` is set when the watcher follows the campaign plan only. */
-export type WatchSnapshot = { tickets: Map<string, string>; waveOf: Map<string, number>; scoped: boolean; openCards: Set<string>; flying: number; failed: number; merged: number; done: number; total: number; cards: WatchCard[] };
+export type WatchSnapshot = { tickets: Map<string, string>; waveOf: Map<string, number>; campaignOf: Map<string, string>; scoped: boolean; openCards: Set<string>; flying: number; failed: number; merged: number; done: number; total: number; cards: WatchCard[] };
+/** `campaign` is set only when more than one campaign is in play, so the single-campaign payload stays byte-identical. */
 export type WatchEvent =
   | { type: 'new_card'; id: string }
   | { type: 'state_change'; id: string; from: string | null; to: string }
   | { type: 'all_idle'; flying: number }
-  | { type: 'wave_done'; wave: number; total: number }
-  | { type: 'campaign_done'; total: number };
+  | { type: 'wave_done'; wave: number; total: number; campaign?: string }
+  | { type: 'campaign_done'; total: number; campaign?: string };
 export type WatchDetectOpts = { alertStates?: ReadonlySet<string>; finalStates?: boolean };
 type ExistingWake = { cards: string[]; ready: string[] };
 type WatchRunOpts = { cwd: string; intervalMs: number; timeoutSec: number; ignoreExisting: boolean; jsonOnly: boolean; notifyMode: NotifyMode };
 
-const emptySnapshot = (): WatchSnapshot => ({ tickets: new Map(), waveOf: new Map(), scoped: false, openCards: new Set(), flying: 0, failed: 0, merged: 0, done: 0, total: 0, cards: [] });
+const emptySnapshot = (): WatchSnapshot => ({ tickets: new Map(), waveOf: new Map(), campaignOf: new Map(), scoped: false, openCards: new Set(), flying: 0, failed: 0, merged: 0, done: 0, total: 0, cards: [] });
 const text = (v: unknown): string => (v == null ? '' : String(v));
 const isLockError = (err: unknown): boolean => {
   if (!err || typeof err !== 'object') return false;
@@ -64,24 +65,56 @@ function resolveWatchDb(cwd: string): string | null {
   return resolveDbPath(undefined, cwd);
 }
 
-/** Ticket ids of the current campaign plan; null without a usable plan (absent, damaged or empty `ticket_ids`). */
-function campaignScope(db: SqliteDatabaseSync): Set<string> | null {
+type CampaignScope = { ids: Set<string> | null; campaignOf: Map<string, string> };
+/** 过渡期降级：无 campaigns 表或空表时读 meta['campaign_plan']，口径与旧版一致。 */
+function legacyScope(db: SqliteDatabaseSync): CampaignScope {
+  const campaignOf = new Map<string, string>();
   try {
     const row = db.prepare(`SELECT value FROM meta WHERE key='campaign_plan'`).get() as { value?: unknown } | undefined;
-    const ids = (JSON.parse(String(row?.value ?? 'null')) as { ticket_ids?: unknown } | null)?.ticket_ids;
-    return Array.isArray(ids) && ids.length ? new Set(ids.filter((id): id is string => typeof id === 'string')) : null;
-  } catch { return null; }
+    const plan = JSON.parse(String(row?.value ?? 'null')) as { ticket_ids?: unknown; campaign_id?: unknown } | null;
+    const ids = plan?.ticket_ids;
+    if (!Array.isArray(ids) || !ids.length) return { ids: null, campaignOf };
+    const list = ids.filter((id): id is string => typeof id === 'string');
+    if (typeof plan?.campaign_id === 'string' && plan.campaign_id) for (const id of list) campaignOf.set(id, plan.campaign_id);
+    return { ids: list.length ? new Set(list) : null, campaignOf };
+  } catch { return { ids: null, campaignOf }; }
+}
+/**
+ * 只读定范围：优先 campaigns 表（默认全部活跃战役，`--campaign <cid>` 只跟那一场）；
+ * 表缺失/为空/损坏，或指定的战役不存在时，优雅降级读 meta['campaign_plan']，绝不因读库失败静音值守。
+ */
+function campaignScope(db: SqliteDatabaseSync, filter?: string): CampaignScope {
+  try {
+    const has = db.prepare(`SELECT 1 FROM sqlite_master WHERE type='table' AND name='campaigns'`).get();
+    const rows = has ? (db.prepare(`SELECT id, status, plan_json FROM campaigns`).all() as Array<Record<string, unknown>>) : [];
+    const picked = rows.filter((row) => (filter ? text(row['id']) === filter : text(row['status']) === 'active'));
+    if (rows.length && (!filter || picked.length)) {
+      const ids = new Set<string>(), campaignOf = new Map<string, string>();
+      for (const row of picked) {
+        const cid = text(row['id']);
+        let list: unknown;
+        try { list = (JSON.parse(String(row['plan_json'])) as { ticket_ids?: unknown } | null)?.ticket_ids; } catch { continue; }
+        if (!Array.isArray(list)) continue;
+        for (const id of list) if (typeof id === 'string' && id) { ids.add(id); campaignOf.set(id, cid); }
+      }
+      return { ids: ids.size ? ids : null, campaignOf };
+    }
+  } catch { /* 表缺失或结构异常：走过渡期降级 */ }
+  return legacyScope(db);
 }
 
-function readOpen(db: SqliteDatabaseSync): WatchSnapshot {
-  const snap = emptySnapshot(), plan = campaignScope(db);
-  const hasWave = (db.prepare(`PRAGMA table_info(tickets)`).all() as Array<{ name: unknown }>).some((col) => col.name === 'wave');
+function readOpen(db: SqliteDatabaseSync, filter?: string): WatchSnapshot {
+  const snap = emptySnapshot(), scope = campaignScope(db, filter), plan = scope.ids;
+  const cols = (db.prepare(`PRAGMA table_info(tickets)`).all() as Array<{ name: unknown }>).map((col) => text(col.name));
+  const hasWave = cols.includes('wave'), hasCampaign = cols.includes('campaign_id');
   const scoped = new Map<string, string>();
-  for (const row of db.prepare(`SELECT id, state${hasWave ? ', wave' : ''} FROM tickets`).all()) {
+  for (const row of db.prepare(`SELECT id, state${hasWave ? ', wave' : ''}${hasCampaign ? ', campaign_id' : ''} FROM tickets`).all()) {
     const id = text(row['id']), state = text(row['state']);
     if (!id) continue;
     snap.tickets.set(id, state);
     snap.waveOf.set(id, Number(row['wave']) || 1);
+    // 名单归属优先于票上的 campaign_id 列：同一场战役的票不会被拆成两把波次键。
+    snap.campaignOf.set(id, scope.campaignOf.get(id) ?? (hasCampaign ? text(row['campaign_id']) : ''));
     if (plan?.has(id)) scoped.set(id, state);
   }
   // With a campaign plan only its tickets decide waves and the final state: a queued later wave or a failed
@@ -102,19 +135,35 @@ function readOpen(db: SqliteDatabaseSync): WatchSnapshot {
   return snap;
 }
 
-/** Wave numbers whose every ticket of the snapshot landed in a final state (merged / stopped). */
-const doneWaves = (s: WatchSnapshot): Set<number> => {
-  const done = new Set<number>(), open = new Set<number>();
-  for (const [id, state] of s.tickets) (FINAL_STATES.has(state) ? done : open).add(s.waveOf.get(id) ?? 1);
-  for (const w of open) done.delete(w);
+/** (campaign, wave) keys whose every ticket of the snapshot landed in a final state (merged / stopped). */
+const doneWaves = (s: WatchSnapshot): Map<string, Set<number>> => {
+  const done = new Map<string, Set<number>>(), open = new Map<string, Set<number>>();
+  for (const [id, state] of s.tickets) {
+    const key = s.campaignOf.get(id) ?? '', wave = s.waveOf.get(id) ?? 1, target = FINAL_STATES.has(state) ? done : open;
+    const set = target.get(key) ?? new Set<number>();
+    set.add(wave); target.set(key, set);
+  }
+  for (const [key, waves] of open) for (const w of waves) done.get(key)?.delete(w);
   return done;
 };
-export function readWatchSnapshot(dbPath: string): WatchSnapshot | null {
+/** 某场战役在快照里的票数与终态票数。 */
+const keyStats = (s: WatchSnapshot, key: string): { total: number; done: number; waves: number[] } => {
+  let total = 0, done = 0;
+  const waves = new Set<number>();
+  for (const [id, state] of s.tickets) {
+    if ((s.campaignOf.get(id) ?? '') !== key) continue;
+    total += 1;
+    if (FINAL_STATES.has(state)) done += 1;
+    waves.add(s.waveOf.get(id) ?? 1);
+  }
+  return { total, done, waves: [...waves] };
+};
+export function readWatchSnapshot(dbPath: string, campaign?: string): WatchSnapshot | null {
   if (!dbPath || !fs.existsSync(dbPath)) return emptySnapshot();
   const { DatabaseSync } = loadSqlite();
   for (let attempt = 0; attempt < 3; attempt++) {
     let db: SqliteDatabaseSync | undefined;
-    try { db = new DatabaseSync(dbPath, { readOnly: true, timeout: 200 }); return readOpen(db); }
+    try { db = new DatabaseSync(dbPath, { readOnly: true, timeout: 200 }); return readOpen(db, campaign); }
     catch (err) { if (!isLockError(err) || attempt === 2) return null; }
     finally { try { db?.close(); } catch {} }
   }
@@ -131,15 +180,23 @@ export function detectWatchEvents(base: WatchSnapshot, cur: WatchSnapshot, opts:
   if (base.flying > 0 && cur.flying === 0) events.push({ type: 'all_idle', flying: 0 });
   // 整波完成: only the lowest wave that was still open counts, whether or not later waves are still queued.
   // A later wave landing first (W1 running, every W2 ticket stopped early) is not a milestone and never ends the watch.
+  // 波次键按 (campaign_id, wave) 隔离：两场战役各自的 W1 互不冒充对方的里程碑。
   if (opts.finalStates) {
-    const before = doneWaves(base), after = doneWaves(cur), openWaves = [...new Set(base.waveOf.values())].filter((w) => !before.has(w));
-    const lowest = openWaves.length ? Math.min(...openWaves) : null;
-    if (lowest != null && after.has(lowest)) {
-      events.push({ type: 'wave_done', wave: lowest, total: [...cur.tickets].filter(([id]) => cur.waveOf.get(id) === lowest).length });
+    const before = doneWaves(base), after = doneWaves(cur);
+    for (const key of [...new Set([...base.tickets].map(([id]) => base.campaignOf.get(id) ?? ''))].sort()) {
+      const openWaves = keyStats(base, key).waves.filter((w) => !before.get(key)?.has(w));
+      const lowest = openWaves.length ? Math.min(...openWaves) : null;
+      if (lowest != null && after.get(key)?.has(lowest)) {
+        const total = [...cur.tickets].filter(([id]) => (cur.campaignOf.get(id) ?? '') === key && (cur.waveOf.get(id) ?? 1) === lowest).length;
+        events.push(key ? { type: 'wave_done', wave: lowest, total, campaign: key } : { type: 'wave_done', wave: lowest, total });
+      }
+    }
+    // 终局: every ticket of that campaign just landed in a final state (merged / stopped).
+    for (const key of [...new Set([...cur.tickets].map(([id]) => cur.campaignOf.get(id) ?? ''))].sort()) {
+      const now = keyStats(cur, key), was = keyStats(base, key);
+      if (now.total > 0 && now.done === now.total && was.done < was.total) events.push(key ? { type: 'campaign_done', total: now.total, campaign: key } : { type: 'campaign_done', total: now.total });
     }
   }
-  // 终局: every ticket just landed in a final state (merged / stopped).
-  if (opts.finalStates && cur.total > 0 && cur.done === cur.total && base.done < base.total) events.push({ type: 'campaign_done', total: cur.total });
   return events;
 }
 
@@ -185,8 +242,8 @@ export async function runWatch(argv: string[]): Promise<number> {
       ignoreExisting: argv.includes('--ignore-existing'),
       jsonOnly,
     };
-    const dbPath = resolveWatchDb(opts.cwd);
-    const read = (): WatchSnapshot | null => (dbPath ? readWatchSnapshot(dbPath) : emptySnapshot());
+    const dbPath = resolveWatchDb(opts.cwd), campaign = arg(argv, '--campaign', '') || undefined;
+    const read = (): WatchSnapshot | null => (dbPath ? readWatchSnapshot(dbPath, campaign) : emptySnapshot());
     const milestone = opts.notifyMode === 'milestone';
     const announce = (events: WatchEvent[], cur: WatchSnapshot): void => {
       if (!milestone) { emitWake(events, cur, opts.jsonOnly); return; }

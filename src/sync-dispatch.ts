@@ -127,12 +127,14 @@ export function reviewTriggerReady(c: Ctx, t: TicketRecord): boolean {
   }
   return false;
 }
+/** 同组判定按 (campaign_id, review_group) 作用域：两场战役巧用同名分组既不互锁，也不互送兄弟上下文。 */
+const sameGroup = (self: TicketRecord, p: TicketRecord, group: string): boolean => p.id !== self.id && p.review_group === group && (p.campaign_id ?? '') === (self.campaign_id ?? '');
 /** 同组仍在编码：launching/running 且尚未 impl_done，或 queued 且真有派发意图。失败、停止、待人、取消未定、额度冻结、依赖阻塞、以及只登记未 kick 的票不等。 */
 function peerStillCoding(c: Ctx, self: TicketRecord, open: Set<string>): boolean {
   const group = self.review_group?.trim();
   if (!group || c.engine.workflow.review_group_mode === 'context_only') return false;
   for (const p of scopedTickets(c)) {
-    if (p.id === self.id || p.review_group !== group) continue;
+    if (!sameGroup(self, p, group)) continue;
     const pend = pendingOf(p);
     if (p.hops > 0 && pend.length === 0) continue;
     if (p.state === 'launching' || p.state === 'running') return true;
@@ -147,7 +149,7 @@ function peerAheadInReview(c: Ctx, self: TicketRecord, open: Set<string>): boole
   if (!group || c.engine.workflow.review_group_mode === 'context_only') return false;
   const cmp = (a: TicketRecord, b: TicketRecord) => ((a.wave ?? 1) - (b.wave ?? 1)) || a.id.localeCompare(b.id);
   for (const p of scopedTickets(c)) {
-    if (p.id === self.id || p.review_group !== group || c.engine.isStopIntentLive(p.id)) continue;
+    if (!sameGroup(self, p, group) || c.engine.isStopIntentLive(p.id)) continue;
     if (p.state === 'reviewing') return true;
     if (p.state === 'queued' && !open.has(p.id) && !depBlocked(c, p) && reviewTriggerReady(c, p) && cmp(p, self) < 0) return true;
   }
@@ -157,7 +159,7 @@ export function reviewGroupInflight(c: Ctx, self: TicketRecord, open: Set<string
   const group = self.review_group?.trim();
   if (!group || c.engine.workflow.review_group_mode === 'context_only') return false;
   for (const p of scopedTickets(c)) {
-    if (p.id === self.id || p.review_group !== group || c.engine.isStopIntentLive(p.id)) continue;
+    if (!sameGroup(self, p, group) || c.engine.isStopIntentLive(p.id)) continue;
     if (p.state === 'launching' || p.state === 'running' || p.state === 'reviewing') return true;
     if (p.state === 'queued' && !open.has(p.id) && !depBlocked(c, p) && !quotaFreezeActive(c, p) && (reviewTriggerReady(c, p) || implDispatchArmed(c, p))) return true;
   }
@@ -189,7 +191,7 @@ function reviewSiblingHints(c: Ctx, self: TicketRecord): ReviewSiblingHint[] {
   if (!group) return [];
   const out: ReviewSiblingHint[] = [];
   for (const p of scopedTickets(c)) {
-    if (p.id === self.id || p.review_group !== group) continue;
+    if (!sameGroup(self, p, group)) continue;
     const pend = pendingOf(p);
     const ready = p.state === 'queued' && p.hops > 0 && pend.length === 0;
     if (!ready && p.state !== 'reviewing' && p.state !== 'ready_to_merge' && p.state !== 'merged') continue;
