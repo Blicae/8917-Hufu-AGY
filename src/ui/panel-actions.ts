@@ -2,7 +2,7 @@
 import type { MergeGateView, MrDetail } from '../types.ts';
 import {
   HOLD, HOT, activeCampaignId, campaignsOf, canvasRows, clean, durMs, elapsedHtml, esc, execPill, fmtAgo, gateBannerHTML, hostTxt,
-  isArchivedRow, isReleaseUrl, mrPreviewHTML, releaseUrlOf, rowsOf, safeHttpUrl, stLabel, tokenPair, num0, type Lang, type Row, type Snap, type Ticket,
+  isArchivedRow, isReleaseUrl, mrPreviewHTML, releaseUrlOf, rowsOf, safeHttpUrl, stLabel, tokenPair, uiTerms, num0, type Lang, type Row, type Snap, type Ticket,
 } from './views.ts';
 import type { createPanorama } from './panorama.ts';
 import { copyLaunchCommand, launchCommand, reduceWizard, type WizardState } from './wizard.ts';
@@ -103,6 +103,24 @@ export type PanelActionContext = {
   openMr(url: string): Promise<void>; loadDetail(id: string): Promise<void>; wideSurface(): boolean;
   activeWorkspace(): string; callUiTool(name: string, args: Record<string, unknown>): Promise<ToolBody>;
 };
+const AP_STATUS: Record<string, string> = {
+  running: '运行中', verifying: '终验中', completed: '已通关', partial_parked: '部分泊车',
+  verify_failed: '终验未过', stale: '已失联', timeout: '已超时', stalled: '已停滞',
+};
+/** 顶栏「自动推进」只读悬浮层文案。零写按钮、零输入。open 为 false 时不渲染明细。 */
+export function autopilotChrome(snap: PanelSnap, open: boolean, online: boolean): { show: boolean; title: string; pill: string; pop: string } {
+  const ap = snap.autopilot;
+  const trace = snap.autopilot_trace ?? ap?.trace ?? [];
+  const memorable = Boolean(ap && (ap.summary || trace.length || ap.status === 'completed' || ap.status === 'partial_parked' || ap.status === 'verify_failed' || ap.status === 'stale' || ap.status === 'timeout' || ap.status === 'stalled'));
+  if (!online || !ap || (!ap.active && !memorable)) return { show: false, title: '', pill: '', pop: '' };
+  const term = uiTerms(snap).autopilot, status = AP_STATUS[ap.status] ?? ap.status;
+  const total = ap.ticket_ids?.length ?? 0, queued = ap.chain_waiting ?? 0, parked = ap.parked_count ?? 0;
+  const title = `PID ${ap.pid} · 已合 ${ap.merged_count}/${total}${queued ? ` · 串审排队 ${queued}` : ''}${parked ? ` · 泊车 ${parked}` : ''}`;
+  const dot = ap.active ? 'accent' : ap.status === 'completed' ? 'ok' : 'warn';
+  const rows = trace.map((item) => `<li><code>${esc(item.ticket_id)}</code><b>${esc(item.label)}</b><span>${esc(item.summary)}</span><time>${esc(item.created_at)}</time></li>`).join('');
+  const pop = `<div class="ap-pop-hd"><b>${esc(term)} · ${esc(status)}</b><span>PID ${esc(String(ap.pid))}</span></div><div class="ap-pop-meta">已合 ${esc(String(ap.merged_count))}/${esc(String(total))} · 串审排队 ${esc(String(queued))} · 泊车 ${esc(String(parked))}</div>${ap.summary ? `<p class="ap-sum">${esc(ap.summary)}</p>` : ''}${rows ? `<ol class="ap-trace">${rows}</ol>` : '<p class="empty">本轮还没有自动推进痕迹</p>'}`;
+  return { show: true, title, pill: `<span class="dot ${dot}"></span><span>${esc(term)} · ${esc(status)}</span>`, pop: open ? pop : '' };
+}
 /** 顶栏只读更新胶囊：零自动安装、零写按钮；Release 只走 data-act="link" 外链通道（绝不用锚点标签直链），且仅认官方 tag 前缀。 */
 export function updateCapsuleHTML(s: PanelSnap, open: boolean, show: boolean): string {
   const info = s.update_info ?? null, latest = typeof info?.latest_version === 'string' ? info.latest_version : null;

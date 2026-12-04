@@ -218,7 +218,15 @@ button.mx-cell:hover { transform: scale(1.22); }
 .grp-subbar { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 4px 0; font-size: 11.5px; color: var(--subtle); }
 .cli-chip { display: inline-flex; align-items: center; gap: 4px; padding: 1px 6px; border-radius: 99px; background: var(--soft); font-size: 11px; color: var(--secondary); max-width: 170px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .task-row { border-bottom: 1px solid var(--border-soft); }
-.ap-pill { display: inline-flex; align-items: center; gap: 5px; padding: 2px 8px; border-radius: 99px; font-size: 11.5px; font-weight: 550; background: var(--accent-soft); color: var(--accent); white-space: nowrap; }
+.ap-pill { display: inline-flex; align-items: center; gap: 5px; padding: 2px 8px; border-radius: 99px; font-size: 11.5px; font-weight: 550; background: var(--accent-soft); color: var(--accent); white-space: nowrap; max-width: 11rem; overflow: hidden; }
+.ap-pill[hidden] { display: none !important; }
+.ap-pop { flex-direction: column; align-items: stretch; gap: 4px; max-width: calc(100% - 40px); overflow: hidden; }
+.ap-pop-hd, .ap-pop-meta { display: flex; flex-wrap: wrap; gap: 6px 12px; }
+.ap-pop-hd b { color: var(--ink); }
+.ap-sum { margin: 0; color: var(--secondary); overflow-wrap: anywhere; }
+.ap-trace { margin: 0; padding: 0; list-style: none; display: flex; flex-direction: column; gap: 3px; width: 100%; }
+.ap-trace li { display: flex; flex-wrap: wrap; gap: 6px; align-items: baseline; }
+.ap-trace code, .ap-trace time { font: 11px/1.3 var(--mono); color: var(--muted); }
 .ap-strip { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; padding: 8px 12px; margin: 6px 0 8px; border-radius: 9px; border: 1px solid var(--border); background: var(--paper); font-size: 12px; color: var(--secondary); }
 .ap-strip.tone-accent { border-color: var(--accent); background: var(--accent-soft); }
 .ap-strip.tone-ok { border-color: var(--ok); }
@@ -699,7 +707,14 @@ body.hovering-deps .war-tile:not(.dep-related) { opacity: .34; }
 .policy-tiers .rc-row { border: 1px solid var(--border-soft); border-radius: 8px; padding: 8px; margin-bottom: 6px; }
 .rb-guard { padding: 2px 7px; border: 1px solid var(--ok); border-radius: 99px; background: var(--ok-soft); color: var(--ok); font: 600 10px/1.3 var(--mono); }
 .rb-kpi-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px; }
-.rb-kpi { display: flex; flex-direction: column; align-items: center; gap: 2px; padding: 8px 4px; border: 1px solid var(--border-soft); border-radius: 8px; background: var(--paper-elev); }
+.rb-kpi, button.rb-kpi { width: 100%; display: flex; flex-direction: column; align-items: center; gap: 2px; padding: 8px 4px; border: 1px solid var(--border-soft); border-radius: 8px; background: var(--paper-elev); }
+button.rb-kpi[aria-expanded="true"] { border-color: var(--accent); }
+.rb-drawer { display: flex; flex-direction: column; gap: 6px; }
+.rb-redline { margin: 0; color: var(--warn); font-size: 11.5px; font-weight: 700; }
+.rb-list { margin: 0; padding: 0; list-style: none; display: flex; flex-direction: column; gap: 4px; }
+.rb-item { display: flex; flex-wrap: wrap; gap: 4px 8px; align-items: baseline; padding: 6px 8px; border: 1px solid var(--border-soft); border-radius: 8px; background: var(--paper); font-size: 11.5px; }
+.rb-item code, .rb-item time { font: 600 11px/1.3 var(--mono); }
+.rb-hint { margin: 0; color: var(--muted); font-size: 11px; }
 .rb-kpi b { font: 700 16px/1.2 var(--mono); color: var(--ink); }
 .rb-kpi.ok b { color: var(--ok); }
 .rb-kpi.accent b { color: var(--accent); }
@@ -804,7 +819,7 @@ body.hovering-deps .war-tile:not(.dep-related) { opacity: .34; }
 .surface-narrow .hdr { flex-wrap: wrap; overflow: hidden; padding-inline: 8px; gap: 5px 6px; }
 .surface-narrow .brand { flex: 1 1 auto; min-width: 0; gap: 5px; overflow: hidden; }
 .surface-narrow .brand h1 { font-size: 16px; }
-.surface-narrow .ver-pill { padding: 1px 5px; font-size: 10px; }
+.surface-narrow .ver-pill, .surface-narrow .ap-pill { padding: 1px 5px; font-size: 10px; max-width: 7.5rem; }
 .surface-narrow .repo { display: none; }
 .surface-narrow .hdr-right { flex: 1 1 100%; flex-wrap: wrap; justify-content: flex-start; gap: 4px 5px; max-width: 100%; min-width: 0; }
 .surface-narrow .host-pill { padding: 2px 6px; font-size: 10.5px; max-width: 100%; overflow: hidden; text-overflow: ellipsis; }
