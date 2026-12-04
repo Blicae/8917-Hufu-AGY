@@ -1,6 +1,6 @@
-# 虎符架构（0.2.15）
+# 虎符架构（0.2.16）
 
-本文件描述当前代码的控制面、执行面、持久化与纯函数算法边界。架构是 **100% 纯 TypeScript**：控制面由 Node.js 24 直接执行，运行时 `dependencies` 为 0；远端只跑打包后的 `dist/remote-worker.mjs`（Node >= 20，零 Python、零运行时依赖）。不启动独立 Daemon，不监听常驻端口。
+本文件描述当前代码的控制面、执行面、持久化与纯函数算法边界。架构是 **100% 纯 TypeScript**：控制面由 Node.js 24 直接执行，运行时 `dependencies` 为 0；远端只跑打包后的 `dist/remote-worker.mjs`（Node >= 20，零 Python、零运行时依赖）。不启动独立 Daemon，不监听常驻端口。运行边界按 `core / sandbox-ui / agy-bridge` 三层划分，并由 [arch-boundary.test.ts](../tests/arch-boundary.test.ts) 静态固化成会红的门禁。
 
 ```mermaid
 flowchart LR
@@ -24,6 +24,38 @@ flowchart LR
   worker --> finalize[finalizeRawResult]
   mcp --> telemetry[Built-in Orca Telemetry]
 ```
+
+## 三层运行边界（core / sandbox-ui / agy-bridge）
+
+`0.2.16` 把运行边界从文档约定变成静态契约：`tests/arch-boundary.test.ts` 只扫 `src` 下全部 `.ts` 的真实运行时导入，正确区分 `import type`、全 `type` 具名导入与类型位置的 `typeof import(...)` 这三类编译期擦除边，再按四条规则验收。
+
+| 层 | 职责 | 允许的依赖方向 |
+|---|---|---|
+| **core** | 领域、存储、门禁、路由、执行底座与控制面业务模块 | 只依赖 core 自身；零 `src/hooks.ts`、零 `src/ui/**` |
+| **sandbox-ui** | 浏览器沙盘 `src/ui/**`，纯只读渲染 | 运行时只依赖 `src/ui/**` 与构建期 devDependencies 裸包；对服务端只允许纯类型导入 |
+| **agy-bridge** | 宿主接线与入口聚合 | 单向依赖 core；core 不反向导入 |
+
+**core**（领域与执行内核）当前真实模块：
+
+- 领域与配置：`types.ts`、`config.ts`、`workspace.ts`、`env.ts`、`runbook.ts`；
+- 存储与账本：`store.ts`（`node:sqlite`）、`scorecard.ts`、`token-ledger.ts`、`ledger-tiering.ts`、`runs-gc.ts`；
+- 引擎、门禁与路由：`engine.ts`、`engine-merge.ts`、`sync-dispatch.ts`、`routing.ts`、`routing-health.ts`（W1 新拆）、`route-rank.ts`、`review-prompt.ts`、`verify-gate.ts`、`verify-patch.ts`（W1 新拆）、`verify-counts.ts`、`guardrails.ts`、`capsules.ts`、`capsules-crypto.ts`、`slots.ts`、`admission.ts`、`submit-validate.ts`（W1 新拆）；
+- 执行底座：`adapter.ts`、`adapter-tracker.ts`、`runner-shared.ts`、`shared-deps.ts`、`win-shim.ts`、`local-runner.ts`、`ssh-runner.ts`、`remote-worker.ts`、`remote-finalize.ts`、`cli-usage.ts`；
+- 控制面业务（不含宿主协议胶水）：`mcp-submit.ts`、`mcp-cards.ts`、`mcp-reconcile.ts`、`mcp-snapshot.ts`、`mcp-bulletin.ts`、`snapshot-views.ts`、`mcp-drift.ts`、`tracker-sync.ts`、`mr-autopublish.ts`、`orca-telemetry.ts`；
+- 会话、交接与值守：`handoff.ts`、`session-health.ts`（W1 新拆）、`transcript-scan.ts`（W1 新拆）、`hooks-notify.ts`、`watch.ts`、`init-scaffold.ts`。
+
+**sandbox-ui** 由 `src/ui/panel.ts`（打包入口）、`panel-actions.ts`（W1 新拆）、`views.ts`、`views-board.ts`（W1 新拆）、`views-tabs.ts`、`panorama.ts`、`wizard.ts` 与 `panel.css` 组成。面板入口的运行时闭包恰好等于 `src/ui/**`：零 `node:*` 运行时导入、零 `require(`、零 `process.`；对服务端只有 `src/types.ts` 与 `src/mcp-bulletin.ts` 的纯类型导入；唯一裸包 `@modelcontextprotocol/ext-apps` 来自 devDependencies，与 `scripts/build.ts` 的 `platform: 'browser'` + `format: 'iife'` 单文件打包契约一致。
+
+**agy-bridge** 只有三个薄接线入口：`mcp-server.ts`（MCP stdio 入口）、`hooks.ts`（`SessionStart` / `PreInvocation` / `Stop` 生命周期，以及 `watch` / `autopilot` / `init` / `doctor` 一次性命令）、`autopilot.ts`（无人值守驱动）。入口之间可以互相聚合（如 `mcp-server.ts` 拉起 `autopilot.ts`），但 core 永不反向导入这三者。
+
+远端执行面是 core 内部的第二道边界：从 `src/remote-worker.ts` 出发的传递运行时闭包零 `node:sqlite`、零 `src/store.ts`、零 `src/ui/**`、零 `src/mcp-*`，也不把 `src/` 之外的宿主脚本拖进远端包，因此远端仍只需 Node >= 20 的单文件 ESM。
+
+### 为 `hufud` / `npx hufu` 预留的解耦面
+
+- **core 与宿主无关**：core 不 import 宿主接线层与沙盘，独立本地进程 `hufud` 可直接复用存储、引擎、门禁、路由与执行底座，不必先拉起编辑器宿主；
+- **sandbox-ui 可整体搬用**：沙盘运行时闭包封闭在 `src/ui/**` 内，服务端只以类型形式出现，`npx hufu` 全屏看板可原样复用同一份沙盘代码，只需替换取数通道（当前只读 `hufu_ui_poll`、`hufu_ui_ticket_detail`、`hufu_ui_doc_preview`）；
+- **agy-bridge 是唯一要换的面**：把 stdio MCP 与 Hook 入口换成独立进程的入口与传输即可，core 与 sandbox-ui 不动；
+- **边界不靠自觉**：规则 A（沙盘）、规则 B（远端 Worker 闭包）、规则 C（core 不反向依赖 `hooks.ts` 与 `src/ui/**`）与规则 D（W1 瘦身后的 6 个核心文件与 7 个新拆子模块全部 `<= 650` 行）把上述解耦面变成会红的门禁。
 
 ## 永久四级领域模型
 
@@ -66,6 +98,17 @@ flowchart LR
 `engine.ts` 管票据状态机、波次 DAG、异家族审查、40 位 `HEAD SHA`、起派 / 返修 / 总跳数预算与额度冻结。`store.ts` 使用 Node 24 内置 `node:sqlite`，开启 WAL、`busy_timeout=5000`、`synchronous=NORMAL`；写入使用短同步事务，事务内不执行进程或网络调用。`resolveDbPath()` 拒绝把运行库放进可删除的 worktree 或插件目录。
 
 `admission.ts` 在新 start 前执行 `host_probe`：绿区按 Paced Burst 小批放行，黄区限流，红区暂停新派发而不把票据误判为模型失败。`adapter.ts` 是执行底座边界，本机与远端共用检查、取消、合入和清理协议。
+
+### 多战役存储：`schema_version = 5` 幂等建表与 `ensureColumn` 无损热升级
+
+`store.ts` 的建库与升级全部落在同一个 `BEGIN IMMEDIATE` 事务里，策略只有「加表、加列、不改写既有行」：
+
+1. 打开既有库时先读 `meta.schema_version`，只接受 `1..5`，其它值直接抛 `schema_version mismatch`，不猜也不静默降级；
+2. 用 `CREATE TABLE IF NOT EXISTS` 幂等建 `meta` / `tickets` / `dispatches` / `cards` / `gc_queue` / `audit_log`，并 `INSERT OR IGNORE` 写入 `schema_version=5`；
+3. `ensureColumn()` 只做 `ALTER TABLE ... ADD COLUMN`，列名与声明只来自本文件字面量（拒绝外部字符串），且不改 `schema_version`；`tickets.stream_id` 缺失时从既有 `tags_json` 幂等回填；
+4. 全部补列完成后才把 `meta.schema_version` 置为 `5`，而 `setMetaJson()` 对 `schema_version` 直接抛 `schema_version is immutable`。
+
+读写两侧都为跨版本共存留了余地：写入用 `bindCols()` 只绑定语句声明的列，`SELECT *` 读到的未来新增列不会传给旧语句（否则 `node:sqlite` 会抛 `Unknown named parameter`）；新增列与新增表对旧语句不可见，旧进程与回滚后的旧版本都能继续打开同一个库，无需删库重建。多战役扩展沿用同一策略增量落地，保持旧进程只读可用与回滚兼容。
 
 ### 审前净室与两轮封顶
 
