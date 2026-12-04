@@ -307,7 +307,7 @@ test('wizard clipboard writes only the fully validated generated command', async
 });
 
 test('V16 UI sources keep static hygiene and never add write tools or simulation controls', () => {
-  const files = ['panel.ts', 'panel.css', 'panorama.ts', 'views.ts', 'views-tabs.ts', 'wizard.ts'];
+  const files = ['panel.ts', 'panel.css', 'panorama.ts', 'views.ts', 'views-board.ts', 'views-tabs.ts', 'wizard.ts'];
   const source = files.map((file) => readFileSync(new URL(`../src/ui/${file}`, import.meta.url), 'utf8')).join('\n');
   for (const banned of [/backdrop-filter/i, /radial-gradient/i, /\bdrawer-bg\b/i, /<input\b/i, /<select\b/i, /<textarea\b/i, /AudioContext/, /sendMessage/]) {
     assert.doesNotMatch(source, banned);
