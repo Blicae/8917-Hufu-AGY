@@ -114,4 +114,61 @@ test('config schema is valid JSON and covers the core configuration', () => {
   assert.ok(schema.$defs.runner.properties.review_tiers);
   assert.ok(schema.$defs.runner.properties.admission);
   assert.ok(schema.$defs.executor.properties.telemetry_pool);
+  assert.equal(schema.properties.updates.additionalProperties, false);
+  assert.equal(schema.properties.updates.properties.check.type, 'boolean');
+  assert.equal(schema.$defs.budgets.properties.max_open_cards.type, 'integer');
+  assert.equal(schema.$defs.budgets.properties.max_open_cards.minimum, 1);
+});
+
+test('budgets.max_open_cards is collected and an invalid value stays unset', () => {
+  const dir = tempWorkspace();
+  try {
+    withUserConfig(path.join(dir, 'user.json'), { budgets: { max_open_cards: 3 } }, () => {
+      assert.equal(loadConfig(dir).budgets.max_open_cards, 3);
+    });
+    for (const bad of [0, -1, 1.5, '3', null, true]) {
+      withUserConfig(path.join(dir, 'user.json'), { budgets: { max_open_cards: bad } }, () => {
+        assert.equal(loadConfig(dir).budgets.max_open_cards, undefined, `invalid ${String(bad)} must stay unset`);
+      });
+    }
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('budgets.max_open_cards takes effect immediately within the same context', () => {
+  const dir = tempWorkspace();
+  try {
+    const file = path.join(dir, 'user.json');
+    withUserConfig(file, { budgets: { max_open_cards: 2 } }, () => {
+      assert.equal(loadConfig(dir).budgets.max_open_cards, 2);
+      fs.writeFileSync(file, JSON.stringify({ budgets: { max_open_cards: 5 } }), 'utf8');
+      assert.equal(loadConfig(dir).budgets.max_open_cards, 5);
+    });
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('updates.check defaults to true and only the trusted user layer can turn it off', () => {
+  const dir = tempWorkspace();
+  try {
+    withUserConfig(path.join(dir, 'user.json'), null, () => {
+      assert.equal(loadConfig(dir).updates?.check, true);
+    });
+    withUserConfig(path.join(dir, 'user.json'), { updates: { check: false } }, () => {
+      assert.equal(loadConfig(dir).updates?.check, false);
+    });
+    withUserConfig(path.join(dir, 'user.json'), { updates: { check: 'no' } }, () => {
+      assert.equal(loadConfig(dir).updates?.check, true, 'a non-boolean value is ignored, never a silent opt-out');
+    });
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('an untrusted repository layer cannot flip the update check', () => {
+  const dir = tempWorkspace();
+  try {
+    fs.writeFileSync(path.join(dir, '.hufu', 'config.json'), JSON.stringify({ updates: { check: false } }), 'utf8');
+    withUserConfig(path.join(dir, 'user.json'), {}, () => {
+      const cfg = loadConfig(dir);
+      assert.equal(cfg.updates?.check, true);
+      assert.ok(cfg.config_meta?.ignored_untrusted.includes('updates'));
+    });
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });

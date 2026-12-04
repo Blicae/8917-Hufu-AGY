@@ -847,4 +847,43 @@ describe('doctor', { concurrency: false }, () => {
     assertNoSsh(calls);
   });
 
+  test('update_available is a read-only hint: offline or no cache adds nothing, a newer cached version adds one warn with zero network', (t) => {
+    const cwd = makeRepo('hufu-doctor-update-');
+    const userFile = path.join(cwd, 'user.json');
+    const cachePath = path.join(cwd, 'update-check.json');
+    const pluginDir = path.join(cwd, 'plugin');
+    t.after(() => fs.rmSync(cwd, { recursive: true, force: true }));
+    const { exec, calls } = recordingExec();
+    writeJson(userFile, { schema_version: 1 });
+    writeJson(path.join(pluginDir, 'plugin.json'), { version: '0.2.15' });
+    const run = (offline: boolean, extra: Record<string, string | undefined> = {}) => runDoctor({
+      cwd, offline, pluginDir, exec,
+      env: isolatedEnv({ HUFU_USER_CONFIG: userFile, HUFU_UPDATE_CACHE_PATH: cachePath, ...extra }),
+    }, 'linux');
+    const has = (report: DoctorReport): boolean => report.checks.some((item) => item.id === 'update_available');
+    let fetches = 0;
+    t.mock.method(globalThis, 'fetch', (() => { fetches += 1; throw new Error('doctor must never fetch'); }) as typeof fetch);
+
+    assert.equal(has(run(true)), false, 'offline never reads the cache');
+    assert.equal(has(run(false)), false, 'no cache means no hint');
+
+    writeJson(cachePath, { schema_version: 1, checked_at: Date.now(), latest_version: '0.2.15', published_at: null, next_retry_at: null });
+    assert.equal(has(run(false)), false, 'the same version is not an update');
+
+    writeJson(cachePath, { schema_version: 1, checked_at: Date.now(), latest_version: '9.9.9', published_at: null, next_retry_at: null });
+    const report = run(false);
+    assert.equal(typeof (report as unknown as { then?: unknown }).then, 'undefined', 'runDoctor stays synchronous');
+    const hint = check(report, 'update_available');
+    assert.equal(hint.status, 'warn');
+    assert.match(hint.summary, /9\.9\.9/);
+    assert.match(hint.detail ?? '', /releases\/tag\/9\.9\.9/);
+    assert.equal(report.checks.at(-1)?.id, 'update_available');
+    assert.equal(has(run(true)), false, 'offline stays silent even with a cache');
+    assert.equal(has(run(false, { HUFU_NO_UPDATE_CHECK: '1' })), false, 'the env opt-out stays silent');
+    writeJson(userFile, { schema_version: 1, updates: { check: false } });
+    assert.equal(has(run(false)), false, 'updates.check=false stays silent');
+    assert.equal(fetches, 0, 'doctor stays 100% zero-network');
+    assertNoSsh(calls);
+  });
+
 });

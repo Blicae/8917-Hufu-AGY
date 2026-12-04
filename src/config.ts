@@ -312,7 +312,7 @@ function stripUntrusted(src: Record<string, any>, allowAuto: boolean, ignored: s
   const drop = (obj: Record<string, any> | undefined, key: string, label: string) => {
     if (obj && Object.hasOwn(obj, key) && obj[key] !== undefined) { delete obj[key]; ignored.push(label); }
   };
-  for (const sec of ['runner', 'telemetry', 'tracker', 'workflow', 'gc', 'hooks', 'budgets', 'routing', 'display']) {
+  for (const sec of ['runner', 'telemetry', 'tracker', 'workflow', 'gc', 'hooks', 'budgets', 'routing', 'display', 'updates']) {
     if (Object.hasOwn(out, sec) && out[sec] !== undefined && !isObj(out[sec])) {
       delete out[sec];
       ignored.push(sec);
@@ -367,6 +367,7 @@ function stripUntrusted(src: Record<string, any>, allowAuto: boolean, ignored: s
   }
   if (isObj(out.hooks)) drop(out.hooks, 'notify_mode', 'hooks.notify_mode');
   if (isObj(out.display)) drop(out.display, 'counsel_active', 'display.counsel_active');
+  drop(out, 'updates', 'updates'); // 更新开关只认用户层：外仓（含受信任仓）一律剥离并记账，杜绝反向开启或篡改。
   if (isObj(out.gc)) {
     for (const k of ['allowed_ignored_dirs', 'extra_allowed_ignored_dirs', 'exclude_ignored_dirs']) drop(out.gc, k, `gc.${k}`);
     if (!allowAuto) drop(out.gc, 'auto_delete', 'gc.auto_delete');
@@ -587,7 +588,9 @@ function readConfig(cwd: string) {
         max_start_fails: Math.max(1, Math.min(3, Number(merged.budgets?.max_start_fails) || 3)),
         max_review_fails: Math.max(1, Math.min(2, Number(merged.budgets?.max_review_fails) || 2)),
         max_hops: Math.max(1, Math.min(8, Number(merged.budgets?.max_hops) || 8)),
+        ...(maxConc(merged.budgets?.max_open_cards) ? { max_open_cards: maxConc(merged.budgets?.max_open_cards) } : {}),
       },
+      updates: { check: deepMerge(isObj(uBase.updates) ? uBase.updates : {}, isObj(profDoc.updates) ? profDoc.updates : {}).check !== false },
       hooks: {
         state_md_max_bytes: Math.min(repoTrusted ? 8192 : 2048, Math.max(512, Number(merged.hooks?.state_md_max_bytes) || 2048)),
         transcript_warn_bytes: Math.max(65536, Number(merged.hooks?.transcript_warn_bytes) || 2097152),

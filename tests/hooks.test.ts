@@ -6,7 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { FACTS_FILE, FACTS_MAX_BYTES, advanceNotify, completeSignals, readStateSignals, renderMilestoneNotice, type BoardFacts } from '../src/hooks-notify.ts';
-import { clipUtf8, hookCursorPath, inspectHandoff, readCounselTakeaways, readSessionHealth, redactSecrets, runHook, sessionHealthPath } from '../src/hooks.ts';
+import { clipUtf8, hookCursorPath, inspectHandoff, readCounselTakeaways, readSessionHealth, redactSecrets, runHook, sessionHealthPath, updateNoticeLine } from '../src/hooks.ts';
 import { writeStateDocument } from '../src/mcp-bulletin.ts';
 import { extractReviewBlockers } from '../src/review-prompt.ts';
 import { HufuStore } from '../src/store.ts';
@@ -1698,5 +1698,73 @@ test('v0.2.14 counsel reads recent observations with a 300-byte cap, silent fall
     for (const conv of ['conv-counsel', 'conv-counsel-quiet', 'conv-counsel-reanchor', 'conv-counsel-degraded', 'conv-counsel-custom']) cleanupCursor(repo, conv);
     fs.rmSync(home, { recursive: true, force: true });
     fs.rmSync(repo, { recursive: true, force: true });
+  }
+});
+
+test('SessionStart appends one local update notice per session and never rewrites the cache', () => {
+  const dir = tempDir();
+  const user = path.join(dir, 'user.json');
+  const cache = path.join(dir, 'update-check.json');
+  const prevUser = process.env.HUFU_USER_CONFIG, prevCache = process.env.HUFU_UPDATE_CACHE_PATH;
+  const text = (out: string): string => (out ? messageOf(out) : '');
+  process.env.HUFU_USER_CONFIG = user;
+  process.env.HUFU_UPDATE_CACHE_PATH = cache;
+  fs.mkdirSync(path.join(dir, '.hufu'), { recursive: true });
+  fs.writeFileSync(user, JSON.stringify({ hooks: { notify_mode: 'milestone' } }), 'utf8');
+  fs.writeFileSync(cache, JSON.stringify({ schema_version: 1, checked_at: Date.now(), latest_version: '9.9.9', published_at: null, next_retry_at: null }), 'utf8');
+  const before = fs.readFileSync(cache, 'utf8');
+  try {
+    const first = text(runHook('SessionStart', dir, undefined, 'conv-update'));
+    assert.match(first, /9\.9\.9/);
+    assert.match(first, /releases\/tag\/9\.9\.9/);
+    assert.equal(JSON.parse(fs.readFileSync(hookCursorPath(dir, 'conv-update'), 'utf8')).update_notified_version, '9.9.9');
+    // 每会话每版本仅提醒一次；新会话仍会提醒。
+    assert.doesNotMatch(text(runHook('SessionStart', dir, undefined, 'conv-update')), /9\.9\.9/);
+    assert.match(text(runHook('SessionStart', dir, undefined, 'conv-update-2')), /9\.9\.9/);
+    // 0ms 纯读：缓存一个字节都不能被改写，绝不与 mcp-server 的 RMW 竞态。
+    assert.equal(fs.readFileSync(cache, 'utf8'), before);
+  } finally {
+    if (prevUser === undefined) delete process.env.HUFU_USER_CONFIG; else process.env.HUFU_USER_CONFIG = prevUser;
+    if (prevCache === undefined) delete process.env.HUFU_UPDATE_CACHE_PATH; else process.env.HUFU_UPDATE_CACHE_PATH = prevCache;
+    for (const conv of ['conv-update', 'conv-update-2']) cleanupCursor(dir, conv);
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('the update notice yields to a caught-up disk plugin and to every opt-out', () => {
+  // 纯本地模板：磁盘已追平远端时静默让位给 mcp-drift 的重载提醒。
+  assert.equal(updateNoticeLine('0.2.15', '0.2.15'), '');
+  assert.equal(updateNoticeLine('9.9.9', '9.9.9'), '');
+  assert.equal(updateNoticeLine('9.9.9', '9.9.10'), '');
+  assert.equal(updateNoticeLine('9.9.9', null), '');
+  assert.equal(updateNoticeLine(null, '0.2.15'), '');
+  assert.equal(updateNoticeLine('9.9.9', 'nightly'), '');
+  assert.equal(updateNoticeLine('9.9.9', '0.2.15', '9.9.9'), '');
+  const line = updateNoticeLine('9.9.9', '0.2.15');
+  assert.match(line, /9\.9\.9/);
+  assert.match(line, /releases\/tag\/9\.9\.9$/);
+
+  const dir = tempDir();
+  const user = path.join(dir, 'user.json');
+  const cache = path.join(dir, 'update-check.json');
+  const prevUser = process.env.HUFU_USER_CONFIG, prevCache = process.env.HUFU_UPDATE_CACHE_PATH, prevNo = process.env.HUFU_NO_UPDATE_CHECK;
+  process.env.HUFU_USER_CONFIG = user;
+  process.env.HUFU_UPDATE_CACHE_PATH = cache;
+  fs.mkdirSync(path.join(dir, '.hufu'), { recursive: true });
+  fs.writeFileSync(cache, JSON.stringify({ schema_version: 1, checked_at: Date.now(), latest_version: '9.9.9', published_at: null, next_retry_at: null }), 'utf8');
+  try {
+    fs.writeFileSync(user, JSON.stringify({ updates: { check: false } }), 'utf8');
+    assert.equal(runHook('SessionStart', dir, undefined, 'conv-off'), '');
+    fs.writeFileSync(user, JSON.stringify({ hooks: { notify_mode: 'quiet' } }), 'utf8');
+    assert.equal(runHook('SessionStart', dir, undefined, 'conv-quiet'), '');
+    fs.writeFileSync(user, JSON.stringify({}), 'utf8');
+    process.env.HUFU_NO_UPDATE_CHECK = '1';
+    assert.equal(runHook('SessionStart', dir, undefined, 'conv-env'), '');
+  } finally {
+    if (prevUser === undefined) delete process.env.HUFU_USER_CONFIG; else process.env.HUFU_USER_CONFIG = prevUser;
+    if (prevCache === undefined) delete process.env.HUFU_UPDATE_CACHE_PATH; else process.env.HUFU_UPDATE_CACHE_PATH = prevCache;
+    if (prevNo === undefined) delete process.env.HUFU_NO_UPDATE_CHECK; else process.env.HUFU_NO_UPDATE_CHECK = prevNo;
+    for (const conv of ['conv-off', 'conv-quiet', 'conv-env']) cleanupCursor(dir, conv);
+    fs.rmSync(dir, { recursive: true, force: true });
   }
 });

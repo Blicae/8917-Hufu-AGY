@@ -10,6 +10,7 @@ import { explicitPath, isUncPath, NODE_SCRIPT, parseConfigObject, resolveLocalLa
 import { detectMcpDrift, mcpDriftReloadText } from '../src/mcp-drift.ts';
 import { remoteQuotaSnapshotProbes } from '../src/orca-telemetry.ts';
 import { effectiveExecutors, loadConfigWithSig, normalizeFamilyName, type ExecutorSpec, type HufuConfig, type SshHostSpec } from '../src/types.ts';
+import { RELEASE_TAG_BASE, isRemoteNewer, readUpdateCache, resolveUpdateCachePath } from '../src/update-check.ts';
 import { parseOriginTracker, resolveWorkspace } from '../src/workspace.ts';
 
 export { resolveLocalLaunch };
@@ -17,7 +18,7 @@ export { resolveLocalLaunch };
 export type DoctorStatus = 'ok' | 'warn' | 'fail';
 
 export interface DoctorCheck {
-  id: 'node' | 'git' | 'config' | 'executors' | 'ssh' | 'telemetry' | 'tracker_auth' | 'review_args' | 'migration' | 'plugin' | 'mcp_drift';
+  id: 'node' | 'git' | 'config' | 'executors' | 'ssh' | 'telemetry' | 'tracker_auth' | 'review_args' | 'migration' | 'plugin' | 'mcp_drift' | 'update_available';
   status: DoctorStatus;
   summary: string;
   detail?: string;
@@ -672,6 +673,22 @@ function mcpDriftCheck(dir: string, stateFile?: string): DoctorCheck {
   return { id: 'mcp_drift', status: 'warn', summary: info.stale ? 'installed manifest differs from the doctor build; live MCP state unverified' : 'live MCP disk/memory match unverified', detail };
 }
 
+function manifestVersion(file: string): string | null {
+  try {
+    const v = (JSON.parse(fs.readFileSync(file, 'utf8')) as { version?: unknown }).version;
+    return typeof v === 'string' && v.trim() ? v.trim() : null;
+  } catch { return null; }
+}
+
+/** 只读建议项：只读本机缓存与磁盘清单，绝不发网络；离线 / 已禁用 / 无缓存 / 无新版一律不加项。 */
+function updateAvailableCheck(pluginDir: string, offline: boolean, disabled: boolean): DoctorCheck | null {
+  if (offline || disabled || process.env.HUFU_NO_UPDATE_CHECK === '1') return null;
+  const latest = readUpdateCache(resolveUpdateCachePath())?.latest_version ?? null;
+  const current = manifestVersion(path.join(pluginDir, 'plugin.json')) ?? manifestVersion(path.join(repoRoot(), 'plugin.json'));
+  if (!latest || !current || !isRemoteNewer(latest, current)) return null;
+  return { id: 'update_available', status: 'warn', summary: `update available: ${current} -> ${latest}`, detail: `${RELEASE_TAG_BASE}${latest}` };
+}
+
 function applyEnv(env: Record<string, string | undefined> | undefined): Map<string, string | undefined> | null {
   if (!env) return null;
   const prev = new Map<string, string | undefined>();
@@ -744,6 +761,7 @@ export function runDoctor(opts: DoctorOptions, platform = process.platform): Doc
     const pluginDir = installed ?? defaultPluginDir(process.env, opts.pluginDir);
     add('plugin', () => installed ? checkInstalledPlugin(pluginDir) : checkPluginParity(repoRoot(), pluginDir));
     add('mcp_drift', () => mcpDriftCheck(pluginDir, opts.mcpStateFile));
+    add('update_available', () => updateAvailableCheck(pluginDir, opts.offline === true, cfg?.updates?.check === false));
     return {
       ok: checks.every((check) => check.status !== 'fail'),
       cwd,
