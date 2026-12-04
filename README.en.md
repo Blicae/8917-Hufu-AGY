@@ -46,6 +46,8 @@ The control plane and the workers are **100% TypeScript**, with **zero third-par
 
 `hooks.notify_mode: "milestone"` only surfaces milestones, breakers, and genuine decisions. Routine activity injects **zero bytes** into your main conversation.
 
+**Parallel campaigns with cross-campaign convergence (0.2.16)**: several campaigns stay active at once, each owning its plan document. A ticket in campaign C may `depends_on` tickets in campaigns A and B: C stays locked upstream until both are fully merged, then unlocks automatically. Same-wave cross-campaign write-set collisions (including single-ticket submissions and cross-campaign empty write sets) are always rejected. The header also carries a read-only update capsule that shows the remote version and manual upgrade guidance only—never an automatic install, never a mutating control—and it is strictly mutually exclusive with the MCP version-drift banner.
+
 ### 03 · Cross-family blind review × clean-room gates, evidence before verdicts
 
 - Coding and review families must differ. Every review binds to the exact **40-character `HEAD SHA`**; round two checks only prior blockers and their fixes, with a hard **2-round** cap.
@@ -125,7 +127,7 @@ Presets for `claude`, `codex`, `gemini`, and `grok` usually eliminate custom `ex
 
 ## Lossless Upgrades
 
-For **0.2.11–0.2.14 → 0.2.15**:
+For **0.2.11–0.2.15 → 0.2.16**:
 
 1. Record a baseline with `node <plugin_dir>/dist/hooks.mjs doctor --cwd <repo> --json`, then follow `hufu-setup` or run `npm run install:plugin` to sync all 14 files (the installer automatically removes the retired `dist/remote-worker.py`).
 2. Keep `<git-common-dir>/hufu/`; SQLite `schema_version=5` migrates automatically. **Do not delete the database.**
@@ -166,8 +168,8 @@ Doctor checks Node 24, `node:sqlite`, Git, four-layer configuration, local/SSH e
 
 ## Documentation & Security
 
-- [Architecture and Security Boundaries (0.2.15)](./docs/ARCHITECTURE.md): pure TypeScript module map, 14-file inventory, four-layer configuration isolation, and worker trust boundaries
-- [Guardrail Contract](./docs/GUARDRAIL-CONTRACT.md) · [Runner and Telemetry Protocol](./docs/RUNNER-PROTOCOL.md) · [0.2.16 Roadmap](./docs/ROADMAP.md)
+- [Architecture and Security Boundaries (0.2.16)](./docs/ARCHITECTURE.md): pure TypeScript module map, 14-file inventory, four-layer configuration isolation, and worker trust boundaries
+- [Guardrail Contract](./docs/GUARDRAIL-CONTRACT.md) · [Runner and Telemetry Protocol](./docs/RUNNER-PROTOCOL.md) · [0.2.17 Roadmap](./docs/ROADMAP.md)
 - [Hufu Counsel Skill](./skills/hufu-counsel/SKILL.md) · [Setup / Upgrade Skill](./skills/hufu-setup/SKILL.md) · [Advisor Rules](./rules/AGENTS.md)
 - [Changelog](./CHANGELOG.md) · [Contributing Guide](./CONTRIBUTING.en.md) · [贡献指南](./CONTRIBUTING.md) · [Security Policy](./SECURITY.md) · [MIT License](./LICENSE)
 

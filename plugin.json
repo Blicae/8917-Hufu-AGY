@@ -2,7 +2,7 @@
   "$schema": "https://antigravity.google/schemas/v1/plugin.json",
   "name": "hufu-agy",
   "displayName": "虎符 · Hufu",
-  "version": "0.2.15",
+  "version": "0.2.16",
   "description": "Zero-dependency TypeScript multi-agent orchestrator with local/SSH runners, cross-family blind review, clean-room gates, and a read-only dashboard.",
   "logo": "assets/logo.png",
   "author": {
