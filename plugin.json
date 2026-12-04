@@ -1,0 +1,28 @@
+{
+  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
+  "name": "hufu-agy",
+  "displayName": "虎符 · Hufu",
+  "version": "0.2.16",
+  "description": "Zero-dependency TypeScript multi-agent orchestrator with local/SSH runners, cross-family blind review, clean-room gates, and a read-only dashboard.",
+  "logo": "assets/logo.png",
+  "author": {
+    "name": "Blicae",
+    "url": "https://github.com/Blicae"
+  },
+  "homepage": "https://github.com/Blicae/hufu-AGY#readme",
+  "repository": "https://github.com/Blicae/hufu-AGY",
+  "license": "MIT",
+  "keywords": [
+    "orchestration",
+    "multi-agent",
+    "worktree",
+    "ssh",
+    "code-review",
+    "dashboard"
+  ],
+  "suggestedPrompts": [
+    "Run hufu-setup to scan local CLIs and SSH workers and configure this repository safely",
+    "Open the Hufu dashboard overview to inspect active wave progress and session handoff status",
+    "Run hufu_reconcile to reconcile merged tickets and prune orphaned worktrees"
+  ]
+}
