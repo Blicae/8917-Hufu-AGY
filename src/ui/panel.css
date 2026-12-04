@@ -788,6 +788,28 @@ body.hovering-deps .war-tile:not(.dep-related) { opacity: .34; }
 .hdr, .brand, .hdr-right { flex-wrap: nowrap; }
 .brand { flex: 1; min-width: 0; width: auto; }
 .hdr-right { width: auto; }
+/* 顶栏只读更新胶囊：只展示远端版本与手动升级指引，零自动安装、零写按钮 */
+.upd-pill { display: inline-flex; align-items: center; flex-wrap: wrap; gap: 6px; min-width: 0; max-width: 100%; }
+.upd-pill[hidden] { display: none; }
+.upd-capsule { border: 1px solid var(--local-blue); border-radius: 99px; padding: 3px 9px; background: var(--local-blue-soft); color: var(--local-blue-bright); font-size: 11px; font-weight: 650; white-space: nowrap; }
+.upd-guide { display: inline-flex; align-items: center; flex-wrap: wrap; gap: 6px; padding: 4px 8px; border: 1px solid var(--border); border-radius: 8px; background: var(--paper-elev); color: var(--muted); font-size: 10.5px; line-height: 1.45; }
+.upd-guide code { font: 10px/1.4 var(--mono); color: var(--ink); overflow-wrap: anywhere; }
+.upd-guide .text-link { white-space: nowrap; }
+/* 战役快切与悬停聚光胶囊条（只读，点击/悬停聚焦对应战役大框） */
+.camp-switch { display: flex; align-items: center; flex-wrap: wrap; gap: 5px; padding: 7px 10px 0; }
+.camp-chip, .plan-camp-bar .ov-chip { flex: 0 0 auto; white-space: nowrap; }
+.plan-camp-bar { display: flex; flex-wrap: wrap; gap: 5px; }
+.stage-hover-hint { white-space: nowrap; }
+/* 宽窗切「边栏竖版」：428px 内 .brand 与 .hdr-right 受控双行、零重叠、绝不溢出黑区 */
+.surface-narrow .hdr { flex-wrap: wrap; overflow: hidden; padding-inline: 8px; gap: 5px 6px; }
+.surface-narrow .brand { flex: 1 1 auto; min-width: 0; gap: 5px; overflow: hidden; }
+.surface-narrow .brand h1 { font-size: 16px; }
+.surface-narrow .ver-pill { padding: 1px 5px; font-size: 10px; }
+.surface-narrow .repo { display: none; }
+.surface-narrow .hdr-right { flex: 1 1 100%; flex-wrap: wrap; justify-content: flex-start; gap: 5px; max-width: 100%; min-width: 0; }
+.surface-narrow .hdr .launch-btn, .surface-narrow .hdr-meta, .surface-narrow #now-clock, .surface-narrow #sync-ts, .surface-narrow #sync-live { display: none; }
+.surface-narrow .ov-controls > .ov-routes { flex-wrap: wrap; overflow-x: visible; gap: 5px; }
+.surface-narrow .stage-hover-hint { display: none; }
 @media (max-width: 520px) {
   .hdr { padding-inline: 8px; }
   .brand { gap: 5px; }

@@ -9,7 +9,7 @@ import { createPanorama, overviewControls, panoramaHTML, streamsOf } from './pan
 import { guardDockHTML, planHTML, policyHTML, routeStagesHTML, runtimeHTML, scoreHTML } from './views-tabs.ts';
 import { createWizardState, reduceWizard, wizardHTML } from './wizard.ts';
 import {
-  asSnap, clockSec, dispatchPanelAction, replaceScrollContent, taskDetailHTML as renderTaskDetailHTML, unpack, workspaceButtons,
+  asSnap, clockSec, dispatchPanelAction, replaceScrollContent, taskDetailHTML as renderTaskDetailHTML, unpack, updateCapsuleHTML, workspaceButtons,
   type DetailBody, type PanelActionContext, type PanelSnap, type ToolBody,
 } from './panel-actions.ts';
 declare const __HUFU_LOGO_URI__: string | undefined;
@@ -25,8 +25,8 @@ if (!mount) throw new Error('missing #app');
 const board: HTMLElement = mount;
 function bulletinMax(s: Snap): number { return (s.bulletin ?? []).reduce((m, b) => Math.max(m, b.seq), 0); }
 let canLink = false, connected = false, pending = false, again = false, refreshing = false, tab = 0;
-let debtOpen = false, briefOpen = false, showRel = false, showDone = false, hostPopOpen = false, wsPopOpen = false;
-let isGlobalSurface = false, selectedWorkspace: string | null = null;
+let debtOpen = false, briefOpen = false, showRel = false, showDone = false, hostPopOpen = false, wsPopOpen = false, updateOpen = false;
+let isGlobalSurface = false, selectedWorkspace: string | null = null, selectedCampaign: string | null = null;
 let lastWorkspaceId: string | null = null;
 let boardView: 'stream' | 'digest' = 'stream', boardFilter: 'all' | 'active' | 'warn' | 'done' = 'all', boardTicket: string | null = null, boardLimit = 40;
 let scoreMode: 'version' | 'executor' = 'version', showLegacy = false, scoreKey: string | null = null, scoreHost = 'all', rawCfgOpen = false;
@@ -80,13 +80,13 @@ type HostPaint = { theme?: 'light' | 'dark'; styles?: { variables?: Parameters<t
 const brandLogoHtml = typeof __HUFU_LOGO_URI__ === 'string' && __HUFU_LOGO_URI__
   ? `<img class="brand-logo" src="${__HUFU_LOGO_URI__}" alt="虎符" width="26" height="26">`
   : '';
-board.innerHTML = `<div class="hufu"><header class="hdr"><div class="brand">${brandLogoHtml}<h1>虎符</h1><span class="ver-pill" id="ver-pill">v${esc(PANEL_VERSION)}</span><span class="ap-pill" id="ap-pill" hidden></span><span class="repo" id="repo"></span></div><div class="hdr-right"><button type="button" class="launch-btn" data-act="wizard-open">30 秒发车</button><button type="button" class="surface-btn" id="surface-btn" data-act="surface-toggle">切屏</button><button type="button" class="host-pill" id="host-pill" data-act="host-health" hidden></button><span class="hdr-meta" id="hdr-meta">连接中</span><span class="sync-clock-bar"><span id="now-clock">现在 --:--:--</span><span class="sync-live" id="sync-live" hidden></span><span class="sync-ts" id="sync-ts">上次刷新 --:--:--</span><button type="button" class="refresh-btn" id="refresh-btn" data-act="refresh" title="立即对账刷新" aria-label="刷新">↻</button></span><button type="button" class="lang-btn" id="lang-btn" data-act="lang" title="中文 / English">中</button><button type="button" class="theme-btn" id="theme-btn" data-act="theme" title="切换主题：跟随宿主/系统 / 暖白 / 暖暗"></button></div></header>
+board.innerHTML = `<div class="hufu"><header class="hdr"><div class="brand">${brandLogoHtml}<h1>虎符</h1><span class="ver-pill" id="ver-pill">v${esc(PANEL_VERSION)}</span><span class="ap-pill" id="ap-pill" hidden></span><span class="repo" id="repo"></span></div><div class="hdr-right"><button type="button" class="launch-btn" data-act="wizard-open">30 秒发车</button><button type="button" class="surface-btn" id="surface-btn" data-act="surface-toggle">切屏</button><span class="upd-pill" id="upd-pill" hidden></span><button type="button" class="host-pill" id="host-pill" data-act="host-health" hidden></button><span class="hdr-meta" id="hdr-meta">连接中</span><span class="sync-clock-bar"><span id="now-clock">现在 --:--:--</span><span class="sync-live" id="sync-live" hidden></span><span class="sync-ts" id="sync-ts">上次刷新 --:--:--</span><button type="button" class="refresh-btn" id="refresh-btn" data-act="refresh" title="立即对账刷新" aria-label="刷新">↻</button></span><button type="button" class="lang-btn" id="lang-btn" data-act="lang" title="中文 / English">中</button><button type="button" class="theme-btn" id="theme-btn" data-act="theme" title="切换主题：跟随宿主/系统 / 暖白 / 暖暗"></button></div></header>
 <div class="host-pop" id="ws-pop" hidden></div><div class="host-pop" id="host-pop" hidden></div>
 <div class="conn-banner hidden" id="conn-banner"></div><p class="link-note" id="link-note"></p><div class="guard-dock" id="guard-dock"></div>
 <div class="workspace-shell" id="workspace-shell"><section class="canvas-pane" id="canvas-pane" aria-label="路线与波次矩阵" hidden></section><aside class="side-drawer" id="side-drawer"><nav class="tabs-bar" id="tabs" role="tablist"><button type="button" class="tab on" data-tab="0" role="tab" aria-selected="true"><span class="tab-label">总览</span></button><button type="button" class="tab" data-tab="1" role="tab" aria-selected="false"><span class="tab-label">计划书</span></button><button type="button" class="tab" data-tab="2" role="tab" aria-selected="false"><span class="tab-label">战报</span> <span id="tl-badge" class="tab-badge"></span><span id="tl-dot" class="tab-dot hidden"></span></button><button type="button" class="tab" data-tab="3" role="tab" aria-selected="false"><span class="tab-label">评分</span> <span id="sc-num" class="tab-badge"></span></button><button type="button" class="tab" data-tab="4" role="tab" aria-selected="false"><span class="tab-label">策略</span></button></nav><main class="body" id="view" role="tabpanel"></main></aside><button type="button" class="drawer-ear" id="drawer-ear" data-act="drawer-toggle" hidden>收起侧栏</button></div><div id="wizard-root"></div><div id="doc-root"></div></div>`;
 const need = (id: string): HTMLElement => { const n = document.getElementById(id); if (!n) throw new Error(`missing #${id}`); return n; };
 const repoEl = need('repo'), verEl = need('ver-pill'), apEl = need('ap-pill'), hostPillEl = need('host-pill'), hostPopEl = need('host-pop'), wsPopEl = need('ws-pop'), metaEl = need('hdr-meta'), liveEl = need('sync-live'), syncEl = need('sync-ts'), nowEl = need('now-clock'), connEl = need('conn-banner'), refreshEl = need('refresh-btn'), langBtn = need('lang-btn'), themeEl = need('theme-btn'), linkEl = need('link-note'), tabsEl = need('tabs'), viewEl = need('view'), tlBadgeEl = need('tl-badge'), dotEl = need('tl-dot'), scEl = need('sc-num');
-const surfaceBtn = need('surface-btn'), guardDockEl = need('guard-dock'), canvasEl = need('canvas-pane'), sideDrawerEl = need('side-drawer'), drawerEarEl = need('drawer-ear'), wizardRootEl = need('wizard-root'), docRootEl = need('doc-root');
+const surfaceBtn = need('surface-btn'), updEl = need('upd-pill'), guardDockEl = need('guard-dock'), canvasEl = need('canvas-pane'), sideDrawerEl = need('side-drawer'), drawerEarEl = need('drawer-ear'), wizardRootEl = need('wizard-root'), docRootEl = need('doc-root');
 const applyTheme = (): void => {
   const eff = resolvedTheme();
   document.documentElement.setAttribute('data-theme', eff);
@@ -208,6 +208,10 @@ function syncChrome(rows: Row[]): void {
     connEl.className = 'conn-banner hidden';
     connEl.textContent = '';
   }
+  // 顶栏提示优先级锁死：断线 > MCP 漂移 > 版本不一致 > 远端更新；漂移期只亮重载横幅、隐藏更新胶囊。
+  const updHtml = updateCapsuleHTML(last, updateOpen, connState === 'ok' && !last.mcp_drift?.stale && !verMismatch);
+  if (updEl.innerHTML !== updHtml) updEl.innerHTML = updHtml;
+  updEl.hidden = !updHtml;
   refreshEl.classList.toggle('spin', refreshing);
   tabBtns().forEach((b, i) => { const on = i === tab; b.classList.toggle('on', on); b.setAttribute('aria-selected', on ? 'true' : 'false'); });
   const { visibleB } = visibleBulletinsOf(last, rows);
@@ -232,6 +236,7 @@ function accept(snap: PanelSnap): void {
     boardTicket = null; scoreKey = null; hostPopOpen = false; seenSeq = bulletinMax(snap);
     docPreview = null;
     wizard = createWizardState();
+    selectedCampaign = null;
     selectedStream = panoramaTicket = progressTicket = null;
     docSeq += 1;
   }
@@ -273,7 +278,7 @@ function canvasHTML(s: Snap): string {
   if (!wideSurface() || s.unbound) return '';
   const scoped = canvasRows(s, showHistory);
   const streams = streamsOf(s, scoped), streamId = streams.some((stream) => stream.id === selectedStream) ? selectedStream : null;
-  return `${overviewControls(streams, streamId, lang, showHistory, historyTicketCount(s))}${panoramaHTML(s, scoped, streams, streamId, expandedCards, lang, showHistory, { expanded: expandedCards, flashId: flashTicketId, detailOf: (row) => taskDetailHTML(row) })}`;
+  return `${overviewControls(streams, streamId, lang, showHistory, historyTicketCount(s))}${panoramaHTML(s, scoped, streams, streamId, expandedCards, lang, showHistory, { expanded: expandedCards, flashId: flashTicketId, detailOf: (row) => taskDetailHTML(row), campaignId: selectedCampaign })}`;
 }
 function overview(s: Snap, rows: Row[]): string {
   if (s.unbound) {
@@ -300,7 +305,7 @@ function viewHTML(rows: Row[]): string {
     const feed = visibleBulletinsOf(last, rows);
     const emptyDigestMsg = !showDone && feed.hiddenFeedCount > 0 ? `${esc(t('feedFold'))} ${feed.hiddenFeedCount} ${esc(t('feedFoldTail'))}` : esc(t('digestEmpty'));
     body = boardHTML(last, rows, { lang, t, showDone, boardView, boardFilter, boardTicket, boardLimit, openMs, openStream, feed, emptyDigestMsg });
-  } else if (tab === 1) body = planHTML(last, rowsOf(last, true), closedPlanWaves);
+  } else if (tab === 1) body = planHTML(last, rowsOf(last, true), closedPlanWaves, selectedCampaign);
   else if (tab === 3) body = scoreHTML(last, rows, { lang, t, scoreMode, showLegacy, scoreKey, scoreHost, openDims });
   else if (tab === 4) body = policyHTML(last, rawCfgOpen, t, showDrafts);
   else body = overview(last, rows);
@@ -488,8 +493,9 @@ function jumpToCanvasTicket(id: string): void {
 }
 board.addEventListener('mouseover', (e: MouseEvent): void => {
   if (!wideSurface()) return;
-  const el = e.target instanceof Element ? e.target.closest<HTMLElement>('.war-tile[data-card-id], [data-hover-ticket], [data-hover-stream]') : null;
+  const el = e.target instanceof Element ? e.target.closest<HTMLElement>('.war-tile[data-card-id], [data-hover-ticket], [data-hover-stream], [data-hover-campaign]') : null;
   if (!el) return;
+  if (el.dataset.hoverCampaign) { panCtrl.highlightCampaign(el.dataset.hoverCampaign); return; }
   const tid = el.dataset.cardId || el.dataset.hoverTicket;
   if (tid) { panCtrl.highlightDeps(tid); return; }
   if (el.dataset.hoverStream) panCtrl.highlightStream(el.dataset.hoverStream);
@@ -530,10 +536,12 @@ const actionCtx: PanelActionContext = {
   get boardLimit() { return boardLimit; }, set boardLimit(v) { boardLimit = v; },
   get boardTicket() { return boardTicket; }, set boardTicket(v) { boardTicket = v; }, get tab() { return tab; }, set tab(v) { tab = v; },
   get boardView() { return boardView; }, set boardView(v) { boardView = v; }, get boardFilter() { return boardFilter; }, set boardFilter(v) { boardFilter = v; },
+  get selectedCampaign() { return selectedCampaign; }, set selectedCampaign(v) { selectedCampaign = v; }, get updateOpen() { return updateOpen; }, set updateOpen(v) { updateOpen = v; },
   get scoreKey() { return scoreKey; }, set scoreKey(v) { scoreKey = v; }, get scoreMode() { return scoreMode; }, set scoreMode(v) { scoreMode = v; },
   get scoreHost() { return scoreHost; }, set scoreHost(v) { scoreHost = v; }, get canLink() { return canLink; },
   closedPlanWaves, openGates, openMrFiles, openTasks, openMs, openStream, openDims, detailCache, viewEl, panCtrl,
   render, applyTheme, applyLang, guardIsOpen, syncChrome, openDoc, poll, openMr, loadDetail, wideSurface,
+  activeWorkspace: () => selectedWorkspace || lastWorkspaceId || '', callUiTool,
 };
 board.addEventListener('click', (ev: MouseEvent): void => {
   const t = ev.target;
