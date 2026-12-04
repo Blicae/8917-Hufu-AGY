@@ -96,19 +96,27 @@ export class EngineRouting {
     const pol = this.store.getMetaJson<SessionPolicy>(this.engine.policyKey);
     const implPin = executor ? undefined : validPoolId(pol?.coding_pin);
     let chosen: string | undefined, routeReason = '';
-    const sameError = executor ? undefined : this.engine.guardrails.sameErrorEscalation(this.store, t);
+    const appendedList = this.store.why(id).filter((e) => e.event_type === 'append').map((e) => { try { return String((JSON.parse(e.payload_json) as { text?: string }).text ?? ''); } catch { return ''; } }).filter(Boolean);
+    const appended = new Set(appendedList);
+    const hasNudge = pendingLines(t.pending_input_json).some((x) => x.startsWith('clean_commit_nudge:') && !appended.has(x));
+    const sameError = executor || hasNudge ? undefined : this.engine.guardrails.sameErrorEscalation(this.store, t);
     if (executor) {
       const ranked = this.rankCandidates('impl', [executor], { host: t.host, tags }, t);
       chosen = ranked.ordered[0];
       if (!chosen) return { ok: false, reason: ranked.concurrencyCapped.length ? 'max_concurrency_reached' : (ranked.skips[0] ?? `executor_rejected:${executor}`) };
       routeReason = `explicit:${chosen}`;
     } else {
-      const pin = implPin;
+      let pin = implPin;
       let boost = validPoolId(pol?.coding_boost);
-      const hasNudge = pendingLines(t.pending_input_json).some((x) => x.startsWith('clean_commit_nudge:'));
-      if (!boost && hasNudge && t.author_family) {
-        const curFam = this.normAuthorFam(t.author_family, t.host);
-        boost = this.engine.codingPool.find((ex) => this.fam(ex, t.host) === curFam);
+      if (hasNudge) {
+        const lastImpl = this.store.db.prepare(`SELECT executor FROM dispatches WHERE ticket_id=? AND role='impl' AND state='done' ORDER BY rowid DESC LIMIT 1`).get(id) as { executor?: string } | undefined;
+        const dirtyAuthor = validPoolId(lastImpl?.executor);
+        const execMap = t.host === 'local' ? this.engine.executors : (this.engine.sshHosts?.[t.host]?.executors ?? this.engine.executors);
+        if (dirtyAuthor && (Object.prototype.hasOwnProperty.call(execMap, dirtyAuthor) || this.engine.codingPool.includes(dirtyAuthor))) pin = dirtyAuthor;
+        else if (!boost && t.author_family) {
+          const curFam = this.normAuthorFam(t.author_family, t.host);
+          boost = this.engine.codingPool.find((ex) => this.fam(ex, t.host) === curFam);
+        }
       }
       const pool = mergePinnedPool(pin, this.engine.codingPool);
       const ranked = this.rankCandidates('impl', sameError ? pool.filter(this.reviewableImpl(t, sameError.exclude_family)) : pool, { host: t.host, tags, pin, boost }, t);
@@ -162,11 +170,12 @@ export class EngineRouting {
       let obs: DispatchObservation;
       try {
         const base = fs.existsSync(this.engine.ticketPromptPath(id)) ? fs.readFileSync(this.engine.ticketPromptPath(id), 'utf8') : t.title, pend = JSON.parse(t.pending_input_json || '[]') as string[];
-        const appended = new Set(this.store.why(id).filter((e) => e.event_type === 'append').map((e) => { try { return String((JSON.parse(e.payload_json) as { text?: string }).text ?? ''); } catch { return ''; } }).filter(Boolean));
         const insp = await this.adapter.inspectWorktree(t.host, t.worktree).catch(() => null);
         const dirtyText = insp && !insp.clean && insp.status_text ? insp.status_text.slice(0, 1500) : '';
-        const revPend = pend.filter((p) => p.startsWith('review_fail:') && !appended.has(p)), extPend = pend.filter((p) => !revPend.includes(p));
-        const charts = extPend.filter((p) => p.startsWith('escalation_chart:')).map((p) => p.slice('escalation_chart:'.length));
+        const revPend = pend.filter((p) => p.startsWith('review_fail:') && !appended.has(p));
+        const sysPend = pend.filter((p) => !revPend.includes(p));
+        const charts = sysPend.filter((p) => p.startsWith('escalation_chart:') && !appended.has(p)).map((p) => p.slice('escalation_chart:'.length));
+        const extPend = [...new Set([...appendedList, ...sysPend])];
         const runDir = path.dirname(d.receipt_path), ctxPath = writeRunFile(path.join(runDir, 'context.json'), JSON.stringify({ pending_inputs: extPend, review_feedback: revPend, dirty_status: dirtyText }, null, 2));
         const hasCtx = extPend.length > 0 || Boolean(dirtyText);
         // 兵书残页：派单前确定性匹配 Top 1~3（≤600B）；查询文本带上已读取的审查打回说明（错误常只出现在那里），执行器取当前选中者；未命中为空串，prompt 逐字节不变。
@@ -245,7 +254,7 @@ export class EngineRouting {
         const canNudge = !insp.clean && insp.missing !== true && cur.hops > 0 && cur.hops < this.engine.maxHops && !nudgedRev;
         if (canNudge) {
           const arr = pendingLines(cur.pending_input_json).filter((x) => !x.startsWith('clean_commit_nudge:'));
-          arr.push('clean_commit_nudge: 工作树尚有未提交改动，请检查 git status，完成必要验证并执行 git add/commit 提交后再退出。');
+          arr.push('clean_commit_nudge: 工作树尚有未提交改动，请只核对 git status 与 diff、勿重写功能，完成必要验证并执行 git add/commit 提交后再退出。');
           cur.pending_input_json = JSON.stringify(arr);
           cur.state = 'queued';
           this.store.saveTicket(cur);

@@ -101,9 +101,17 @@ test('three hard redlines always block credentials, security holes, and destruct
   for (const text of [
     '可能泄露 access token 与私钥',
     '[P0] security auth bypass permits injection',
+    '存在 SQL 注入',
+    '存在SQL注入',
+    '存在 LDAP 注入',
+    '发现注入攻击',
+    '存在提示词注入风险',
     'merge conflict may cause data loss after rm -rf',
   ]) assert.equal(isHardRedlineBlocked(text).blocked, true, text);
-  assert.equal(isHardRedlineBlocked('普通空值校验反复失败，可重试编码').blocked, false);
+  for (const okText of [
+    '普通空值校验反复失败，可重试编码',
+    '审查提示会注入战役 B 的专属规则，需要补测隔离',
+  ]) assert.equal(isHardRedlineBlocked(okText).blocked, false, okText);
 });
 
 test('runbook rules support coarse matching, path/tag refinement, and max_auto', () => {

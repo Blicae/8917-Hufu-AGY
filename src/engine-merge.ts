@@ -9,7 +9,7 @@ import { errorFingerprint, evaluateGuardrail, recordGuardrailOutcome, type Guard
 import type { HufuStore } from './store.ts';
 import { isSha40, normalizeFamilyName, type CardRecord, type DispatchRecord, type DispatchObservation, type GcRecord, type RunnerAdapter, type Sha40, type TicketRecord, type VerifyPatchResult, type WorkflowConfig } from './types.ts';
 import { normWtKey } from './workspace.ts';
-import { BOOT_ID, cleanRoomOutput, pendingLines, redactAuditText, runVerifyCommand, VERIFY_PATCH_OP_TIMEOUT_MS, verifyPatchBudgetMs, verifyPatchResponse, type EngineGates, type VerifyPatchDetail } from './verify-gate.ts';
+import { BOOT_ID, cleanRoomOutput, pendingLines, redactAuditText, runVerifyCommand, VERIFY_PATCH_OP_TIMEOUT_MS, verifyCmdTimeoutMs, verifyPatchBudgetMs, verifyPatchResponse, type EngineGates, type VerifyPatchDetail } from './verify-gate.ts';
 import { buildArbitrationPrompt, buildEscalationChart, isHardRedlineBlocked, stopEscalationArbitration } from './runbook.ts';
 
 /** 合入审批与终态收尾所需的引擎切面：只暴露这些职责真正用到的成员，`engine.ts` 以绑定闭包的方式提供。 */
@@ -148,7 +148,7 @@ export function appendInput(h: MergeHost, id: string, text: string): TicketRecor
     const hasOpen = store.db.prepare(`SELECT 1 FROM cards WHERE ticket_id=? AND decision IS NULL LIMIT 1`).get(id);
     if (hasOpen) throw new Error('cannot appendInput while open card pending; decide card first');
     const pending = JSON.parse(t.pending_input_json || '[]') as string[];
-    const safeText = /^\s*review_fail:/i.test(text) ? `external:${text.trimStart()}` : text;
+    const safeText = /^\s*(?:review_fail|clean_commit_nudge|escalation_chart):/i.test(text) ? `external:${text.trimStart()}` : text;
     pending.push(safeText); t.pending_input_json = JSON.stringify(pending); t.revision += 1;
     if (t.state === 'ready_to_merge' || t.state === 'reviewing' || t.state === 'waiting_human') { t.reviewed_sha = null; t.state = 'queued'; }
     store.saveTicket(t); h.audit(id, 'append', String(t.revision), null, { text: safeText });
@@ -408,7 +408,7 @@ export class GuardrailRuntime {
     for (const argv of t.verify_commands!) {
       const budget = verifyPatchBudgetMs(deadlineMs);
       if (budget <= 0) return { head_sha: headSha, verified, ...kept };
-      const hit = await runVerifyCommand(t.worktree, argv, Math.min(120_000, budget));
+      const hit = await runVerifyCommand(t.worktree, argv, Math.min(verifyCmdTimeoutMs(t.timeout_seconds), budget));
       if (!hit.ok) return { head_sha: headSha, verified, ...kept };
       outputs.push(hit.output);
     }

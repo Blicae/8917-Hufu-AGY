@@ -12,6 +12,12 @@ import { normWtKey } from './workspace.ts';
 const runOneVerify = (t: TicketRecord, argv: string[]) => runVerifyCommand(t.worktree, argv, 120_000);
 
 const VERIFY_CMD_TIMEOUT_MS = 120_000;
+const VERIFY_CMD_TIMEOUT_MAX_MS = 600_000;
+/** 单条校验命令超时：默认 120s；票面显式配置更高 timeout_seconds 时同步放宽（封顶 600s），避免重型单测误判环境故障。 */
+export const verifyCmdTimeoutMs = (ticketTimeoutSeconds?: number | null): number =>
+  typeof ticketTimeoutSeconds === 'number' && Number.isFinite(ticketTimeoutSeconds) && ticketTimeoutSeconds > 120
+    ? Math.min(VERIFY_CMD_TIMEOUT_MAX_MS, Math.floor(ticketTimeoutSeconds * 1000))
+    : VERIFY_CMD_TIMEOUT_MS;
 export const VERIFY_GIT_TIMEOUT_MS = 60_000;
 /** 收尾时等待被掐断的 `worktree add` 结算的宽限：超过即挂迟到清理并按未清理上报，不无限等待。 */
 const VERIFY_ADD_GRACE_MS = 1_500;
@@ -64,19 +70,19 @@ export interface VerifyGitPort {
   git(cwd: string, args: string[]): Promise<{ code: number | null; stdout: string; stderr: string }>;
   linkDeps(worktree: string): Promise<void | readonly string[]>;
 }
-/** 引擎交给净室/远端校验的剩余预算；缺省取 op 自身上限。 */
-export interface VerifyBudget { timeoutMs?: number }
+/** 引擎交给净室/远端校验的剩余预算与单条命令超时；缺省取 op / 120s 上限。 */
+export interface VerifyBudget { timeoutMs?: number; cmdTimeoutMs?: number }
 
-/** 顺序执行校验命令：任一命令非零退出或触发断言计数不变量即判失败，并带回失败命令与用例计数留痕；每条命令的时限取 120s 与剩余预算的较小者，预算耗尽即止。 */
-async function runInvariantCommands(cwd: string, commands: readonly string[][], deadline: number): Promise<VerifyPatchDetail> {
+/** 顺序执行校验命令：任一命令非零退出或触发断言计数不变量即判失败，并带回失败命令与用例计数留痕；每条命令的时限取 cmdTimeoutMs 与剩余预算的较小者，预算耗尽即止。 */
+async function runInvariantCommands(cwd: string, commands: readonly string[][], deadline: number, cmdTimeoutMs = VERIFY_CMD_TIMEOUT_MS): Promise<VerifyPatchDetail> {
   let run = 0, skipped = 0, counted = false;
   const outputs: string[] = [];
   for (const argv of commands) {
     const left = Math.floor(deadline - Date.now());
     if (left <= 0) return budgetExhausted();
-    const hit = await runVerifyCommand(cwd, argv, Math.min(VERIFY_CMD_TIMEOUT_MS, left));
+    const hit = await runVerifyCommand(cwd, argv, Math.min(cmdTimeoutMs, left));
     // 时限被预算压短后掐断：耗尽的是引擎截止时间，不是票据问题。
-    if (!hit.ok && hit.timedOut && left < VERIFY_CMD_TIMEOUT_MS) return budgetExhausted();
+    if (!hit.ok && hit.timedOut && left < cmdTimeoutMs) return budgetExhausted();
     if (!hit.ok) return verifyPatchFail(summarizeVerifyFailure(hit.output), { exit_code: hit.code ?? 1, command: [...argv] });
     outputs.push(hit.output);
     const inv = parseTestAssertionInvariant(argv, hit.output);
@@ -96,7 +102,7 @@ export function verifyPatchDiffArgs(base: string, head: string, patch: string, a
 }
 
 /** 裁判主体：越界 → 建 detached 工作树 → 仅重放白名单补丁 → 执行校验命令；工作树建成时回调登记。 */
-async function judgeInCleanRoom(git: VerifyGitFn, port: VerifyGitPort, worktree: string, verifier: string, patch: string, baseSha: Sha40, headSha: Sha40, allowedFiles: readonly string[], commands: readonly string[][], deadline: number, onCreated: () => void): Promise<VerifyPatchDetail> {
+async function judgeInCleanRoom(git: VerifyGitFn, port: VerifyGitPort, worktree: string, verifier: string, patch: string, baseSha: Sha40, headSha: Sha40, allowedFiles: readonly string[], commands: readonly string[][], deadline: number, onCreated: () => void, cmdTimeoutMs = VERIFY_CMD_TIMEOUT_MS): Promise<VerifyPatchDetail> {
   const names = await git(worktree, ['diff', '--no-renames', '--name-only', '-z', `${baseSha}..${headSha}`, '--']);
   if (names.code !== 0) return verifyPatchFail(`verify_patch: diff_read_failed: ${clipGit(names)}`);
   const matchedFiles = names.stdout.split('\0').filter(Boolean);
@@ -114,13 +120,14 @@ async function judgeInCleanRoom(git: VerifyGitFn, port: VerifyGitPort, worktree:
   const apply = diff.code !== 0 ? null : fs.statSync(patch).size > 0 ? await git(verifier, ['apply', '--index', '--whitespace=nowarn', patch]) : { code: 0, stdout: '', stderr: '' };
   if (!apply || apply.code !== 0) return verifyPatchFail(`verify_patch: patch_replay_failed: ${clipGit(apply ?? diff)}`);
   await port.linkDeps(verifier);
-  return runInvariantCommands(verifier, commands, deadline);
+  return runInvariantCommands(verifier, commands, deadline, cmdTimeoutMs);
 }
 
 /** 净室裁判（本地宿主）：先判 `base..head` 全量变更未越界，再基于 baseSha 新建 detached 临时工作树、仅重放白名单补丁并执行校验命令；所有出口都经 finally 物理清理并标记 verifier_cleaned。 */
 export async function replayVerifyPatch(port: VerifyGitPort, worktree: string, baseSha: Sha40, headSha: Sha40, allowedFiles: readonly string[], commands: readonly string[][], opts: VerifyBudget = {}): Promise<VerifyPatchDetail> {
   const holder = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'hufu-verify-'))), verifier = path.join(holder, 'wt'), patch = path.join(holder, 'patch.diff');
   const deadline = Date.now() + (opts.timeoutMs && opts.timeoutMs > 0 ? Math.floor(opts.timeoutMs) : VERIFY_PATCH_OP_TIMEOUT_MS);
+  const cmdTimeoutMs = opts.cmdTimeoutMs && opts.cmdTimeoutMs > 0 ? Math.min(VERIFY_CMD_TIMEOUT_MAX_MS, Math.floor(opts.cmdTimeoutMs)) : VERIFY_CMD_TIMEOUT_MS;
   // 净室准备阶段（建裁判树前的 common-dir / worktree add / 重放补丁）的 git 一律受 min(60s, 剩余预算) 约束，不越过引擎 deadline；范围判定的首次 diff 不在此列。
   const timers = new Set<NodeJS.Timeout>();
   let scoped = false;
@@ -136,7 +143,7 @@ export async function replayVerifyPatch(port: VerifyGitPort, worktree: string, b
   const linked: string[] = [];
   const room: VerifyGitPort = { git: port.git, linkDeps: async (wt) => { const rels = await port.linkDeps(wt); if (Array.isArray(rels)) linked.push(...rels); } };
   const safeGit = async (args: string[]) => { try { return await port.git(worktree, args); } catch { return null; } };
-  try { result = await judgeInCleanRoom(boundedGit, room, worktree, verifier, patch, baseSha, headSha, allowedFiles, commands, deadline, () => { created = true; }); }
+  try { result = await judgeInCleanRoom(boundedGit, room, worktree, verifier, patch, baseSha, headSha, allowedFiles, commands, deadline, () => { created = true; }, cmdTimeoutMs); }
   catch (e) { result = verifyPatchFail(`verify_patch: ${(e as Error).message.slice(0, 300)}`); }
   finally {
     for (const timer of timers) clearTimeout(timer);

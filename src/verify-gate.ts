@@ -9,10 +9,10 @@ import { fileMatchesAllowed, isSha40, normalizeRepoPath, type GcRecord, type Rem
 import { normWtKey } from './workspace.ts';
 import { closeGcBlocked, isDecommissionedHost, mergeBaseBlocker, parseWtEntry, recordedMerge, trackerMergedTicket } from './adapter-tracker.ts';
 import { isVerifyInfraFailure } from './shared-deps.ts';
-import { SCOPE_ONLY_TRIGGER, VERIFY_SCOPE_TIMEOUT_MS, verifyPatchBudgetMs, verifyPatchFail, type VerifyPatchCall, type VerifyPatchDetail } from './verify-patch.ts';
+import { SCOPE_ONLY_TRIGGER, VERIFY_SCOPE_TIMEOUT_MS, verifyCmdTimeoutMs, verifyPatchBudgetMs, verifyPatchFail, type VerifyPatchCall, type VerifyPatchDetail } from './verify-patch.ts';
 import { resolveWinShim } from './win-shim.ts';
 export { isTestCommand, parseTestAssertionInvariant, parseTestRunnerCounts } from './verify-counts.ts';
-export { VERIFY_GIT_TIMEOUT_MS, VERIFY_PATCH_OP_TIMEOUT_MS, VERIFY_SCOPE_TIMEOUT_MS, cleanRoomOutput, verifyPatchBudgetMs, verifyPatchResponse, verifyPatchDiffArgs, replayVerifyPatch } from './verify-patch.ts';
+export { VERIFY_GIT_TIMEOUT_MS, VERIFY_PATCH_OP_TIMEOUT_MS, VERIFY_SCOPE_TIMEOUT_MS, cleanRoomOutput, verifyCmdTimeoutMs, verifyPatchBudgetMs, verifyPatchResponse, verifyPatchDiffArgs, replayVerifyPatch } from './verify-patch.ts';
 export type { VerifyPatchCall, VerifyPatchDetail, VerifyGitPort, VerifyBudget } from './verify-patch.ts';
 
 export type EngineAudit = (ticketId: string, event: string, summary: string, dispatchId?: string | null, payload?: unknown) => void;
@@ -280,7 +280,9 @@ export class EngineGates {
     // 重放与远端 op 是一次长调用：校验锁周期续约，停票期间仍能看见校验在进行。
     const renew = setInterval(() => { this.claimVerifySlot(t, rev, owner); }, 60_000);
     let patch: VerifyPatchResult | null;
-    try { patch = await (this.adapter.verifyPatch as VerifyPatchCall)(live.host, live.worktree, live.base_sha, headSha, live.allowed_files ?? [], commands, { timeoutMs: commands.length ? budget : Math.min(budget, VERIFY_SCOPE_TIMEOUT_MS) }).catch((e): VerifyPatchDetail => verifyPatchFail(`verify_patch: ${(e as Error).message}`)); }
+    const cmdTimeoutMs = verifyCmdTimeoutMs(live.timeout_seconds);
+    const verifyOpts = { timeoutMs: commands.length ? budget : Math.min(budget, VERIFY_SCOPE_TIMEOUT_MS), ...(commands.length && cmdTimeoutMs > 120_000 ? { cmdTimeoutMs } : {}) };
+    try { patch = await (this.adapter.verifyPatch as VerifyPatchCall)(live.host, live.worktree, live.base_sha, headSha, live.allowed_files ?? [], commands, verifyOpts).catch((e): VerifyPatchDetail => verifyPatchFail(`verify_patch: ${(e as Error).message}`)); }
     finally { clearInterval(renew); }
     if (this.store.getMetaJson<{ owner: string }>(this.verifyLockKey(t.id))?.owner !== owner) return 'stale_or_busy';
     if (!patch) return commands.length ? 'no_result' : (this.noteScopeUnread(t.id, rev, live.base_sha, headSha), 'scope_unread');
@@ -313,14 +315,18 @@ export class EngineGates {
         if (judged !== 'no_result') return judged;
         if (t.host !== 'local') return this.noteVerifyFailed(t, rev, cmds[0] ?? [], 'verify_patch: remote runner returned no result') ? 'verify_failed' : 'stale_or_busy';
       }
+      const cmdTimeoutMs = verifyCmdTimeoutMs(t.timeout_seconds);
       for (let i = 0; i < cmds.length; i++) {
-        const rem = this.engine.deadlineMs ? this.engine.deadlineMs - Date.now() : 120_000;
+        const rem = this.engine.deadlineMs ? this.engine.deadlineMs - Date.now() : cmdTimeoutMs;
         if (rem <= 0) return 'stale_or_busy';
         const live = this.claimVerifySlot(t, rev, owner);
         if (!live || !fs.existsSync(live.worktree)) return 'stale_or_busy';
         const argv = live.verify_commands?.[i] ?? cmds[i];
         if (!argv) continue;
-        const hit = await runVerifyCommand(live.worktree, argv, Math.min(120_000, rem));
+        const renew = setInterval(() => { this.claimVerifySlot(t, rev, owner); }, 60_000);
+        let hit: VerifyResult;
+        try { hit = await runVerifyCommand(live.worktree, argv, Math.min(cmdTimeoutMs, rem)); }
+        finally { clearInterval(renew); }
         if (this.store.getMetaJson<{ owner?: string }>(this.verifyLockKey(t.id))?.owner !== owner) return 'stale_or_busy';
         if (hit.ok) continue;
         if (this.engine.deadlineMs && Date.now() >= this.engine.deadlineMs) return 'stale_or_busy';

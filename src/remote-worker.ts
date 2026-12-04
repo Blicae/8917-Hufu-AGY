@@ -609,7 +609,8 @@ async function handleVerifyPatch(payload: Json): Promise<Json> {
       if (diff.code !== 0 || (applied !== null && applied.code !== 0)) result = fail(`verify_patch: patch_replay_failed: ${clip(err, 300)}`);
       else {
         if (req.guardrail_facts === true) guardrailDiff = readText(patch).slice(0, VERIFY_OUTPUT_MAX);
-        linked = await linkSharedDeps(mainRes, verifier, hostCfg); result = await runVerifyCommands(verifier, commands, deadline, hostCfg, VERIFY_CMD_TIMEOUT_MS, req.guardrail_facts === true);
+        const cmdTimeoutMs = Number.isFinite(Number(req.cmd_timeout_ms)) && Number(req.cmd_timeout_ms) > 0 ? Math.min(600_000, Math.max(1_000, Math.floor(Number(req.cmd_timeout_ms)))) : VERIFY_CMD_TIMEOUT_MS;
+        linked = await linkSharedDeps(mainRes, verifier, hostCfg); result = await runVerifyCommands(verifier, commands, deadline, hostCfg, cmdTimeoutMs, req.guardrail_facts === true);
       }
     }
   } catch (e) {

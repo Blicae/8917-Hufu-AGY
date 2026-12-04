@@ -24,7 +24,7 @@ export function resolveDisplayTerms(overrides: Partial<DisplayTerms> = {}, local
 export type RedlineCategory = 'credentials' | 'security' | 'destructive';
 export type RedlineResult = { blocked: false } | { blocked: true; category: RedlineCategory; reason: string };
 const CREDENTIAL_RE = /-----BEGIN [^-]*PRIVATE KEY-----|\b(?:access[ _-]?token|api[ _-]?key|secret[ _-]?key|private[ _-]?key|password|credentials?)\b|凭据|私钥|密钥|访问令牌|密码/i;
-const SECURITY_RE = /\b(?:security|bypass|injection|auth|authentication|authorization|signature)\b|安全漏洞|安全风险|越权|权限绕过|注入|签名(?:绕过|伪造)/i;
+const SECURITY_RE = /\b(?:security|bypass|injection|auth|authentication|authorization|signature)\b|安全漏洞|安全风险|越权|权限绕过|(?:SQL|NoSQL|LDAP|OS|CRLF|HTML|XML|XPATH|Header|命令|提示词|代码|脚本|XSS|模板|路径|参数|恶意)\s*注入|注入(?:攻击|漏洞|风险|绕过|利用)|签名(?:绕过|伪造)/i;
 const DESTRUCTIVE_RE = /\b(?:merge conflict|data loss|destructive operation|force push|rm\s+-rf|reset\s+--hard|drop\s+(?:table|database))\b|破坏性操作|合入冲突|合并冲突|数据丢失|不可恢复|删除[^\n]{0,24}数据/i;
 
 export function isHardRedlineBlocked(input: unknown): RedlineResult {
