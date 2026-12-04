@@ -53,7 +53,10 @@ async function until<T>(fn: () => Promise<T | null>, timeoutMs = 10_000): Promis
 }
 
 test('build emits one self-contained Node 20 ESM worker and keeps the 14-file plugin manifest', () => {
-  execFileSync(process.execPath, ['scripts/build.ts'], { cwd: root, stdio: 'pipe', shell: false, windowsHide: true });
+  // Avoid overwriting dist/mcp-server.mjs during parallel test runs (which would trip live mcp_drift write brakes in mcp-e2e).
+  if (!fs.existsSync(dist) || fs.statSync(src).mtimeMs > fs.statSync(dist).mtimeMs) {
+    execFileSync(process.execPath, ['scripts/build.ts'], { cwd: root, stdio: 'pipe', shell: false, windowsHide: true });
+  }
   assert.equal(fs.existsSync(dist), true);
   assert.equal(fs.existsSync(path.join(root, 'src', 'remote-worker.py')), false);
   assert.equal(fs.existsSync(path.join(root, 'dist', 'remote-worker.py')), false);
