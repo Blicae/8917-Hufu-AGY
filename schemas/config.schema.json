@@ -52,7 +52,19 @@
     "display": { "$ref": "#/$defs/display" },
     "budgets": { "$ref": "#/$defs/budgets" },
     "hooks": { "$ref": "#/$defs/hooks" },
-    "gc": { "$ref": "#/$defs/gc" }
+    "gc": { "$ref": "#/$defs/gc" },
+    "updates": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "版本更新检查开关。仅用户层 ~/.hufu/config.json 生效；仓库层与本地层一律剥离。",
+      "properties": {
+        "check": {
+          "type": "boolean",
+          "default": true,
+          "description": "false 时不做更新提醒；省略或非法值按 true 处理。"
+        }
+      }
+    }
   },
   "$defs": {
     "layer": {
@@ -342,7 +354,12 @@
       "properties": {
         "max_start_fails": { "type": "integer", "minimum": 1, "maximum": 3 },
         "max_review_fails": { "type": "integer", "minimum": 1, "maximum": 2 },
-        "max_hops": { "type": "integer", "minimum": 1, "maximum": 8 }
+        "max_hops": { "type": "integer", "minimum": 1, "maximum": 8 },
+        "max_open_cards": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "未决裁决卡上限；省略或非法值等同不限制。"
+        }
       }
     },
     "handoff": {

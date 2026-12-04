@@ -11,6 +11,7 @@ import { FACTS_FILE, FACTS_MAX_BYTES, VER, advanceNotify, bulletinDelta, complet
 import { DEFAULT_COMPACT_CEILING, finiteToken, hookCursorPath, projectHealth, readSessionHealth, sessionHealthPath, writeAtomicJson } from './session-health.ts';
 import { readCounselNotes, scanTranscript, type LongJsonState } from './transcript-scan.ts';
 import type { DisplayTerms, HandoffConfig, HufuConfig, NotifyMode } from './types.ts';
+import { RELEASE_TAG_BASE, isRemoteNewer, readUpdateCache, resolveUpdateCachePath } from './update-check.ts';
 import { DEFAULT_DISPLAY_TERMS, resolveDisplayTerms } from './runbook.ts';
 import { runWatch } from './watch.ts';
 import { clipUtf8, inspectSafeFile, isSelfPluginDir, recordRecentWorkspace, resolveWorkspace } from './workspace.ts';
@@ -34,6 +35,7 @@ type Cursor = NotifyCursor & {
   last_checkpoint_turn?: number; handoff_mtime_ms?: number; last_handoff_turn?: number; last_handoff_tx_bytes?: number;
   last_prompt_turn?: number; last_prompt_tx_bytes?: number; consecutive_unwritten?: number;
   pending_warn?: boolean; warned_tx?: boolean; warned_comp?: number; warned_ratio?: boolean;
+  update_notified_version?: string;
 };
 
 type HookBody = {
@@ -58,17 +60,39 @@ function counselAnchor(display: CounselDisplay, notifyMode: NotifyMode, reanchor
   const label = display.terms.counsel || DEFAULT_DISPLAY_TERMS.counsel;
   return `【${label} · 心流陪伴】延续当前目标与协作节奏；先保心流，需要裁决时再展开。${cues.length ? `\n【默契提示】${cues.join('；')}；观察原文仅保留在本机。` : ''}`;
 }
-function safeHooksCfg(cwd: string): HufuConfig['hooks'] & { notify_mode: NotifyMode; handoff: HandoffConfig; compaction_warn_count: number; contextCeiling: number | null; display: CounselDisplay } {
+function safeHooksCfg(cwd: string): HufuConfig['hooks'] & { notify_mode: NotifyMode; handoff: HandoffConfig; compaction_warn_count: number; contextCeiling: number | null; display: CounselDisplay; updateCheck: boolean } {
   try {
-    const { hooks: h, display, config_meta: meta } = loadConfig(cwd), th = h.handoff?.context_token_threshold;
+    const { hooks: h, display, config_meta: meta, updates } = loadConfig(cwd), th = h.handoff?.context_token_threshold;
     return {
       display: { counsel_active: display?.counsel_active === true, terms: resolveDisplayTerms(display?.terms) },
       notify_mode: h.notify_mode ?? 'milestone',
       state_md_max_bytes: h.state_md_max_bytes || MAX, transcript_warn_bytes: h.transcript_warn_bytes || WARN,
       compaction_warn_count: h.compaction_warn_count || 4, handoff: { ...DEFAULT_HANDOFF, ...(h.handoff ?? {}) },
       contextCeiling: meta?.handoff_context_threshold_explicit && th !== undefined ? Math.floor(th) : null,
+      updateCheck: updates?.check !== false,
     };
-  } catch { return { display: defaultDisplay(), notify_mode: 'milestone', state_md_max_bytes: MAX, transcript_warn_bytes: WARN, compaction_warn_count: 4, handoff: { ...DEFAULT_HANDOFF }, contextCeiling: null }; }
+  } catch { return { display: defaultDisplay(), notify_mode: 'milestone', state_md_max_bytes: MAX, transcript_warn_bytes: WARN, compaction_warn_count: 4, handoff: { ...DEFAULT_HANDOFF }, contextCeiling: null, updateCheck: true }; }
+}
+
+const PLUGIN_MANIFEST = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'plugin.json');
+function diskPluginVersion(): string | null {
+  try {
+    const v = (JSON.parse(fs.readFileSync(PLUGIN_MANIFEST, 'utf8')) as { version?: unknown }).version;
+    return typeof v === 'string' && v.trim() ? v.trim() : null;
+  } catch { return null; }
+}
+/** 纯本地模板：只拼版本号与纯数字 Tag 链接，绝不采信远端自由文本；磁盘已追平远端时返回空串，让位给 mcp-drift 重载提醒。 */
+export function updateNoticeLine(latest: string | null, diskVersion: string | null, notified?: string): string {
+  if (!latest || !diskVersion || notified === latest || !isRemoteNewer(latest, diskVersion)) return '';
+  return `【虎符 · 更新】发现新版本 ${latest}（本机 ${diskVersion}）：${RELEASE_TAG_BASE}${latest}`;
+}
+/** 0ms 纯读：只读本机缓存与磁盘清单，绝不发网络、绝不写回 update-check.json（避免与 mcp-server 的 RMW 竞态）。 */
+function sessionUpdateNotice(cfg: ReturnType<typeof safeHooksCfg>, cur: Cursor): string {
+  if (process.env.HUFU_NO_UPDATE_CHECK === '1' || cfg.updateCheck === false) return '';
+  const latest = readUpdateCache(resolveUpdateCachePath())?.latest_version ?? null;
+  const line = updateNoticeLine(latest, diskPluginVersion(), cur.update_notified_version);
+  if (line && latest) cur.update_notified_version = latest;
+  return line;
 }
 function medianTokens(samples: number[]): number | null {
   const xs = samples.map(finiteToken).filter((n): n is number => n !== null).slice(-8).sort((a, b) => a - b);
@@ -251,12 +275,16 @@ export function runHook(event: string, cwd: string, transcriptPath?: string, con
       return inject(out, userMd);
     }
 
+    // 每会话每版本仅提醒一次：游标记账，缓存只读不改写。
+    const notice = event === 'SessionStart' && cfg.notify_mode !== 'quiet' ? sessionUpdateNotice(cfg, cur) : '';
+
     if (!stateText) {
-      if (tx || prev || (conversationId && conversationId !== 'default')) {
+      if (notice || tx || prev || (conversationId && conversationId !== 'default')) {
         writeAtomicJson(hookCursorPath(anchorRoot, conversationId), cur);
         projectHealth(anchorRoot, conversationId, cur, water, promote);
       }
-      return hIndex ? inject(hIndex.trimStart()) : '';
+      const head = hIndex.trimStart();
+      return notice ? inject(head ? `${head}\n\n${notice}` : notice) : (hIndex ? inject(head) : '');
     }
     cur.version = version; cur.hash = hash;
     cur.pending_reanchor = false;
@@ -264,7 +292,7 @@ export function runHook(event: string, cwd: string, transcriptPath?: string, con
     cur.last_reanchor_at = new Date().toISOString();
     writeAtomicJson(hookCursorPath(anchorRoot, conversationId), cur);
     projectHealth(anchorRoot, conversationId, cur, water, promote);
-    return inject(`${stateText}${hIndex}`);
+    return inject(`${stateText}${hIndex}${notice ? `\n\n${notice}` : ''}`);
   }
 
   if (event === 'Stop') {
