@@ -114,6 +114,10 @@ const EMPTY_WRITE_SET_LABEL = '全仓（空 allowed_files）';
  * 只要任一侧已划入战役（多战役写路径），新票就与全部 !DONE 存量票比对——同战役存量票同样互踩；
  * 两侧都未划入战役的历史派单保持旧契约（只查本批内部），空写集仍只在跨战役时视为全仓重叠。
  * 传递 depends_on 依赖豁免与原生 Glob 语义不变。
+ *
+ * 已知边界（用户裁决放行，不是遗漏）：两侧都无战役归属的纯历史零散派单不参与跨批比对。
+ * 收紧它会打破 tests/mcp-e2e.test.ts 的无战役契约（跨批同写集放行），须另开票并同步调整该契约；
+ * 锁定用例见 tests/multicampaign-write.test.ts「两侧都未划入战役的历史派单保持旧契约」。
  */
 export function allowedFilesCollisionError(store: HufuStore, items: Array<{ record: TicketRecord; deps: string[] }>): string {
   const graph = new Map<string, string[]>();

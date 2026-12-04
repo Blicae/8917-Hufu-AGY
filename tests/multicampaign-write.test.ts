@@ -241,6 +241,7 @@ test('同战役存量票同样进写集判定：单票与批票都拒，依赖�
   assert.equal(isErr(freed), false, `全部终态后放行: ${text(freed)}`);
 });
 
+// 已知边界锁定用例（用户裁决放行）：两侧都无战役归属时不参与跨批比对；改这条必须同步调整 tests/mcp-e2e.test.ts 的无战役契约。
 test('两侧都未划入战役的历史派单保持旧契约：跨批同写集放行，本批内部照旧互拦', async (t) => {
   const { ctx, item } = repoFixture(t);
   const flag = { mutated: false };
