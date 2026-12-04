@@ -1656,11 +1656,19 @@ test('v0.2.14 counsel reads recent observations with a 300-byte cap, silent fall
 
     fs.writeFileSync(prefs, `${row('顺着当前思路继续')}\n${row('减少重复解释', 'friction')}\n`, 'utf8');
     const userConfig = path.join(home, 'user.json');
-    fs.writeFileSync(userConfig, JSON.stringify({ display: { counsel_active: true } }), 'utf8');
+    const twelveTurns = Array.from({ length: 12 }, (_, i) => `${JSON.stringify({ type: 'USER_INPUT', source: 'USER_EXPLICIT', content: `turn ${i}` })}\n`).join('');
     process.env.HUFU_USER_CONFIG = userConfig;
     t.mock.method(os, 'homedir', () => home);
     const tx = path.join(repo, 'tx.jsonl');
-    fs.writeFileSync(tx, Array.from({ length: 12 }, (_, i) => `${JSON.stringify({ type: 'USER_INPUT', source: 'USER_EXPLICIT', content: `turn ${i}` })}\n`).join(''), 'utf8');
+    fs.writeFileSync(tx, twelveTurns, 'utf8');
+    fs.writeFileSync(userConfig, JSON.stringify({}), 'utf8');
+    const outDefault = messageOf(runHook('PreInvocation', repo, tx, 'conv-counsel-default'));
+    assert.match(outDefault, /虎符参谋 · 心流陪伴/);
+    fs.writeFileSync(userConfig, JSON.stringify({ hooks: { notify_mode: 'quiet' } }), 'utf8');
+    assert.equal(runHook('PreInvocation', repo, tx, 'conv-counsel-quiet-default'), '');
+    fs.writeFileSync(userConfig, JSON.stringify({ display: { counsel_active: false } }), 'utf8');
+    assert.equal(runHook('PreInvocation', repo, tx, 'conv-counsel-off'), '');
+    fs.writeFileSync(userConfig, JSON.stringify({ display: { counsel_active: true } }), 'utf8');
     const out = messageOf(runHook('PreInvocation', repo, tx, 'conv-counsel'));
     assert.match(out, /虎符参谋 · 心流陪伴/);
     assert.match(out, /默契提示/);
@@ -1695,7 +1703,7 @@ test('v0.2.14 counsel reads recent observations with a 300-byte cap, silent fall
     assert.doesNotMatch(custom, /虎符参谋 · 心流陪伴/);
   } finally {
     if (prevUser === undefined) delete process.env.HUFU_USER_CONFIG; else process.env.HUFU_USER_CONFIG = prevUser;
-    for (const conv of ['conv-counsel', 'conv-counsel-quiet', 'conv-counsel-reanchor', 'conv-counsel-degraded', 'conv-counsel-custom']) cleanupCursor(repo, conv);
+    for (const conv of ['conv-counsel-default', 'conv-counsel-quiet-default', 'conv-counsel-off', 'conv-counsel', 'conv-counsel-quiet', 'conv-counsel-reanchor', 'conv-counsel-degraded', 'conv-counsel-custom']) cleanupCursor(repo, conv);
     fs.rmSync(home, { recursive: true, force: true });
     fs.rmSync(repo, { recursive: true, force: true });
   }

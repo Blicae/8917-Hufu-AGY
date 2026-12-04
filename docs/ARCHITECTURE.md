@@ -176,7 +176,7 @@ Monorepo 与净室会自动探测主仓里已被 Git 忽略的共享依赖目录
 
 ## 参谋词表、默契与值守手册
 
-`display.counsel_active` 显性开启 `hufu-counsel`，不改变其他 Skill 或人设。`display.terms` 的代码默认是 `autopilot=自动推进`、`report=战报`、`capsules=兵书残页`、`sparks=灵感匣`（待办池）、`counsel=虎符参谋`、`runbook=值守手册`。编排模板在发车向导里称作锦囊；`capsules` 可覆盖为「经验规则」，`autopilot` 可覆盖为「无人值守」。需要异族专家急诊 / 会审仲裁时，`loadConfig` 将 `workflow.escalation_rounds`（默认 `1`，允许 `0/1/2`）归一化并约束追加轮次；实际派发仍须满足值守手册、可信授权与既有门禁，专家意见不替代引擎门禁。
+`display.counsel_active` 默认开启 `hufu-counsel`（开虎符即启用参谋三态主服务），不改变其他 Skill 或人设。如需关闭，在受信任用户层 `~/.hufu/config.json` 显式设置 `display.counsel_active: false`，或将 `hooks.notify_mode` 设为 `quiet`；仓库层该字段会被剥离。`display.terms` 的代码默认是 `autopilot=自动推进`、`report=战报`、`capsules=兵书残页`、`sparks=灵感匣`（待办池）、`counsel=虎符参谋`、`runbook=值守手册`。编排模板在发车向导里称作锦囊；`capsules` 可覆盖为「经验规则」，`autopilot` 可覆盖为「无人值守」。需要异族专家急诊 / 会审仲裁时，`loadConfig` 将 `workflow.escalation_rounds`（默认 `1`，允许 `0/1/2`）归一化并约束追加轮次；实际派发仍须满足值守手册、可信授权与既有门禁，专家意见不替代引擎门禁。
 
 `hufu-counsel` 只在真实协作出现正向共振或负向摩擦时追加一条观察，不索取评价、不讨好、不记录敏感业务正文。项目灵感写 `<git-common-dir>/hufu/sparks/`，跨项目灵感写 `~/.hufu/sparks/`，两级灵感匣均本机私有且天然不进 Git。战报复盘时，只有用户明确点头，成熟且非高危的习惯才增量写入 `~/.hufu/runbook.json`；没有初始化表单，也不借手册自动执行发布、合入、删除或权限变更。
 

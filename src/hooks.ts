@@ -49,7 +49,7 @@ type HookBody = {
 
 export type HookExtra = { lastUserInput?: string; isSubagent?: boolean };
 type CounselDisplay = { counsel_active: boolean; terms: DisplayTerms };
-const defaultDisplay = (): CounselDisplay => ({ counsel_active: false, terms: { ...DEFAULT_DISPLAY_TERMS } });
+const defaultDisplay = (): CounselDisplay => ({ counsel_active: true, terms: { ...DEFAULT_DISPLAY_TERMS } });
 function counselAnchor(display: CounselDisplay, notifyMode: NotifyMode, reanchor: boolean, turns: number, newTurn: boolean): string {
   if (notifyMode === 'quiet' || !display.counsel_active || (!reanchor && (turns <= 0 || turns % 12 !== 0 || !newTurn))) return '';
   const notes = readCounselNotes(path.join(os.homedir(), '.hufu', 'counsel-prefs.jsonl'), 300);
@@ -64,7 +64,7 @@ function safeHooksCfg(cwd: string): HufuConfig['hooks'] & { notify_mode: NotifyM
   try {
     const { hooks: h, display, config_meta: meta, updates } = loadConfig(cwd), th = h.handoff?.context_token_threshold;
     return {
-      display: { counsel_active: display?.counsel_active === true, terms: resolveDisplayTerms(display?.terms) },
+      display: { counsel_active: display?.counsel_active !== false, terms: resolveDisplayTerms(display?.terms) },
       notify_mode: h.notify_mode ?? 'milestone',
       state_md_max_bytes: h.state_md_max_bytes || MAX, transcript_warn_bytes: h.transcript_warn_bytes || WARN,
       compaction_warn_count: h.compaction_warn_count || 4, handoff: { ...DEFAULT_HANDOFF, ...(h.handoff ?? {}) },

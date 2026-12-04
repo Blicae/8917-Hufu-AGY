@@ -544,7 +544,7 @@ function readConfig(cwd: string) {
   const revPool = strArr(merged.workflow?.review_executors) ?? revExecs;
   const rtRaw = isObj(merged.routing) ? merged.routing : {};
   const userDisplay = deepMerge(isObj(uBase.display) ? uBase.display : {}, isObj(profDoc.display) ? profDoc.display : {});
-  const counselActive = userDisplay.counsel_active === true;
+  const counselActive = userDisplay.counsel_active !== false;
   const displayTerms = parseDisplayTerms(merged.display?.terms);
 
   const contextTokenThreshold = layers.map((layer) => explicitContextThreshold(layer?.hooks?.handoff))

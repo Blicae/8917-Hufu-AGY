@@ -29,36 +29,65 @@ function withUserConfig<T>(file: string, doc: Record<string, unknown> | null, fn
   }
 }
 
-test('display.counsel_active is off by default', () => {
+test('display.counsel_active is on by default', () => {
   const dir = tempWorkspace();
   try {
     withUserConfig(path.join(dir, 'user.json'), null, () => {
-      assert.equal(loadConfig(dir).display?.counsel_active, false);
+      assert.equal(loadConfig(dir).display?.counsel_active, true);
     });
-  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
-});
-
-test('display.counsel_active can be enabled by the trusted user layer', () => {
-  const dir = tempWorkspace();
-  try {
+    withUserConfig(path.join(dir, 'user.json'), {}, () => {
+      assert.equal(loadConfig(dir).display?.counsel_active, true);
+    });
     withUserConfig(path.join(dir, 'user.json'), { display: { counsel_active: true } }, () => {
       assert.equal(loadConfig(dir).display?.counsel_active, true);
     });
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });
 
-test('repository config cannot enable counsel_active', () => {
+test('trusted user layer and profile can turn counsel_active off explicitly', () => {
+  const dir = tempWorkspace();
+  try {
+    withUserConfig(path.join(dir, 'user.json'), { display: { counsel_active: false } }, () => {
+      assert.equal(loadConfig(dir).display?.counsel_active, false);
+    });
+    withUserConfig(path.join(dir, 'user.json'), {
+      active_profile: 'quiet',
+      profiles: { quiet: { display: { counsel_active: false } } },
+    }, () => {
+      assert.equal(loadConfig(dir).display?.counsel_active, false);
+    });
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('repository config cannot flip counsel_active', () => {
   const dir = tempWorkspace();
   try {
     fs.writeFileSync(path.join(dir, '.hufu', 'config.json'), JSON.stringify({
       display: { counsel_active: true, terms: { report: '仓库战报' } },
     }), 'utf8');
-    withUserConfig(path.join(dir, 'user.json'), {}, () => {
+    withUserConfig(path.join(dir, 'user.json'), { display: { counsel_active: false } }, () => {
       const cfg = loadConfig(dir);
       assert.equal(cfg.display?.counsel_active, false);
       assert.equal(cfg.display?.terms?.report, '仓库战报');
       assert.ok(cfg.config_meta?.ignored_untrusted.includes('display.counsel_active'));
     });
+    fs.writeFileSync(path.join(dir, '.hufu', 'config.json'), JSON.stringify({
+      display: { counsel_active: false, terms: { report: '仓库战报' } },
+    }), 'utf8');
+    const userFile = path.join(dir, 'user.json');
+    fs.rmSync(userFile, { force: true });
+    withUserConfig(userFile, null, () => {
+      const cfg = loadConfig(dir);
+      assert.equal(cfg.display?.counsel_active, true);
+      assert.ok(cfg.config_meta?.ignored_untrusted.includes('display.counsel_active'));
+    });
+    for (const user of [{}, { display: { counsel_active: true } }]) {
+      withUserConfig(userFile, user, () => {
+        const cfg = loadConfig(dir);
+        assert.equal(cfg.display?.counsel_active, true);
+        assert.ok(cfg.config_meta?.ignored_untrusted.includes('display.counsel_active'));
+      });
+    }
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });
 
@@ -109,6 +138,7 @@ test('config schema is valid JSON and covers the core configuration', () => {
   }
   assert.ok(schema.$defs.telemetry.properties.command.examples.includes('builtin'));
   assert.equal(schema.$defs.display.properties.counsel_active.type, 'boolean');
+  assert.equal(schema.$defs.display.properties.counsel_active.default, true);
   assert.ok(schema.$defs.displayTerms.properties.autopilot);
   assert.ok(schema.$defs.runner.properties.coding_tiers);
   assert.ok(schema.$defs.runner.properties.review_tiers);
