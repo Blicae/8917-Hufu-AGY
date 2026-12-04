@@ -46,7 +46,7 @@ The control plane and the workers are **100% TypeScript**, with **zero third-par
 
 `hooks.notify_mode: "milestone"` only surfaces milestones, breakers, and genuine decisions. Routine activity injects **zero bytes** into your main conversation.
 
-**Parallel campaigns with cross-campaign convergence (0.2.16)**: several campaigns stay active at once, each owning its plan document. A ticket in campaign C may `depends_on` tickets in campaigns A and B: C stays locked upstream until both are fully merged, then unlocks automatically. Same-wave cross-campaign write-set collisions (including single-ticket submissions and cross-campaign empty write sets) are always rejected. The header also carries a read-only update capsule that shows the remote version and manual upgrade guidance only—never an automatic install, never a mutating control—and it is strictly mutually exclusive with the MCP version-drift banner.
+**Parallel campaigns with cross-campaign convergence (0.2.16)**: several campaigns stay active at once, each owning its plan document. A ticket in campaign C may `depends_on` tickets in campaigns A and B: C stays locked upstream until both are fully merged, then unlocks automatically. Same-wave cross-campaign write-set collisions (including single-ticket submissions and cross-campaign empty write sets) are always rejected. The header adds a read-only update capsule (remote version and manual upgrade guidance only—never an automatic install or mutating control, mutually exclusive with the MCP drift banner) and a clickable read-only Autopilot trace popover; workspace sidebars auto-lock once bound (cross-repo switching stays in the global left-rail board); and the Policy tab expands read-only Runbook rules/hits/candidates alongside the read-only Hufu Counsel status.
 
 ### 03 · Cross-family blind review × clean-room gates, evidence before verdicts
 
@@ -66,7 +66,7 @@ Share reusable lessons without sharing private context.
 
 ### 05 · Explicit Hufu Counsel, compatible and unobtrusive
 
-`hufu-counsel` is enabled explicitly with `display.counsel_active` and layers onto other skills and personas. Counsel moves through three states. The board never executes them:
+`hufu-counsel` is **enabled by default** in initialized Hufu workspaces (set `display.counsel_active: false` in `~/.hufu/config.json` to opt out; uninitialized repositories stay silent) and layers onto other skills and personas. Counsel moves through three states. The board never executes them:
 
 1. **Divergence** offers two or three concrete paths and the tradeoff.
 2. **Battle Map launch sandbox** is the read-only 30-second launch wizard and plan preview. It copies a launch prompt. It does not write the repo or merge.

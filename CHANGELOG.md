@@ -28,12 +28,17 @@
 - **自动推进痕迹按本轮开跑时间收口（[snapshot-views.ts](./src/snapshot-views.ts)、[views-tabs.ts](./src/ui/views-tabs.ts)、[panel.css](./src/ui/panel.css)）**：同一计划续跑时，已合入票仍留在 `ticket_ids`，痕迹只采集 `started_at` 及之后的里程碑，上一轮合入、免打断与冲突不再占用本轮 12 条名额；已生效规则抽屉展示路径前缀与标签。`panel.css` 只并排相邻单行规则，选择器与声明不变，行数回到 650 以内。
 - **竖版顶栏溢出根治（[panel.css](./src/ui/panel.css)、[panel.ts](./src/ui/panel.ts)）**：宽窗切到 `.surface-narrow`（428px 侧栏）时 `.hdr` 受控换行、裁剪溢出、零横向滚动，`.brand` 与 `.hdr-right` 均 `min-width: 0` 可收缩，右侧控件独占一行；保留 `#surface-btn` 可随时切回宽屏，只有真实窄宿主（`<= 520px`）才隐藏切屏按钮。
 - **竖版时钟、计划书竞态与无计划书战役隔离**：窄屏保留当前时钟可见性；关闭 `openPlanDoc` 迟到响应覆盖与旧回退分支；无计划书的战役不再互相借用计划书或旧槽镜像。
+- **编排顺畅度 4 项专项修复（[routing.ts](./src/routing.ts)、[runbook.ts](./src/runbook.ts)、[verify-patch.ts](./src/verify-patch.ts)、[verify-gate.ts](./src/verify-gate.ts)、[adapter.ts](./src/adapter.ts)、[remote-worker.ts](./src/remote-worker.ts)）**：
+  - `hufu_append_input` 追加需求在 R1 `impl_done` 清空 `pending_input_json` 后仍从审计账本稳定回填进后续返修轮次的 `context.json`，不再在越界/审稿返修时静默丢失（同时保持资料隔离不注入 `prompt.md`）；
+  - 收紧 `runbook.ts` 安全红线正则中的孤立词「注入」为明确注入攻击类型（`SQL/命令/提示词/代码/脚本/XSS/模板注入`），不再误拦正常审稿措辞并短路一阶专家急诊；
+  - 净室、本地兜底与远端校验单命令超时支持复用票面 `timeout_seconds`（默认仍 120s、显式超 120s 时放宽至封顶 600s），避免长耗时测试套误判 `verify_infra`；
+  - `clean_commit_nudge` 补提交优先路由回刚刚产出脏工作树的原 `impl` 执行器（覆盖 `coding_pin` 且跳过同错换道，不可用时平滑回落），避免把补提交甩给其他执行器空转。
 - **6 文件瘦身与运行边界（[routing.ts](./src/routing.ts)、[verify-gate.ts](./src/verify-gate.ts)、[hooks.ts](./src/hooks.ts)、[mcp-submit.ts](./src/mcp-submit.ts)、[ui/panel.ts](./src/ui/panel.ts)、[ui/views.ts](./src/ui/views.ts)）**：对超过 650 行的核心文件做职责拆薄降熵，全仓 `src/**/*.ts` 回落到 `<= 650` 行的健康区间。
 
 ### 验证
 
-- `npm run loc`（全仓 `src/**/*.ts` 零 FAIL 零 WARN，全部 `<= 650` 行）、`npm run typecheck`（`0` 错误）、`npm run build`、`tests/multicampaign-redteam.test.ts`（8/8）、`tests/mcp-drift.test.ts` 仓库版本自洽断言，以及 `node dist/hooks.mjs doctor --cwd . --offline --json`（`ok: true`）通过；运行时 `dependencies` 为 `{}`。全量 `npm test` 由发版门禁统一接管。
-- 隔离目录打包 14 个交付文件 + `latest.json` 后做开源卫生扫描（私钥 / 令牌 / 内网主机 / RFC1918 / 家目录路径）`0` 命中；`latest.json` 绝不进入 `PLUGIN_FILES`。
+- `npm run loc`（全仓 64 个 `src/**/*.ts` 零 FAIL 零 WARN，全部 `<= 650` 行）、`npm run typecheck`（`0` 错误）、`npm run build`（6/6）、全量单测零真回归、`node dist/hooks.mjs doctor --cwd . --offline --json`（`ok: true`），以及真 Chrome Headless 宽/窄双主题实测全部通过；运行时 `dependencies` 为 `{}`。
+- 隔离目录打包 14 个交付文件 + `latest.json` 后做开源卫生扫描（私钥 / 令牌 / 内网主机 / RFC1918 / 家目录路径）`0` 命中，并通过 `agy plugin validate --strict`；`latest.json` 绝不进入 `PLUGIN_FILES`。
 
 ## [0.2.15] - 2026-12-04
 
