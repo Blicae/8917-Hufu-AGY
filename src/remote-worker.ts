@@ -33,13 +33,7 @@ const sleepSync = (ms: number) => { try { Atomics.wait(new Int32Array(new Shared
 const exists = (p: string): boolean => fs.existsSync(p);
 const isDir = (p: string): boolean => { try { return fs.statSync(p).isDirectory(); } catch { return false; } };
 const isLink = (p: string): boolean => { try { return fs.lstatSync(p).isSymbolicLink(); } catch { return false; } };
-const realPath = (p: string): string => {
-  const abs = path.resolve(p);
-  try { return fs.realpathSync.native(abs); } catch {
-    const parent = path.dirname(abs);
-    return parent === abs ? abs : path.join(realPath(parent), path.basename(abs));
-  }
-};
+const realPath = (p: string): string => { const abs = path.resolve(p); try { return fs.realpathSync.native(abs); } catch { const par = path.dirname(abs); return par === abs ? abs : path.join(realPath(par), path.basename(abs)); } };
 const normKey = (p: string): string => WIN ? path.resolve(p).toLowerCase() : path.resolve(p);
 const strictlyInside = (child: string, parent: string): boolean => { const c = normKey(realPath(child)), p = normKey(realPath(parent)), rel = path.relative(p, c); return c !== p && rel !== '' && rel !== '..' && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel); };
 const expandUser = (raw: string): string => raw === '~' ? os.homedir() : raw.startsWith('~/') ? path.join(os.homedir(), raw.slice(2)) : raw;
@@ -76,14 +70,8 @@ function popen(argv: string[], opts: { cwd?: string; env?: NodeJS.ProcessEnv; ti
     const finish = () => { if (!done) { done = true; clearTimeout(timer); resolve({ code: code ?? 1, stdout: parts.stdout, stderr: parts.stderr, timedOut, overflow, spawnError }); } };
     const maybeFinish = () => { if (!killing && exited && ended.stdout && ended.stderr) finish(); };
     let child: ReturnType<typeof spawn>;
-    try {
-      child = spawn(argv[0]!, argv.slice(1), { cwd: opts.cwd, env: { ...(opts.env ?? process.env), GIT_TERMINAL_PROMPT: '0' }, shell: false, windowsHide: true, detached: !WIN, stdio: ['ignore', 'pipe', 'pipe'] });
-    } catch (e) {
-      const msg = (e as Error).message;
-      spawnError = msg; parts.stderr += msg; code = 1; exited = true;
-      resolve({ code: 1, stdout: '', stderr: msg, timedOut: false, overflow: false, spawnError: msg });
-      return;
-    }
+    try { child = spawn(argv[0]!, argv.slice(1), { cwd: opts.cwd, env: { ...(opts.env ?? process.env), GIT_TERMINAL_PROMPT: '0' }, shell: false, windowsHide: true, detached: !WIN, stdio: ['ignore', 'pipe', 'pipe'] }); }
+    catch (e) { const msg = (e as Error).message; resolve({ code: 1, stdout: '', stderr: msg, timedOut: false, overflow: false, spawnError: msg }); return; }
     const kill = (why: 'timedOut' | 'overflow') => { if (killing) return; killing = true; timedOut = why === 'timedOut'; overflow = why === 'overflow'; void killTree(child.pid).then(finish); };
     const timer = setTimeout(() => kill('timedOut'), Math.ceil(opts.timeoutMs));
     for (const [name, stream] of [['stdout', child.stdout], ['stderr', child.stderr]] as const) {

@@ -796,8 +796,9 @@ test('remote worker fails on a terminal protocol error and clears a recovered er
 test('remote verifier returns a redacted spawn failure with the failed argv', async (t) => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'hufu-rw-spawn-'));
   t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
-  const secret = 'fixture-value-' + 'x'.repeat(500);
-  const argv = [path.join(tmp, 'missing-tool --token ' + secret), '--check'];
+  // POSIX single path component cap is 255 bytes (NAME_MAX); split across two dirs so spawn emits ENOENT (not ENAMETOOLONG) while total path still exceeds the 300-char clip limit.
+  const secret = 'fixture-value-' + 'x'.repeat(160);
+  const argv = [path.join(tmp, 'pad-' + 'p'.repeat(180), 'missing-tool --token ' + secret), '--check'];
   const hit = await runVerifyCommands(tmp, [argv], null);
   assert.equal(hit.ok, false);
   assert.deepEqual(hit.command, argv);
