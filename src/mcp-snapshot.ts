@@ -15,11 +15,35 @@ import { isInsideReal, normFsPath, normWtKey, pathHash, resolveWorkspace } from 
 import { NOISE_LIST, REASON_CN, boardPresentation, bulletinOf, computeTodayWorkload, okRes, redactEvents, redactViewText, writeStateDocument } from './mcp-bulletin.ts';
 import { detectRepoTracker, syncBoundTrackerIssuesBestEffort, trackerProjectForAdapter } from './tracker-sync.ts';
 import { collectBuiltinOrcaTelemetry, refreshTelemetry } from './orca-telemetry.ts';
-export { detectCapabilities, readPanelHtml } from './snapshot-views.ts';
+export { detectCapabilities } from './snapshot-views.ts';
 import { listGoldenSlots } from './slots.ts';
 import { resolveDisplayTerms } from './runbook.ts';
-import { auditEventCounts, capsuleDigests, countTicket, detectCapabilities, emptyCounts, mcpDriftView, readPanelHtml, runbookStats, stateDocSummaryOf, type CapsuleDigest, type StateDocSummary, planProgress, resolvePlanScope, scoreBundle, summarizeStreams } from './snapshot-views.ts';
+import { auditEventCounts, capsuleDigests, countTicket, detectCapabilities, emptyCounts, mcpDriftView, readPanelHtml as readBuiltPanelHtml, runbookStats, stateDocSummaryOf, type CapsuleDigest, type StateDocSummary, planProgress, resolvePlanScope, scoreBundle, summarizeStreams } from './snapshot-views.ts';
 export type { CapsuleDigest } from './snapshot-views.ts';
+
+// Clean-room trees omit gitignored dist/app.html. When that explicit path is missing, use the same file beside the main checkout. Still throw the original error when neither copy exists.
+function appHtmlBesideMainCheckout(explicit: string): string | null {
+  if (path.basename(explicit) !== 'app.html' || path.basename(path.dirname(explicit)) !== 'dist') return null;
+  const root = path.dirname(path.dirname(explicit));
+  let main: string | null = null;
+  try { main = resolveWorkspace(root).gitMainRoot; } catch { return null; }
+  if (!main) return null;
+  const candidate = path.join(main, 'dist', 'app.html');
+  return path.resolve(candidate) !== path.resolve(explicit) && fs.existsSync(candidate) ? candidate : null;
+}
+export function readPanelHtml(cwd: string, uiToken: string): string {
+  try { return readBuiltPanelHtml(cwd, uiToken); }
+  catch (err) {
+    const explicit = process.env.HUFU_APP_HTML;
+    if (!(err instanceof Error) || err.message !== 'missing built app.html' || !explicit) throw err;
+    const fallback = appHtmlBesideMainCheckout(explicit);
+    if (!fallback) throw err;
+    const prev = process.env.HUFU_APP_HTML;
+    process.env.HUFU_APP_HTML = fallback;
+    try { return readBuiltPanelHtml(cwd, uiToken); }
+    finally { if (prev === undefined) delete process.env.HUFU_APP_HTML; else process.env.HUFU_APP_HTML = prev; }
+  }
+}
 
 export { docPreviewRel, formatWhy, okRes, oneLine, presentTicket, readDocPreview, redactEvents } from './mcp-bulletin.ts';
 export { setCampaign } from './mcp-submit.ts';
