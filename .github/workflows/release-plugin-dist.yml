@@ -3,8 +3,7 @@ name: Release plugin-dist
 on:
   push:
     tags:
-      - "v*"
-      - "0.*"
+      - "[0-9]*.[0-9]*.[0-9]*"
   workflow_dispatch:
 
 permissions:
@@ -176,9 +175,8 @@ jobs:
           rm -f "$stage/.hufu-plugin-version"
           if [[ "${GITHUB_REF:-}" == refs/tags/* ]]; then
             tag="${GITHUB_REF#refs/tags/}"
-            tag="${tag#v}"
             if [[ ! "$tag" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-              echo "refusing to publish: tag ${GITHUB_REF#refs/tags/} is not a strict X.Y.Z version" >&2
+              echo "refusing to publish: tag $tag must be strict numeric X.Y.Z without v prefix" >&2
               exit 1
             fi
             if [[ "$tag" != "$version" ]]; then
@@ -186,6 +184,33 @@ jobs:
               exit 1
             fi
           fi
+          remote_url="https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+          prev_latest=""
+          if git ls-remote --exit-code --heads "$remote_url" plugin-dist >/dev/null 2>&1; then
+            probe="${RUNNER_TEMP}/plugin-dist-prev"
+            rm -rf "$probe"
+            git init -q "$probe"
+            git -C "$probe" fetch -q --depth=1 "$remote_url" "$dest_ref"
+            prev_latest="$(git -C "$probe" show FETCH_HEAD:latest.json 2>/dev/null || true)"
+            rm -rf "$probe"
+          fi
+          node --input-type=module - "$version" "$prev_latest" <<'NODE'
+          const [nextVer, prevRaw] = process.argv.slice(2);
+          if (!prevRaw) process.exit(0);
+          let prev;
+          try { prev = JSON.parse(prevRaw); } catch { process.exit(0); }
+          if (typeof prev?.version !== 'string' || !/^\d+\.\d+\.\d+$/.test(prev.version)) process.exit(0);
+          const a = nextVer.split('.').map(BigInt), b = prev.version.split('.').map(BigInt);
+          for (let i = 0; i < 3; i += 1) {
+            if (a[i] !== b[i]) {
+              if (a[i] < b[i]) {
+                console.error(`refusing to downgrade plugin-dist/latest.json from ${prev.version} to ${nextVer}`);
+                process.exit(1);
+              }
+              break;
+            }
+          }
+          NODE
           if command -v agy >/dev/null 2>&1; then
             (cd "$stage" && agy plugin validate --strict)
           else
@@ -194,5 +219,5 @@ jobs:
           git -C "$stage" init -q -b plugin-dist
           git -C "$stage" add -A
           git -C "$stage" -c user.name="github-actions[bot]" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" commit -q -m "chore: publish plugin-dist ${version}"
-          git -C "$stage" push --force "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" "HEAD:${dest_ref}"
+          git -C "$stage" push --force "$remote_url" "HEAD:${dest_ref}"
           echo "published ${version} to ${dest_ref}; main was not updated"

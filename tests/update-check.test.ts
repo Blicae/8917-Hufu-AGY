@@ -129,7 +129,9 @@ test('update-check: oversized, malformed and untrusted payloads fail open with a
   const now = 5_000_000;
   const cases: Array<[string, () => Response]> = [
     ['streamed oversize', () => streamedResponse([JSON.stringify({ schema_version: 1, version: '0.9.9' }).padEnd(UPDATE_MAX_BODY_BYTES - 10, ' '), 'x'.repeat(64)])],
-    ['declared oversize', () => jsonResponse({ schema_version: 1, version: '0.9.9', pad: 'x'.repeat(UPDATE_MAX_BODY_BYTES) })],
+    ['declared oversize', () => new Response(new ReadableStream({
+      pull() { throw new Error('body should not be read when Content-Length exceeds limit'); },
+    }), { status: 200, headers: { 'content-type': 'application/json', 'content-length': String(UPDATE_MAX_BODY_BYTES + 1) } })],
     ['bad json', () => jsonResponse('{"schema_version": 1, "version": ')],
     ['not an object', () => jsonResponse('[1,2,3]')],
     ['schema mismatch', () => jsonResponse({ schema_version: 2, version: '0.9.9' })],
@@ -232,9 +234,14 @@ test('update-check: abort signals and the injected timeout stop the request with
   const timeoutSpy = mockFetch((_url, init) => new Promise<Response>((_resolve, reject) => {
     init?.signal?.addEventListener('abort', () => reject(new Error('timeout')));
   }));
-  const timeoutResult = await refreshUpdateCache({ cachePath: timeoutPath, env: {}, mockFetch: timeoutSpy.impl, timeoutMs: 20, now: 3 });
-  assert.equal(timeoutResult.status, 'failed', '超时信号必须生效');
-  assert.equal(timeoutSpy.calls.length, 1);
+  const keepAlive = setTimeout(() => {}, 5000);
+  try {
+    const timeoutResult = await refreshUpdateCache({ cachePath: timeoutPath, env: {}, mockFetch: timeoutSpy.impl, timeoutMs: 20, now: 3 });
+    assert.equal(timeoutResult.status, 'failed', '超时信号必须生效');
+    assert.equal(timeoutSpy.calls.length, 1);
+  } finally {
+    clearTimeout(keepAlive);
+  }
 });
 
 test('update-check: disabled, offline and test-isolation paths never touch the network or the disk', async () => {
@@ -247,6 +254,7 @@ test('update-check: disabled, offline and test-isolation paths never touch the n
       ['explicit enabled false', { cachePath, env: {}, enabled: false }],
       ['offline', { cachePath, env: {}, offline: true }],
       ['test isolation', { cachePath, env: { HUFU_USER_CONFIG: path.join(dir, 'user-config.json') } }],
+      ['test isolation ignores unknown forceFetch', { cachePath, env: { HUFU_USER_CONFIG: path.join(dir, 'user-config.json') }, forceFetch: true } as unknown as RefreshOptions],
     ];
     for (const [name, opts] of cases) {
       const result = await refreshUpdateCache({ ...opts, now: 1 });
@@ -305,12 +313,56 @@ test('update-check: a live foreign lock blocks the refresh, a stale lock is recl
 
   const old = new Date(Date.now() - 60_000);
   fs.utimesSync(lockPath, old, old);
-  const reclaimed = mockFetch(() => jsonResponse({ schema_version: 1, version: '0.2.16' }));
-  const okResult = await refreshUpdateCache({ cachePath, env: {}, mockFetch: reclaimed.impl, now: 1 });
-  assert.equal(okResult.status, 'fetched');
-  assert.equal(reclaimed.calls.length, 1, '过期锁必须被回收');
+  const concurrent = mockFetch(async () => {
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    return jsonResponse({ schema_version: 1, version: '0.2.16' });
+  });
+  const [r1, r2] = await Promise.all([
+    refreshUpdateCache({ cachePath, env: {}, mockFetch: concurrent.impl, now: 1 }),
+    refreshUpdateCache({ cachePath, env: {}, mockFetch: concurrent.impl, now: 1 }),
+  ]);
+  assert.deepEqual([r1.status, r2.status].sort(), ['fetched', 'locked'], '过期锁并发回收只能有唯一胜出者');
+  assert.equal(concurrent.calls.length, 1, '过期锁并发回收不得重复外联');
   assert.equal(fs.existsSync(lockPath), false, '锁必须释放');
+  assert.equal(fs.existsSync(`${lockPath}.reclaim`), false, '回收辅助锁不得残留');
   assert.equal(fs.readdirSync(dir).filter((name) => name.includes('.tmp.')).length, 0, '不得残留临时文件');
+
+  // 令牌归属校验：若锁已被他人接管，退出时绝不误删他人锁。
+  const ownershipCache = path.join(dir, 'owner-check.json');
+  const ownershipLock = `${ownershipCache}.lock`;
+  const ownerFetch = mockFetch(async () => {
+    fs.writeFileSync(ownershipLock, 'foreign-token-999');
+    return jsonResponse({ schema_version: 1, version: '0.2.17' });
+  });
+  const ownedResult = await refreshUpdateCache({ cachePath: ownershipCache, env: {}, mockFetch: ownerFetch.impl, now: 2 });
+  assert.equal(ownedResult.status, 'fetched');
+  assert.equal(fs.readFileSync(ownershipLock, 'utf8'), 'foreign-token-999', '退出时绝不能删掉他人的锁');
+  fs.rmSync(ownershipLock, { force: true });
+
+  // Windows rename 持续 EBUSY 时保留原有有效缓存，绝不删除或非原子撕裂覆写。
+  const busyCache = path.join(dir, 'busy-cache.json');
+  const existing = { schema_version: 1, checked_at: 10, latest_version: '0.2.15', published_at: '2026-12-01T00:00:00Z', next_retry_at: null };
+  writeCacheFile(busyCache, existing);
+  const origRename = fs.renameSync;
+  let renameAttempts = 0;
+  (fs as { renameSync: typeof fs.renameSync }).renameSync = ((src, dst) => {
+    if (String(dst) === busyCache) {
+      renameAttempts += 1;
+      const err = Object.assign(new Error('busy'), { code: 'EBUSY' });
+      throw err;
+    }
+    return origRename(src, dst);
+  }) as typeof fs.renameSync;
+  try {
+    const busyFetch = mockFetch(() => jsonResponse({ schema_version: 1, version: '0.2.18' }));
+    const busyResult = await refreshUpdateCache({ cachePath: busyCache, env: {}, mockFetch: busyFetch.impl, now: 10 + UPDATE_CACHE_TTL_MS });
+    assert.equal(busyResult.status, 'failed');
+    assert.equal(renameAttempts, 3, '瞬时占用应重试 rename');
+    assert.deepEqual(readUpdateCache(busyCache), existing, '替换失败必须完整保留旧缓存');
+    assert.equal(fs.readdirSync(dir).filter((name) => name.includes('.tmp.')).length, 0, '失败后不得残留临时文件');
+  } finally {
+    (fs as { renameSync: typeof fs.renameSync }).renameSync = origRename;
+  }
 });
 
 test('update-check: read side is pure, drops untrusted fields and builds a numeric release tag link', () => {
@@ -377,8 +429,10 @@ test('update-check: release-plugin-dist stages latest.json before checksums and 
   assert.match(wf, /\^\[0-9\]\+\\\.\[0-9\]\+\\\.\[0-9\]\+\$/, 'tag 必须校验严格三段纯数字');
   assert.match(wf, /refs\/tags\/\*/);
   assert.match(wf, /tag="\$\{GITHUB_REF#refs\/tags\/\}"/);
-  assert.match(wf, /tag="\$\{tag#v\}"/, '必须允许可选 v 前缀');
+  assert.doesNotMatch(wf, /tag="\$\{tag#v\}"/, '严禁放行带 v 前缀的 tag 以免客户端纯数字链接 404');
   assert.match(wf, /\[\[ "\$tag" != "\$version" \]\]/, 'tag 必须与 manifest version 精确一致');
+  assert.match(wf, /FETCH_HEAD:latest\.json/, '发布前必须读取远端现有 latest.json 防止旧版回推');
+  assert.match(wf, /refusing to downgrade plugin-dist\/latest\.json/);
   assert.match(wf, /command -v agy/, 'agy 缺失时的优雅跳过必须保留');
   assert.equal((PLUGIN_FILES as readonly string[]).includes('latest.json'), false, 'latest.json 绝不能进入 PLUGIN_FILES');
 });

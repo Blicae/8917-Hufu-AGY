@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -15,41 +16,10 @@ const STRICT_SEMVER_RE = /^\d+\.\d+\.\d+$/;
 const ISO_TIME_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})$/;
 
 /** 落盘缓存只保留受信任白名单字段：远端任何额外内容（highlights / release_url 等）一律不入盘。 */
-export type UpdateCache = {
-  schema_version: 1;
-  checked_at: number;
-  latest_version: string | null;
-  published_at: string | null;
-  next_retry_at: number | null;
-};
-
-export type UpdateInfo = {
-  current_version: string;
-  latest_version: string | null;
-  update_available: boolean;
-  published_at: string | null;
-  checked_at: number | null;
-  release_url: string | null;
-};
-
-export type RefreshOptions = {
-  enabled?: boolean;
-  offline?: boolean;
-  signal?: AbortSignal;
-  cachePath?: string;
-  env?: NodeJS.ProcessEnv;
-  now?: number;
-  timeoutMs?: number;
-  mockFetch?: typeof fetch;
-  forceFetch?: boolean;
-};
-
-export type RefreshResult = {
-  status: 'disabled' | 'aborted' | 'fresh' | 'fetched' | 'failed' | 'locked';
-  cache: UpdateCache | null;
-  fetched: boolean;
-};
-
+export type UpdateCache = { schema_version: 1; checked_at: number; latest_version: string | null; published_at: string | null; next_retry_at: number | null };
+export type UpdateInfo = { current_version: string; latest_version: string | null; update_available: boolean; published_at: string | null; checked_at: number | null; release_url: string | null };
+export type RefreshOptions = { enabled?: boolean; offline?: boolean; signal?: AbortSignal; cachePath?: string; env?: NodeJS.ProcessEnv; now?: number; timeoutMs?: number; mockFetch?: typeof fetch };
+export type RefreshResult = { status: 'disabled' | 'aborted' | 'fresh' | 'fetched' | 'failed' | 'locked'; cache: UpdateCache | null; fetched: boolean };
 type RemoteLatest = { version: string; published_at: string | null };
 
 export function isStrictSemver(value: unknown): value is string {
@@ -130,37 +100,52 @@ function isDue(cache: UpdateCache | null, now: number): boolean {
   return now - cache.checked_at >= UPDATE_CACHE_TTL_MS;
 }
 
-/** 跨进程单写者：O_CREAT|O_EXCL 短锁文件；残留锁超过阈值即回收。 */
-function acquireLock(lockPath: string): boolean {
-  for (let attempt = 0; attempt < 2; attempt += 1) {
-    try {
-      const fd = fs.openSync(lockPath, 'wx');
-      try { fs.writeSync(fd, String(process.pid)); } finally { fs.closeSync(fd); }
-      return true;
-    } catch (err) {
-      if ((err as NodeJS.ErrnoException).code !== 'EEXIST') return false;
-      const stat = fs.statSync(lockPath, { throwIfNoEntry: false });
-      if (stat && Date.now() - stat.mtimeMs <= LOCK_STALE_MS) return false;
-      try { fs.rmSync(lockPath, { force: true }); } catch { return false; }
-    }
-  }
-  return false;
+function createLockFile(file: string, token: string): boolean {
+  try {
+    const fd = fs.openSync(file, 'wx');
+    try { fs.writeSync(fd, token); } finally { fs.closeSync(fd); }
+    return true;
+  } catch { return false; }
 }
 
-/** 临时文件 + 原子 rename；Windows 目标被占用时 EPERM/EBUSY 走安全兜底。 */
-function writeCacheAtomic(cachePath: string, cache: UpdateCache): void {
+function releaseLock(lockPath: string, token: string): void {
+  try { if (fs.readFileSync(lockPath, 'utf8') === token) fs.rmSync(lockPath, { force: true }); } catch { /* 已释放或被回收 */ }
+}
+
+/** 跨进程单写者：O_CREAT|O_EXCL 写唯一令牌；过期锁在独立 reclaim 临界区内复查并原子接管，防并发误删新锁。 */
+function acquireLock(lockPath: string): string | null {
+  const token = `${process.pid}-${crypto.randomUUID()}`;
+  if (createLockFile(lockPath, token)) return token;
+  const stat = fs.statSync(lockPath, { throwIfNoEntry: false });
+  if (stat && Date.now() - stat.mtimeMs <= LOCK_STALE_MS) return null;
+  const reclaimPath = `${lockPath}.reclaim`;
+  if (!createLockFile(reclaimPath, token)) {
+    const rstat = fs.statSync(reclaimPath, { throwIfNoEntry: false });
+    if (rstat && Date.now() - rstat.mtimeMs > LOCK_STALE_MS) fs.rmSync(reclaimPath, { force: true });
+    return null;
+  }
+  try {
+    // 临界区内复查过期状态并在持锁期内完成新建，避免延迟进程误删他人新锁。
+    const fresh = fs.statSync(lockPath, { throwIfNoEntry: false });
+    if (fresh && Date.now() - fresh.mtimeMs <= LOCK_STALE_MS) return null;
+    fs.rmSync(lockPath, { force: true });
+    return createLockFile(lockPath, token) ? token : null;
+  } finally { releaseLock(reclaimPath, token); }
+}
+
+/** 临时文件 + 原子 rename；Windows 目标瞬时占用仅重试 rename，持续占用则保留旧缓存不删不撕裂。 */
+function writeCacheAtomic(cachePath: string, cache: UpdateCache): boolean {
   fs.mkdirSync(path.dirname(cachePath), { recursive: true });
   const payload = `${JSON.stringify(cache, null, 2)}\n`;
-  const tmp = `${cachePath}.tmp.${process.pid}.${Date.now()}`;
+  const tmp = `${cachePath}.tmp.${process.pid}.${crypto.randomUUID()}`;
   fs.writeFileSync(tmp, payload, 'utf8');
   try {
-    try {
-      fs.renameSync(tmp, cachePath);
-    } catch (err) {
-      if (!['EPERM', 'EACCES', 'EBUSY'].includes((err as NodeJS.ErrnoException).code ?? '')) throw err;
-      fs.rmSync(cachePath, { force: true });
-      try { fs.renameSync(tmp, cachePath); } catch { fs.writeFileSync(cachePath, payload, 'utf8'); }
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      try { fs.renameSync(tmp, cachePath); return true; } catch (err) {
+        if (!['EPERM', 'EACCES', 'EBUSY'].includes((err as NodeJS.ErrnoException).code ?? '')) throw err;
+      }
     }
+    return false;
   } finally { if (fs.existsSync(tmp)) fs.rmSync(tmp, { force: true }); }
 }
 
@@ -228,15 +213,16 @@ export async function refreshUpdateCache(opts: RefreshOptions = {}): Promise<Ref
   const now = opts.now ?? Date.now();
   try {
     if (opts.signal?.aborted === true) return { status: 'aborted', cache: readUpdateCache(cachePath), fetched: false };
-    // 测试隔离环境（HUFU_USER_CONFIG 已设）默认严格零外联，除非显式 forceFetch / mockFetch。
-    const isolated = env.HUFU_USER_CONFIG !== undefined && env.HUFU_USER_CONFIG !== '' && !opts.forceFetch && !opts.mockFetch;
+    // 测试隔离环境（HUFU_USER_CONFIG 已设）默认严格零外联，仅允许显式 mockFetch。
+    const isolated = Boolean(env.HUFU_USER_CONFIG?.trim()) && !opts.mockFetch;
     if (env.HUFU_NO_UPDATE_CHECK === '1' || opts.enabled === false || opts.offline === true || isolated) return { status: 'disabled', cache: readUpdateCache(cachePath), fetched: false };
     const previous = readUpdateCache(cachePath);
     if (!isDue(previous, now)) return { status: 'fresh', cache: previous, fetched: false };
 
     fs.mkdirSync(path.dirname(cachePath), { recursive: true });
     const lockPath = `${cachePath}.lock`;
-    if (!acquireLock(lockPath)) return { status: 'locked', cache: previous, fetched: false };
+    const lockToken = acquireLock(lockPath);
+    if (!lockToken) return { status: 'locked', cache: previous, fetched: false };
     try {
       // 锁内复查：另一个进程可能刚刷新过，避免重复外联。
       const latest = readUpdateCache(cachePath);
@@ -246,10 +232,12 @@ export async function refreshUpdateCache(opts: RefreshOptions = {}): Promise<Ref
       const cache: UpdateCache = remote
         ? { schema_version: 1, checked_at: now, latest_version: remote.version, published_at: remote.published_at, next_retry_at: null }
         : { schema_version: 1, checked_at: now, latest_version: base?.latest_version ?? null, published_at: base?.published_at ?? null, next_retry_at: now + UPDATE_RETRY_BACKOFF_MS };
-      writeCacheAtomic(cachePath, cache);
-      return { status: remote ? 'fetched' : 'failed', cache, fetched: remote !== null };
+      const written = writeCacheAtomic(cachePath, cache);
+      return written
+        ? { status: remote ? 'fetched' : 'failed', cache, fetched: remote !== null }
+        : { status: 'failed', cache: readUpdateCache(cachePath), fetched: false };
     } finally {
-      fs.rmSync(lockPath, { force: true });
+      releaseLock(lockPath, lockToken);
     }
   } catch {
     return { status: 'failed', cache: readUpdateCache(cachePath), fetched: false };
