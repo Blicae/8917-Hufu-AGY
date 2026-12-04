@@ -8,7 +8,7 @@ import { DEFAULT_HANDOFF, loadConfig } from './config.ts';
 import { redactSecrets } from './env.ts';
 import { bindSessionHealthReader, formatHandoffIndex, inspectHandoff, maybeHandoffPrompt, readFencedHandoff, shortConv, syncHandoffMtime } from './handoff.ts';
 import { FACTS_FILE, FACTS_MAX_BYTES, VER, advanceNotify, bulletinDelta, completeSignals, readStateSignals, renderMilestoneNotice, seedSignals, type NotifyCursor } from './hooks-notify.ts';
-import { hookCursorPath, projectHealth, readSessionHealth, sessionHealthPath } from './session-health.ts';
+import { DEFAULT_COMPACT_CEILING, finiteToken, hookCursorPath, projectHealth, readSessionHealth, sessionHealthPath, writeAtomicJson } from './session-health.ts';
 import { readCounselNotes, scanTranscript, type LongJsonState } from './transcript-scan.ts';
 import type { DisplayTerms, HandoffConfig, HufuConfig, NotifyMode } from './types.ts';
 import { DEFAULT_DISPLAY_TERMS, resolveDisplayTerms } from './runbook.ts';
@@ -46,7 +46,6 @@ type HookBody = {
 };
 
 export type HookExtra = { lastUserInput?: string; isSubagent?: boolean };
-const DEFAULT_COMPACT_CEILING = 512000;
 type CounselDisplay = { counsel_active: boolean; terms: DisplayTerms };
 const defaultDisplay = (): CounselDisplay => ({ counsel_active: false, terms: { ...DEFAULT_DISPLAY_TERMS } });
 function counselAnchor(display: CounselDisplay, notifyMode: NotifyMode, reanchor: boolean, turns: number, newTurn: boolean): string {
@@ -71,7 +70,6 @@ function safeHooksCfg(cwd: string): HufuConfig['hooks'] & { notify_mode: NotifyM
     };
   } catch { return { display: defaultDisplay(), notify_mode: 'milestone', state_md_max_bytes: MAX, transcript_warn_bytes: WARN, compaction_warn_count: 4, handoff: { ...DEFAULT_HANDOFF }, contextCeiling: null }; }
 }
-const finiteToken = (v: unknown): number | null => (typeof v === 'number' && Number.isFinite(v) && v > 0 && v < 1e9 ? Math.floor(v) : null);
 function medianTokens(samples: number[]): number | null {
   const xs = samples.map(finiteToken).filter((n): n is number => n !== null).slice(-8).sort((a, b) => a - b);
   if (!xs.length) return null;
@@ -100,16 +98,6 @@ function readSafeFile(cwd: string, file: string, maxRead: number): { buf: Buffer
 /** A file of the board directory `<root>/.hufu`: STATE.md itself or the facts filed next to it. */
 function readBoardFile(root: string, name: string, maxRead: number): { buf: Buffer; size: number; mtimeMs: number } | null {
   return readSafeFile(root, path.join(root, '.hufu', name), maxRead);
-}
-
-function writeAtomicJson(file: string, data: unknown): void {
-  const tmp = `${file}.tmp.${process.pid}.${Date.now()}`;
-  try {
-    fs.mkdirSync(path.dirname(file), { recursive: true });
-    fs.writeFileSync(tmp, JSON.stringify(data));
-    fs.renameSync(tmp, file);
-  } catch { /* 写状态文件失败不阻断会话 */ }
-  finally { try { fs.rmSync(tmp, { force: true }); } catch {} }
 }
 
 function readCursor(cwd: string, conversationId?: string): Cursor | null {

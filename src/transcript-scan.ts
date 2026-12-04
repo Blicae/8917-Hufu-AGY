@@ -1,10 +1,10 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { finiteToken } from './session-health.ts';
 import { clipUtf8 } from './workspace.ts';
 
 const MAX_SCAN_TAIL = 262144, MAX_SCAN_DELTA = 4 * 1024 * 1024;
-const finiteToken = (v: unknown): number | null => (typeof v === 'number' && Number.isFinite(v) && v > 0 && v < 1e9 ? Math.floor(v) : null);
 
 export type LongJsonState = {
   t?: string; sub?: string; src?: string; inp?: number; cache?: number;

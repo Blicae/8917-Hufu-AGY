@@ -18,8 +18,8 @@ export type SessionHealth = {
   recent_convs?: Array<{ conv: string; updated_at: string; compactions: number; turns: number }>;
   sessions?: Record<string, SessionHealthSlot>;
 };
-const DEFAULT_COMPACT_CEILING = 512000;
-const finiteToken = (v: unknown): number | null => (typeof v === 'number' && Number.isFinite(v) && v > 0 && v < 1e9 ? Math.floor(v) : null);
+export const DEFAULT_COMPACT_CEILING = 512000;
+export const finiteToken = (v: unknown): number | null => (typeof v === 'number' && Number.isFinite(v) && v > 0 && v < 1e9 ? Math.floor(v) : null);
 type ProjCursor = {
   tx_bytes?: number; last_compaction_tx_bytes?: number; compactions?: number; reanchors?: number; last_reanchor_at?: string | null;
   user_turns?: number; context_tokens?: number | null; handoff_mtime_ms?: number; last_handoff_turn?: number; last_handoff_tx_bytes?: number;
@@ -44,7 +44,7 @@ function cursorRefused(file: string, cwd: string): boolean {
   }
 }
 
-function writeAtomicJson(file: string, data: unknown): void {
+export function writeAtomicJson(file: string, data: unknown): void {
   const tmp = `${file}.tmp.${process.pid}.${Date.now()}`;
   try {
     fs.mkdirSync(path.dirname(file), { recursive: true });
